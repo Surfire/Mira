@@ -1,0 +1,26 @@
+/target
+**/*.rs.bk
+.DS_Store
+
+# Private local runtime config, ledgers, voices, and generated media
+mira.toml
+mira.local.toml
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+outputs/
+voices/
+models/
+logs/
+
+# Frontend & Python caches
+web/node_modules/
+web/dist/
+**/__pycache__/
+*.pyc
+.venv/
+.pytest_cache/

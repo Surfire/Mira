@@ -1,0 +1,19 @@
+{
+  "app.name": "Mira",
+  "app.tagline": "Personal Multi-Node Multimodal Local AI Hub",
+  "nav.overview": "Overview",
+  "nav.chat": "Chat & Vision",
+  "nav.image": "Image Studio",
+  "nav.video": "Video Studio",
+  "nav.voice": "Voice & Clone",
+  "nav.models": "Models & Workflows",
+  "status.loaded": "Loaded",
+  "status.released": "Released",
+  "status.stopped": "Stopped",
+  "status.asleep": "Asleep",
+  "status.waking": "Waking",
+  "action.pin": "Pin",
+  "action.release": "Release Memory",
+  "action.wake": "Wake Node",
+  "action.cancel": "Cancel Job"
+}

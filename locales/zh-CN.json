@@ -1,0 +1,19 @@
+{
+  "app.name": "Mira",
+  "app.tagline": "个人多节点多模态本地 AI 中枢",
+  "nav.overview": "算力大盘",
+  "nav.chat": "对话与视觉",
+  "nav.image": "生图工坊",
+  "nav.video": "生视频工坊",
+  "nav.voice": "语音与克隆",
+  "nav.models": "模型与工作流",
+  "status.loaded": "已热驻",
+  "status.released": "已释放权重",
+  "status.stopped": "已停止",
+  "status.asleep": "休眠中",
+  "status.waking": "唤醒中",
+  "action.pin": "常驻",
+  "action.release": "释放显存",
+  "action.wake": "唤醒节点",
+  "action.cancel": "取消任务"
+}

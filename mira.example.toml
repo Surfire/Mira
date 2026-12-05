@@ -1,0 +1,56 @@
+# Mira Example Configuration (copy to ~/.config/mira/mira.toml)
+# Never commit personal paths, hostnames, API keys, or voice assets to Git.
+
+[server]
+host = "127.0.0.1"
+port = 8003
+api_key = "change-me-local-token"
+default_locale = "zh-CN"
+
+[storage]
+data_dir = "~/.local/share/mira"
+outputs_dir = "~/.local/share/mira/outputs"
+voices_dir = "~/.local/share/mira/voices"
+ledger_db = "~/.local/share/mira/mira.db"
+
+[llm]
+engine = "splash"
+models_root = "~/models"
+hf_cache = "~/models/huggingface/hub"
+default_model = "incoai/Qwen4-35B-A3B-Splash"
+max_hot = 2
+idle_release = "10m"
+pinned_models = []
+
+[voice.tts]
+enabled = true
+python_bin = "~/models/tts-venv/bin/python"
+clone_model_dir = "~/models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit"
+custom_voice_model_dir = "~/models/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit"
+idle_unload = "10m"
+default_temperature = 0.55
+
+[voice.asr]
+enabled = true
+python_bin = "~/voice-transcribe-runtime/.venv/bin/python"
+model_id = "mlx-community/Qwen3-ASR-1.7B-4bit"
+idle_unload = "10m"
+
+[nodes.wsl_cuda]
+enabled = false
+kind = "ssh-ephemeral-cuda"
+ssh_host = "my-wsl-gpu"
+model_cache_dir = "~/.cache/mira/models"
+model_cache_max_gb = 80
+idle_ttl = "3m"
+hf_endpoint = "https://huggingface.co"
+
+[nodes.colab]
+enabled = false
+kind = "colab-gate"
+base_url = "http://127.0.0.1:18788"
+fallback_node = "wsl_cuda"
+
+[routing]
+image_default = ["wsl_cuda", "colab"]
+video_default = ["colab", "wsl_cuda"]
