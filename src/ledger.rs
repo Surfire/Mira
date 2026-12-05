@@ -1,0 +1,475 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tracing::warn;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobRecord {
+    pub id: String,
+    pub modality: String, // chat | vision | tts | asr | image | video | workflow
+    pub node: String,     // mac_local | wsl_cuda | colab
+    pub model: String,
+    pub status: String, // queued | running | succeeded | failed | cancelled
+    pub created_at: String,
+    pub finished_at: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub ttft_ms: Option<i64>,
+    pub prompt_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+    pub tok_per_sec: Option<f64>,
+    pub rtf: Option<f64>,
+    pub peak_vram_mb: Option<f64>,
+    pub avg_power_w: Option<f64>,
+    pub gpu_seconds: Option<f64>,
+    pub estimated_cu: Option<f64>,
+    pub artifact_path: Option<String>,
+    pub summary: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowRecord {
+    pub id: String,
+    pub job_id: String,
+    pub name: String,
+    pub node: String,
+    pub script_source: String,
+    pub args_json: String,
+    pub status: String,
+    pub created_at: String,
+    pub duration_ms: Option<i64>,
+    pub artifact_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetrySample {
+    pub ts: String,
+    pub node: String,
+    pub mem_used_mb: f64,
+    pub mem_total_mb: f64,
+    pub gpu_util_pct: Option<f64>,
+    pub temp_c: Option<f64>,
+    pub power_w: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModalitySummary {
+    pub modality: String,
+    pub total_jobs: i64,
+    pub succeeded_jobs: i64,
+    pub total_duration_ms: i64,
+    pub total_completion_tokens: i64,
+    pub avg_tok_per_sec: Option<f64>,
+    pub total_gpu_seconds: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LedgerSummary {
+    pub total_jobs: i64,
+    pub last_24h_jobs: i64,
+    pub total_gpu_seconds: f64,
+    pub total_completion_tokens: i64,
+    pub by_modality: Vec<ModalitySummary>,
+}
+
+enum LedgerCmd {
+    UpsertJob(Box<JobRecord>),
+    UpsertWorkflow(Box<WorkflowRecord>),
+    RecordTelemetry(TelemetrySample),
+}
+
+pub struct Ledger {
+    db_path: PathBuf,
+    read_conn: Mutex<Connection>,
+    tx: mpsc::Sender<LedgerCmd>,
+}
+
+impl Ledger {
+    pub fn open(db_path: impl AsRef<Path>) -> Result<Arc<Self>> {
+        let db_path = db_path.as_ref().to_path_buf();
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let write_conn = Connection::open(&db_path)
+            .with_context(|| format!("failed to open SQLite ledger at {}", db_path.display()))?;
+        init_schema(&write_conn)?;
+
+        let read_conn = Connection::open(&db_path)
+            .with_context(|| format!("failed to open SQLite reader at {}", db_path.display()))?;
+        read_conn.busy_timeout(std::time::Duration::from_secs(3))?;
+
+        let (tx, mut rx) = mpsc::channel::<LedgerCmd>(512);
+        std::thread::Builder::new()
+            .name("mira-ledger-writer".to_string())
+            .spawn(move || {
+                let _ = write_conn.busy_timeout(std::time::Duration::from_secs(5));
+                while let Some(cmd) = rx.blocking_recv() {
+                    let res = match cmd {
+                        LedgerCmd::UpsertJob(job) => upsert_job(&write_conn, &job),
+                        LedgerCmd::UpsertWorkflow(wf) => upsert_workflow(&write_conn, &wf),
+                        LedgerCmd::RecordTelemetry(sample) => record_sample(&write_conn, &sample),
+                    };
+                    if let Err(err) = res {
+                        warn!(%err, "ledger write error");
+                    }
+                }
+            })
+            .context("failed to spawn ledger writer thread")?;
+
+        Ok(Arc::new(Self {
+            db_path,
+            read_conn: Mutex::new(read_conn),
+            tx,
+        }))
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Fire-and-forget job write: never blocks the LLM streaming hot path.
+    pub fn record_job_async(&self, job: JobRecord) {
+        if let Err(err) = self.tx.try_send(LedgerCmd::UpsertJob(Box::new(job))) {
+            warn!(%err, "ledger queue full; dropping job telemetry write");
+        }
+    }
+
+    pub async fn record_job(&self, job: JobRecord) {
+        let _ = self.tx.send(LedgerCmd::UpsertJob(Box::new(job))).await;
+    }
+
+    pub async fn record_workflow(&self, wf: WorkflowRecord) {
+        let _ = self.tx.send(LedgerCmd::UpsertWorkflow(Box::new(wf))).await;
+    }
+
+    pub fn record_telemetry_async(&self, sample: TelemetrySample) {
+        let _ = self.tx.try_send(LedgerCmd::RecordTelemetry(sample));
+    }
+
+    pub fn list_jobs(&self, limit: usize, modality: Option<&str>) -> Result<Vec<JobRecord>> {
+        let conn = self.read_conn.lock().unwrap();
+        let limit = limit.clamp(1, 500) as i64;
+        let sql = if modality.is_some() {
+            "SELECT id, modality, node, model, status, created_at, finished_at, duration_ms, \
+             ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb, \
+             avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error \
+             FROM jobs WHERE modality = ?1 ORDER BY created_at DESC LIMIT ?2"
+        } else {
+            "SELECT id, modality, node, model, status, created_at, finished_at, duration_ms, \
+             ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb, \
+             avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error \
+             FROM jobs ORDER BY created_at DESC LIMIT ?1"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = if let Some(m) = modality {
+            stmt.query(params![m, limit])?
+        } else {
+            stmt.query(params![limit])?
+        };
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(JobRecord {
+                id: row.get(0)?,
+                modality: row.get(1)?,
+                node: row.get(2)?,
+                model: row.get(3)?,
+                status: row.get(4)?,
+                created_at: row.get(5)?,
+                finished_at: row.get(6)?,
+                duration_ms: row.get(7)?,
+                ttft_ms: row.get(8)?,
+                prompt_tokens: row.get(9)?,
+                completion_tokens: row.get(10)?,
+                tok_per_sec: row.get(11)?,
+                rtf: row.get(12)?,
+                peak_vram_mb: row.get(13)?,
+                avg_power_w: row.get(14)?,
+                gpu_seconds: row.get(15)?,
+                estimated_cu: row.get(16)?,
+                artifact_path: row.get(17)?,
+                summary: row.get(18)?,
+                error: row.get(19)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_workflows(&self, limit: usize) -> Result<Vec<WorkflowRecord>> {
+        let conn = self.read_conn.lock().unwrap();
+        let limit = limit.clamp(1, 200) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, job_id, name, node, script_source, args_json, status, created_at, duration_ms, artifact_dir \
+             FROM workflows ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let mut rows = stmt.query(params![limit])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(WorkflowRecord {
+                id: row.get(0)?,
+                job_id: row.get(1)?,
+                name: row.get(2)?,
+                node: row.get(3)?,
+                script_source: row.get(4)?,
+                args_json: row.get(5)?,
+                status: row.get(6)?,
+                created_at: row.get(7)?,
+                duration_ms: row.get(8)?,
+                artifact_dir: row.get(9)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn summary(&self) -> Result<LedgerSummary> {
+        let conn = self.read_conn.lock().unwrap();
+        let cutoff = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+        let (total_jobs, total_gpu_seconds, total_completion_tokens): (i64, f64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(gpu_seconds), 0.0), COALESCE(SUM(completion_tokens), 0) FROM jobs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+        let last_24h_jobs: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE created_at >= ?1",
+            params![cutoff],
+            |r| r.get(0),
+        )?;
+
+        let mut stmt = conn.prepare(
+            "SELECT modality, COUNT(*), \
+             SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), \
+             COALESCE(SUM(duration_ms), 0), \
+             COALESCE(SUM(completion_tokens), 0), \
+             AVG(tok_per_sec), \
+             COALESCE(SUM(gpu_seconds), 0.0) \
+             FROM jobs GROUP BY modality ORDER BY COUNT(*) DESC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut by_modality = Vec::new();
+        while let Some(row) = rows.next()? {
+            by_modality.push(ModalitySummary {
+                modality: row.get(0)?,
+                total_jobs: row.get(1)?,
+                succeeded_jobs: row.get(2)?,
+                total_duration_ms: row.get(3)?,
+                total_completion_tokens: row.get(4)?,
+                avg_tok_per_sec: row.get(5)?,
+                total_gpu_seconds: row.get(6)?,
+            });
+        }
+
+        Ok(LedgerSummary {
+            total_jobs,
+            last_24h_jobs,
+            total_gpu_seconds,
+            total_completion_tokens,
+            by_modality,
+        })
+    }
+}
+
+fn init_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         CREATE TABLE IF NOT EXISTS jobs (
+             id TEXT PRIMARY KEY,
+             modality TEXT NOT NULL,
+             node TEXT NOT NULL,
+             model TEXT NOT NULL,
+             status TEXT NOT NULL,
+             created_at TEXT NOT NULL,
+             finished_at TEXT,
+             duration_ms INTEGER,
+             ttft_ms INTEGER,
+             prompt_tokens INTEGER,
+             completion_tokens INTEGER,
+             tok_per_sec REAL,
+             rtf REAL,
+             peak_vram_mb REAL,
+             avg_power_w REAL,
+             gpu_seconds REAL,
+             estimated_cu REAL,
+             artifact_path TEXT,
+             summary TEXT,
+             error TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_jobs_modality ON jobs(modality, created_at DESC);
+
+         CREATE TABLE IF NOT EXISTS workflows (
+             id TEXT PRIMARY KEY,
+             job_id TEXT NOT NULL,
+             name TEXT NOT NULL,
+             node TEXT NOT NULL,
+             script_source TEXT NOT NULL,
+             args_json TEXT NOT NULL,
+             status TEXT NOT NULL,
+             created_at TEXT NOT NULL,
+             duration_ms INTEGER,
+             artifact_dir TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_workflows_created ON workflows(created_at DESC);
+
+         CREATE TABLE IF NOT EXISTS telemetry_samples (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             ts TEXT NOT NULL,
+             node TEXT NOT NULL,
+             mem_used_mb REAL NOT NULL,
+             mem_total_mb REAL NOT NULL,
+             gpu_util_pct REAL,
+             temp_c REAL,
+             power_w REAL
+         );
+         CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry_samples(ts DESC);",
+    )?;
+    Ok(())
+}
+
+fn upsert_job(conn: &Connection, job: &JobRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO jobs (
+            id, modality, node, model, status, created_at, finished_at, duration_ms,
+            ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb,
+            avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+         ON CONFLICT(id) DO UPDATE SET
+            status = excluded.status,
+            finished_at = excluded.finished_at,
+            duration_ms = excluded.duration_ms,
+            ttft_ms = excluded.ttft_ms,
+            prompt_tokens = excluded.prompt_tokens,
+            completion_tokens = excluded.completion_tokens,
+            tok_per_sec = excluded.tok_per_sec,
+            rtf = excluded.rtf,
+            peak_vram_mb = excluded.peak_vram_mb,
+            avg_power_w = excluded.avg_power_w,
+            gpu_seconds = excluded.gpu_seconds,
+            estimated_cu = excluded.estimated_cu,
+            artifact_path = excluded.artifact_path,
+            summary = excluded.summary,
+            error = excluded.error",
+        params![
+            job.id,
+            job.modality,
+            job.node,
+            job.model,
+            job.status,
+            job.created_at,
+            job.finished_at,
+            job.duration_ms,
+            job.ttft_ms,
+            job.prompt_tokens,
+            job.completion_tokens,
+            job.tok_per_sec,
+            job.rtf,
+            job.peak_vram_mb,
+            job.avg_power_w,
+            job.gpu_seconds,
+            job.estimated_cu,
+            job.artifact_path,
+            job.summary,
+            job.error,
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_workflow(conn: &Connection, wf: &WorkflowRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO workflows (
+            id, job_id, name, node, script_source, args_json, status, created_at, duration_ms, artifact_dir
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+         ON CONFLICT(id) DO UPDATE SET
+            status = excluded.status,
+            duration_ms = excluded.duration_ms,
+            artifact_dir = excluded.artifact_dir",
+        params![
+            wf.id,
+            wf.job_id,
+            wf.name,
+            wf.node,
+            wf.script_source,
+            wf.args_json,
+            wf.status,
+            wf.created_at,
+            wf.duration_ms,
+            wf.artifact_dir,
+        ],
+    )?;
+    Ok(())
+}
+
+fn record_sample(conn: &Connection, sample: &TelemetrySample) -> Result<()> {
+    conn.execute(
+        "INSERT INTO telemetry_samples (ts, node, mem_used_mb, mem_total_mb, gpu_util_pct, temp_c, power_w)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            sample.ts,
+            sample.node,
+            sample.mem_used_mb,
+            sample.mem_total_mb,
+            sample.gpu_util_pct,
+            sample.temp_c,
+            sample.power_w,
+        ],
+    )?;
+    // Keep telemetry table bounded to latest 10,000 rows
+    let _ = conn.execute(
+        "DELETE FROM telemetry_samples WHERE id NOT IN (SELECT id FROM telemetry_samples ORDER BY id DESC LIMIT 10000)",
+        [],
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ledger_records_and_summarizes_jobs() {
+        let tmp = std::env::temp_dir().join(format!("mira_ledger_{}.db", uuid::Uuid::new_v4()));
+        let ledger = Ledger::open(&tmp).expect("open ledger");
+        ledger
+            .record_job(JobRecord {
+                id: "job-1".into(),
+                modality: "chat".into(),
+                node: "mac_local".into(),
+                model: "incoai/Qwen4-35B-A3B-Splash".into(),
+                status: "succeeded".into(),
+                created_at: Utc::now().to_rfc3339(),
+                finished_at: Some(Utc::now().to_rfc3339()),
+                duration_ms: Some(1200),
+                ttft_ms: Some(140),
+                prompt_tokens: Some(120),
+                completion_tokens: Some(250),
+                tok_per_sec: Some(220.5),
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: Some(1.2),
+                estimated_cu: None,
+                artifact_path: None,
+                summary: Some("smoke".into()),
+                error: None,
+            })
+            .await;
+
+        // Wait briefly for writer thread to commit
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let jobs = ledger.list_jobs(10, None).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, "job-1");
+        let summary = ledger.summary().unwrap();
+        assert_eq!(summary.total_jobs, 1);
+        assert_eq!(summary.total_completion_tokens, 250);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

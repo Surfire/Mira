@@ -16,20 +16,25 @@
   * **云端弹性 GPU**：接入 Colab 唤醒状态机、CU 消耗追踪与抢卡失败优雅降级。
 * **内置全模态工作台 + 算力账本**：浏览器直达对话/识图调优、生图、生视频、个人声音克隆配音（含 ASR 自动复听核字）与三节点实时显存/功耗/CU 监控。
 
-## 快速开始（Phase 0 骨架）
+## 快速开始
 
 ```sh
-cargo test --locked
-cargo run -- init-config > ~/.config/mira/mira.toml
-cargo run -- diagnose
+cargo build --release --locked
+mkdir -p ~/.config/mira
+./target/release/mira init-config > ~/.config/mira/mira.toml
+./target/release/mira diagnose
+./target/release/mira serve              # 打开 http://127.0.0.1:8003/ 进入内置工作台
+./target/release/mira status             # 查看三节点实时算力与模型驻留状态
+./target/release/mira run --node wsl workflow.py   # 在 WSL 按需运行 PEP 723 CUDA 工作流
+./target/release/mira cache              # 查看/按 LRU 清理 WSL 模型缓存
 ```
 
 ## 路线图
 
 - [x] **Phase 0**：开源仓库骨架、Rust 工程与 CI 门禁、双语规范、架构定稿
-- [ ] **Phase 1**：Rust 核心守护进程（`axum + tokio + rusqlite`）、自适应 Splash 网关、Qwen3-TTS 声音克隆 + Qwen3-ASR 自动复听、Lumen Editorial 风格 Web 工作台 v1
-- [ ] **Phase 2**：WSL / CUDA 无常驻按需运行器（`uv` + LRU 权重缓存 + Agent 工作流沙箱）、`nvidia-smi` 实时遥测与 Image/Video 工作台
-- [ ] **Phase 3**：Colab 弹性算力收口与 CU 账本、`mira mcp` + Agent Skill、可选原生 SwiftUI 菜单栏壳 `Mira.app`
+- [x] **Phase 1**：Rust 核心守护进程（`axum + tokio + rusqlite`）、自适应 Splash 网关、`Arbiter` 属性测试、Qwen3-TTS 声音克隆 + Qwen3-ASR 自动复听、Lumen Editorial 风格 Web 工作台
+- [x] **Phase 2**：WSL / CUDA 无常驻按需运行器（`uv` + ModelScope/HF 镜像优先 + LRU 权重缓存 + Agent 工作流沙箱）、`nvidia-smi` 实时遥测与 Image/Video 工作台
+- [ ] **Phase 3**：Colab 弹性算力收口与 CU 账本、`mira mcp`、可选原生 SwiftUI 菜单栏壳 `Mira.app`
 
 ## License
 

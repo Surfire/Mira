@@ -15,6 +15,7 @@ ledger_db = "~/.local/share/mira/mira.db"
 
 [llm]
 engine = "splash"
+splash_bin = "splash"
 models_root = "~/models"
 hf_cache = "~/models/huggingface/hub"
 default_model = "incoai/Qwen4-35B-A3B-Splash"
@@ -33,7 +34,7 @@ default_temperature = 0.55
 [voice.asr]
 enabled = true
 python_bin = "~/voice-transcribe-runtime/.venv/bin/python"
-model_id = "mlx-community/Qwen3-ASR-1.7B-4bit"
+model_id = "~/voice-transcribe-runtime/models/Qwen3-ASR-1.7B-4bit"
 idle_unload = "10m"
 
 [nodes.wsl_cuda]
@@ -43,7 +44,9 @@ ssh_host = "my-wsl-gpu"
 model_cache_dir = "~/.cache/mira/models"
 model_cache_max_gb = 80
 idle_ttl = "3m"
-hf_endpoint = "https://huggingface.co"
+hf_endpoint = "https://hf-mirror.com"
+default_image_model = "Tongyi-MAI/Z-Image-Turbo"
+default_video_model = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
 
 [nodes.colab]
 enabled = false
