@@ -1,20 +1,44 @@
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::watch;
 use tracing::info;
+use uuid::Uuid;
 
 use crate::config::{MiraConfig, NodeConfig, expand_tilde};
+use crate::jobs::JobRegistry;
+use crate::ledger::{JobRecord, Ledger};
 use crate::nodes::{
     DEFAULT_COLAB_FALLBACK_TIMEOUT_SECS, DEFAULT_COLAB_IDLE_TIMEOUT_MIN, active_colab_gate_node,
     deserialize_opt_string_vec_flexible, deserialize_opt_u32_flexible,
     deserialize_opt_u64_flexible, normalize_accelerator_order,
 };
 use crate::telemetry::{ColabTelemetry, TelemetryHub};
+use crate::wsl::{ImageGenRequest, VideoGenRequest};
+
+pub const COLAB_IMAGE_DEFAULT_MODEL: &str = "colab/minimax-h3-image";
+pub const COLAB_VIDEO_DEFAULT_MODEL: &str = "colab/minimax-h3-video";
+pub const COLAB_SULPHUR3_MODEL: &str = "colab/sulphur-3";
+
+pub const H3_CLIP_NVFP4: &str = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
+pub const H3_CLIP_INT8: &str = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
+pub const H3_IMAGE_UNET: &str = "minimax_h3_image_pruned_int8_convrot.safetensors";
+pub const H3_IMAGE_VAE: &str = "minimax_h3_image_vae_fp16.safetensors";
+pub const H3_VIDEO_UNET: &str = "minimax_h3_fl2va_pruned_int8_convrot.safetensors";
+pub const SULPHUR3_VIDEO_UNET: &str = "s3.safetensors";
+pub const H3_VIDEO_VAE_INT8: &str = "minimax_h3_video_vae_int8_convrot.safetensors";
+pub const H3_AUDIO_VAE: &str = "minimax_h3_audio_vae_fp32.safetensors";
+pub const H3_VIDEO_TURBO_LORA: &str = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors";
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ColabWakeOptions {
@@ -73,20 +97,40 @@ pub struct ColabClient {
     config: Arc<RwLock<MiraConfig>>,
     http: reqwest::Client,
     telemetry: Arc<TelemetryHub>,
+    jobs: Arc<JobRegistry>,
+    ledger: Arc<Ledger>,
+    outputs_dir: PathBuf,
     cached_usage: Mutex<Option<CachedUsage>>,
     runtime_cache: RwLock<ColabRuntimeCache>,
     wake_lock: tokio::sync::Mutex<()>,
+    media_lock: tokio::sync::Mutex<()>,
     poll_interval: Duration,
 }
 
 impl ColabClient {
-    pub fn new(config: Arc<RwLock<MiraConfig>>, telemetry: Arc<TelemetryHub>) -> Arc<Self> {
-        Self::new_with_poll_interval(config, telemetry, Duration::from_secs(2))
+    pub fn new(
+        config: Arc<RwLock<MiraConfig>>,
+        telemetry: Arc<TelemetryHub>,
+        jobs: Arc<JobRegistry>,
+        ledger: Arc<Ledger>,
+        outputs_dir: PathBuf,
+    ) -> Arc<Self> {
+        Self::new_with_poll_interval(
+            config,
+            telemetry,
+            jobs,
+            ledger,
+            outputs_dir,
+            Duration::from_secs(2),
+        )
     }
 
     pub fn new_with_poll_interval(
         config: Arc<RwLock<MiraConfig>>,
         telemetry: Arc<TelemetryHub>,
+        jobs: Arc<JobRegistry>,
+        ledger: Arc<Ledger>,
+        outputs_dir: PathBuf,
         poll_interval: Duration,
     ) -> Arc<Self> {
         let http = reqwest::Client::builder()
@@ -97,9 +141,13 @@ impl ColabClient {
             config,
             http,
             telemetry,
+            jobs,
+            ledger,
+            outputs_dir,
             cached_usage: Mutex::new(None),
             runtime_cache: RwLock::new(ColabRuntimeCache::default()),
             wake_lock: tokio::sync::Mutex::new(()),
+            media_lock: tokio::sync::Mutex::new(()),
             poll_interval,
         })
     }
@@ -108,12 +156,16 @@ impl ColabClient {
         &self.http
     }
 
+    pub fn runtime_snapshot(&self) -> ColabRuntimeCache {
+        self.runtime_cache.read().unwrap().clone()
+    }
+
     fn active_node(&self) -> Option<NodeConfig> {
         let guard = self.config.read().unwrap();
         active_colab_gate_node(&guard).map(|(_, cfg)| cfg)
     }
 
-    fn state_dir(&self) -> PathBuf {
+    pub fn state_dir(&self) -> PathBuf {
         self.active_node()
             .and_then(|c| c.model_cache_dir)
             .map(|p| expand_tilde(&p))
@@ -773,6 +825,14 @@ impl ColabClient {
                 vlm_state,
                 action, "auto-loading Colab VLM before proxying chat"
             );
+            // Best-effort free ComfyUI GPU cache so 27B VLM never collides with prior image/video VRAM
+            let _ = self
+                .http
+                .post(format!("{base}/free"))
+                .json(&serde_json::json!({ "unload_models": true, "free_memory": true }))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await;
             let resp = self
                 .http
                 .post(format!("{base}/_gate/vlm/{action}"))
@@ -853,6 +913,1811 @@ impl ColabClient {
             Err(anyhow!("Colab gate stop failed ({status}): {text}"))
         }
     }
+
+    /// Best-effort interrupt of any active ComfyUI prompt on Colab.
+    async fn interrupt_comfy(&self, base: &str) {
+        let _ = self
+            .http
+            .post(format!("{base}/interrupt"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+    }
+
+    /// Best-effort sleep of the Colab 27B VLM if it currently holds GPU VRAM.
+    async fn sleep_vlm_if_holding_vram(
+        &self,
+        base: &str,
+        status: &serde_json::Value,
+        job_id: &str,
+    ) {
+        let vlm_state = status
+            .pointer("/vlm/state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unloaded");
+        if matches!(vlm_state, "ready" | "loading") {
+            self.jobs.push_log(
+                job_id,
+                format!("[colab] VLM is '{vlm_state}'; sending best-effort /_gate/vlm/sleep to free VRAM"),
+            );
+            let _ = self
+                .http
+                .post(format!("{base}/_gate/vlm/sleep"))
+                .timeout(Duration::from_secs(20))
+                .send()
+                .await;
+        }
+    }
+
+    /// Auto-wake Colab VM if sleeping, free VLM VRAM if occupied, ensure workflow weights are fetched
+    /// onto the VM, and verify ComfyUI `/system_stats` responds.
+    async fn ensure_comfy_ready(
+        &self,
+        base: &str,
+        job_id: &str,
+        workflow_id: &str,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<Option<String>> {
+        let mut accelerator: Option<String>;
+
+        // Hold wake_lock while ensuring VM is awake
+        {
+            let _wake_guard = self.wake_lock.lock().await;
+            let mut status = self.fetch_gate_status(base).await?;
+
+            // Drain any in-progress stop first
+            let stop_deadline = Instant::now() + Duration::from_secs(60);
+            while status.get("state").and_then(|v| v.as_str()) == Some("stopping") {
+                if *cancel_rx.borrow() {
+                    return Err(anyhow!("cancelled by user"));
+                }
+                if Instant::now() >= stop_deadline {
+                    return Err(anyhow!("Colab gate remained in 'stopping' state"));
+                }
+                self.jobs
+                    .set_progress(job_id, 4.0, "waiting for previous Colab stop".to_string());
+                tokio::select! {
+                    _ = tokio::time::sleep(self.poll_interval) => {}
+                    _ = cancel_rx.changed() => return Err(anyhow!("cancelled by user")),
+                }
+                status = self.fetch_gate_status(base).await?;
+            }
+
+            let initial_state = status
+                .get("state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("sleeping")
+                .to_string();
+            if matches!(initial_state.as_str(), "sleeping" | "failed") {
+                self.jobs
+                    .set_progress(job_id, 5.0, "waking Colab GPU VM".to_string());
+                self.jobs.push_log(
+                    job_id,
+                    format!(
+                        "MIRA_PROGRESS {}",
+                        serde_json::json!({ "step": 5, "total": 100, "pct": 5.0, "phase": "waking Colab GPU" })
+                    ),
+                );
+                self.wake_inner(ColabWakeOptions::default(), false).await?;
+                status = self.fetch_gate_status(base).await?;
+            }
+
+            let vm_deadline = Instant::now() + Duration::from_secs(1200);
+            let mut last_logged_state = String::new();
+            loop {
+                if *cancel_rx.borrow() {
+                    return Err(anyhow!("cancelled by user"));
+                }
+                let st = status
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                accelerator = status
+                    .get("accelerator")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                if st == "ready" {
+                    self.jobs.set_progress(
+                        job_id,
+                        30.0,
+                        format!("Colab {} ready", accelerator.as_deref().unwrap_or("GPU")),
+                    );
+                    self.jobs.push_log(
+                        job_id,
+                        format!(
+                            "[colab] VM ready (accelerator={})",
+                            accelerator.as_deref().unwrap_or("unknown")
+                        ),
+                    );
+                    break;
+                }
+                if matches!(st.as_str(), "failed" | "sleeping") {
+                    let reason = status
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    return Err(anyhow!(
+                        "Colab VM failed to become ready (state={st}, reason={reason})"
+                    ));
+                }
+                if Instant::now() >= vm_deadline {
+                    return Err(anyhow!(
+                        "timed out waiting for Colab VM to become ready (last state={st})"
+                    ));
+                }
+                let pct = match st.as_str() {
+                    "allocating" => 10.0,
+                    "installing" => 18.0,
+                    "downloading" => 24.0,
+                    "booting" => 28.0,
+                    _ => 12.0,
+                };
+                if st != last_logged_state {
+                    self.jobs
+                        .set_progress(job_id, pct, format!("Colab VM: {st}"));
+                    self.jobs.push_log(
+                        job_id,
+                        format!(
+                            "MIRA_PROGRESS {}",
+                            serde_json::json!({ "step": pct as u32, "total": 100, "pct": pct, "phase": format!("colab:{st}") })
+                        ),
+                    );
+                    last_logged_state = st;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(self.poll_interval) => {}
+                    _ = cancel_rx.changed() => return Err(anyhow!("cancelled by user")),
+                }
+                status = self.fetch_gate_status(base).await?;
+            }
+
+            // Ensure VLM releases VRAM before ComfyUI runs
+            self.sleep_vlm_if_holding_vram(base, &status, job_id).await;
+        }
+
+        // Ensure workflow weights are present on VM (/_gate/fetch for on-demand workflows like Sulphur-3)
+        let fetch_deadline = Instant::now() + Duration::from_secs(900);
+        let mut fetch_requested = false;
+        loop {
+            if *cancel_rx.borrow() {
+                return Err(anyhow!("cancelled by user"));
+            }
+            let status = self.fetch_gate_status(base).await?;
+            if let Some(err_str) = status
+                .pointer("/models/fetch_error")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                return Err(anyhow!("Colab model fetch error: {err_str}"));
+            }
+            let in_on_demand = status
+                .pointer("/models/on_demand")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(workflow_id)));
+            let in_fetching = status
+                .pointer("/models/fetching")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(workflow_id)));
+            let any_fetching = status
+                .pointer("/models/fetching")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| !arr.is_empty());
+
+            if !in_on_demand && !in_fetching {
+                break;
+            }
+            if !any_fetching && !fetch_requested {
+                self.jobs.set_progress(
+                    job_id,
+                    34.0,
+                    format!("fetching Colab weights ({workflow_id})"),
+                );
+                self.jobs.push_log(
+                    job_id,
+                    format!("[colab] requesting on-demand workflow weights: {workflow_id}"),
+                );
+                let resp = self
+                    .http
+                    .post(format!("{base}/_gate/fetch"))
+                    .json(&serde_json::json!({ "workflows": [workflow_id] }))
+                    .timeout(Duration::from_secs(30))
+                    .send()
+                    .await?;
+                let code = resp.status();
+                let body_txt = resp.text().await.unwrap_or_default();
+                if code.is_success() {
+                    fetch_requested = true;
+                } else if code.as_u16() == 409 && body_txt.contains("fetch_in_progress") {
+                    // Join concurrent fetch cleanly
+                } else {
+                    return Err(anyhow!(
+                        "Colab /_gate/fetch for '{workflow_id}' failed ({code}): {body_txt}"
+                    ));
+                }
+            }
+            if Instant::now() >= fetch_deadline {
+                return Err(anyhow!(
+                    "timed out waiting for Colab workflow weights '{workflow_id}'"
+                ));
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(self.poll_interval) => {}
+                _ = cancel_rx.changed() => return Err(anyhow!("cancelled by user")),
+            }
+        }
+
+        // Verify ComfyUI /system_stats responds
+        let stats_deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if *cancel_rx.borrow() {
+                return Err(anyhow!("cancelled by user"));
+            }
+            match self
+                .http
+                .get(format!("{base}/system_stats"))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => break,
+                _ => {
+                    if Instant::now() >= stats_deadline {
+                        return Err(anyhow!(
+                            "Colab ComfyUI /system_stats did not respond in time"
+                        ));
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(self.poll_interval) => {}
+                        _ = cancel_rx.changed() => return Err(anyhow!("cancelled by user")),
+                    }
+                }
+            }
+        }
+
+        Ok(accelerator)
+    }
+
+    /// Detect available MiniMax H3 CLIP encoder on the live Colab ComfyUI instance
+    /// via `GET {base}/object_info/CLIPLoader` (supports both G4 NVFP4 and A100/H100 INT8).
+    async fn detect_h3_clip(&self, base: &str) -> String {
+        let resp = self
+            .http
+            .get(format!("{base}/object_info/CLIPLoader"))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await;
+        let Ok(r) = resp else {
+            return H3_CLIP_NVFP4.to_string();
+        };
+        if !r.status().is_success() {
+            return H3_CLIP_NVFP4.to_string();
+        }
+        let Ok(body) = r.json::<serde_json::Value>().await else {
+            return H3_CLIP_NVFP4.to_string();
+        };
+        let choices: Option<Vec<String>> = body
+            .pointer("/CLIPLoader/input/required/clip_name/0")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                    .collect()
+            });
+        resolve_h3_encoder(choices.as_deref())
+    }
+
+    /// Upload a PNG/image payload to ComfyUI `POST {base}/upload/image` using content-addressed filename.
+    async fn upload_comfy_image(&self, base: &str, raw: &[u8]) -> Result<String> {
+        let mut hasher = Sha256::new();
+        hasher.update(raw);
+        let digest = hex_encode(&hasher.finalize());
+        let filename = format!("mira_{}.png", &digest[..16]);
+        let boundary = format!(
+            "mira-{}",
+            &Uuid::new_v4().to_string().replace('-', "")[..16]
+        );
+
+        let mut body = Vec::with_capacity(raw.len() + 512);
+        write!(
+            &mut body,
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{filename}\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n"
+        )?;
+        body.extend_from_slice(raw);
+        write!(&mut body, "\r\n--{boundary}--\r\n")?;
+
+        let resp = self
+            .http
+            .post(format!("{base}/upload/image"))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .context("failed to upload reference image to Colab ComfyUI")?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!(
+                "Colab ComfyUI /upload/image failed ({status}): {text}"
+            ));
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&text)
+            .context("invalid JSON response from ComfyUI /upload/image")?;
+        let name = parsed
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("ComfyUI /upload/image missing 'name': {text}"))?;
+        let subfolder = parsed
+            .get("subfolder")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if subfolder.is_empty() {
+            Ok(name.to_string())
+        } else {
+            Ok(format!("{subfolder}/{name}"))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_and_wait_comfy(
+        &self,
+        base: &str,
+        job_id: &str,
+        graph: serde_json::Value,
+        targets: &[String],
+        expected_ext: &str,
+        timeout: Duration,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<(String, Vec<u8>, String)> {
+        let prompt_id = Uuid::new_v4().to_string();
+        let submit_payload = serde_json::json!({
+            "prompt_id": prompt_id,
+            "prompt": graph,
+            "partial_execution_targets": targets,
+        });
+        let resp = self
+            .http
+            .post(format!("{base}/prompt"))
+            .json(&submit_payload)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .context("failed to submit prompt to Colab ComfyUI")?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!("ComfyUI /prompt rejected ({status}): {text}"));
+        }
+        self.jobs.push_log(
+            job_id,
+            format!("[colab] ComfyUI prompt submitted: {prompt_id}"),
+        );
+        self.jobs
+            .set_progress(job_id, 45.0, "generating on Colab GPU".to_string());
+
+        let deadline = Instant::now() + timeout;
+        let mut poll_ticks: u32 = 0;
+        let record = loop {
+            if *cancel_rx.borrow() {
+                self.interrupt_comfy(base).await;
+                return Err(anyhow!("cancelled by user"));
+            }
+            if Instant::now() >= deadline {
+                self.interrupt_comfy(base).await;
+                return Err(anyhow!(
+                    "Colab ComfyUI prompt {prompt_id} timed out after {}s",
+                    timeout.as_secs()
+                ));
+            }
+            let hist_resp = self
+                .http
+                .get(format!("{base}/history/{prompt_id}"))
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await;
+            if let Ok(r) = hist_resp
+                && r.status().is_success()
+                && let Ok(hist) = r.json::<serde_json::Value>().await
+                && let Some(rec) = hist.get(&prompt_id)
+                && !rec.is_null()
+            {
+                if rec.pointer("/status/status_str").and_then(|v| v.as_str()) == Some("error") {
+                    return Err(anyhow!(
+                        "ComfyUI execution error: {}",
+                        rec.get("status").cloned().unwrap_or_default()
+                    ));
+                }
+                if rec.get("outputs").is_some() {
+                    break rec.clone();
+                }
+            }
+            poll_ticks = poll_ticks.saturating_add(1);
+            let pct = (45.0 + (poll_ticks as f64 * 2.0)).min(90.0);
+            self.jobs
+                .set_progress(job_id, pct, "generating on Colab GPU".to_string());
+            tokio::select! {
+                _ = tokio::time::sleep(self.poll_interval) => {}
+                _ = cancel_rx.changed() => {
+                    self.interrupt_comfy(base).await;
+                    return Err(anyhow!("cancelled by user"));
+                }
+            }
+        };
+
+        let (filename, subfolder, file_type) =
+            extract_comfy_saved_output(&record, targets, expected_ext)?;
+        self.jobs
+            .set_progress(job_id, 94.0, format!("downloading {filename}"));
+        self.jobs.push_log(
+            job_id,
+            format!("[colab] downloading ComfyUI output {filename}"),
+        );
+
+        let view_resp = self
+            .http
+            .get(format!("{base}/view"))
+            .query(&[
+                ("filename", filename.as_str()),
+                ("subfolder", subfolder.as_str()),
+                ("type", file_type.as_str()),
+            ])
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await
+            .context("failed to download output from Colab ComfyUI /view")?;
+        let v_status = view_resp.status();
+        if !v_status.is_success() {
+            let err_txt = view_resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "ComfyUI /view download failed ({v_status}): {err_txt}"
+            ));
+        }
+        let raw = view_resp
+            .bytes()
+            .await
+            .context("failed to read output bytes from ComfyUI /view")?
+            .to_vec();
+        if raw.is_empty() {
+            return Err(anyhow!("Colab ComfyUI returned an empty media artifact"));
+        }
+
+        Ok((prompt_id, raw, filename))
+    }
+
+    /// Spawn a tracked Colab ComfyUI Image generation job (`colab/minimax-h3-image`, T2I or I2I edit).
+    pub fn spawn_image_job(self: &Arc<Self>, req: ImageGenRequest) -> Result<String> {
+        let base = self.base_url()?;
+        if req.prompt.trim().is_empty() {
+            return Err(anyhow!("prompt must not be empty"));
+        }
+        let input_bytes = if let Some(ref b64) = req.input_image_base64
+            && !b64.trim().is_empty()
+        {
+            if b64.len() > 16 * 1024 * 1024 {
+                return Err(anyhow!("reference image exceeds 16 MB limit"));
+            }
+            Some(decode_base64_image(b64)?)
+        } else {
+            None
+        };
+
+        let model = normalize_colab_image_model(req.model.as_deref());
+        let job_id = format!("img-{}", &Uuid::new_v4().to_string()[..8]);
+        let cancel_rx = self.jobs.create_job(
+            job_id.clone(),
+            "image".to_string(),
+            "colab".to_string(),
+            model.clone(),
+        );
+        let client = Arc::clone(self);
+        let job_id_bg = job_id.clone();
+
+        tokio::spawn(async move {
+            client
+                .execute_image_job(base, job_id_bg, model, req, input_bytes, cancel_rx)
+                .await;
+        });
+
+        Ok(job_id)
+    }
+
+    async fn execute_image_job(
+        &self,
+        base: String,
+        job_id: String,
+        model: String,
+        req: ImageGenRequest,
+        input_bytes: Option<Vec<u8>>,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) {
+        let _media_guard = self.media_lock.lock().await;
+        let created_at = Utc::now().to_rfc3339();
+        let total_started = Instant::now();
+        let local_out_dir = self.outputs_dir.join(&job_id);
+        let has_input = input_bytes.is_some();
+        let workflow_id = if has_input { "image-edit" } else { "image-t2i" };
+
+        let result: Result<(String, serde_json::Value, Vec<String>)> = async {
+            fs::create_dir_all(&local_out_dir)
+                .context("failed to create local job output directory")?;
+
+            let accelerator = self
+                .ensure_comfy_ready(&base, &job_id, workflow_id, &mut cancel_rx)
+                .await?;
+            let load_sec = round2(total_started.elapsed().as_secs_f64());
+
+            let clip_name = self.detect_h3_clip(&base).await;
+            self.jobs.push_log(
+                &job_id,
+                format!("[colab] resolved H3 CLIP encoder: {clip_name}"),
+            );
+
+            let remote_input_image = if let Some(ref bytes) = input_bytes {
+                fs::write(local_out_dir.join("ref.png"), bytes)
+                    .context("failed to save ref.png")?;
+                self.jobs
+                    .set_progress(&job_id, 40.0, "uploading reference image".to_string());
+                Some(self.upload_comfy_image(&base, bytes).await?)
+            } else {
+                None
+            };
+
+            let width = align_32(req.width, 512, 4096);
+            let height = align_32(req.height, 512, 4096);
+            // Official MiniMax-H3-Image uses 6 steps; default_img_steps() is 8 for Z-Image-Turbo
+            let steps = if req.steps == 0 {
+                6
+            } else {
+                req.steps.clamp(1, 50)
+            };
+            let seed = resolve_seed(req.seed);
+
+            let params = ComfyImageGraphParams {
+                prompt: req.prompt.clone(),
+                width,
+                height,
+                steps,
+                seed,
+                clip_name: clip_name.clone(),
+                remote_input_image,
+            };
+            let (graph, targets) = build_comfy_image_graph(&params);
+
+            let gen_started = Instant::now();
+            let (prompt_id, png_bytes, _remote_name) = self
+                .submit_and_wait_comfy(
+                    &base,
+                    &job_id,
+                    graph,
+                    &targets,
+                    ".png",
+                    Duration::from_secs(900),
+                    &mut cancel_rx,
+                )
+                .await?;
+            let gen_sec = round2(gen_started.elapsed().as_secs_f64());
+
+            let artifact_name = "output.png";
+            atomic_write_bytes(&local_out_dir.join(artifact_name), &png_bytes)?;
+
+            let meta = serde_json::json!({
+                "modality": "image",
+                "model": model,
+                "node": "colab",
+                "accelerator": accelerator,
+                "prompt": req.prompt,
+                "width": width,
+                "height": height,
+                "steps": steps,
+                "guidance": req.guidance.unwrap_or(0.0),
+                "seed": seed,
+                "gen_sec": gen_sec,
+                "load_sec": load_sec,
+                "has_input_image": has_input,
+                "clip_encoder": clip_name,
+                "prompt_id": prompt_id,
+                "artifact": artifact_name,
+            });
+            atomic_write_bytes(
+                &local_out_dir.join("metadata.json"),
+                serde_json::to_string_pretty(&meta)?.as_bytes(),
+            )?;
+
+            let mut artifacts = vec![format!("/api/artifacts/{job_id}/{artifact_name}")];
+            if has_input {
+                artifacts.push(format!("/api/artifacts/{job_id}/ref.png"));
+            }
+            artifacts.push(format!("/api/artifacts/{job_id}/metadata.json"));
+            Ok((
+                accelerator.unwrap_or_else(|| "colab".to_string()),
+                meta,
+                artifacts,
+            ))
+        }
+        .await;
+
+        let was_cancelled = *cancel_rx.borrow();
+        self.finalize_media_job(
+            job_id,
+            "image".to_string(),
+            model,
+            created_at,
+            total_started,
+            result,
+            was_cancelled,
+        )
+        .await;
+    }
+
+    /// Spawn a tracked Colab ComfyUI Video generation job (`colab/minimax-h3-video` or `colab/sulphur-3`, T2V or I2V).
+    pub fn spawn_video_job(self: &Arc<Self>, req: VideoGenRequest) -> Result<String> {
+        let base = self.base_url()?;
+        if req.prompt.trim().is_empty() {
+            return Err(anyhow!("prompt must not be empty"));
+        }
+        let input_bytes = if let Some(ref b64) = req.input_image_base64
+            && !b64.trim().is_empty()
+        {
+            if b64.len() > 16 * 1024 * 1024 {
+                return Err(anyhow!("reference image exceeds 16 MB limit"));
+            }
+            Some(decode_base64_image(b64)?)
+        } else {
+            None
+        };
+
+        let model = normalize_colab_video_model(req.model.as_deref());
+        let job_id = format!("vid-{}", &Uuid::new_v4().to_string()[..8]);
+        let cancel_rx = self.jobs.create_job(
+            job_id.clone(),
+            "video".to_string(),
+            "colab".to_string(),
+            model.clone(),
+        );
+        let client = Arc::clone(self);
+        let job_id_bg = job_id.clone();
+
+        tokio::spawn(async move {
+            client
+                .execute_video_job(base, job_id_bg, model, req, input_bytes, cancel_rx)
+                .await;
+        });
+
+        Ok(job_id)
+    }
+
+    async fn execute_video_job(
+        &self,
+        base: String,
+        job_id: String,
+        model: String,
+        req: VideoGenRequest,
+        input_bytes: Option<Vec<u8>>,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) {
+        let _media_guard = self.media_lock.lock().await;
+        let created_at = Utc::now().to_rfc3339();
+        let total_started = Instant::now();
+        let local_out_dir = self.outputs_dir.join(&job_id);
+        let has_input = input_bytes.is_some();
+        let is_sulphur = is_sulphur3_model(&model);
+        let workflow_id = match (is_sulphur, has_input) {
+            (true, true) => "video-sulphur3-i2v",
+            (true, false) => "video-sulphur3-t2v",
+            (false, true) => "video-i2v",
+            (false, false) => "video-t2v",
+        };
+
+        let result: Result<(String, serde_json::Value, Vec<String>)> = async {
+            fs::create_dir_all(&local_out_dir)
+                .context("failed to create local job output directory")?;
+
+            let accelerator = self
+                .ensure_comfy_ready(&base, &job_id, workflow_id, &mut cancel_rx)
+                .await?;
+            let load_sec = round2(total_started.elapsed().as_secs_f64());
+
+            let clip_name = self.detect_h3_clip(&base).await;
+            self.jobs.push_log(
+                &job_id,
+                format!("[colab] resolved H3 CLIP encoder: {clip_name}"),
+            );
+
+            let remote_first_frame = if let Some(ref bytes) = input_bytes {
+                fs::write(local_out_dir.join("ref.png"), bytes)
+                    .context("failed to save ref.png")?;
+                self.jobs
+                    .set_progress(&job_id, 40.0, "uploading first-frame image".to_string());
+                Some(self.upload_comfy_image(&base, bytes).await?)
+            } else {
+                None
+            };
+
+            let width = align_32(req.width, 320, 1280);
+            let height = align_32(req.height, 320, 1280);
+            let fps = if req.fps == 0 { 24 } else { req.fps };
+            let seed = resolve_seed(req.seed);
+
+            let params = ComfyVideoGraphParams {
+                prompt: req.prompt.clone(),
+                model: model.clone(),
+                width,
+                height,
+                num_frames: req.num_frames,
+                fps,
+                steps: req.steps,
+                seed,
+                clip_name: clip_name.clone(),
+                remote_first_frame,
+                lora: req.lora.clone().filter(|s| !s.trim().is_empty()),
+                lora_scale: req.lora_scale,
+            };
+            let (graph, targets, quantized_frames, effective_steps, turbo_enabled) =
+                build_comfy_video_graph(&params);
+
+            self.jobs.push_log(
+                &job_id,
+                format!(
+                    "[colab] queuing {model} ({width}x{height}, {quantized_frames}f @24fps, steps={effective_steps}, turbo={turbo_enabled})"
+                ),
+            );
+
+            let gen_started = Instant::now();
+            let (prompt_id, mp4_bytes, _remote_name) = self
+                .submit_and_wait_comfy(
+                    &base,
+                    &job_id,
+                    graph,
+                    &targets,
+                    ".mp4",
+                    Duration::from_secs(1800),
+                    &mut cancel_rx,
+                )
+                .await?;
+            let gen_sec = round2(gen_started.elapsed().as_secs_f64());
+
+            let artifact_name = "output.mp4";
+            atomic_write_bytes(&local_out_dir.join(artifact_name), &mp4_bytes)?;
+
+            let meta = serde_json::json!({
+                "modality": "video",
+                "model": model,
+                "node": "colab",
+                "accelerator": accelerator,
+                "prompt": req.prompt,
+                "width": width,
+                "height": height,
+                "num_frames": quantized_frames,
+                "fps": 24,
+                "steps": effective_steps,
+                "turbo": turbo_enabled,
+                "guidance": req.guidance,
+                "seed": seed,
+                "gen_sec": gen_sec,
+                "load_sec": load_sec,
+                "has_input_image": has_input,
+                "clip_encoder": clip_name,
+                "prompt_id": prompt_id,
+                "artifact": artifact_name,
+            });
+            atomic_write_bytes(
+                &local_out_dir.join("metadata.json"),
+                serde_json::to_string_pretty(&meta)?.as_bytes(),
+            )?;
+
+            let mut artifacts = vec![format!("/api/artifacts/{job_id}/{artifact_name}")];
+            if has_input {
+                artifacts.push(format!("/api/artifacts/{job_id}/ref.png"));
+            }
+            artifacts.push(format!("/api/artifacts/{job_id}/metadata.json"));
+            Ok((
+                accelerator.unwrap_or_else(|| "colab".to_string()),
+                meta,
+                artifacts,
+            ))
+        }
+        .await;
+
+        let was_cancelled = *cancel_rx.borrow();
+        self.finalize_media_job(
+            job_id,
+            "video".to_string(),
+            model,
+            created_at,
+            total_started,
+            result,
+            was_cancelled,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_media_job(
+        &self,
+        job_id: String,
+        modality: String,
+        model: String,
+        created_at: String,
+        started: Instant,
+        result: Result<(String, serde_json::Value, Vec<String>)>,
+        was_cancelled: bool,
+    ) {
+        let elapsed = started.elapsed().as_secs_f64();
+        let (status, artifacts, summary, error) = match result {
+            Ok((accel, _meta, arts)) => (
+                "succeeded".to_string(),
+                arts,
+                Some(format!("colab/{accel}")),
+                None,
+            ),
+            Err(err) => {
+                let st = if was_cancelled || err.to_string().contains("cancelled") {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
+                self.jobs.push_log(&job_id, format!("[colab] {st}: {err}"));
+                (st.to_string(), Vec::new(), None, Some(err.to_string()))
+            }
+        };
+
+        info!(
+            job_id = %job_id,
+            modality = %modality,
+            model = %model,
+            status = %status,
+            elapsed_s = elapsed,
+            "Colab ComfyUI media job finished"
+        );
+        self.jobs
+            .finish_job(&job_id, &status, artifacts.clone(), error.clone());
+        let primary_art = artifacts
+            .iter()
+            .find(|a| a.ends_with(".png") || a.ends_with(".mp4"))
+            .cloned()
+            .or_else(|| artifacts.first().cloned());
+
+        self.ledger
+            .record_job(JobRecord {
+                id: job_id,
+                modality,
+                node: "colab".to_string(),
+                model,
+                status,
+                created_at,
+                finished_at: Some(Utc::now().to_rfc3339()),
+                duration_ms: Some((elapsed * 1000.0) as i64),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: Some(round2(elapsed)),
+                estimated_cu: None,
+                artifact_path: primary_art,
+                summary,
+                error,
+            })
+            .await;
+    }
+
+    /// Spawn a tracked 0-CU Colab Google Drive cache preparation job (`minimax_colab.py prepare`).
+    pub fn spawn_prepare_job(self: &Arc<Self>) -> Result<String> {
+        let (program, args) = discover_colab_prepare_command().ok_or_else(|| {
+            anyhow!(
+                "minimax_colab.py is not installed or discoverable on this host; set MIRA_COLAB_PREPARE_SCRIPT or install comfy-colab-kit"
+            )
+        })?;
+
+        let job_id = format!("prep-{}", &Uuid::new_v4().to_string()[..8]);
+        let mut cancel_rx = self.jobs.create_job(
+            job_id.clone(),
+            "sync".to_string(),
+            "colab".to_string(),
+            "colab/gdrive-cache".to_string(),
+        );
+        let jobs = Arc::clone(&self.jobs);
+        let ledger = Arc::clone(&self.ledger);
+        let job_id_bg = job_id.clone();
+
+        tokio::spawn(async move {
+            let created_at = Utc::now().to_rfc3339();
+            let started = Instant::now();
+            jobs.set_progress(
+                &job_id_bg,
+                5.0,
+                "starting 0-CU Colab GDrive cache sync".to_string(),
+            );
+            jobs.push_log(
+                &job_id_bg,
+                format!("[colab-prepare] running {} {}", program, args.join(" ")),
+            );
+
+            let child_res = Command::new(&program)
+                .args(&args)
+                .env("PYTHONUNBUFFERED", "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn();
+
+            let mut child = match child_res {
+                Ok(c) => c,
+                Err(err) => {
+                    let msg = format!("failed to spawn prepare command: {err}");
+                    jobs.finish_job(&job_id_bg, "failed", Vec::new(), Some(msg.clone()));
+                    ledger
+                        .record_job(JobRecord {
+                            id: job_id_bg,
+                            modality: "sync".to_string(),
+                            node: "colab".to_string(),
+                            model: "colab/gdrive-cache".to_string(),
+                            status: "failed".to_string(),
+                            created_at,
+                            finished_at: Some(Utc::now().to_rfc3339()),
+                            duration_ms: Some(started.elapsed().as_millis() as i64),
+                            ttft_ms: None,
+                            prompt_tokens: None,
+                            completion_tokens: None,
+                            tok_per_sec: None,
+                            rtf: None,
+                            peak_vram_mb: None,
+                            avg_power_w: None,
+                            gpu_seconds: Some(0.0),
+                            estimated_cu: Some(0.0),
+                            artifact_path: None,
+                            summary: Some("0-CU prepare".to_string()),
+                            error: Some(msg),
+                        })
+                        .await;
+                    return;
+                }
+            };
+
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let j_out = Arc::clone(&jobs);
+            let id_out = job_id_bg.clone();
+            let t_out = tokio::spawn(async move {
+                if let Some(s) = stdout {
+                    let mut lines = BufReader::new(s).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        j_out.push_log(&id_out, line);
+                    }
+                }
+            });
+            let j_err = Arc::clone(&jobs);
+            let id_err = job_id_bg.clone();
+            let t_err = tokio::spawn(async move {
+                if let Some(s) = stderr {
+                    let mut lines = BufReader::new(s).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        j_err.push_log(&id_err, line);
+                    }
+                }
+            });
+
+            let mut cancelled = false;
+            let exit_ok = tokio::select! {
+                st = child.wait() => st.map(|s| s.success()).unwrap_or(false),
+                _ = cancel_rx.changed() => {
+                    cancelled = true;
+                    let _ = child.kill().await;
+                    false
+                }
+            };
+            let _ = t_out.await;
+            let _ = t_err.await;
+
+            let (status, error) = if cancelled {
+                (
+                    "cancelled".to_string(),
+                    Some("cancelled by user".to_string()),
+                )
+            } else if exit_ok {
+                ("succeeded".to_string(), None)
+            } else {
+                (
+                    "failed".to_string(),
+                    Some("minimax_colab.py prepare exited with non-zero status".to_string()),
+                )
+            };
+            jobs.finish_job(&job_id_bg, &status, Vec::new(), error.clone());
+            ledger
+                .record_job(JobRecord {
+                    id: job_id_bg,
+                    modality: "sync".to_string(),
+                    node: "colab".to_string(),
+                    model: "colab/gdrive-cache".to_string(),
+                    status,
+                    created_at,
+                    finished_at: Some(Utc::now().to_rfc3339()),
+                    duration_ms: Some(started.elapsed().as_millis() as i64),
+                    ttft_ms: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    tok_per_sec: None,
+                    rtf: None,
+                    peak_vram_mb: None,
+                    avg_power_w: None,
+                    gpu_seconds: Some(0.0),
+                    estimated_cu: Some(0.0),
+                    artifact_path: None,
+                    summary: Some("0-CU prepare".to_string()),
+                    error,
+                })
+                .await;
+        });
+
+        Ok(job_id)
+    }
+}
+
+/// Discover `(program, args)` to run `minimax_colab.py prepare` without hardcoding user-specific paths.
+pub fn discover_colab_prepare_command() -> Option<(String, Vec<String>)> {
+    if let Ok(raw) = std::env::var("MIRA_COLAB_PREPARE_SCRIPT") {
+        let path = expand_tilde(raw.trim());
+        if path.is_file() {
+            let py = path
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|root| root.join(".venv/bin/python"))
+                .filter(|p| p.is_file())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "python3".to_string());
+            return Some((
+                py,
+                vec![path.to_string_lossy().to_string(), "prepare".to_string()],
+            ));
+        }
+    }
+
+    // Check macOS LaunchAgent plist installed by comfy-colab-kit dynamically
+    let plist = expand_tilde("~/Library/LaunchAgents/local.vpipe.minimax-gate.plist");
+    if plist.is_file()
+        && let Ok(out) = std::process::Command::new("/usr/bin/plutil")
+            .args(["-convert", "json", "-o", "-"])
+            .arg(&plist)
+            .output()
+        && out.status.success()
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        && let Some(args) = val.get("ProgramArguments").and_then(|v| v.as_array())
+        && args.len() >= 2
+        && let (Some(py), Some(script)) = (args[0].as_str(), args[1].as_str())
+        && Path::new(script).is_file()
+    {
+        return Some((
+            py.to_string(),
+            vec![script.to_string(), "prepare".to_string()],
+        ));
+    }
+
+    // Fallback to `minimax-colab` in PATH
+    if let Ok(out) = std::process::Command::new("which")
+        .arg("minimax-colab")
+        .output()
+        && out.status.success()
+    {
+        let bin = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !bin.is_empty() {
+            return Some((bin, vec!["prepare".to_string()]));
+        }
+    }
+
+    None
+}
+
+/// Auto-select an available H3 CLIP encoder from ComfyUI `/object_info/CLIPLoader`.
+/// Works seamlessly on both Blackwell G4 (`nvfp4_awq`) and A100/H100 (`int8_convrot`).
+pub fn resolve_h3_encoder(available_clips: Option<&[String]>) -> String {
+    if let Some(choices) = available_clips {
+        for preferred in [H3_CLIP_NVFP4, H3_CLIP_INT8] {
+            if choices.iter().any(|c| c == preferred) {
+                return preferred.to_string();
+            }
+        }
+        if let Some(matched) = choices
+            .iter()
+            .find(|c| c.contains("qwen3vl_32b_minimax_h3"))
+        {
+            return matched.clone();
+        }
+    }
+    H3_CLIP_NVFP4.to_string()
+}
+
+/// Quantize requested video frames to MiniMax H3's native `17k + 5` temporal latent grid.
+pub fn quantize_h3_frames(requested: u32) -> u32 {
+    let n = requested.clamp(22, 362);
+    n + (5 + 17 - (n % 17)) % 17
+}
+
+pub fn align_32(val: u32, min_val: u32, max_val: u32) -> u32 {
+    let clamped = val.clamp(min_val, max_val);
+    (((clamped + 16) / 32) * 32).clamp(min_val, max_val)
+}
+
+pub fn normalize_colab_image_model(raw: Option<&str>) -> String {
+    let Some(m) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return COLAB_IMAGE_DEFAULT_MODEL.to_string();
+    };
+    let lower = m.to_ascii_lowercase();
+    if lower.starts_with("colab/") {
+        m.to_string()
+    } else if lower.contains("minimax") || lower.contains("h3") {
+        COLAB_IMAGE_DEFAULT_MODEL.to_string()
+    } else {
+        format!("colab/{m}")
+    }
+}
+
+pub fn normalize_colab_video_model(raw: Option<&str>) -> String {
+    let Some(m) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return COLAB_VIDEO_DEFAULT_MODEL.to_string();
+    };
+    let lower = m.to_ascii_lowercase();
+    if lower.contains("sulphur") || lower == "s3" || lower == "colab/s3" {
+        COLAB_SULPHUR3_MODEL.to_string()
+    } else if lower.contains("minimax") || lower.contains("h3") {
+        COLAB_VIDEO_DEFAULT_MODEL.to_string()
+    } else if lower.starts_with("colab/") {
+        m.to_string()
+    } else {
+        format!("colab/{m}")
+    }
+}
+
+pub fn is_sulphur3_model(model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    m.contains("sulphur") || m == "s3" || m == "colab/s3" || m.ends_with("/s3.safetensors")
+}
+
+#[derive(Debug, Clone)]
+pub struct ComfyImageGraphParams {
+    pub prompt: String,
+    pub width: u32,
+    pub height: u32,
+    pub steps: u32,
+    pub seed: u64,
+    pub clip_name: String,
+    pub remote_input_image: Option<String>,
+}
+
+/// Build an exact ComfyUI API graph for `MiniMax-H3-Image` (`image-t2i` or `image-edit` I2I).
+pub fn build_comfy_image_graph(params: &ComfyImageGraphParams) -> (serde_json::Value, Vec<String>) {
+    let steps = if params.steps == 0 {
+        6
+    } else {
+        params.steps.clamp(1, 50)
+    };
+    if let Some(ref remote_image) = params.remote_input_image {
+        let graph = serde_json::json!({
+            "9": {
+                "class_type": "SaveImage",
+                "inputs": {
+                    "filename_prefix": "mira/edit",
+                    "images": ["42", 0]
+                }
+            },
+            "29": {
+                "class_type": "UNETLoader",
+                "inputs": {
+                    "unet_name": H3_IMAGE_UNET,
+                    "weight_dtype": "default"
+                }
+            },
+            "30": {
+                "class_type": "CLIPLoader",
+                "inputs": {
+                    "clip_name": params.clip_name,
+                    "type": "minimax",
+                    "device": "default"
+                }
+            },
+            "31": {
+                "class_type": "VAELoader",
+                "inputs": {
+                    "vae_name": H3_IMAGE_VAE
+                }
+            },
+            "45": {
+                "class_type": "LoadImage",
+                "inputs": {
+                    "image": remote_image
+                }
+            },
+            "48": {
+                "class_type": "ResizeImageMaskNode",
+                "inputs": {
+                    "resize_type": "scale to multiple",
+                    "resize_type.multiple": 32,
+                    "scale_method": "area",
+                    "input": ["45", 0]
+                }
+            },
+            "50": {
+                "class_type": "GetImageSize",
+                "inputs": {
+                    "image": ["48", 0]
+                }
+            },
+            "43": {
+                "class_type": "PrimitiveStringMultiline",
+                "inputs": {
+                    "value": params.prompt
+                }
+            },
+            "32": {
+                "class_type": "MiniMaxH3ImageConditioning",
+                "inputs": {
+                    "prompt": ["43", 0],
+                    "width": ["50", 0],
+                    "height": ["50", 1],
+                    "clip": ["30", 0],
+                    "vae": ["31", 0],
+                    "images.image_1": ["48", 0]
+                }
+            },
+            "33": {
+                "class_type": "ConditioningZeroOut",
+                "inputs": {
+                    "conditioning": ["32", 0]
+                }
+            },
+            "38": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "seed": params.seed,
+                    "steps": steps,
+                    "cfg": 1.0,
+                    "sampler_name": "euler",
+                    "scheduler": "simple",
+                    "denoise": 1.0,
+                    "model": ["29", 0],
+                    "positive": ["32", 0],
+                    "negative": ["33", 0],
+                    "latent_image": ["32", 1]
+                }
+            },
+            "42": {
+                "class_type": "VAEDecode",
+                "inputs": {
+                    "samples": ["38", 0],
+                    "vae": ["31", 0]
+                }
+            }
+        });
+        (graph, vec!["9".to_string()])
+    } else {
+        let width = align_32(params.width, 512, 4096);
+        let height = align_32(params.height, 512, 4096);
+        let graph = serde_json::json!({
+            "9": {
+                "class_type": "SaveImage",
+                "inputs": {
+                    "filename_prefix": "mira/image",
+                    "images": ["23:8", 0]
+                }
+            },
+            "23:1": {
+                "class_type": "UNETLoader",
+                "inputs": {
+                    "unet_name": H3_IMAGE_UNET,
+                    "weight_dtype": "default"
+                }
+            },
+            "23:2": {
+                "class_type": "CLIPLoader",
+                "inputs": {
+                    "clip_name": params.clip_name,
+                    "type": "minimax",
+                    "device": "default"
+                }
+            },
+            "23:3": {
+                "class_type": "VAELoader",
+                "inputs": {
+                    "vae_name": H3_IMAGE_VAE
+                }
+            },
+            "23:24": {
+                "class_type": "PrimitiveStringMultiline",
+                "inputs": {
+                    "value": params.prompt
+                }
+            },
+            "23:5": {
+                "class_type": "MiniMaxH3ImageConditioning",
+                "inputs": {
+                    "prompt": ["23:24", 0],
+                    "width": width,
+                    "height": height,
+                    "clip": ["23:2", 0],
+                    "vae": ["23:3", 0]
+                }
+            },
+            "23:6": {
+                "class_type": "ConditioningZeroOut",
+                "inputs": {
+                    "conditioning": ["23:5", 0]
+                }
+            },
+            "23:7": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "seed": params.seed,
+                    "steps": steps,
+                    "cfg": 1.0,
+                    "sampler_name": "euler",
+                    "scheduler": "simple",
+                    "denoise": 1.0,
+                    "model": ["23:1", 0],
+                    "positive": ["23:5", 0],
+                    "negative": ["23:6", 0],
+                    "latent_image": ["23:5", 1]
+                }
+            },
+            "23:8": {
+                "class_type": "VAEDecode",
+                "inputs": {
+                    "samples": ["23:7", 0],
+                    "vae": ["23:3", 0]
+                }
+            }
+        });
+        (graph, vec!["9".to_string()])
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ComfyVideoGraphParams {
+    pub prompt: String,
+    pub model: String,
+    pub width: u32,
+    pub height: u32,
+    pub num_frames: u32,
+    pub fps: u32,
+    pub steps: u32,
+    pub seed: u64,
+    pub clip_name: String,
+    pub remote_first_frame: Option<String>,
+    pub lora: Option<String>,
+    pub lora_scale: f32,
+}
+
+/// Build an exact ComfyUI API graph for `MiniMax-H3-Video` (`video-t2v`/`video-i2v`) or
+/// uncensored `Sulphur-3` (`s3.safetensors` + optional 8-step Turbo LoRA), with synchronized stereo audio.
+/// Returns `(graph, targets, quantized_frames, effective_steps, turbo_enabled)`.
+pub fn build_comfy_video_graph(
+    params: &ComfyVideoGraphParams,
+) -> (serde_json::Value, Vec<String>, u32, u32, bool) {
+    let width = align_32(params.width, 320, 1280);
+    let height = align_32(params.height, 320, 1280);
+    let q_frames = quantize_h3_frames(params.num_frames);
+    let seconds = (q_frames as f64 / 24.0 * 10000.0).round() / 10000.0;
+
+    let unet_name = if is_sulphur3_model(&params.model) {
+        SULPHUR3_VIDEO_UNET
+    } else {
+        H3_VIDEO_UNET
+    };
+
+    // Treat default Wan2.2 steps (40) or 0 or <=12 as fast 8-step Turbo; explicit 13..=39 / >40 disables Turbo.
+    let use_turbo = params.steps == 0 || params.steps == 40 || params.steps <= 12;
+    let turbo_steps = if params.steps == 0 || params.steps == 40 {
+        8
+    } else {
+        params.steps.clamp(4, 12)
+    };
+    let full_steps = if use_turbo {
+        20
+    } else {
+        params.steps.clamp(13, 50)
+    };
+    let effective_steps = if use_turbo { turbo_steps } else { full_steps };
+
+    let mut graph = serde_json::json!({
+        "92": {
+            "class_type": "SaveVideo",
+            "inputs": {
+                "filename_prefix": "mira/video",
+                "format": "auto",
+                "format.codec": "auto",
+                "codec": "auto",
+                "video": ["140:130", 0]
+            }
+        },
+        "140:119": {
+            "class_type": "VAELoader",
+            "inputs": {
+                "vae_name": H3_VIDEO_VAE_INT8
+            }
+        },
+        "140:120": {
+            "class_type": "VAELoader",
+            "inputs": {
+                "vae_name": H3_AUDIO_VAE
+            }
+        },
+        "140:121": {
+            "class_type": "VAEDecodeAudio",
+            "inputs": {
+                "samples": ["140:125", 0],
+                "vae": ["140:120", 0]
+            }
+        },
+        "140:122": {
+            "class_type": "VAEDecode",
+            "inputs": {
+                "samples": ["140:125", 0],
+                "vae": ["140:119", 0]
+            }
+        },
+        "140:123": {
+            "class_type": "KSamplerSelect",
+            "inputs": {
+                "sampler_name": "res_multistep"
+            }
+        },
+        "140:124": {
+            "class_type": "BasicScheduler",
+            "inputs": {
+                "scheduler": "simple",
+                "steps": ["140:136", 0],
+                "denoise": 1,
+                "model": ["140:135", 0]
+            }
+        },
+        "140:125": {
+            "class_type": "SamplerCustomAdvanced",
+            "inputs": {
+                "noise": ["140:129", 0],
+                "guider": ["140:126", 0],
+                "sampler": ["140:123", 0],
+                "sigmas": ["140:124", 0],
+                "latent_image": ["140:131", 1]
+            }
+        },
+        "140:126": {
+            "class_type": "BasicGuider",
+            "inputs": {
+                "model": ["140:135", 0],
+                "conditioning": ["140:131", 0]
+            }
+        },
+        "140:127": {
+            "class_type": "UNETLoader",
+            "inputs": {
+                "unet_name": unet_name,
+                "weight_dtype": "default"
+            }
+        },
+        "140:128": {
+            "class_type": "CLIPLoader",
+            "inputs": {
+                "clip_name": params.clip_name,
+                "type": "minimax",
+                "device": "default"
+            }
+        },
+        "140:129": {
+            "class_type": "RandomNoise",
+            "inputs": {
+                "noise_seed": params.seed
+            }
+        },
+        "140:130": {
+            "class_type": "CreateVideo",
+            "inputs": {
+                "fps": 24,
+                "bit_depth": 8,
+                "color_space": "sRGB",
+                "codec": "none",
+                "images": ["140:122", 0],
+                "audio": ["140:121", 0]
+            }
+        },
+        "140:131": {
+            "class_type": "MiniMaxH3ImageToVideo",
+            "inputs": {
+                "prompt": params.prompt,
+                "width": width,
+                "height": height,
+                "length": ["140:132", 1],
+                "clip": ["140:128", 0],
+                "vae": ["140:119", 0]
+            }
+        },
+        "140:132": {
+            "class_type": "ComfyMathExpression",
+            "inputs": {
+                "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17",
+                "values.a": ["140:133", 0]
+            }
+        },
+        "140:133": {
+            "class_type": "PrimitiveFloat",
+            "inputs": {
+                "value": seconds
+            }
+        },
+        "140:134": {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "lora_name": H3_VIDEO_TURBO_LORA,
+                "strength_model": 1,
+                "model": ["140:127", 0]
+            }
+        },
+        "140:135": {
+            "class_type": "ComfySwitchNode",
+            "inputs": {
+                "switch": ["140:139", 0],
+                "on_false": ["140:127", 0],
+                "on_true": ["140:134", 0]
+            }
+        },
+        "140:136": {
+            "class_type": "ComfySwitchNode",
+            "inputs": {
+                "switch": ["140:139", 0],
+                "on_false": ["140:137", 0],
+                "on_true": ["140:138", 0]
+            }
+        },
+        "140:137": {
+            "class_type": "PrimitiveInt",
+            "inputs": {
+                "value": full_steps
+            }
+        },
+        "140:138": {
+            "class_type": "PrimitiveInt",
+            "inputs": {
+                "value": turbo_steps
+            }
+        },
+        "140:139": {
+            "class_type": "PrimitiveBoolean",
+            "inputs": {
+                "value": use_turbo
+            }
+        }
+    });
+
+    if let Some(ref remote_first) = params.remote_first_frame
+        && let Some(root) = graph.as_object_mut()
+    {
+        root.insert(
+            "first_frame".to_string(),
+            serde_json::json!({
+                "class_type": "LoadImage",
+                "inputs": { "image": remote_first }
+            }),
+        );
+        root.insert(
+            "first_frame_scaled".to_string(),
+            serde_json::json!({
+                "class_type": "ImageScale",
+                "inputs": {
+                    "image": ["first_frame", 0],
+                    "upscale_method": "lanczos",
+                    "width": width,
+                    "height": height,
+                    "crop": "center"
+                }
+            }),
+        );
+        if let Some(cond_inputs) = root
+            .get_mut("140:131")
+            .and_then(|n| n.get_mut("inputs"))
+            .and_then(|v| v.as_object_mut())
+        {
+            cond_inputs.insert(
+                "first_frame".to_string(),
+                serde_json::json!(["first_frame_scaled", 0]),
+            );
+        }
+    }
+
+    if let Some(ref custom_lora) = params.lora
+        && !custom_lora.trim().is_empty()
+        && let Some(root) = graph.as_object_mut()
+    {
+        let lora_name = if custom_lora.contains('.') {
+            custom_lora.trim().to_string()
+        } else {
+            format!("{}.safetensors", custom_lora.trim())
+        };
+        let strength = if params.lora_scale.is_finite() {
+            params.lora_scale.clamp(-2.0, 2.0)
+        } else {
+            1.0
+        };
+        root.insert(
+            "custom_lora_0".to_string(),
+            serde_json::json!({
+                "class_type": "LoraLoaderModelOnly",
+                "inputs": {
+                    "model": ["140:135", 0],
+                    "lora_name": lora_name,
+                    "strength_model": strength
+                }
+            }),
+        );
+        for consumer in ["140:124", "140:126"] {
+            if let Some(inp) = root
+                .get_mut(consumer)
+                .and_then(|n| n.get_mut("inputs"))
+                .and_then(|v| v.as_object_mut())
+            {
+                inp.insert("model".to_string(), serde_json::json!(["custom_lora_0", 0]));
+            }
+        }
+    }
+
+    (
+        graph,
+        vec!["92".to_string()],
+        q_frames,
+        effective_steps,
+        use_turbo,
+    )
+}
+
+pub fn extract_comfy_saved_output(
+    record: &serde_json::Value,
+    targets: &[String],
+    expected_ext: &str,
+) -> Result<(String, String, String)> {
+    let ext_lower = expected_ext.to_ascii_lowercase();
+    let outputs = record
+        .get("outputs")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow!("ComfyUI history record has no outputs"))?;
+
+    let mut fallback: Option<(String, String, String)> = None;
+    for nid in targets {
+        let Some(node_out) = outputs.get(nid).and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for items in node_out.values() {
+            let Some(arr) = items.as_array() else {
+                continue;
+            };
+            for item in arr {
+                if item.get("type").and_then(|v| v.as_str()) != Some("output") {
+                    continue;
+                }
+                let Some(fname) = item
+                    .get("filename")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let subfolder = item
+                    .get("subfolder")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if fname.to_ascii_lowercase().ends_with(&ext_lower) {
+                    return Ok((fname.to_string(), subfolder, "output".to_string()));
+                }
+                if fallback.is_none() {
+                    fallback = Some((fname.to_string(), subfolder, "output".to_string()));
+                }
+            }
+        }
+    }
+
+    fallback.ok_or_else(|| {
+        anyhow!(
+            "ComfyUI history produced no saved '{expected_ext}' output from nodes {:?}",
+            targets
+        )
+    })
+}
+
+/// Zero-dependency RFC 4648 base64 decoder supporting optional `data:...;base64,` URI prefixes.
+pub fn decode_base64_image(raw: &str) -> Result<Vec<u8>> {
+    let trimmed = raw.trim();
+    let b64 = match trimmed.find(";base64,") {
+        Some(idx) => &trimmed[idx + ";base64,".len()..],
+        None => trimmed,
+    };
+
+    let mut out = Vec::with_capacity((b64.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    let mut saw_pad = false;
+
+    for byte in b64.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            saw_pad = true;
+            continue;
+        }
+        if saw_pad {
+            return Err(anyhow!("invalid base64 data after padding"));
+        }
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err(anyhow!("invalid base64 character")),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    if out.is_empty() {
+        return Err(anyhow!("decoded reference image is empty"));
+    }
+    Ok(out)
+}
+
+fn resolve_seed(seed: Option<i64>) -> u64 {
+    match seed {
+        Some(s) if s >= 0 => s as u64,
+        _ => (Uuid::new_v4().as_u128() % 900_000_000_000_000) as u64 + 1,
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let tmp = path.with_file_name(format!(
+        ".{fname}.tmp.{}.{}",
+        std::process::id(),
+        &Uuid::new_v4().to_string()[..8]
+    ));
+    let res = (|| -> Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 pub fn parse_colab_usage_balance(text: &str) -> Option<f64> {
@@ -893,9 +2758,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ledger = crate::ledger::Ledger::open(dir.join("mira.db")).unwrap();
         let arbiter = crate::arbiter::Arbiter::new(cfg.llm.clone());
-        let telemetry = TelemetryHub::new(arbiter, ledger, false, true);
+        let telemetry = TelemetryHub::new(arbiter, Arc::clone(&ledger), false, true);
+        let jobs = JobRegistry::new();
         let shared = Arc::new(RwLock::new(cfg));
-        let client = ColabClient::new(Arc::clone(&shared), telemetry);
+        let client = ColabClient::new(
+            Arc::clone(&shared),
+            telemetry,
+            jobs,
+            ledger,
+            dir.join("outputs"),
+        );
 
         // Fresh/sleeping -> still exposed on /v1/models with on_demand = true (zero I/O)
         assert_eq!(
@@ -953,5 +2825,151 @@ mod tests {
         assert!(!client.matches_unprefixed_vlm_model("qwen3.8-27b-heretic"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_h3_clip_encoder_for_g4_nvfp4_and_a100_int8() {
+        // Blackwell G4 exposes NVFP4
+        let g4_clips = vec![
+            "t5xxl_fp16.safetensors".to_string(),
+            H3_CLIP_NVFP4.to_string(),
+        ];
+        assert_eq!(resolve_h3_encoder(Some(&g4_clips)), H3_CLIP_NVFP4);
+
+        // A100/H100 exposes INT8 ConvRot compat encoder
+        let a100_clips = vec![
+            "t5xxl_fp16.safetensors".to_string(),
+            H3_CLIP_INT8.to_string(),
+        ];
+        assert_eq!(resolve_h3_encoder(Some(&a100_clips)), H3_CLIP_INT8);
+
+        // Fallback when /object_info is empty or unavailable
+        assert_eq!(resolve_h3_encoder(None), H3_CLIP_NVFP4);
+        assert_eq!(resolve_h3_encoder(Some(&[])), H3_CLIP_NVFP4);
+    }
+
+    #[test]
+    fn builds_valid_comfy_image_t2i_and_i2i_edit_graphs() {
+        let t2i_params = ComfyImageGraphParams {
+            prompt: "warm editorial ceramic vase".to_string(),
+            width: 1024,
+            height: 768,
+            steps: 6,
+            seed: 42,
+            clip_name: H3_CLIP_INT8.to_string(),
+            remote_input_image: None,
+        };
+        let (t2i, targets) = build_comfy_image_graph(&t2i_params);
+        assert_eq!(targets, vec!["9"]);
+        assert_eq!(t2i["23:1"]["inputs"]["unet_name"], H3_IMAGE_UNET);
+        assert_eq!(t2i["23:2"]["inputs"]["clip_name"], H3_CLIP_INT8);
+        assert_eq!(
+            t2i["23:24"]["inputs"]["value"],
+            "warm editorial ceramic vase"
+        );
+        assert_eq!(t2i["23:5"]["inputs"]["width"], 1024);
+        assert_eq!(t2i["23:5"]["inputs"]["height"], 768);
+        assert_eq!(t2i["23:7"]["inputs"]["steps"], 6);
+        assert_eq!(t2i["23:7"]["inputs"]["seed"], 42);
+
+        let edit_params = ComfyImageGraphParams {
+            prompt: "turn the vase cobalt blue".to_string(),
+            width: 1024,
+            height: 1024,
+            steps: 6,
+            seed: 99,
+            clip_name: H3_CLIP_NVFP4.to_string(),
+            remote_input_image: Some("mira_abcdef0123456789.png".to_string()),
+        };
+        let (edit, edit_targets) = build_comfy_image_graph(&edit_params);
+        assert_eq!(edit_targets, vec!["9"]);
+        assert_eq!(edit["30"]["inputs"]["clip_name"], H3_CLIP_NVFP4);
+        assert_eq!(edit["45"]["inputs"]["image"], "mira_abcdef0123456789.png");
+        assert_eq!(
+            edit["32"]["inputs"]["images.image_1"],
+            serde_json::json!(["48", 0])
+        );
+        assert_eq!(edit["43"]["inputs"]["value"], "turn the vase cobalt blue");
+    }
+
+    #[test]
+    fn builds_valid_comfy_video_graphs_for_h3_sulphur3_and_i2v() {
+        // Default MiniMax-H3-Video T2V with Turbo LoRA
+        let h3_params = ComfyVideoGraphParams {
+            prompt: "rain on neon window with soft thunder".to_string(),
+            model: COLAB_VIDEO_DEFAULT_MODEL.to_string(),
+            width: 1280,
+            height: 704,
+            num_frames: 121,
+            fps: 24,
+            steps: 8,
+            seed: 7,
+            clip_name: H3_CLIP_INT8.to_string(),
+            remote_first_frame: None,
+            lora: None,
+            lora_scale: 1.0,
+        };
+        let (graph, targets, q_frames, steps, turbo) = build_comfy_video_graph(&h3_params);
+        assert_eq!(targets, vec!["92"]);
+        assert_eq!(q_frames, 124); // 17*7 + 5
+        assert_eq!(steps, 8);
+        assert!(turbo);
+        assert_eq!(graph["140:127"]["inputs"]["unet_name"], H3_VIDEO_UNET);
+        assert_eq!(graph["140:128"]["inputs"]["clip_name"], H3_CLIP_INT8);
+        assert_eq!(graph["140:139"]["inputs"]["value"], true);
+        assert!(graph.get("first_frame").is_none());
+
+        // Sulphur-3 I2V with non-turbo 20 steps + uploaded opening frame
+        let s3_params = ComfyVideoGraphParams {
+            prompt: "camera pans across dusk harbour".to_string(),
+            model: COLAB_SULPHUR3_MODEL.to_string(),
+            width: 832,
+            height: 480,
+            num_frames: 90,
+            fps: 24,
+            steps: 20,
+            seed: 123,
+            clip_name: H3_CLIP_NVFP4.to_string(),
+            remote_first_frame: Some("mira_firstframe.png".to_string()),
+            lora: Some("h3-realism-people-t2v-i2v-r2v".to_string()),
+            lora_scale: 0.6,
+        };
+        let (s3_graph, s3_targets, s3_frames, s3_steps, s3_turbo) =
+            build_comfy_video_graph(&s3_params);
+        assert_eq!(s3_targets, vec!["92"]);
+        assert_eq!(s3_frames, 90); // 17*5 + 5
+        assert_eq!(s3_steps, 20);
+        assert!(!s3_turbo);
+        assert_eq!(
+            s3_graph["140:127"]["inputs"]["unet_name"],
+            SULPHUR3_VIDEO_UNET
+        );
+        assert_eq!(s3_graph["140:128"]["inputs"]["clip_name"], H3_CLIP_NVFP4);
+        assert_eq!(s3_graph["140:139"]["inputs"]["value"], false);
+        assert_eq!(
+            s3_graph["first_frame"]["inputs"]["image"],
+            "mira_firstframe.png"
+        );
+        assert_eq!(
+            s3_graph["140:131"]["inputs"]["first_frame"],
+            serde_json::json!(["first_frame_scaled", 0])
+        );
+        assert_eq!(
+            s3_graph["custom_lora_0"]["inputs"]["lora_name"],
+            "h3-realism-people-t2v-i2v-r2v.safetensors"
+        );
+        assert_eq!(
+            s3_graph["140:126"]["inputs"]["model"],
+            serde_json::json!(["custom_lora_0", 0])
+        );
+    }
+
+    #[test]
+    fn decodes_base64_and_data_urls_cleanly() {
+        let plain = decode_base64_image("SGVsbG8gTWlyYQ==").unwrap();
+        assert_eq!(plain, b"Hello Mira");
+        let data_url = decode_base64_image("data:image/png;base64,iVBORw0KGgo=").unwrap();
+        assert_eq!(&data_url[..4], b"\x89PNG");
+        assert!(decode_base64_image("!!!invalid!!!").is_err());
     }
 }

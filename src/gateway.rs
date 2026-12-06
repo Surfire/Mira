@@ -10,7 +10,7 @@ use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
 use chrono::Utc;
@@ -23,6 +23,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::arbiter::{Arbiter, ResidencyState};
+use crate::catalog::{self, CatalogAddRequest, CatalogDeleteRequest, CatalogModel, CatalogStore};
 use crate::colab::{ColabClient, ColabWakeOptions};
 use crate::config::{MiraConfig, NodeConfig, expand_tilde};
 use crate::jobs::JobRegistry;
@@ -68,6 +69,7 @@ pub struct AppState {
     pub wsl: Arc<WslRunner>,
     pub mac_mlx: Arc<MacMlxRunner>,
     pub colab: Arc<ColabClient>,
+    pub catalog: Arc<CatalogStore>,
     pub update_cache: Arc<tokio::sync::RwLock<Option<(Instant, UpdateCheckResult)>>>,
 }
 
@@ -96,6 +98,22 @@ struct ArtifactQuery {
 struct UpdateCheckQuery {
     #[serde(default)]
     force: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct CatalogQuery {
+    #[serde(default)]
+    refresh_wsl: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct CatalogDeleteQuery {
+    #[serde(default)]
+    node: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    delete_files: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,6 +165,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/nodes/{id}/probe", post(api_probe_saved_node))
         .route("/models", get(api_list_models))
         .route("/models/{*id_action}", post(api_model_action))
+        .route("/catalog", get(api_catalog))
+        .route("/catalog/add", post(api_catalog_add))
+        .route("/catalog/item", delete(api_catalog_delete_item))
         .route("/voices", get(api_list_voices))
         .route("/voice/synthesize", post(api_voice_synthesize))
         .route("/voice/transcribe", post(api_voice_transcribe))
@@ -170,6 +191,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/colab/wake", post(api_colab_wake))
         .route("/colab/stop", post(api_colab_stop))
+        .route("/colab/prepare", post(api_colab_prepare))
         .route("/wsl/probe", get(api_wsl_probe))
         .route("/wsl/unload", post(api_wsl_unload))
         .route("/wsl/cache", get(api_wsl_cache).post(api_wsl_cache_prune))
@@ -234,6 +256,8 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         wsl_enabled,
         colab_enabled,
     );
+    telemetry
+        .set_widget_snapshot_path(expand_tilde(&cfg.storage.data_dir).join("widget-snapshot.json"));
     let jobs = JobRegistry::new();
     let voice = VoiceManager::new(cfg.clone(), Arc::clone(&ledger));
     let wsl = WslRunner::new(
@@ -248,7 +272,17 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         Arc::clone(&jobs),
         Arc::clone(&ledger),
     );
-    let colab = ColabClient::new(Arc::clone(&live_config), Arc::clone(&telemetry));
+    let colab = ColabClient::new(
+        Arc::clone(&live_config),
+        Arc::clone(&telemetry),
+        Arc::clone(&jobs),
+        Arc::clone(&ledger),
+        outputs_dir.clone(),
+    );
+    let catalog = CatalogStore::new(
+        catalog::default_custom_models_path(),
+        catalog::default_mac_mlx_cache_dir(),
+    );
 
     telemetry.spawn_background();
 
@@ -293,6 +327,7 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         wsl,
         mac_mlx,
         colab,
+        catalog,
         update_cache: Arc::new(tokio::sync::RwLock::new(None)),
     });
 
@@ -1110,8 +1145,17 @@ async fn v1_audio_transcriptions(
     handle_transcription_multipart(state, headers, multipart).await
 }
 
+fn is_colab_dispatch(node: Option<&str>, model: Option<&str>) -> bool {
+    if matches!(node, Some("colab" | "colab_gate")) {
+        return true;
+    }
+    node.is_none() && model.is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("colab/"))
+}
+
 fn dispatch_image_job(state: &AppState, req: ImageGenRequest) -> anyhow::Result<String> {
-    if matches!(req.node.as_deref(), Some("mac" | "mac_local" | "mac_mlx")) {
+    if is_colab_dispatch(req.node.as_deref(), req.model.as_deref()) {
+        state.colab.spawn_image_job(req)
+    } else if matches!(req.node.as_deref(), Some("mac" | "mac_local" | "mac_mlx")) {
         state.mac_mlx.spawn_image_job(
             req.prompt, req.model, req.width, req.height, req.steps, req.seed,
         )
@@ -1121,7 +1165,9 @@ fn dispatch_image_job(state: &AppState, req: ImageGenRequest) -> anyhow::Result<
 }
 
 fn dispatch_video_job(state: &AppState, req: VideoGenRequest) -> anyhow::Result<String> {
-    if matches!(req.node.as_deref(), Some("mac" | "mac_local" | "mac_mlx")) {
+    if is_colab_dispatch(req.node.as_deref(), req.model.as_deref()) {
+        state.colab.spawn_video_job(req)
+    } else if matches!(req.node.as_deref(), Some("mac" | "mac_local" | "mac_mlx")) {
         state.mac_mlx.spawn_video_job(
             req.prompt,
             req.model,
@@ -2523,6 +2569,237 @@ async fn api_colab_stop(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     }
 }
 
+async fn api_colab_prepare(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match state.colab.spawn_prepare_job() {
+        Ok(job_id) => json_with_cors(
+            &headers,
+            StatusCode::ACCEPTED,
+            serde_json::json!({
+                "ok": true,
+                "job_id": job_id,
+                "status": "running",
+                "events_url": format!("/api/jobs/{job_id}/events"),
+            }),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+async fn api_catalog(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CatalogQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let resp = catalog::build_unified_catalog(
+        &state.catalog,
+        &state.arbiter,
+        &state.wsl,
+        &state.colab,
+        q.refresh_wsl.unwrap_or(false),
+    )
+    .await;
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::to_value(resp).unwrap_or_default(),
+    )
+}
+
+async fn api_catalog_add(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CatalogAddRequest>,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let entry = match catalog::validate_add_request(&req) {
+        Ok(e) => e,
+        Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let saved = match state.catalog.upsert_custom(entry) {
+        Ok(s) => s,
+        Err(err) => {
+            return json_error(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to persist custom model: {err}"),
+            );
+        }
+    };
+
+    let mut job_id: Option<String> = None;
+    let mut detail = "User custom model".to_string();
+
+    if req.download_now {
+        match saved.node.as_str() {
+            "mac_local" => {
+                let hf_endpoint = {
+                    let guard = state.config.read().unwrap();
+                    guard
+                        .nodes
+                        .get("wsl_cuda")
+                        .and_then(|n| n.hf_endpoint.clone())
+                        .unwrap_or_else(|| "https://hf-mirror.com".to_string())
+                };
+                match catalog::spawn_mac_download_job(
+                    state.catalog.mac_mlx_cache_dir().to_path_buf(),
+                    hf_endpoint,
+                    saved.repo_or_url.clone(),
+                    Arc::clone(&state.jobs),
+                    Arc::clone(&state.ledger),
+                ) {
+                    Ok(id) => {
+                        detail = "Downloading on Mac (ModelScope-first)".to_string();
+                        job_id = Some(id);
+                    }
+                    Err(err) => {
+                        return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
+                    }
+                }
+            }
+            "wsl_cuda" => match state.wsl.spawn_download_job(saved.repo_or_url.clone()) {
+                Ok(id) => {
+                    detail = "Downloading on WSL CUDA (ModelScope-first)".to_string();
+                    job_id = Some(id);
+                }
+                Err(err) => {
+                    return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
+                }
+            },
+            "colab" => match state.colab.spawn_prepare_job() {
+                Ok(id) => {
+                    detail = "Triggered 0-CU Colab GDrive cache sync".to_string();
+                    job_id = Some(id);
+                }
+                Err(_) => {
+                    detail = "Registered for Colab. Run POST /api/colab/prepare to sync 0-CU GDrive cache.".to_string();
+                }
+            },
+            _ => {}
+        }
+    }
+
+    let model_view = CatalogModel {
+        id: saved.id,
+        name: saved.name,
+        node: saved.node,
+        modality: saved.modality,
+        source: "custom".to_string(),
+        repo_or_url: saved.repo_or_url,
+        size_gb: None,
+        status: "remote".to_string(),
+        pinned: false,
+        deletable: true,
+        default_steps: saved.default_steps,
+        default_guidance: saved.default_guidance,
+        detail,
+    };
+
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "model": model_view,
+            "job_id": job_id,
+        }),
+    )
+}
+
+async fn api_catalog_delete_item(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CatalogDeleteQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+
+    let req: CatalogDeleteRequest = if let (Some(node), Some(id)) = (q.node, q.id) {
+        CatalogDeleteRequest {
+            node,
+            id,
+            delete_files: q.delete_files.unwrap_or(false),
+        }
+    } else if !body.is_empty() {
+        match serde_json::from_slice::<CatalogDeleteRequest>(&body) {
+            Ok(v) => v,
+            Err(err) => {
+                return json_error(
+                    &headers,
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid catalog delete body: {err}"),
+                );
+            }
+        }
+    } else {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "missing required 'node' and 'id' query parameters or JSON body",
+        );
+    };
+
+    let node = match catalog::normalize_catalog_node(&req.node) {
+        Ok(n) => n,
+        Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let id = match catalog::validate_catalog_item_id(&req.id) {
+        Ok(v) => v,
+        Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    };
+
+    let removed_custom = match state.catalog.remove_custom(node, &id) {
+        Ok(r) => r,
+        Err(err) => {
+            return json_error(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to update models.json: {err}"),
+            );
+        }
+    };
+
+    let mut deleted_files = false;
+    if req.delete_files {
+        match node {
+            "mac_local" => match state.catalog.delete_mac_mlx_files(&id) {
+                Ok(d) => deleted_files = d,
+                Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+            },
+            "wsl_cuda" => match state.wsl.delete_cached_model(&id).await {
+                Ok(d) => deleted_files = d,
+                Err(err) => return json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
+            },
+            "colab" => {
+                // Never delete remote Google Drive checkpoints from Mira API
+                deleted_files = false;
+            }
+            _ => {}
+        }
+    }
+
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "node": node,
+            "id": id,
+            "removed_custom": removed_custom,
+            "deleted_files": deleted_files,
+        }),
+    )
+}
+
 async fn api_wsl_probe(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if !check_api_access(&headers, &state.cfg.server.api_key) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
@@ -3498,7 +3775,14 @@ mod tests {
             Arc::clone(&jobs),
             Arc::clone(&ledger),
         );
-        let colab = ColabClient::new(Arc::clone(&live_config), Arc::clone(&telemetry));
+        let colab = ColabClient::new(
+            Arc::clone(&live_config),
+            Arc::clone(&telemetry),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            outputs_dir.clone(),
+        );
+        let catalog = CatalogStore::new(dir.join("models.json"), dir.join("mac-mlx"));
 
         let state = Arc::new(AppState {
             cfg: cfg.clone(),
@@ -3513,6 +3797,7 @@ mod tests {
             wsl,
             mac_mlx,
             colab,
+            catalog,
             update_cache: Arc::new(tokio::sync::RwLock::new(None)),
         });
 
@@ -3946,8 +4231,12 @@ mod tests {
         let colab = ColabClient::new_with_poll_interval(
             Arc::clone(&live_config),
             Arc::clone(&telemetry),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            outputs_dir.clone(),
             Duration::from_millis(15),
         );
+        let catalog = CatalogStore::new(dir.join("models.json"), dir.join("mac-mlx"));
 
         let state = Arc::new(AppState {
             cfg: cfg.clone(),
@@ -3962,6 +4251,7 @@ mod tests {
             wsl,
             mac_mlx,
             colab,
+            catalog,
             update_cache: Arc::new(tokio::sync::RwLock::new(None)),
         });
 
@@ -4118,6 +4408,433 @@ mod tests {
         assert_eq!(heretic_after["on_demand"], false);
 
         mira_server.abort();
+        gate_server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn colab_comfyui_image_and_video_dispatch_and_catalog_crud_work_end_to_end() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockComfyGate {
+            stage: std::sync::Mutex<String>,
+            vlm_state: std::sync::Mutex<String>,
+            wake_calls: AtomicUsize,
+            vlm_sleep_calls: AtomicUsize,
+            upload_calls: AtomicUsize,
+            prompts: std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
+        }
+        let gate = Arc::new(MockComfyGate {
+            stage: std::sync::Mutex::new("sleeping".to_string()),
+            vlm_state: std::sync::Mutex::new("ready".to_string()),
+            wake_calls: AtomicUsize::new(0),
+            vlm_sleep_calls: AtomicUsize::new(0),
+            upload_calls: AtomicUsize::new(0),
+            prompts: std::sync::Mutex::new(std::collections::HashMap::new()),
+        });
+
+        let g_status = Arc::clone(&gate);
+        let g_wake = Arc::clone(&gate);
+        let g_sleep = Arc::clone(&gate);
+        let g_upload = Arc::clone(&gate);
+        let g_prompt = Arc::clone(&gate);
+        let g_hist = Arc::clone(&gate);
+
+        let mock_gate = Router::new()
+            .route(
+                "/_gate/status",
+                get(move || {
+                    let g = Arc::clone(&g_status);
+                    async move {
+                        let mut st = g.stage.lock().unwrap();
+                        let cur = st.clone();
+                        if *st == "allocating" {
+                            *st = "ready".to_string();
+                        }
+                        let vs = g.vlm_state.lock().unwrap().clone();
+                        Json(serde_json::json!({
+                            "state": cur,
+                            "profile": "minimax-h3-studio",
+                            "accelerator": "A100",
+                            "models": { "on_demand": [], "fetching": [], "fetch_error": "" },
+                            "vlm": { "model": "qwen3.8-27b-heretic", "context": 131072, "state": vs }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/_gate/profiles",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "default": "minimax-h3-studio",
+                        "profiles": [{
+                            "id": "minimax-h3-studio",
+                            "workflows": [{ "id": "image-t2i", "title": "MiniMax H3 Image", "size_gb": 45.18 }]
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/_gate/wake",
+                post(move |Json(_body): Json<serde_json::Value>| {
+                    let g = Arc::clone(&g_wake);
+                    async move {
+                        g.wake_calls.fetch_add(1, Ordering::SeqCst);
+                        *g.stage.lock().unwrap() = "allocating".to_string();
+                        (StatusCode::ACCEPTED, Json(serde_json::json!({ "state": "allocating" })))
+                    }
+                }),
+            )
+            .route(
+                "/_gate/vlm/sleep",
+                post(move || {
+                    let g = Arc::clone(&g_sleep);
+                    async move {
+                        g.vlm_sleep_calls.fetch_add(1, Ordering::SeqCst);
+                        *g.vlm_state.lock().unwrap() = "sleeping".to_string();
+                        Json(serde_json::json!({ "state": "sleeping" }))
+                    }
+                }),
+            )
+            .route("/system_stats", get(|| async { Json(serde_json::json!({ "system": {} })) }))
+            .route(
+                "/object_info/CLIPLoader",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "CLIPLoader": {
+                            "input": {
+                                "required": {
+                                    "clip_name": [[crate::colab::H3_CLIP_INT8]]
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/upload/image",
+                post(move |_body: Bytes| {
+                    let g = Arc::clone(&g_upload);
+                    async move {
+                        g.upload_calls.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({ "name": "uploaded_ref.png", "subfolder": "" }))
+                    }
+                }),
+            )
+            .route(
+                "/prompt",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let g = Arc::clone(&g_prompt);
+                    async move {
+                        let pid = body["prompt_id"].as_str().unwrap_or("p1").to_string();
+                        g.prompts.lock().unwrap().insert(pid.clone(), body);
+                        Json(serde_json::json!({ "prompt_id": pid }))
+                    }
+                }),
+            )
+            .route(
+                "/history/{prompt_id}",
+                get(move |Path(pid): Path<String>| {
+                    let g = Arc::clone(&g_hist);
+                    async move {
+                        let map = g.prompts.lock().unwrap();
+                        if let Some(sub) = map.get(&pid) {
+                            let is_video = sub["partial_execution_targets"]
+                                .as_array()
+                                .is_some_and(|a| a.iter().any(|x| x == "92"));
+                            let (nid, fname) = if is_video {
+                                ("92", "out_00001.mp4")
+                            } else {
+                                ("9", "out_00001.png")
+                            };
+                            Json(serde_json::json!({
+                                pid: {
+                                    "status": { "status_str": "success" },
+                                    "outputs": {
+                                        nid: {
+                                            "images": [{
+                                                "filename": fname,
+                                                "subfolder": "",
+                                                "type": "output"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }))
+                        } else {
+                            Json(serde_json::json!({}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/view",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"))],
+                        b"\x89PNG\r\n\x1a\nmock-media-bytes".to_vec(),
+                    )
+                }),
+            );
+
+        let gate_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gate_addr = gate_listener.local_addr().unwrap();
+        let gate_server = tokio::spawn(async move {
+            let _ = axum::serve(gate_listener, mock_gate).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mira-p3-e2e-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outputs_dir = dir.join("outputs");
+        std::fs::create_dir_all(&outputs_dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "test-p3-key".to_string();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().to_string();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().to_string();
+        cfg.nodes.insert(
+            "colab".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: KIND_COLAB_GATE.to_string(),
+                base_url: Some(format!("http://{gate_addr}")),
+                model_cache_dir: Some(dir.join("colab-state").to_string_lossy().to_string()),
+                accelerator_order: Some(vec!["A100".to_string()]),
+                fallback_timeout_secs: Some(30),
+                idle_timeout_min: Some(10),
+                ..Default::default()
+            },
+        );
+        std::fs::create_dir_all(dir.join("colab-state")).unwrap();
+
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let live_config = Arc::new(RwLock::new(cfg.clone()));
+        let telemetry = TelemetryHub::new(Arc::clone(&arbiter), Arc::clone(&ledger), false, true);
+        let jobs = JobRegistry::new();
+        let voice = VoiceManager::new(cfg.clone(), Arc::clone(&ledger));
+        let wsl = WslRunner::new(
+            Arc::clone(&live_config),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            Arc::clone(&telemetry),
+        );
+        let mac_mlx = MacMlxRunner::new(
+            &cfg,
+            Arc::clone(&arbiter),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+        );
+        let colab = ColabClient::new_with_poll_interval(
+            Arc::clone(&live_config),
+            Arc::clone(&telemetry),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            outputs_dir.clone(),
+            Duration::from_millis(10),
+        );
+        let catalog = CatalogStore::new(dir.join("models.json"), dir.join("mac-mlx"));
+        let state = Arc::new(AppState {
+            cfg: cfg.clone(),
+            config_path: cfg_path,
+            config: live_config,
+            outputs_dir: outputs_dir.clone(),
+            arbiter,
+            ledger,
+            telemetry,
+            jobs,
+            voice,
+            wsl,
+            mac_mlx,
+            colab,
+            catalog,
+            update_cache: Arc::new(tokio::sync::RwLock::new(None)),
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. Dispatch Colab Image T2I -> auto-wakes, sleeps VLM, detects A100 INT8 CLIP, writes PNG + metadata
+        let img_res: serde_json::Value = client
+            .post(format!("{base}/api/images/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "colab",
+                "model": "colab/minimax-h3-image",
+                "prompt": "editorial ceramic teacup in morning sunlight",
+                "width": 1024,
+                "height": 1024,
+                "steps": 6
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let img_job_id = img_res["job_id"].as_str().unwrap().to_string();
+
+        for _ in 0..80 {
+            let st: serde_json::Value = client
+                .get(format!("{base}/api/jobs/{img_job_id}"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st["status"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gate.wake_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(gate.vlm_sleep_calls.load(Ordering::SeqCst), 1);
+        assert!(outputs_dir.join(&img_job_id).join("output.png").is_file());
+        let img_meta: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(outputs_dir.join(&img_job_id).join("metadata.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(img_meta["node"], "colab");
+        assert_eq!(img_meta["accelerator"], "A100");
+        assert_eq!(img_meta["clip_encoder"], crate::colab::H3_CLIP_INT8);
+
+        // 2. Dispatch Colab Sulphur-3 I2V with base64 reference image
+        let vid_res: serde_json::Value = client
+            .post(format!("{base}/api/videos/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "colab",
+                "model": "colab/sulphur-3",
+                "prompt": "ocean waves at golden hour with gentle surf audio",
+                "width": 1280,
+                "height": 704,
+                "num_frames": 121,
+                "steps": 8,
+                "input_image_base64": "data:image/png;base64,iVBORw0KGgo="
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let vid_job_id = vid_res["job_id"].as_str().unwrap().to_string();
+        for _ in 0..80 {
+            let st: serde_json::Value = client
+                .get(format!("{base}/api/jobs/{vid_job_id}"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st["status"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gate.upload_calls.load(Ordering::SeqCst), 1);
+        assert!(outputs_dir.join(&vid_job_id).join("output.mp4").is_file());
+        assert!(outputs_dir.join(&vid_job_id).join("ref.png").is_file());
+        let vid_meta: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(outputs_dir.join(&vid_job_id).join("metadata.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(vid_meta["model"], "colab/sulphur-3");
+        assert_eq!(vid_meta["has_input_image"], true);
+        assert_eq!(vid_meta["num_frames"], 124);
+
+        // 3. Unified Model Catalog CRUD + validation
+        let add_bad = client
+            .post(format!("{base}/api/catalog/add"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "wsl_cuda",
+                "modality": "image",
+                "repo_or_url": "../evil;rm -rf /",
+                "download_now": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add_bad.status(), StatusCode::BAD_REQUEST);
+
+        let add_ok: serde_json::Value = client
+            .post(format!("{base}/api/catalog/add"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "wsl_cuda",
+                "modality": "image",
+                "repo_or_url": "black-forest-labs/FLUX.1-schnell",
+                "name": "FLUX.1 Schnell",
+                "default_steps": 4,
+                "default_guidance": 0.0,
+                "download_now": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(add_ok["ok"], true);
+        assert_eq!(add_ok["model"]["id"], "black-forest-labs/FLUX.1-schnell");
+
+        let cat: serde_json::Value = client
+            .get(format!("{base}/api/catalog"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cat["summary"]["custom_count"], 1);
+        assert!(
+            cat["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "black-forest-labs/FLUX.1-schnell" && m["source"] == "custom")
+        );
+
+        let del_ok: serde_json::Value = client
+            .delete(format!(
+                "{base}/api/catalog/item?node=wsl_cuda&id=black-forest-labs/FLUX.1-schnell&delete_files=false"
+            ))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(del_ok["ok"], true);
+        assert_eq!(del_ok["removed_custom"], true);
+
+        let cat_after: serde_json::Value = client
+            .get(format!("{base}/api/catalog"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cat_after["summary"]["custom_count"], 0);
+
+        server.abort();
         gate_server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }

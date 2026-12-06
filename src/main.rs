@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -79,6 +79,139 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Manage and probe Mira compute nodes (Mac, SSH/WSL CUDA, Colab Gate)
+    Nodes {
+        /// Output raw JSON
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<NodesAction>,
+    },
+    /// Inspect, add, or delete models across Mac, WSL CUDA, and Colab
+    Models {
+        /// Output raw JSON
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<ModelsAction>,
+    },
+    /// Control the elastic Colab GPU gateway and 27B VLM lifecycle
+    Colab {
+        /// Output raw JSON
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<ColabAction>,
+    },
+    /// Enhance an image or video prompt using a warm local Splash LLM
+    Enhance {
+        /// Prompt text to enrich
+        #[arg(required = true)]
+        prompt: Vec<String>,
+        /// Target modality (image or video)
+        #[arg(long, default_value = "image")]
+        modality: String,
+        /// Target generation model (e.g. colab/minimax-h3-video, Tongyi-MAI/Z-Image-Turbo)
+        #[arg(long)]
+        target_model: Option<String>,
+        /// Optional local Splash chat model override
+        #[arg(long)]
+        chat_model: Option<String>,
+        /// Preferred output language (e.g. en, zh)
+        #[arg(long)]
+        language: Option<String>,
+        /// Output raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum NodesAction {
+    /// List configured compute nodes and live status
+    List,
+    /// Probe connectivity and hardware readiness for a saved node
+    Probe {
+        /// Node ID (e.g. mac_local, wsl_cuda, colab)
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelsAction {
+    /// List unified model catalog across Mac, WSL CUDA, and Colab
+    List {
+        /// Optional node filter (mac_local, wsl_cuda, colab)
+        #[arg(long)]
+        node: Option<String>,
+        /// Refresh remote WSL cache over SSH before listing
+        #[arg(long)]
+        refresh_wsl: bool,
+    },
+    /// Register a custom model (and optionally download weights in background)
+    Add {
+        /// Target node (mac_local, wsl_cuda, colab)
+        #[arg(long)]
+        node: String,
+        /// Modality (chat, image, video, music, voice)
+        #[arg(long)]
+        modality: String,
+        /// HuggingFace/ModelScope owner/repo or https:// URL
+        repo_or_url: String,
+        /// Optional display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional default inference steps
+        #[arg(long)]
+        steps: Option<u32>,
+        /// Optional default guidance scale
+        #[arg(long)]
+        guidance: Option<f32>,
+        /// Immediately start a background download (ModelScope-first)
+        #[arg(long)]
+        download: bool,
+    },
+    /// Delete a custom model entry and optionally remove cached weights
+    Delete {
+        /// Target node (mac_local, wsl_cuda, colab)
+        #[arg(long)]
+        node: String,
+        /// Model ID or repo identifier
+        id: String,
+        /// Also delete cached weight files inside the node's cache root
+        #[arg(long)]
+        delete_files: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ColabAction {
+    /// Show live Colab gate state, GPU priority chain, and CU balance
+    Status,
+    /// Wake the Colab GPU VM using configured or overridden accelerator priority
+    Wake {
+        /// Comma-separated accelerator priority (e.g. G4,H100,A100)
+        #[arg(long)]
+        accelerator_order: Option<String>,
+        /// Seconds to wait before falling back to next accelerator
+        #[arg(long)]
+        fallback_timeout_secs: Option<u64>,
+        /// Idle auto-shutdown timeout in minutes
+        #[arg(long)]
+        idle_timeout_min: Option<u32>,
+        /// Optional profile override
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Stop the active Colab GPU session immediately (0 CU/hr)
+    Stop,
+    /// Control the remote Colab 27B VLM (load, sleep, unload, wake, status)
+    Vlm {
+        /// Action: load, sleep, unload, wake, or status
+        action: String,
+    },
+    /// Trigger 0-CU Colab Google Drive cache synchronization
+    Prepare,
 }
 
 #[tokio::main]
@@ -353,7 +486,377 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Nodes { json, action } => {
+            let (base, api_key, client) = daemon_client(&cfg_path)?;
+            match action.unwrap_or(NodesAction::List) {
+                NodesAction::List => {
+                    let data = send_json(
+                        client
+                            .get(format!("{base}/api/nodes"))
+                            .bearer_auth(&api_key)
+                            .timeout(Duration::from_secs(10)),
+                        &base,
+                    )
+                    .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&data)?);
+                    } else if let Some(nodes) = data.get("nodes").and_then(|v| v.as_array()) {
+                        println!("Compute Nodes ({}):", nodes.len());
+                        for n in nodes {
+                            println!(
+                                "  - {:12} {:10} enabled={:<5} status={:<10} {}",
+                                n.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                                n.get("kind").and_then(|v| v.as_str()).unwrap_or("?"),
+                                n.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                                n.get("status").and_then(|v| v.as_str()).unwrap_or("?"),
+                                n.get("summary")
+                                    .or_else(|| n.get("label"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(""),
+                            );
+                        }
+                    }
+                }
+                NodesAction::Probe { id } => {
+                    let data = send_json(
+                        client
+                            .post(format!("{base}/api/nodes/{id}/probe"))
+                            .bearer_auth(&api_key)
+                            .timeout(Duration::from_secs(20)),
+                        &base,
+                    )
+                    .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&data)?);
+                    } else {
+                        let ok = data.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let detail = data.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+                        println!(
+                            "Node '{id}' probe: {} {}",
+                            if ok { "OK" } else { "FAILED" },
+                            detail
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Models { json, action } => {
+            let (base, api_key, client) = daemon_client(&cfg_path)?;
+            match action.unwrap_or(ModelsAction::List {
+                node: None,
+                refresh_wsl: false,
+            }) {
+                ModelsAction::List { node, refresh_wsl } => {
+                    let url = if refresh_wsl {
+                        format!("{base}/api/catalog?refresh_wsl=true")
+                    } else {
+                        format!("{base}/api/catalog")
+                    };
+                    let data = send_json(
+                        client
+                            .get(url)
+                            .bearer_auth(&api_key)
+                            .timeout(Duration::from_secs(30)),
+                        &base,
+                    )
+                    .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&data)?);
+                    } else {
+                        let models = data
+                            .get("models")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let filter = node.as_deref().map(|s| s.to_ascii_lowercase());
+                        let filtered: Vec<&serde_json::Value> = models
+                            .iter()
+                            .filter(|m| {
+                                filter.as_deref().is_none_or(|f| {
+                                    m.get("node")
+                                        .and_then(|v| v.as_str())
+                                        .is_some_and(|n| n.eq_ignore_ascii_case(f))
+                                })
+                            })
+                            .collect();
+                        println!("Unified Model Catalog ({}):", filtered.len());
+                        for m in filtered {
+                            let size = m
+                                .get("size_gb")
+                                .and_then(|v| v.as_f64())
+                                .map(|g| format!("{g:.2}GB"))
+                                .unwrap_or_else(|| "-".to_string());
+                            println!(
+                                "  - {:10} {:6} {:14} {:8} {}",
+                                m.get("node").and_then(|v| v.as_str()).unwrap_or("?"),
+                                m.get("modality").and_then(|v| v.as_str()).unwrap_or("?"),
+                                m.get("status").and_then(|v| v.as_str()).unwrap_or("?"),
+                                size,
+                                m.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                            );
+                        }
+                    }
+                }
+                ModelsAction::Add {
+                    node,
+                    modality,
+                    repo_or_url,
+                    name,
+                    steps,
+                    guidance,
+                    download,
+                } => {
+                    let body = serde_json::json!({
+                        "node": node,
+                        "modality": modality,
+                        "repo_or_url": repo_or_url,
+                        "name": name,
+                        "default_steps": steps,
+                        "default_guidance": guidance,
+                        "download_now": download,
+                    });
+                    let data = send_json(
+                        client
+                            .post(format!("{base}/api/catalog/add"))
+                            .bearer_auth(&api_key)
+                            .json(&body)
+                            .timeout(Duration::from_secs(30)),
+                        &base,
+                    )
+                    .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&data)?);
+                    } else {
+                        println!(
+                            "Added model '{}' on {} (job_id={})",
+                            data.pointer("/model/id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("?"),
+                            data.pointer("/model/node")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("?"),
+                            data.get("job_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("none"),
+                        );
+                    }
+                }
+                ModelsAction::Delete {
+                    node,
+                    id,
+                    delete_files,
+                } => {
+                    let data = send_json(
+                        client
+                            .delete(format!("{base}/api/catalog/item"))
+                            .bearer_auth(&api_key)
+                            .query(&[
+                                ("node", node.as_str()),
+                                ("id", id.as_str()),
+                                ("delete_files", if delete_files { "true" } else { "false" }),
+                            ])
+                            .timeout(Duration::from_secs(30)),
+                        &base,
+                    )
+                    .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&data)?);
+                    } else {
+                        println!(
+                            "Deleted '{}' on {} (removed_custom={}, deleted_files={})",
+                            id,
+                            node,
+                            data.get("removed_custom")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                            data.get("deleted_files")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Colab { json, action } => {
+            let (base, api_key, client) = daemon_client(&cfg_path)?;
+            match action.unwrap_or(ColabAction::Status) {
+                ColabAction::Status => {
+                    let data = send_json(
+                        client
+                            .get(format!("{base}/api/colab/status"))
+                            .bearer_auth(&api_key)
+                            .timeout(Duration::from_secs(15)),
+                        &base,
+                    )
+                    .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&data)?);
+                    } else {
+                        println!(
+                            "Colab Gate: state={} reachable={} profile={} cu_balance={} cu_today={}",
+                            data.get("state").and_then(|v| v.as_str()).unwrap_or("?"),
+                            data.get("reachable")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                            data.get("profile").and_then(|v| v.as_str()).unwrap_or("-"),
+                            data.get("cu_balance")
+                                .and_then(|v| v.as_f64())
+                                .map(|v| format!("{v:.2}"))
+                                .unwrap_or_else(|| "-".to_string()),
+                            data.get("cu_today")
+                                .and_then(|v| v.as_f64())
+                                .map(|v| format!("{v:.2}"))
+                                .unwrap_or_else(|| "-".to_string()),
+                        );
+                    }
+                }
+                ColabAction::Wake {
+                    accelerator_order,
+                    fallback_timeout_secs,
+                    idle_timeout_min,
+                    profile,
+                } => {
+                    let mut body = serde_json::Map::new();
+                    if let Some(order) = accelerator_order {
+                        let list: Vec<String> = order
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        body.insert("accelerator_order".to_string(), serde_json::json!(list));
+                    }
+                    if let Some(t) = fallback_timeout_secs {
+                        body.insert("fallback_timeout_secs".to_string(), serde_json::json!(t));
+                    }
+                    if let Some(m) = idle_timeout_min {
+                        body.insert("idle_timeout_min".to_string(), serde_json::json!(m));
+                    }
+                    if let Some(p) = profile {
+                        body.insert("profile".to_string(), serde_json::json!(p));
+                    }
+                    let data = send_json(
+                        client
+                            .post(format!("{base}/api/colab/wake"))
+                            .bearer_auth(&api_key)
+                            .json(&serde_json::Value::Object(body))
+                            .timeout(Duration::from_secs(20)),
+                        &base,
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&data)?);
+                }
+                ColabAction::Stop => {
+                    let data = send_json(
+                        client
+                            .post(format!("{base}/api/colab/stop"))
+                            .bearer_auth(&api_key)
+                            .timeout(Duration::from_secs(20)),
+                        &base,
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&data)?);
+                }
+                ColabAction::Vlm { action } => {
+                    let act = action.trim().to_ascii_lowercase();
+                    let req = if act == "status" {
+                        client
+                            .get(format!("{base}/api/colab/vlm/status"))
+                            .bearer_auth(&api_key)
+                            .timeout(Duration::from_secs(15))
+                    } else {
+                        client
+                            .post(format!("{base}/api/colab/vlm/{act}"))
+                            .bearer_auth(&api_key)
+                            .timeout(Duration::from_secs(900))
+                    };
+                    let data = send_json(req, &base).await?;
+                    println!("{}", serde_json::to_string_pretty(&data)?);
+                }
+                ColabAction::Prepare => {
+                    let data = send_json(
+                        client
+                            .post(format!("{base}/api/colab/prepare"))
+                            .bearer_auth(&api_key)
+                            .timeout(Duration::from_secs(20)),
+                        &base,
+                    )
+                    .await?;
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&data)?);
+                    } else {
+                        println!(
+                            "Started 0-CU Colab GDrive cache sync job: {}",
+                            data.get("job_id").and_then(|v| v.as_str()).unwrap_or("?"),
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Enhance {
+            prompt,
+            modality,
+            target_model,
+            chat_model,
+            language,
+            json,
+        } => {
+            let (base, api_key, client) = daemon_client(&cfg_path)?;
+            let joined = prompt.join(" ");
+            let body = serde_json::json!({
+                "prompt": joined,
+                "modality": modality,
+                "target_model": target_model,
+                "chat_model": chat_model,
+                "language": language,
+            });
+            let data = send_json(
+                client
+                    .post(format!("{base}/api/prompts/enhance"))
+                    .bearer_auth(&api_key)
+                    .json(&body)
+                    .timeout(Duration::from_secs(120)),
+                &base,
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                println!(
+                    "{}",
+                    data.get("enhanced_prompt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                );
+                if let Some(neg) = data
+                    .get("negative_prompt")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    println!("\nNegative prompt:\n{neg}");
+                }
+            }
+        }
     }
 
     Ok(())
+}
+
+fn daemon_client(cfg_path: &Path) -> Result<(String, String, reqwest::Client)> {
+    let cfg = MiraConfig::load_or_default(cfg_path)?;
+    let base = format!("http://{}:{}", cfg.server.host, cfg.server.port);
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    Ok((base, cfg.server.api_key, client))
+}
+
+async fn send_json(req: reqwest::RequestBuilder, base: &str) -> Result<serde_json::Value> {
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to reach Mira daemon at {base}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(anyhow!("Mira API error ({status}): {text}"));
+    }
+    serde_json::from_str(&text).with_context(|| format!("invalid JSON from Mira daemon: {text}"))
 }

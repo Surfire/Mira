@@ -1,13 +1,19 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
+use uuid::Uuid;
 
-use crate::arbiter::{Arbiter, ModelStatusSnapshot};
-use crate::ledger::{Ledger, TelemetrySample};
+use crate::arbiter::{Arbiter, ModelStatusSnapshot, ResidencyState};
+use crate::config::expand_tilde;
+use crate::ledger::{Ledger, TelemetrySample, WidgetMediaCounts, WidgetRecentJob};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MacMemoryTelemetry {
@@ -85,9 +91,35 @@ pub struct TelemetrySnapshot {
     pub colab: ColabTelemetry,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WidgetModelItem {
+    pub model_id: String,
+    pub state: String,
+    pub pinned: bool,
+    pub inflight: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WidgetSnapshot {
+    pub updated_at: String,
+    pub mac: MacMemoryTelemetry,
+    pub wsl: WslGpuTelemetry,
+    pub colab: ColabTelemetry,
+    pub loaded_models: Vec<WidgetModelItem>,
+    pub today_jobs: i64,
+    pub today_tokens: i64,
+    pub media_counts: WidgetMediaCounts,
+    pub recent_jobs: Vec<WidgetRecentJob>,
+}
+
+pub fn default_widget_snapshot_path() -> PathBuf {
+    expand_tilde("~/.local/share/mira/widget-snapshot.json")
+}
+
 pub struct TelemetryHub {
     arbiter: Arc<Arbiter>,
     ledger: Arc<Ledger>,
+    widget_snapshot_path: RwLock<PathBuf>,
     wsl_state: RwLock<WslGpuTelemetry>,
     colab_state: RwLock<ColabTelemetry>,
     latest: RwLock<Option<TelemetrySnapshot>>,
@@ -118,11 +150,16 @@ impl TelemetryHub {
         Arc::new(Self {
             arbiter,
             ledger,
+            widget_snapshot_path: RwLock::new(default_widget_snapshot_path()),
             wsl_state: RwLock::new(wsl),
             colab_state: RwLock::new(colab),
             latest: RwLock::new(None),
             tx,
         })
+    }
+
+    pub fn set_widget_snapshot_path(&self, path: PathBuf) {
+        *self.widget_snapshot_path.write().unwrap() = path;
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<TelemetrySnapshot> {
@@ -219,20 +256,107 @@ impl TelemetryHub {
         snap
     }
 
+    pub fn build_widget_snapshot(&self, snap: &TelemetrySnapshot) -> WidgetSnapshot {
+        let stats = self.ledger.widget_stats().unwrap_or_default();
+        let loaded_models = snap
+            .models
+            .iter()
+            .filter(|m| m.state == ResidencyState::Loaded)
+            .map(|m| WidgetModelItem {
+                model_id: m.model_id.clone(),
+                state: m.state.as_str().to_string(),
+                pinned: m.pinned,
+                inflight: m.inflight,
+            })
+            .collect();
+        WidgetSnapshot {
+            updated_at: snap.ts.clone(),
+            mac: snap.mac.clone(),
+            wsl: snap.wsl.clone(),
+            colab: snap.colab.clone(),
+            loaded_models,
+            today_jobs: stats.today_jobs,
+            today_tokens: stats.today_tokens,
+            media_counts: stats.media_counts,
+            recent_jobs: stats.recent_jobs,
+        }
+    }
+
+    pub fn write_widget_snapshot(&self, snap: &TelemetrySnapshot) -> Result<WidgetSnapshot> {
+        let path = self.widget_snapshot_path.read().unwrap().clone();
+        self.write_widget_snapshot_to(snap, &path)
+    }
+
+    pub fn write_widget_snapshot_to(
+        &self,
+        snap: &TelemetrySnapshot,
+        path: &Path,
+    ) -> Result<WidgetSnapshot> {
+        let widget = self.build_widget_snapshot(snap);
+        write_widget_snapshot_file(&widget, path)?;
+        Ok(widget)
+    }
+
     pub fn spawn_background(self: &Arc<Self>) {
         let hub = Arc::clone(self);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(3));
+            let mut sse_ticker = tokio::time::interval(Duration::from_secs(3));
+            let mut widget_ticker = tokio::time::interval(Duration::from_secs(5));
+            let mut last_widget_write: Option<Instant> = None;
             loop {
-                ticker.tick().await;
-                let has_subscribers = hub.tx.receiver_count() > 0;
-                let has_latest = hub.latest.read().unwrap().is_some();
-                if has_subscribers || !has_latest {
-                    let _ = hub.collect_once().await;
+                tokio::select! {
+                    _ = sse_ticker.tick() => {
+                        let has_subscribers = hub.tx.receiver_count() > 0;
+                        let has_latest = hub.latest.read().unwrap().is_some();
+                        if has_subscribers || !has_latest {
+                            let snap = hub.collect_once().await;
+                            if last_widget_write.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                                let _ = hub.write_widget_snapshot(&snap);
+                                last_widget_write = Some(Instant::now());
+                            }
+                        }
+                    }
+                    _ = widget_ticker.tick() => {
+                        if last_widget_write.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
+                            let snap = hub.collect_once().await;
+                            let _ = hub.write_widget_snapshot(&snap);
+                            last_widget_write = Some(Instant::now());
+                        }
+                    }
                 }
             }
         });
     }
+}
+
+pub fn write_widget_snapshot_file(widget: &WidgetSnapshot, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let payload = serde_json::to_vec(widget)?;
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("widget-snapshot.json");
+    let tmp = path.with_file_name(format!(
+        ".{fname}.tmp.{}.{}",
+        std::process::id(),
+        &Uuid::new_v4().to_string()[..8]
+    ));
+    let res = (|| -> Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&payload)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 pub fn sample_mac_memory() -> MacMemoryTelemetry {
@@ -342,5 +466,114 @@ mod tests {
         assert!(mem.wired_gb > 7.0 && mem.wired_gb < 8.0);
         assert!(mem.used_gb > 26.0 && mem.used_gb < 28.0);
         assert!(mem.free_gb > 90.0);
+    }
+
+    #[tokio::test]
+    async fn writes_widget_snapshot_atomically_with_expected_schema() {
+        use crate::config::LlmConfig;
+        use crate::ledger::JobRecord;
+
+        let dir = std::env::temp_dir().join(format!("mira-widget-snap-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let now = Utc::now().to_rfc3339();
+        for (id, modality, tokens) in [
+            ("chat-1", "chat", Some(420)),
+            ("img-1", "image", None),
+            ("vid-1", "video", None),
+            ("mus-1", "music", None),
+            ("tts-1", "tts", None),
+        ] {
+            ledger
+                .record_job(JobRecord {
+                    id: id.to_string(),
+                    modality: modality.to_string(),
+                    node: "mac_local".to_string(),
+                    model: "test-model".to_string(),
+                    status: "succeeded".to_string(),
+                    created_at: now.clone(),
+                    finished_at: Some(now.clone()),
+                    duration_ms: Some(1200),
+                    ttft_ms: None,
+                    prompt_tokens: None,
+                    completion_tokens: tokens,
+                    tok_per_sec: None,
+                    rtf: None,
+                    peak_vram_mb: None,
+                    avg_power_w: None,
+                    gpu_seconds: None,
+                    estimated_cu: None,
+                    artifact_path: None,
+                    summary: None,
+                    error: None,
+                })
+                .await;
+        }
+        // Give writer thread a tiny moment to flush the async writes
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let arbiter = Arbiter::new(LlmConfig::default());
+        let hub = TelemetryHub::new(arbiter, ledger, true, true);
+        let snap = TelemetrySnapshot {
+            ts: now,
+            mac: MacMemoryTelemetry {
+                total_gb: 128.0,
+                used_gb: 36.5,
+                wired_gb: 10.0,
+                compressed_gb: 2.5,
+                free_gb: 91.5,
+                thermal_state: "nominal".to_string(),
+                memory_pressure: "normal".to_string(),
+            },
+            models: vec![
+                ModelStatusSnapshot {
+                    model_id: "gemma-4-26b".to_string(),
+                    port: 8100,
+                    service: "splash".to_string(),
+                    family: "gemma".to_string(),
+                    model_dir: "/tmp/gemma".to_string(),
+                    max_memory: "40G".to_string(),
+                    state: ResidencyState::Loaded,
+                    pinned: true,
+                    inflight: 1,
+                    thermal_state: None,
+                    memory_pressure: None,
+                    active_requests: Some(1),
+                },
+                ModelStatusSnapshot {
+                    model_id: "qwen-stopped".to_string(),
+                    port: 8101,
+                    service: "splash".to_string(),
+                    family: "qwen".to_string(),
+                    model_dir: "/tmp/qwen".to_string(),
+                    max_memory: "20G".to_string(),
+                    state: ResidencyState::Stopped,
+                    pinned: false,
+                    inflight: 0,
+                    thermal_state: None,
+                    memory_pressure: None,
+                    active_requests: None,
+                },
+            ],
+            wsl: WslGpuTelemetry::default(),
+            colab: ColabTelemetry::default(),
+        };
+
+        let target = dir.join("widget-snapshot.json");
+        hub.write_widget_snapshot_to(&snap, &target).unwrap();
+        let raw = fs::read_to_string(&target).unwrap();
+        let decoded: WidgetSnapshot = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded.mac.total_gb, 128.0);
+        assert_eq!(decoded.loaded_models.len(), 1);
+        assert_eq!(decoded.loaded_models[0].model_id, "gemma-4-26b");
+        assert_eq!(decoded.today_jobs, 5);
+        assert_eq!(decoded.today_tokens, 420);
+        assert_eq!(decoded.media_counts.image, 1);
+        assert_eq!(decoded.media_counts.video, 1);
+        assert_eq!(decoded.media_counts.music, 1);
+        assert_eq!(decoded.media_counts.voice, 1);
+        assert_eq!(decoded.recent_jobs.len(), 4);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,5 @@
 pub mod arbiter;
+pub mod catalog;
 pub mod colab;
 pub mod config;
 pub mod diagnose;
