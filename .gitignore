@@ -24,3 +24,7 @@ web/dist/
 *.pyc
 .venv/
 .pytest_cache/
+
+# macOS Swift client build outputs
+dist/
+macos/MiraApp/.build/

@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PKG_DIR="$ROOT/macos/MiraApp"
+SCRATCH_DIR="$ROOT/target/swift-macos"
+DIST_DIR="$ROOT/dist"
+APP_NAME="Mira.app"
+APP_DIR="$DIST_DIR/$APP_NAME"
+BRAND_DIR="$ROOT/docs/brand"
+
+INSTALL=0
+for arg in "$@"; do
+  case "$arg" in
+    --install)
+      INSTALL=1
+      ;;
+    -h|--help)
+      echo "Usage: bash scripts/build-macos-app.sh [--install]"
+      echo "  --install   Install dist/Mira.app to /Applications/Mira.app"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+
+VERSION="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' "$ROOT/Cargo.toml" 2>/dev/null || true)"
+if [[ -z "$VERSION" ]]; then
+  VERSION="0.1.0-alpha.2"
+fi
+
+echo "==> Building Mira.app v${VERSION} (release)..."
+mkdir -p "$SCRATCH_DIR" "$DIST_DIR"
+
+swift build \
+  -c release \
+  --package-path "$PKG_DIR" \
+  --scratch-path "$SCRATCH_DIR"
+
+BIN_DIR="$(swift build -c release --show-bin-path --package-path "$PKG_DIR" --scratch-path "$SCRATCH_DIR")"
+BIN_PATH="$BIN_DIR/Mira"
+if [[ ! -x "$BIN_PATH" ]]; then
+  echo "error: built binary not found at $BIN_PATH" >&2
+  exit 1
+fi
+
+echo "==> Assembling $APP_DIR..."
+rm -rf "$APP_DIR"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+
+cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/Mira"
+chmod +x "$APP_DIR/Contents/MacOS/Mira"
+printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
+
+if [[ ! -f "$BRAND_DIR/Mira.icns" ]]; then
+  echo "error: missing app icon at $BRAND_DIR/Mira.icns" >&2
+  exit 1
+fi
+cp "$BRAND_DIR/Mira.icns" "$APP_DIR/Contents/Resources/Mira.icns"
+
+SVG_MENUBAR="$BRAND_DIR/mira-menubar-template.svg"
+if [[ ! -f "$SVG_MENUBAR" ]]; then
+  echo "error: missing menu bar template SVG at $SVG_MENUBAR" >&2
+  exit 1
+fi
+
+echo "==> Rendering MenuBar template icons (18x18 & 36x36)..."
+if command -v rsvg-convert >/dev/null 2>&1; then
+  rsvg-convert -w 18 -h 18 "$SVG_MENUBAR" -o "$APP_DIR/Contents/Resources/MenuBarIcon.png"
+  rsvg-convert -w 36 -h 36 "$SVG_MENUBAR" -o "$APP_DIR/Contents/Resources/MenuBarIcon@2x.png"
+elif command -v qlmanage >/dev/null 2>&1 && command -v sips >/dev/null 2>&1; then
+  TMP_RENDER="$(mktemp -d)"
+  trap 'rm -rf "$TMP_RENDER"' EXIT
+  qlmanage -t -s 72 -o "$TMP_RENDER" "$SVG_MENUBAR" >/dev/null 2>&1
+  RENDERED_PNG="$TMP_RENDER/$(basename "$SVG_MENUBAR").png"
+  sips -z 36 36 "$RENDERED_PNG" --out "$APP_DIR/Contents/Resources/MenuBarIcon@2x.png" >/dev/null
+  sips -z 18 18 "$RENDERED_PNG" --out "$APP_DIR/Contents/Resources/MenuBarIcon.png" >/dev/null
+else
+  echo "error: neither rsvg-convert nor qlmanage+sips is available to render menu bar PNGs" >&2
+  exit 1
+fi
+
+cat > "$APP_DIR/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>Mira</string>
+  <key>CFBundleExecutable</key>
+  <string>Mira</string>
+  <key>CFBundleIconFile</key>
+  <string>Mira</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.mira.studio</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Mira</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.developer-tools</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSPrincipalClass</key>
+  <string>NSApplication</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>CFBundleURLName</key>
+      <string>io.mira.studio.url</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>mira</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>
+PLIST
+
+plutil -lint "$APP_DIR/Contents/Info.plist" >/dev/null
+
+echo "==> Ad-hoc codesigning $APP_DIR..."
+codesign --force --deep --sign - "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
+
+echo "==> Built: $APP_DIR"
+du -sh "$APP_DIR"
+
+if [[ "$INSTALL" -eq 1 ]]; then
+  TARGET_APP="/Applications/$APP_NAME"
+  echo "==> Installing to $TARGET_APP..."
+  rm -rf "$TARGET_APP"
+  ditto "$APP_DIR" "$TARGET_APP"
+  codesign --verify --deep --strict "$TARGET_APP"
+  echo "==> Installed: $TARGET_APP"
+fi
