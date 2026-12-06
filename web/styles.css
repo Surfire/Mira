@@ -1783,10 +1783,260 @@ th { font-size: 11px; color: var(--text-tertiary); font-weight: 600; }
   font-weight: 600;
 }
 
+/* --- macOS Desktop App (WKWebView) Window-Drag Clearance --- */
+html.mira-macos-app::before {
+  content: "";
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 32px;
+  border-bottom: 1px solid var(--hairline);
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  z-index: 40;
+}
+
+html.mira-macos-app .sidebar {
+  padding-top: 38px;
+}
+
+html.mira-macos-app .canvas {
+  padding-top: 40px;
+}
+
+html.mira-macos-app .view-chat.active {
+  min-height: calc(100vh - 96px);
+}
+
+html.mira-macos-app .brand,
+html.mira-macos-app .page-head .kicker {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* --- Studio Colab & Custom Model Preset Chips --- */
+.chip.chip-colab {
+  border-color: rgba(196, 123, 41, 0.22);
+}
+
+.chip.chip-custom {
+  border-style: dashed;
+  border-color: var(--surface-border);
+}
+
+.chip.chip-custom.active {
+  border-style: solid;
+  border-color: rgba(196, 123, 41, 0.45);
+}
+
+/* --- Unified Model Center --- */
+.catalog-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.catalog-filter-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.filter-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.72;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-bg);
+}
+
+.chip.active .filter-count {
+  background: rgba(196, 123, 41, 0.18);
+  opacity: 1;
+}
+
+.catalog-model-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 190px;
+}
+
+.catalog-model-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.catalog-model-repo {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  word-break: break-all;
+}
+
+.catalog-model-detail {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.catalog-node-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--well-bg);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.catalog-node-badge.is-mac {
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.catalog-node-badge.is-wsl {
+  background: var(--well-bg);
+  color: var(--text-primary);
+  border: 1px solid var(--surface-border);
+}
+
+.catalog-node-badge.is-colab {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.catalog-size-cell {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.btn-danger-soft {
+  background: var(--red-soft);
+  color: var(--red);
+  border: 1px solid transparent;
+  padding: 6px 11px;
+  border-radius: 9px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.btn-danger-soft:hover {
+  border-color: rgba(201, 59, 50, 0.4);
+}
+
+.btn-danger-soft:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* --- Add / Pull Model Guided Modal --- */
+.add-model-modal-card {
+  width: min(640px, 100%);
+  max-height: 90vh;
+  overflow-y: auto;
+}
+
+.add-node-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.add-node-card {
+  text-align: left;
+  background: var(--canvas-bg);
+  border: 1.5px solid var(--surface-border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.add-node-card:hover {
+  border-color: rgba(196, 123, 41, 0.45);
+}
+
+.add-node-card.active {
+  border-color: var(--amber);
+  background: var(--amber-soft);
+}
+
+.add-node-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.add-node-desc {
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.add-model-examples {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.add-examples-label {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.add-examples-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.example-chip {
+  border: 1px solid var(--surface-border);
+  background: var(--well-bg);
+  color: var(--text-secondary);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, color 0.12s ease;
+}
+
+.example-chip:hover {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
 @media (max-width: 980px) {
   .shell { grid-template-columns: 1fr; }
   .sidebar { position: static; height: auto; }
   .canvas { padding: 20px 18px 40px; }
-  .nodes-grid, .kpi-ribbon, .modality-strip, .charts-grid, .split-2, .inline-drawer, .compare-grid, .meta-grid, .compute-nodes-grid, .node-type-grid, .node-form-grid, .node-meta-well { grid-template-columns: 1fr; }
+  html.mira-macos-app .sidebar { padding-top: 38px; }
+  html.mira-macos-app .canvas { padding-top: 40px; }
+  .nodes-grid, .kpi-ribbon, .modality-strip, .charts-grid, .split-2, .inline-drawer, .compare-grid, .meta-grid, .compute-nodes-grid, .node-type-grid, .node-form-grid, .node-meta-well, .add-node-grid { grid-template-columns: 1fr; }
   .mini-field.wide, .node-meta-item.wide { grid-column: auto; }
 }
