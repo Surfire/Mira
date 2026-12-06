@@ -110,6 +110,22 @@ impl JobRegistry {
         }
     }
 
+    pub fn set_status(&self, job_id: &str, status: &str, step_info: String) {
+        let mut map = self.jobs.write().unwrap();
+        if let Some(entry) = map.get_mut(job_id) {
+            entry.info.status = status.to_string();
+            entry.info.step_info = Some(step_info.clone());
+            let pct = entry.info.progress_pct.unwrap_or(0.0);
+            let _ = entry.tx.send(JobEvent {
+                job_id: job_id.to_string(),
+                ts: Utc::now().to_rfc3339(),
+                kind: "status".to_string(),
+                message: step_info,
+                data: Some(serde_json::json!({ "status": status, "progress_pct": pct })),
+            });
+        }
+    }
+
     pub fn set_progress(&self, job_id: &str, pct: f64, step_info: String) {
         let mut map = self.jobs.write().unwrap();
         if let Some(entry) = map.get_mut(job_id) {

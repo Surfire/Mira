@@ -20,12 +20,13 @@ const state = {
   chatHistory: [],
   attachedImageDataUrl: null,
   imgRefDataUrl: null,
+  imgRefs: [],
   vidRefDataUrl: null,
   galleryById: {},
   currentMetaJobId: null,
   lastSrt: "",
   imgSize: "1024x1024",
-  vidSize: "1280x704",
+  vidSize: "832x480",
   musicModel: "mlx-community/MiniMax-Music3-8bit",
   musicDur: 30,
   musicChips: { genre: null, vocal: null, tempo: null },
@@ -817,7 +818,7 @@ async function refreshGallery(modality) {
         const perf = [dim, it.steps ? `${it.steps}步` : "", it.gen_sec ? `${it.gen_sec}s` : ""].filter(Boolean).join(" · ");
         const refTag = it.has_input_image ? `<span class="pill pill-amber">${modality === "image" ? "I2I" : "I2V"}</span>` : "";
         const theaterBtn = isVideo
-          ? `<button class="link-btn" data-video-lightbox="${escapeAttr(it.job_id)}">${escapeHtml(t("action.theater_play", "放大播放"))}</button>`
+          ? `<button class="link-btn" data-continue-video="${escapeAttr(it.job_id)}">尾帧续拍</button><button class="link-btn" data-video-lightbox="${escapeAttr(it.job_id)}">${escapeHtml(t("action.theater_play", "放大播放"))}</button>`
           : "";
         return `<article class="asset-card">
           <div class="${mediaClass}">${media}</div>
@@ -2030,9 +2031,78 @@ function clearAttachedImage() {
   $("chat-image-preview").innerHTML = "";
 }
 
+function renderImageRefs() {
+  const p = $("img-ref-preview");
+  state.imgRefDataUrl = state.imgRefs[0]?.dataUrl || null;
+  if (!state.imgRefs.length) {
+    p.classList.add("hidden");
+    p.innerHTML = "";
+    return;
+  }
+  p.classList.remove("hidden");
+  p.innerHTML =
+    state.imgRefs
+      .map(
+        (r, i) =>
+          `<div style="display:inline-flex;align-items:center;gap:6px;margin-right:10px"><img src="${r.dataUrl}" /><span class="pill pill-amber">&lt;Picture ${i + 1}&gt;</span><span>${escapeHtml(r.name)}</span><button type="button" class="link-btn" data-rm-img-ref="${i}">×</button></div>`
+      )
+      .join("") +
+    (state.imgRefs.length > 1 ? `<button type="button" class="link-btn" id="btn-rm-img-ref-all">清空</button>` : "");
+  p.querySelectorAll("button[data-rm-img-ref]").forEach((btn) => {
+    btn.onclick = () => {
+      state.imgRefs.splice(Number(btn.dataset.rmImgRef), 1);
+      renderImageRefs();
+    };
+  });
+  const clrAll = $("btn-rm-img-ref-all");
+  if (clrAll) clrAll.onclick = () => clearStudioRef("image");
+}
+
+function setVideoRefFrame(dataUrl, label) {
+  state.vidRefDataUrl = dataUrl;
+  const p = $("vid-ref-preview");
+  p.classList.remove("hidden");
+  p.innerHTML = `<img src="${dataUrl}" /><span>${escapeHtml(label)}</span><button type="button" class="link-btn" id="btn-rm-vid-ref">移除</button>`;
+  $("btn-rm-vid-ref").onclick = () => clearStudioRef("video");
+}
+
+async function continueFromVideoLastFrame(jobId) {
+  const it = state.galleryById[jobId];
+  if (!it?.media_url) return;
+  try {
+    const vid = document.createElement("video");
+    vid.crossOrigin = "anonymous";
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.preload = "auto";
+    vid.src = it.media_url;
+    await new Promise((resolve, reject) => {
+      vid.onloadedmetadata = resolve;
+      vid.onerror = () => reject(new Error("无法加载视频以提取尾帧"));
+    });
+    const targetTime = Math.max(0, (vid.duration || 0.2) - 0.08);
+    await new Promise((resolve, reject) => {
+      vid.onseeked = resolve;
+      vid.onerror = () => reject(new Error("视频定位尾帧失败"));
+      vid.currentTime = targetTime;
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = vid.videoWidth || 832;
+    canvas.height = vid.videoHeight || 480;
+    canvas.getContext("2d").drawImage(vid, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL("image/png");
+    switchView("video");
+    setVideoRefFrame(dataUrl, `尾帧续拍 (I2V) · ${jobId}`);
+    $("vid-prompt").focus();
+  } catch (err) {
+    alert(err.message || "提取尾帧失败");
+  }
+}
+
 function clearStudioRef(kind) {
   if (kind === "image") {
     state.imgRefDataUrl = null;
+    state.imgRefs = [];
     $("img-ref-file").value = "";
     $("img-ref-preview").classList.add("hidden");
     $("img-ref-preview").innerHTML = "";
@@ -2102,8 +2172,10 @@ async function runImageGen() {
         lora: $("img-lora").value.trim() || null,
         lora_scale: parseFloat($("img-lora-scale").value),
         negative_prompt: $("img-neg").value.trim() || null,
-        input_image_base64: state.imgRefDataUrl || null,
+        input_image_base64: state.imgRefs[0]?.dataUrl || state.imgRefDataUrl || null,
+        input_images_base64: state.imgRefs.map((r) => r.dataUrl),
         strength: parseFloat($("img-strength").value || "0.65"),
+        encoder: $("img-encoder")?.value || "auto",
       }),
     });
     state.activeJobs.image = res.job_id;
@@ -2145,6 +2217,7 @@ async function runVideoGen() {
         lora: $("vid-lora").value.trim() || null,
         negative_prompt: $("vid-neg").value.trim() || null,
         input_image_base64: state.vidRefDataUrl || null,
+        encoder: $("vid-encoder")?.value || "auto",
       }),
     });
     state.activeJobs.video = res.job_id;
@@ -2863,6 +2936,11 @@ function bindEvents() {
 
   // Global delegated one-click delete, metadata inspector, video lightbox, and music format selector
   document.addEventListener("click", async (e) => {
+    const contBtn = e.target.closest("button[data-continue-video]");
+    if (contBtn) {
+      await continueFromVideoLastFrame(contBtn.dataset.continueVideo);
+      return;
+    }
     const lbBtn = e.target.closest("button[data-video-lightbox]");
     if (lbBtn) {
       openVideoLightbox(lbBtn.dataset.videoLightbox);
@@ -3162,28 +3240,26 @@ function bindEvents() {
     reader.readAsDataURL(f);
   });
   $("img-ref-file").addEventListener("change", (e) => {
-    const f = e.target.files?.[0];
-    if (!f) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      state.imgRefDataUrl = reader.result;
-      const p = $("img-ref-preview");
-      p.classList.remove("hidden");
-      p.innerHTML = `<img src="${reader.result}" /><span>参考图 · ${escapeHtml(f.name)}</span><button type="button" class="link-btn" id="btn-rm-img-ref">移除</button>`;
-      $("btn-rm-img-ref").onclick = () => clearStudioRef("image");
-    };
-    reader.readAsDataURL(f);
+    const files = Array.from(e.target.files || []).slice(0, Math.max(1, 4 - state.imgRefs.length));
+    if (!files.length) return;
+    for (const f of files) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (state.imgRefs.length < 4) {
+          state.imgRefs.push({ name: f.name, dataUrl: reader.result });
+          renderImageRefs();
+        }
+      };
+      reader.readAsDataURL(f);
+    }
+    e.target.value = "";
   });
   $("vid-ref-file").addEventListener("change", (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
     const reader = new FileReader();
     reader.onload = () => {
-      state.vidRefDataUrl = reader.result;
-      const p = $("vid-ref-preview");
-      p.classList.remove("hidden");
-      p.innerHTML = `<img src="${reader.result}" /><span>首帧图 (I2V) · ${escapeHtml(f.name)}</span><button type="button" class="link-btn" id="btn-rm-vid-ref">移除</button>`;
-      $("btn-rm-vid-ref").onclick = () => clearStudioRef("video");
+      setVideoRefFrame(reader.result, `首帧图 (I2V) · ${f.name}`);
     };
     reader.readAsDataURL(f);
   });

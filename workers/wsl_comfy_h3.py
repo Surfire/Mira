@@ -1,26 +1,35 @@
 #!/usr/bin/env python3
-"""Ephemeral on-demand WSL ComfyUI-GGUF worker for MiniMax-H3-Image, MiniMax-H3-Video & Sulphur-3.
+"""Ephemeral on-demand WSL ComfyUI-GGUF worker for MiniMax-H3 & Sulphur-3.
 
 Designed for 16 GB VRAM GPUs (e.g., RTX 4070 Ti SUPER) using Q4_K_M GGUF weights:
 - Automatically releases any resident diffusers warm worker (port 18091) before starting.
-- Starts an isolated ComfyUI instance (port 18189) with --lowvram and an automatic idle-TTL watchdog
-  so VRAM returns to 0 MB after inactivity (no permanent resident footprint).
-- Supports MiniMax-H3-Image (6-step T2I & Reference Portrait Image-Edit),
-  MiniMax-H3-Video (8-step Turbo synchronized stereo audio+video, T2V & I2V),
-  and Sulphur-3 (uncensored synchronized stereo audio+video, T2V & I2V).
+- Starts an isolated ComfyUI instance (port 18189) with --lowvram, optional SageAttention
+  acceleration (auto-detected), and an automatic idle-TTL watchdog so VRAM returns to idle.
+- Supports Plato's Key fast vision text encoders (Qwen3.5-2B/4B + pk_lora_vision) with seamless
+  fallback to native Qwen3-VL-32B Q4_K_M (selectable via payload "encoder": "auto"|"fast"|"32b").
+- Supports:
+  * MiniMax-H3-Image (6-step T2I & single/multi-reference portrait/scene editing <Picture 1..N>)
+  * MiniMax-H3-Video FL2VA (8-step Turbo synchronized 32 kHz stereo audio+video, T2V & I2V)
+  * MiniMax-H3-Ref2VA (4-step Turbo multi-reference image + optional reference audio video)
+  * Sulphur-3 (uncensored synchronized 32 kHz stereo audio+video, T2V & I2V)
+- Streams real ComfyUI execution stages and sampling step counts over stdlib WebSocket (/ws).
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import mimetypes
 import os
 import random
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -43,12 +52,22 @@ WATCHDOG_SCRIPT = STATE_DIR / "idle_watchdog.py"
 DEFAULT_CLIP_GGUF = "qwen3vl_32b_minimax_h3-Q4_K_M.gguf"
 DEFAULT_IMAGE_UNET = "MiniMax-H3-Image-Pruned-Q4_K_M.gguf"
 DEFAULT_VIDEO_UNET = "minimax_h3_fl2va_pruned-Q4_K.gguf"
+DEFAULT_REF2V_UNET = "minimax_h3_ref2va_pruned-Q4_K.gguf"
 DEFAULT_SULPHUR_UNET = "Sulphur-3-Q4_K_M.gguf"
 DEFAULT_IMAGE_VAE = "minimax_h3_image_vae_fp16.safetensors"
 DEFAULT_VIDEO_VAE_FP16 = "minimax_h3_video_vae_fp16.safetensors"
 DEFAULT_VIDEO_VAE_INT8 = "minimax_h3_video_vae_int8_convrot.safetensors"
 DEFAULT_AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
 DEFAULT_TURBO_LORA = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"
+DEFAULT_REF2V_TURBO_LORA = "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"
+
+# Ordered fast Plato's Key Vision pairs: (text_encoder folder/file prefix, projection key filename)
+FAST_PLATOS_KEY_PAIRS = [
+    ("Qwen3.5-2B", "minimax_h3_32b_pk_lora_vision_qwen3.5_2b.safetensors"),
+    ("Qwen3.5-4B", "minimax_h3_32b_pk_lora_vision_qwen3.5_4b.safetensors"),
+    ("qwen3.5_2b", "minimax_h3_32b_pk_lora_vision_qwen3.5_2b.safetensors"),
+    ("qwen3.5_4b", "minimax_h3_32b_pk_lora_vision_qwen3.5_4b.safetensors"),
+]
 
 
 def emit_progress(step: int, total: int, pct: float, phase: str) -> None:
@@ -73,6 +92,19 @@ def comfy_alive() -> bool:
     try:
         http_json(f"{COMFY_BASE}/system_stats", timeout=2.0)
         return True
+    except Exception:
+        return False
+
+
+def has_sage_attention() -> bool:
+    try:
+        r = subprocess.run(
+            [str(COMFY_PYTHON), "-c", "import sageattention"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        return r.returncode == 0
     except Exception:
         return False
 
@@ -117,28 +149,34 @@ def ensure_comfy_server(idle_ttl_secs: int) -> None:
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     touch_last_used()
-    emit_progress(5, 100, 5.0, "starting ephemeral WSL ComfyUI-GGUF")
+    use_sage = has_sage_attention()
+    attn_label = "SageAttention" if use_sage else "PyTorch Attention"
+    emit_progress(5, 100, 5.0, f"starting ephemeral WSL ComfyUI ({attn_label})")
 
     env = os.environ.copy()
     env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     env["CUDA_MODULE_LOADING"] = "LAZY"
     env["PYTHONUNBUFFERED"] = "1"
 
+    cmd = [
+        str(COMFY_PYTHON),
+        str(COMFY_DIR / "main.py"),
+        "--listen",
+        "127.0.0.1",
+        "--port",
+        str(COMFY_PORT),
+        "--lowvram",
+        "--reserve-vram",
+        "1.2",
+        "--disable-auto-launch",
+        "--dont-print-server",
+    ]
+    if use_sage:
+        cmd.append("--use-sage-attention")
+
     log_fp = open(SERVER_LOG, "ab")
     proc = subprocess.Popen(
-        [
-            str(COMFY_PYTHON),
-            str(COMFY_DIR / "main.py"),
-            "--listen",
-            "127.0.0.1",
-            "--port",
-            str(COMFY_PORT),
-            "--lowvram",
-            "--reserve-vram",
-            "1.5",
-            "--disable-auto-launch",
-            "--dont-print-server",
-        ],
+        cmd,
         cwd=str(COMFY_DIR),
         env=env,
         stdin=subprocess.DEVNULL,
@@ -198,24 +236,36 @@ while True:
             raise RuntimeError(f"ComfyUI exited early (rc={proc.returncode}): {tail}")
         if comfy_alive():
             touch_last_used()
-            print("[mira-wsl-h3] ComfyUI-GGUF server ready on :18189", flush=True)
+            print(f"[mira-wsl-h3] ComfyUI-GGUF server ready on :18189 ({attn_label})", flush=True)
             return
         time.sleep(1.0)
     raise RuntimeError("timed out waiting for WSL ComfyUI-GGUF to become ready on :18189")
 
 
-def pick_option(node_class: str, input_key: str, preferred: list[str]) -> str | None:
+def list_node_options(node_class: str, input_key: str) -> list[str]:
     try:
         info = http_json(f"{COMFY_BASE}/object_info/{node_class}", timeout=10.0)
         opts = info[node_class]["input"]["required"][input_key][0]
-        if not isinstance(opts, list):
-            return None
+        return opts if isinstance(opts, list) else []
     except Exception:
+        return []
+
+
+def pick_option(node_class: str, input_key: str, preferred: list[str]) -> str | None:
+    opts = list_node_options(node_class, input_key)
+    if not opts:
         return None
     for cand in preferred:
         if cand in opts:
             return cand
-    return opts[0] if opts else None
+    return opts[0]
+
+
+def decode_b64_payload(raw: str) -> bytes:
+    s = raw.strip()
+    if s.startswith("data:") and "," in s:
+        s = s.split(",", 1)[1]
+    return base64.b64decode(s)
 
 
 def upload_reference_image(image_bytes: bytes, filename: str = "mira_ref.png") -> str:
@@ -246,6 +296,14 @@ def upload_reference_image(image_bytes: bytes, filename: str = "mira_ref.png") -
     return str(name)
 
 
+def save_reference_audio(audio_bytes: bytes, filename: str) -> str:
+    input_dir = COMFY_DIR / "input"
+    input_dir.mkdir(parents=True, exist_ok=True)
+    target = input_dir / filename
+    target.write_bytes(audio_bytes)
+    return filename
+
+
 def align_32(v: int, lo: int, hi: int) -> int:
     v = max(lo, min(hi, int(v)))
     return max(lo, (v // 32) * 32)
@@ -256,16 +314,61 @@ def quantize_h3_frames(frames: int) -> int:
     return n + (5 - (n % 17)) % 17
 
 
-def resolve_clip_node() -> tuple[str, dict]:
-    gguf_clip = pick_option(
-        "CLIPLoaderGGUF",
-        "clip_name",
-        [DEFAULT_CLIP_GGUF],
-    )
+def _is_download_incomplete(path: Path) -> bool:
+    if path.is_dir():
+        return any(path.glob("*.aria2"))
+    return path.with_name(f"{path.name}.aria2").exists()
+
+
+def resolve_clip_node(encoder_pref: str = "auto") -> tuple[str, dict, str]:
+    pref = (encoder_pref or "auto").strip().lower()
+    want_fast = pref in ("auto", "fast", "plato", "2b", "4b")
+
+    if want_fast:
+        te_opts = list_node_options("PlatosKeyHFTextEncoderLoader", "text_encoder")
+        key_opts = list_node_options("PlatosKeyHFTextEncoderLoader", "key_file")
+        if te_opts and key_opts:
+            for te_prefix, key_name in FAST_PLATOS_KEY_PAIRS:
+                if pref == "4b" and "4b" not in te_prefix.lower():
+                    continue
+                if pref == "2b" and "2b" not in te_prefix.lower():
+                    continue
+                matched_te = next(
+                    (
+                        o
+                        for o in te_opts
+                        if not o.startswith("hf:")
+                        and te_prefix.lower() in o.lower()
+                    ),
+                    None,
+                )
+                if not matched_te or key_name not in key_opts:
+                    continue
+                te_path = COMFY_DIR / "models" / "text_encoders" / matched_te
+                key_path = COMFY_DIR / "models" / "clip_projections" / key_name
+                if _is_download_incomplete(te_path) or _is_download_incomplete(key_path):
+                    continue
+                return (
+                    "PlatosKeyHFTextEncoderLoader",
+                    {
+                        "text_encoder": matched_te,
+                        "key_file": key_name,
+                        "strength": 1.0,
+                        "dtype": "bf16",
+                        "offload_to_cpu": True,
+                        "encoder_device": "auto",
+                        "unload_after_encode": False,
+                        "inject_token0_sink": True,
+                    },
+                    f"plato:{matched_te}+{key_name}",
+                )
+
+    gguf_clip = pick_option("CLIPLoaderGGUF", "clip_name", [DEFAULT_CLIP_GGUF])
     if gguf_clip:
         return (
             "CLIPLoaderGGUF",
             {"clip_name": gguf_clip, "type": "minimax"},
+            gguf_clip,
         )
     st_clip = pick_option(
         "CLIPLoader",
@@ -280,10 +383,11 @@ def resolve_clip_node() -> tuple[str, dict]:
         return (
             "CLIPLoader",
             {"clip_name": st_clip, "type": "minimax", "device": "default"},
+            st_clip,
         )
     raise RuntimeError(
         f"MiniMax-H3 text encoder not found in {COMFY_DIR / 'models/text_encoders'} "
-        f"(expected {DEFAULT_CLIP_GGUF})."
+        f"(expected {DEFAULT_CLIP_GGUF} or Qwen3.5 Plato's Key)."
     )
 
 
@@ -301,17 +405,16 @@ def resolve_unet_node(preferred_ggufs: list[str], preferred_safetensors: list[st
     if st_unet and st_unet in preferred_safetensors:
         return ("UNETLoader", {"unet_name": st_unet, "weight_dtype": "default"}, st_unet)
     raise RuntimeError(
-        f"Requested diffusion model not found in ComfyUI models/unet or models/diffusion_models "
+        "Requested diffusion model not found in ComfyUI models/unet or models/diffusion_models "
         f"(expected one of {preferred_ggufs + preferred_safetensors})."
     )
 
 
-def build_image_graph(payload: dict, remote_input_image: str | None) -> tuple[dict, str, dict]:
+def build_image_graph(
+    payload: dict, remote_input_images: list[str]
+) -> tuple[dict, str, dict, dict[str, str]]:
     prompt = str(payload.get("prompt", "")).strip()
     steps = int(payload.get("steps") or 6)
-    if steps == 8:
-        # Map default Z-Image-Turbo 8 steps cleanly when user switches preset without editing steps.
-        steps = 6
     steps = max(1, min(50, steps))
     seed = int(payload.get("seed", -1))
     if seed < 0:
@@ -319,7 +422,7 @@ def build_image_graph(payload: dict, remote_input_image: str | None) -> tuple[di
     width = align_32(int(payload.get("width") or 1024), 512, 2048)
     height = align_32(int(payload.get("height") or 1024), 512, 2048)
 
-    clip_cls, clip_inputs = resolve_clip_node()
+    clip_cls, clip_inputs, clip_label = resolve_clip_node(str(payload.get("encoder") or "auto"))
     unet_cls, unet_inputs, chosen_unet = resolve_unet_node(
         [
             DEFAULT_IMAGE_UNET,
@@ -333,93 +436,59 @@ def build_image_graph(payload: dict, remote_input_image: str | None) -> tuple[di
     if not vae_name:
         raise RuntimeError(f"Missing Image VAE {DEFAULT_IMAGE_VAE} in ComfyUI/models/vae/")
 
+    mode = (
+        "image-multi-ref"
+        if len(remote_input_images) > 1
+        else ("image-edit" if remote_input_images else "image-t2i")
+    )
     meta = {
         "model": payload.get("model") or "wsl/minimax-h3-image",
         "unet": chosen_unet,
-        "clip": clip_inputs.get("clip_name"),
+        "clip": clip_label,
         "vae": vae_name,
         "steps": steps,
         "seed": seed,
         "width": width,
         "height": height,
-        "mode": "image-edit" if remote_input_image else "image-t2i",
+        "ref_count": len(remote_input_images),
+        "mode": mode,
         "node": "wsl_cuda",
         "prompt": prompt,
     }
 
-    if remote_input_image:
-        graph = {
-            "9": {
-                "class_type": "SaveImage",
-                "inputs": {"filename_prefix": "mira_wsl/edit", "images": ["42", 0]},
-            },
-            "29": {"class_type": unet_cls, "inputs": unet_inputs},
-            "30": {"class_type": clip_cls, "inputs": clip_inputs},
-            "31": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
-            "45": {"class_type": "LoadImage", "inputs": {"image": remote_input_image}},
-            "48": {
-                "class_type": "ResizeImageMaskNode",
-                "inputs": {
-                    "resize_type": "scale to multiple",
-                    "resize_type.multiple": 32,
-                    "scale_method": "area",
-                    "input": ["45", 0],
-                },
-            },
-            "50": {"class_type": "GetImageSize", "inputs": {"image": ["48", 0]}},
-            "43": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": prompt}},
-            "32": {
-                "class_type": "MiniMaxH3ImageConditioning",
-                "inputs": {
-                    "prompt": ["43", 0],
-                    "width": ["50", 0],
-                    "height": ["50", 1],
-                    "clip": ["30", 0],
-                    "vae": ["31", 0],
-                    "images.image_1": ["48", 0],
-                },
-            },
-            "33": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["32", 0]}},
-            "38": {
-                "class_type": "KSampler",
-                "inputs": {
-                    "seed": seed,
-                    "steps": steps,
-                    "cfg": 1.0,
-                    "sampler_name": "euler",
-                    "scheduler": "simple",
-                    "denoise": 1.0,
-                    "model": ["29", 0],
-                    "positive": ["32", 0],
-                    "negative": ["33", 0],
-                    "latent_image": ["32", 1],
-                },
-            },
-            "42": {"class_type": "VAEDecode", "inputs": {"samples": ["38", 0], "vae": ["31", 0]}},
-        }
-        return graph, "9", meta
+    node_labels = {
+        "29": "loading diffusion model",
+        "30": "loading text encoder",
+        "31": "loading image VAE",
+        "32": "encoding prompt & references",
+        "38": "sampling image",
+        "42": "decoding image VAE",
+        "9": "saving image",
+    }
 
-    graph = {
+    cond_inputs: dict = {
+        "prompt": ["43", 0],
+        "width": width,
+        "height": height,
+        "clip": ["30", 0],
+        "vae": ["31", 0],
+    }
+
+    graph: dict = {
         "9": {
             "class_type": "SaveImage",
-            "inputs": {"filename_prefix": "mira_wsl/image", "images": ["23:8", 0]},
-        },
-        "23:1": {"class_type": unet_cls, "inputs": unet_inputs},
-        "23:2": {"class_type": clip_cls, "inputs": clip_inputs},
-        "23:3": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
-        "23:24": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": prompt}},
-        "23:5": {
-            "class_type": "MiniMaxH3ImageConditioning",
             "inputs": {
-                "prompt": ["23:24", 0],
-                "width": width,
-                "height": height,
-                "clip": ["23:2", 0],
-                "vae": ["23:3", 0],
+                "filename_prefix": "mira_wsl/edit" if remote_input_images else "mira_wsl/image",
+                "images": ["42", 0],
             },
         },
-        "23:6": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["23:5", 0]}},
-        "23:7": {
+        "29": {"class_type": unet_cls, "inputs": unet_inputs},
+        "30": {"class_type": clip_cls, "inputs": clip_inputs},
+        "31": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
+        "43": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": prompt}},
+        "32": {"class_type": "MiniMaxH3ImageConditioning", "inputs": cond_inputs},
+        "33": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": ["32", 0]}},
+        "38": {
             "class_type": "KSampler",
             "inputs": {
                 "seed": seed,
@@ -428,30 +497,58 @@ def build_image_graph(payload: dict, remote_input_image: str | None) -> tuple[di
                 "sampler_name": "euler",
                 "scheduler": "simple",
                 "denoise": 1.0,
-                "model": ["23:1", 0],
-                "positive": ["23:5", 0],
-                "negative": ["23:6", 0],
-                "latent_image": ["23:5", 1],
+                "model": ["29", 0],
+                "positive": ["32", 0],
+                "negative": ["33", 0],
+                "latent_image": ["32", 1],
             },
         },
-        "23:8": {"class_type": "VAEDecode", "inputs": {"samples": ["23:7", 0], "vae": ["23:3", 0]}},
+        "42": {"class_type": "VAEDecode", "inputs": {"samples": ["38", 0], "vae": ["31", 0]}},
     }
-    return graph, "9", meta
+
+    for idx, img_name in enumerate(remote_input_images[:9], start=1):
+        load_id = f"ref_load_{idx}"
+        resize_id = f"ref_resize_{idx}"
+        graph[load_id] = {"class_type": "LoadImage", "inputs": {"image": img_name}}
+        graph[resize_id] = {
+            "class_type": "ResizeImageMaskNode",
+            "inputs": {
+                "resize_type": "scale to multiple",
+                "resize_type.multiple": 32,
+                "scale_method": "area",
+                "input": [load_id, 0],
+            },
+        }
+        cond_inputs[f"images.image_{idx}"] = [resize_id, 0]
+        node_labels[load_id] = f"loading reference image {idx}"
+
+    # For single-image portrait edits when caller did not customize aspect, preserve image_1 size.
+    if len(remote_input_images) == 1 and not payload.get("explicit_size"):
+        graph["50"] = {"class_type": "GetImageSize", "inputs": {"image": ["ref_resize_1", 0]}}
+        cond_inputs["width"] = ["50", 0]
+        cond_inputs["height"] = ["50", 1]
+
+    return graph, "9", meta, node_labels
 
 
-def build_video_graph(payload: dict, remote_first_frame: str | None) -> tuple[dict, str, dict]:
+def build_video_graph(
+    payload: dict, remote_ref_images: list[str], remote_ref_audio: str | None
+) -> tuple[dict, str, dict, dict[str, str]]:
     prompt = str(payload.get("prompt", "")).strip()
     model_id = str(payload.get("model") or "wsl/minimax-h3-video")
-    is_sulphur = "sulphur" in model_id.lower()
+    low_id = model_id.lower()
+    is_sulphur = "sulphur" in low_id
+    is_ref2v = "ref2v" in low_id or "r2v" in low_id
 
-    width = align_32(int(payload.get("width") or 960), 320, 1280)
-    height = align_32(int(payload.get("height") or 544), 320, 1280)
-    q_frames = quantize_h3_frames(int(payload.get("num_frames") or 90))
+    width = align_32(int(payload.get("width") or 832), 320, 1280)
+    height = align_32(int(payload.get("height") or 480), 320, 1280)
+    q_frames = quantize_h3_frames(int(payload.get("num_frames") or 73))
     seconds = round(q_frames / 24.0, 4)
 
-    raw_steps = int(payload.get("steps") or 8)
+    default_turbo_steps = 4 if is_ref2v else 8
+    raw_steps = int(payload.get("steps") or default_turbo_steps)
     use_turbo = raw_steps == 0 or raw_steps == 40 or raw_steps <= 12
-    turbo_steps = 8 if raw_steps in (0, 40) else max(4, min(12, raw_steps))
+    turbo_steps = default_turbo_steps if raw_steps in (0, 40) else max(4, min(12, raw_steps))
     full_steps = 20 if use_turbo else max(13, min(50, raw_steps))
     effective_steps = turbo_steps if use_turbo else full_steps
 
@@ -459,7 +556,7 @@ def build_video_graph(payload: dict, remote_first_frame: str | None) -> tuple[di
     if seed < 0:
         seed = random.randint(1, 2**31 - 1)
 
-    clip_cls, clip_inputs = resolve_clip_node()
+    clip_cls, clip_inputs, clip_label = resolve_clip_node(str(payload.get("encoder") or "auto"))
     if is_sulphur:
         unet_cls, unet_inputs, chosen_unet = resolve_unet_node(
             [
@@ -469,6 +566,16 @@ def build_video_graph(payload: dict, remote_first_frame: str | None) -> tuple[di
                 "Sulphur-3-Q3_K_M.gguf",
             ],
             ["s3.safetensors"],
+        )
+    elif is_ref2v:
+        unet_cls, unet_inputs, chosen_unet = resolve_unet_node(
+            [
+                DEFAULT_REF2V_UNET,
+                "MiniMax-H3-Ref2VA-Q4_K_M.gguf",
+                "minimax_h3_ref2va_pruned-Q5_0.gguf",
+                "minimax_h3_ref2va_pruned-Q3_K.gguf",
+            ],
+            ["minimax_h3_ref2va_pruned_int8_convrot.safetensors"],
         )
     else:
         unet_cls, unet_inputs, chosen_unet = resolve_unet_node(
@@ -488,15 +595,21 @@ def build_video_graph(payload: dict, remote_first_frame: str | None) -> tuple[di
             f"Missing video/audio VAE in ComfyUI/models/vae/ (video={video_vae}, audio={audio_vae})"
         )
 
-    turbo_lora = pick_option("LoraLoaderModelOnly", "lora_name", [DEFAULT_TURBO_LORA])
-    if use_turbo and turbo_lora != DEFAULT_TURBO_LORA:
+    wanted_lora = DEFAULT_REF2V_TURBO_LORA if is_ref2v else DEFAULT_TURBO_LORA
+    turbo_lora = pick_option("LoraLoaderModelOnly", "lora_name", [wanted_lora])
+    if use_turbo and turbo_lora != wanted_lora:
         use_turbo = False
         effective_steps = full_steps
 
+    mode = (
+        "video-ref2v"
+        if is_ref2v
+        else ("video-i2v" if remote_ref_images else "video-t2v")
+    )
     meta = {
         "model": model_id,
         "unet": chosen_unet,
-        "clip": clip_inputs.get("clip_name"),
+        "clip": clip_label,
         "video_vae": video_vae,
         "audio_vae": audio_vae,
         "turbo": use_turbo,
@@ -506,12 +619,27 @@ def build_video_graph(payload: dict, remote_first_frame: str | None) -> tuple[di
         "height": height,
         "num_frames": q_frames,
         "fps": 24,
-        "mode": "video-i2v" if remote_first_frame else "video-t2v",
+        "ref_count": len(remote_ref_images),
+        "has_ref_audio": bool(remote_ref_audio),
+        "mode": mode,
         "node": "wsl_cuda",
         "prompt": prompt,
     }
 
-    graph = {
+    node_labels = {
+        "140:119": "loading video VAE",
+        "140:120": "loading audio VAE",
+        "140:127": "loading video DiT",
+        "140:128": "loading text encoder",
+        "140:131": "encoding prompt & references",
+        "140:125": "sampling video & stereo audio",
+        "140:121": "decoding stereo audio VAE",
+        "140:122": "decoding video VAE",
+        "140:130": "muxing video & audio",
+        "92": "saving MP4",
+    }
+
+    graph: dict = {
         "92": {
             "class_type": "SaveVideo",
             "inputs": {
@@ -570,17 +698,6 @@ def build_video_graph(payload: dict, remote_first_frame: str | None) -> tuple[di
                 "audio": ["140:121", 0],
             },
         },
-        "140:131": {
-            "class_type": "MiniMaxH3ImageToVideo",
-            "inputs": {
-                "prompt": prompt,
-                "width": width,
-                "height": height,
-                "length": ["140:132", 1],
-                "clip": ["140:128", 0],
-                "vae": ["140:119", 0],
-            },
-        },
         "140:132": {
             "class_type": "ComfyMathExpression",
             "inputs": {
@@ -592,7 +709,7 @@ def build_video_graph(payload: dict, remote_first_frame: str | None) -> tuple[di
         "140:134": {
             "class_type": "LoraLoaderModelOnly",
             "inputs": {
-                "lora_name": turbo_lora or DEFAULT_TURBO_LORA,
+                "lora_name": turbo_lora or wanted_lora,
                 "strength_model": 1.0,
                 "model": ["140:127", 0],
             },
@@ -618,22 +735,59 @@ def build_video_graph(payload: dict, remote_first_frame: str | None) -> tuple[di
         "140:139": {"class_type": "PrimitiveBoolean", "inputs": {"value": use_turbo}},
     }
 
-    if remote_first_frame:
-        graph["first_frame"] = {
-            "class_type": "LoadImage",
-            "inputs": {"image": remote_first_frame},
+    if is_ref2v:
+        ref_inputs: dict = {
+            "prompt": prompt,
+            "width": width,
+            "height": height,
+            "length": ["140:132", 1],
+            "ref_image_size": "match",
+            "clip": ["140:128", 0],
+            "vae": ["140:119", 0],
+            "audio_vae": ["140:120", 0],
         }
-        graph["first_frame_scaled"] = {
-            "class_type": "ImageScale",
+        for idx, img_name in enumerate(remote_ref_images[:9], start=1):
+            load_id = f"r2v_img_{idx}"
+            graph[load_id] = {"class_type": "LoadImage", "inputs": {"image": img_name}}
+            ref_inputs[f"ref_images.ref_image_{idx}"] = [load_id, 0]
+        if remote_ref_audio:
+            graph["r2v_audio_1"] = {
+                "class_type": "LoadAudio",
+                "inputs": {"audio": remote_ref_audio},
+            }
+            ref_inputs["ref_audios.ref_audio_1"] = ["r2v_audio_1", 0]
+        graph["140:131"] = {
+            "class_type": "MiniMaxH3ReferenceToVideo",
+            "inputs": ref_inputs,
+        }
+    else:
+        graph["140:131"] = {
+            "class_type": "MiniMaxH3ImageToVideo",
             "inputs": {
-                "image": ["first_frame", 0],
-                "upscale_method": "area",
+                "prompt": prompt,
                 "width": width,
                 "height": height,
-                "crop": "center",
+                "length": ["140:132", 1],
+                "clip": ["140:128", 0],
+                "vae": ["140:119", 0],
             },
         }
-        graph["140:131"]["inputs"]["first_frame"] = ["first_frame_scaled", 0]
+        if remote_ref_images:
+            graph["first_frame"] = {
+                "class_type": "LoadImage",
+                "inputs": {"image": remote_ref_images[0]},
+            }
+            graph["first_frame_scaled"] = {
+                "class_type": "ImageScale",
+                "inputs": {
+                    "image": ["first_frame", 0],
+                    "upscale_method": "area",
+                    "width": width,
+                    "height": height,
+                    "crop": "center",
+                },
+            }
+            graph["140:131"]["inputs"]["first_frame"] = ["first_frame_scaled", 0]
 
     custom_lora = str(payload.get("lora") or "").strip()
     if custom_lora:
@@ -649,7 +803,156 @@ def build_video_graph(payload: dict, remote_first_frame: str | None) -> tuple[di
         graph["140:124"]["inputs"]["model"] = ["custom_lora_0", 0]
         graph["140:126"]["inputs"]["model"] = ["custom_lora_0", 0]
 
-    return graph, "92", meta
+    return graph, "92", meta, node_labels
+
+
+class ComfyWsProgressWatcher:
+    """Zero-dependency stdlib RFC 6455 WebSocket listener for live ComfyUI stage & step updates."""
+
+    def __init__(self, client_id: str, node_labels: dict[str, str]):
+        self.client_id = client_id
+        self.node_labels = node_labels
+        self.prompt_id: str | None = None
+        self.stop_event = threading.Event()
+        self.has_live_event = False
+        self.last_phase = ""
+        self.sock: socket.socket | None = None
+        self.thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        if self.sock:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+
+    def _recv_exact(self, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n and not self.stop_event.is_set():
+            assert self.sock is not None
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise EOFError("ws closed")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_frame(self) -> tuple[int, bytes] | None:
+        hdr = self._recv_exact(2)
+        if len(hdr) < 2:
+            return None
+        opcode = hdr[0] & 0x0F
+        masked = bool(hdr[1] & 0x80)
+        length = hdr[1] & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", self._recv_exact(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", self._recv_exact(8))[0]
+        mask_key = self._recv_exact(4) if masked else b""
+        payload = self._recv_exact(length)
+        if masked:
+            payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+        return opcode, payload
+
+    def _run(self) -> None:
+        try:
+            sock = socket.create_connection(("127.0.0.1", COMFY_PORT), timeout=5.0)
+            self.sock = sock
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            path = f"/ws?clientId={urllib.parse.quote(self.client_id)}"
+            handshake = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{COMFY_PORT}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            sock.sendall(handshake.encode("ascii"))
+            resp = b""
+            while b"\r\n\r\n" not in resp:
+                part = sock.recv(1024)
+                if not part:
+                    return
+                resp += part
+            if b"101" not in resp.split(b"\r\n", 1)[0]:
+                return
+            sock.settimeout(2.0)
+
+            while not self.stop_event.is_set():
+                try:
+                    frame = self._read_frame()
+                except socket.timeout:
+                    continue
+                if frame is None:
+                    break
+                opcode, data = frame
+                if opcode == 0x8:  # close
+                    break
+                if opcode == 0x9:  # ping -> pong
+                    try:
+                        mask = os.urandom(4)
+                        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+                        sock.sendall(bytes([0x8A, 0x80 | len(data)]) + mask + masked)
+                    except Exception:
+                        pass
+                    continue
+                if opcode != 0x1:  # text frames only
+                    continue
+                try:
+                    msg = json.loads(data.decode("utf-8", errors="replace"))
+                except Exception:
+                    continue
+                self._handle_msg(msg)
+        except Exception:
+            pass
+
+    def _handle_msg(self, msg: dict) -> None:
+        mtype = msg.get("type")
+        d = msg.get("data") or {}
+        pid = d.get("prompt_id")
+        if self.prompt_id and pid and pid != self.prompt_id:
+            return
+        if mtype == "executing":
+            node = d.get("node")
+            if node is None:
+                return
+            label = self.node_labels.get(str(node))
+            if label and label != self.last_phase:
+                self.has_live_event = True
+                self.last_phase = label
+                pct = (
+                    22.0
+                    if "load" in label or "encoding" in label
+                    else (90.0 if "decoding" in label or "muxing" in label else (96.0 if "saving" in label else 30.0))
+                )
+                emit_progress(int(pct), 100, pct, label)
+        elif mtype == "progress":
+            val = int(d.get("value") or 0)
+            mx = max(1, int(d.get("max") or 1))
+            self.has_live_event = True
+            pct = 26.0 + (val / mx) * 62.0
+            phase = f"sampling step {val}/{mx}"
+            self.last_phase = phase
+            emit_progress(val, mx, pct, phase)
+        elif mtype == "progress_state":
+            nodes = d.get("nodes") or {}
+            for nid, st in nodes.items():
+                if st.get("state") == "running":
+                    val = int(st.get("value") or 0)
+                    mx = int(st.get("max") or 0)
+                    if mx > 1 and val > 0:
+                        self.has_live_event = True
+                        pct = 26.0 + (val / mx) * 62.0
+                        phase = f"sampling step {val}/{mx}"
+                        if phase != self.last_phase:
+                            self.last_phase = phase
+                            emit_progress(val, mx, pct, phase)
+                        break
 
 
 def extract_output_file(history_entry: dict, target_node: str) -> tuple[str, str, str]:
@@ -689,7 +992,7 @@ def main() -> int:
     payload = json.loads(payload_path.read_text(encoding="utf-8"))
 
     task = str(payload.get("task") or "image").lower()
-    idle_ttl = int(payload.get("idle_ttl_secs") or 300)
+    idle_ttl = int(payload.get("idle_ttl_secs") or 600)
 
     def handle_sigterm(_signum, _frame):
         try:
@@ -706,60 +1009,92 @@ def main() -> int:
 
     ensure_comfy_server(idle_ttl)
 
-    remote_ref = None
-    b64_img = str(payload.get("input_image_base64") or "").strip()
-    if b64_img:
-        if b64_img.startswith("data:") and "," in b64_img:
-            b64_img = b64_img.split(",", 1)[1]
-        img_bytes = base64.b64decode(b64_img)
-        emit_progress(12, 100, 12.0, "uploading reference image to WSL ComfyUI")
-        remote_ref = upload_reference_image(img_bytes, f"mira_ref_{uuid.uuid4().hex[:8]}.png")
+    raw_refs: list[str] = []
+    if isinstance(payload.get("input_images_base64"), list):
+        for item in payload["input_images_base64"]:
+            if isinstance(item, str) and item.strip():
+                raw_refs.append(item.strip())
+    legacy_ref = str(payload.get("input_image_base64") or "").strip()
+    if legacy_ref and legacy_ref not in raw_refs:
+        raw_refs.insert(0, legacy_ref)
 
-    emit_progress(18, 100, 18.0, "building MiniMax-H3 GGUF graph")
+    remote_refs: list[str] = []
+    if raw_refs:
+        emit_progress(12, 100, 12.0, f"uploading {len(raw_refs)} reference image(s)")
+        for idx, b64_img in enumerate(raw_refs[:9], start=1):
+            img_bytes = decode_b64_payload(b64_img)
+            remote_refs.append(
+                upload_reference_image(img_bytes, f"mira_ref_{idx}_{uuid.uuid4().hex[:8]}.png")
+            )
+
+    remote_ref_audio: str | None = None
+    b64_audio = str(payload.get("input_audio_base64") or "").strip()
+    if b64_audio:
+        audio_bytes = decode_b64_payload(b64_audio)
+        remote_ref_audio = save_reference_audio(
+            audio_bytes, f"mira_ref_audio_{uuid.uuid4().hex[:8]}.wav"
+        )
+
+    emit_progress(18, 100, 18.0, "building MiniMax-H3 graph")
     if task == "video":
-        graph, target_node, meta = build_video_graph(payload, remote_ref)
+        graph, target_node, meta, node_labels = build_video_graph(
+            payload, remote_refs, remote_ref_audio
+        )
     else:
-        graph, target_node, meta = build_image_graph(payload, remote_ref)
+        graph, target_node, meta, node_labels = build_image_graph(payload, remote_refs)
 
     client_id = f"mira-wsl-{uuid.uuid4().hex[:8]}"
-    print(f"[mira-wsl-h3] submitting {meta['mode']} ({meta['unet']}, steps={meta['steps']})", flush=True)
-    resp = http_json(f"{COMFY_BASE}/prompt", {"prompt": graph, "client_id": client_id}, timeout=30.0)
-    prompt_id = resp.get("prompt_id")
-    if not prompt_id:
-        raise RuntimeError(f"ComfyUI rejected prompt: {resp}")
+    ws_watcher = ComfyWsProgressWatcher(client_id, node_labels)
+    ws_watcher.start()
+    time.sleep(0.15)
 
-    emit_progress(25, 100, 25.0, f"running {meta['unet']} on RTX 4070 Ti SUPER")
-    started = time.time()
-    last_log_pos = SERVER_LOG.stat().st_size if SERVER_LOG.exists() else 0
+    print(
+        f"[mira-wsl-h3] submitting {meta['mode']} ({meta['unet']}, clip={meta['clip']}, steps={meta['steps']})",
+        flush=True,
+    )
+    try:
+        resp = http_json(f"{COMFY_BASE}/prompt", {"prompt": graph, "client_id": client_id}, timeout=30.0)
+        prompt_id = resp.get("prompt_id")
+        if not prompt_id:
+            raise RuntimeError(f"ComfyUI rejected prompt: {resp}")
+        ws_watcher.prompt_id = prompt_id
 
-    while True:
-        touch_last_used()
-        # Surface incremental ComfyUI sampling progress lines if present.
-        if SERVER_LOG.exists():
-            size = SERVER_LOG.stat().st_size
-            if size > last_log_pos:
-                with open(SERVER_LOG, "rb") as fp:
-                    fp.seek(last_log_pos)
-                    chunk = fp.read(min(size - last_log_pos, 16384)).decode("utf-8", errors="replace")
-                    last_log_pos = fp.tell()
-                for line in chunk.splitlines():
-                    s = line.strip()
-                    if any(k in s for k in ("Error", "Exception", "OOM", "Traceback", "Prompt executed", "Loading")):
-                        print(f"[comfyui] {s}", flush=True)
+        emit_progress(20, 100, 20.0, f"running {meta['unet']} on RTX 4070 Ti SUPER")
+        started = time.time()
+        last_log_pos = SERVER_LOG.stat().st_size if SERVER_LOG.exists() else 0
 
-        hist = http_json(f"{COMFY_BASE}/history/{prompt_id}", timeout=15.0)
-        entry = hist.get(prompt_id)
-        if entry:
-            status_obj = entry.get("status") or {}
-            if status_obj.get("status_str") == "error":
-                raise RuntimeError(f"ComfyUI execution error: {json.dumps(status_obj, ensure_ascii=False)}")
-            if status_obj.get("completed") or entry.get("outputs"):
-                break
+        while True:
+            touch_last_used()
+            if SERVER_LOG.exists():
+                size = SERVER_LOG.stat().st_size
+                if size > last_log_pos:
+                    with open(SERVER_LOG, "rb") as fp:
+                        fp.seek(last_log_pos)
+                        chunk = fp.read(min(size - last_log_pos, 16384)).decode("utf-8", errors="replace")
+                        last_log_pos = fp.tell()
+                    for line in chunk.splitlines():
+                        s = line.strip()
+                        if any(k in s for k in ("Error", "Exception", "OOM", "Traceback", "Prompt executed", "Plato")):
+                            print(f"[comfyui] {s}", flush=True)
 
-        elapsed = time.time() - started
-        est_pct = min(92.0, 25.0 + (elapsed / (180.0 if task == "video" else 45.0)) * 65.0)
-        emit_progress(int(est_pct), 100, est_pct, f"sampling ({int(elapsed)}s)")
-        time.sleep(1.5)
+            hist = http_json(f"{COMFY_BASE}/history/{prompt_id}", timeout=15.0)
+            entry = hist.get(prompt_id)
+            if entry:
+                status_obj = entry.get("status") or {}
+                if status_obj.get("status_str") == "error":
+                    raise RuntimeError(
+                        f"ComfyUI execution error: {json.dumps(status_obj, ensure_ascii=False)}"
+                    )
+                if status_obj.get("completed") or entry.get("outputs"):
+                    break
+
+            if not ws_watcher.has_live_event:
+                elapsed = time.time() - started
+                est_pct = min(90.0, 22.0 + (elapsed / (120.0 if task == "video" else 25.0)) * 65.0)
+                emit_progress(int(est_pct), 100, est_pct, f"running ({int(elapsed)}s)")
+            time.sleep(1.0)
+    finally:
+        ws_watcher.stop()
 
     filename, subfolder, ftype = extract_output_file(entry, target_node)
     ext = Path(filename).suffix.lower() or (".mp4" if task == "video" else ".png")
@@ -776,7 +1111,10 @@ def main() -> int:
     )
     touch_last_used()
     emit_progress(100, 100, 100.0, "completed")
-    print(f"[mira-wsl-h3] saved {out_file} ({out_file.stat().st_size / 1e6:.2f} MB) in {meta['elapsed_sec']}s", flush=True)
+    print(
+        f"[mira-wsl-h3] saved {out_file} ({out_file.stat().st_size / 1e6:.2f} MB) in {meta['elapsed_sec']}s",
+        flush=True,
+    )
     return 0
 
 

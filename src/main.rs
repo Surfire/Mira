@@ -155,9 +155,12 @@ enum Commands {
         /// Optional negative prompt
         #[arg(long)]
         negative: Option<String>,
-        /// Optional reference image file for image-to-image / editing
+        /// Optional reference image file(s) for editing/multi-ref (repeatable: --ref a.png --ref b.png)
         #[arg(long = "ref")]
-        reference: Option<PathBuf>,
+        reference: Vec<PathBuf>,
+        /// Text encoder mode for WSL MiniMax-H3 (auto, fast, 32b)
+        #[arg(long)]
+        encoder: Option<String>,
         /// Image-to-image denoise strength (0.0-1.0)
         #[arg(long)]
         strength: Option<f32>,
@@ -212,9 +215,18 @@ enum Commands {
         /// Optional negative prompt
         #[arg(long)]
         negative: Option<String>,
-        /// Optional opening frame image for image-to-video (I2V)
+        /// Optional opening frame or reference image(s) (repeatable for Ref2V: --ref a.png --ref b.png)
         #[arg(long = "ref")]
-        reference: Option<PathBuf>,
+        reference: Vec<PathBuf>,
+        /// Extract the last frame from an existing video file and use it as the I2V opening frame
+        #[arg(long = "from-last-frame")]
+        from_last_frame: Option<PathBuf>,
+        /// Optional reference voice/audio WAV for Ref2V (<Audio 1>)
+        #[arg(long = "ref-audio")]
+        ref_audio: Option<PathBuf>,
+        /// Text encoder mode for WSL MiniMax-H3 (auto, fast, 32b)
+        #[arg(long)]
+        encoder: Option<String>,
         /// Optional LoRA name or path
         #[arg(long)]
         lora: Option<String>,
@@ -1077,6 +1089,7 @@ async fn main() -> Result<()> {
             seed,
             negative,
             reference,
+            encoder,
             strength,
             lora,
             lora_scale,
@@ -1113,9 +1126,18 @@ async fn main() -> Result<()> {
             if let Some(v) = negative {
                 obj.insert("negative_prompt".into(), serde_json::json!(v));
             }
-            if let Some(ref ref_path) = reference {
-                let b64 = read_file_as_base64(ref_path)?;
-                obj.insert("input_image_base64".into(), serde_json::json!(b64));
+            if !reference.is_empty() {
+                let mut encoded = Vec::with_capacity(reference.len());
+                for ref_path in &reference {
+                    encoded.push(read_file_as_base64(ref_path)?);
+                }
+                obj.insert("input_image_base64".into(), serde_json::json!(encoded[0]));
+                if encoded.len() > 1 {
+                    obj.insert("input_images_base64".into(), serde_json::json!(encoded));
+                }
+            }
+            if let Some(v) = encoder {
+                obj.insert("encoder".into(), serde_json::json!(v));
             }
             if let Some(v) = strength {
                 obj.insert("strength".into(), serde_json::json!(v));
@@ -1163,6 +1185,9 @@ async fn main() -> Result<()> {
             seed,
             negative,
             reference,
+            from_last_frame,
+            ref_audio,
+            encoder,
             lora,
             lora_scale,
             out,
@@ -1204,9 +1229,31 @@ async fn main() -> Result<()> {
             if let Some(v) = negative {
                 obj.insert("negative_prompt".into(), serde_json::json!(v));
             }
-            if let Some(ref ref_path) = reference {
-                let b64 = read_file_as_base64(ref_path)?;
-                obj.insert("input_image_base64".into(), serde_json::json!(b64));
+            let mut encoded_refs = Vec::new();
+            if let Some(ref vid_path) = from_last_frame {
+                encoded_refs.push(extract_last_frame_as_base64(vid_path)?);
+            }
+            for ref_path in &reference {
+                encoded_refs.push(read_file_as_base64(ref_path)?);
+            }
+            if !encoded_refs.is_empty() {
+                obj.insert(
+                    "input_image_base64".into(),
+                    serde_json::json!(encoded_refs[0]),
+                );
+                if encoded_refs.len() > 1 {
+                    obj.insert(
+                        "input_images_base64".into(),
+                        serde_json::json!(encoded_refs),
+                    );
+                }
+            }
+            if let Some(ref audio_path) = ref_audio {
+                let b64 = read_file_as_base64(audio_path)?;
+                obj.insert("input_audio_base64".into(), serde_json::json!(b64));
+            }
+            if let Some(v) = encoder {
+                obj.insert("encoder".into(), serde_json::json!(v));
             }
             if let Some(v) = lora {
                 obj.insert("lora".into(), serde_json::json!(v));
@@ -1728,6 +1775,43 @@ fn read_file_as_base64(path: &Path) -> Result<String> {
     let bytes = fs::read(path)
         .with_context(|| format!("failed to read reference file {}", path.display()))?;
     Ok(encode_base64(&bytes))
+}
+
+fn extract_last_frame_as_base64(video_path: &Path) -> Result<String> {
+    if !video_path.is_file() {
+        return Err(anyhow!(
+            "video file for --from-last-frame not found: {}",
+            video_path.display()
+        ));
+    }
+    let output = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-sseof",
+            "-0.15",
+            "-i",
+            &video_path.to_string_lossy(),
+            "-update",
+            "1",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ])
+        .output()
+        .context("failed to execute ffmpeg for --from-last-frame (ensure ffmpeg is installed)")?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err(anyhow!(
+            "ffmpeg failed extracting last frame from {}: {}",
+            video_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(encode_base64(&output.stdout))
 }
 
 fn encode_base64(input: &[u8]) -> String {

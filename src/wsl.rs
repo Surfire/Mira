@@ -56,7 +56,11 @@ pub struct ImageGenRequest {
     #[serde(default)]
     pub input_image_base64: Option<String>,
     #[serde(default)]
+    pub input_images_base64: Vec<String>,
+    #[serde(default)]
     pub strength: Option<f32>,
+    #[serde(default)]
+    pub encoder: Option<String>,
 }
 
 fn default_img_width() -> u32 {
@@ -98,6 +102,12 @@ pub struct VideoGenRequest {
     pub lora_scale: f32,
     #[serde(default)]
     pub input_image_base64: Option<String>,
+    #[serde(default)]
+    pub input_images_base64: Vec<String>,
+    #[serde(default)]
+    pub input_audio_base64: Option<String>,
+    #[serde(default)]
+    pub encoder: Option<String>,
 }
 
 fn default_vid_fps() -> u32 {
@@ -124,6 +134,8 @@ pub(crate) fn resolve_wsl_video_defaults(
     steps: Option<u32>,
 ) -> (u32, u32, u32, u32) {
     let h3 = is_wsl_h3_model(model);
+    let low = model.to_ascii_lowercase();
+    let is_ref2v = low.contains("ref2v") || low.contains("r2v");
     let w = width
         .filter(|&v| v > 0)
         .unwrap_or(if h3 { 832 } else { 1280 });
@@ -133,7 +145,13 @@ pub(crate) fn resolve_wsl_video_defaults(
     let frames = num_frames
         .filter(|&v| v > 0)
         .unwrap_or(if h3 { 73 } else { 49 });
-    let st = steps.filter(|&v| v > 0).unwrap_or(if h3 { 8 } else { 40 });
+    let st = steps.filter(|&v| v > 0).unwrap_or(if is_ref2v {
+        4
+    } else if h3 {
+        8
+    } else {
+        40
+    });
     (w, h, frames, st)
 }
 
@@ -774,6 +792,20 @@ if not used_ms:
         {
             return Err(anyhow!("reference image exceeds 16 MB limit"));
         }
+        if req.input_images_base64.len() > 9 {
+            return Err(anyhow!("at most 9 reference images are supported"));
+        }
+        for img in &req.input_images_base64 {
+            if img.len() > 16 * 1024 * 1024 {
+                return Err(anyhow!("reference image exceeds 16 MB limit"));
+            }
+        }
+        let primary_ref = req
+            .input_image_base64
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| req.input_images_base64.first().cloned())
+            .unwrap_or_default();
         let payload = serde_json::json!({
             "task": "image",
             "model": model,
@@ -786,8 +818,10 @@ if not used_ms:
             "seed": req.seed.unwrap_or(-1),
             "lora": req.lora.unwrap_or_default(),
             "lora_scale": req.lora_scale,
-            "input_image_base64": req.input_image_base64.unwrap_or_default(),
+            "input_image_base64": primary_ref,
+            "input_images_base64": req.input_images_base64,
             "strength": req.strength.unwrap_or(0.65),
+            "encoder": req.encoder.unwrap_or_else(|| "auto".to_string()),
             "quant": "auto",
             "offload": "auto",
         });
@@ -811,8 +845,27 @@ if not used_ms:
         {
             return Err(anyhow!("reference image exceeds 16 MB limit"));
         }
+        if req.input_images_base64.len() > 9 {
+            return Err(anyhow!("at most 9 reference images are supported"));
+        }
+        for img in &req.input_images_base64 {
+            if img.len() > 16 * 1024 * 1024 {
+                return Err(anyhow!("reference image exceeds 16 MB limit"));
+            }
+        }
+        if let Some(ref aud) = req.input_audio_base64
+            && aud.len() > 16 * 1024 * 1024
+        {
+            return Err(anyhow!("reference audio exceeds 16 MB limit"));
+        }
         let (width, height, num_frames, steps) =
             resolve_wsl_video_defaults(&model, req.width, req.height, req.num_frames, req.steps);
+        let primary_ref = req
+            .input_image_base64
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| req.input_images_base64.first().cloned())
+            .unwrap_or_default();
         let payload = serde_json::json!({
             "task": "video",
             "model": model,
@@ -827,7 +880,10 @@ if not used_ms:
             "seed": req.seed.unwrap_or(-1),
             "lora": req.lora.unwrap_or_default(),
             "lora_scale": req.lora_scale,
-            "input_image_base64": req.input_image_base64.unwrap_or_default(),
+            "input_image_base64": primary_ref,
+            "input_images_base64": req.input_images_base64,
+            "input_audio_base64": req.input_audio_base64.unwrap_or_default(),
+            "encoder": req.encoder.unwrap_or_else(|| "auto".to_string()),
             "quant": "auto",
             "offload": "auto",
         });
@@ -1076,7 +1132,24 @@ if not used_ms:
             return;
         };
 
-        let _gpu_guard = self.gpu_lock.lock().await;
+        if self.gpu_lock.try_lock().is_err() {
+            self.jobs
+                .set_status(&job_id, "queued", "queued for WSL GPU slot".to_string());
+        }
+        let _gpu_guard = tokio::select! {
+            g = self.gpu_lock.lock() => g,
+            _ = cancel_rx.changed() => {
+                self.jobs.finish_job(
+                    &job_id,
+                    "cancelled",
+                    Vec::new(),
+                    Some("cancelled while queued".to_string()),
+                );
+                return;
+            }
+        };
+        self.jobs
+            .set_status(&job_id, "running", "preparing warm WSL worker".to_string());
         let created_at = Utc::now().to_rfc3339();
         let started = Instant::now();
         let local_out_dir = self.outputs_dir.join(&job_id);
@@ -1412,9 +1485,27 @@ if not used_ms:
             return;
         };
 
+        if self.gpu_lock.try_lock().is_err() {
+            self.jobs
+                .set_status(&job_id, "queued", "queued for WSL GPU slot".to_string());
+        } else {
+            self.jobs
+                .set_progress(&job_id, 1.0, "acquiring WSL GPU slot".to_string());
+        }
+        let _gpu_guard = tokio::select! {
+            g = self.gpu_lock.lock() => g,
+            _ = cancel_rx.changed() => {
+                self.jobs.finish_job(
+                    &job_id,
+                    "cancelled",
+                    Vec::new(),
+                    Some("cancelled while queued".to_string()),
+                );
+                return;
+            }
+        };
         self.jobs
-            .set_progress(&job_id, 1.0, "waiting for WSL GPU slot".to_string());
-        let _gpu_guard = self.gpu_lock.lock().await;
+            .set_status(&job_id, "running", "syncing workflow to WSL".to_string());
 
         // Free warm worker VRAM before running an arbitrary custom GPU workflow
         if unload_before {
@@ -2019,6 +2110,10 @@ mod tests {
                 Some(12)
             ),
             (960, 544, 90, 12)
+        );
+        assert_eq!(
+            resolve_wsl_video_defaults("wsl/minimax-h3-ref2v", None, None, None, None),
+            (832, 480, 73, 4)
         );
         assert_eq!(
             resolve_wsl_video_defaults("Wan-AI/Wan2.2-TI2V-5B-Diffusers", None, None, None, None),

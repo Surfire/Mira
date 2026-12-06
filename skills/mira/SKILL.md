@@ -32,15 +32,19 @@ mira tts --list-voices
 mira chat "用三句话总结量子纠缠"
 mira chat --image ./screenshot.png "描述这张截图里的布局问题"
 
-# 3. Image Generation & High-Fidelity Reference Editing (Defaults to WSL wsl/minimax-h3-image, 6 steps)
+# 3. Image Generation & High-Fidelity Multi-Reference Editing (Defaults to WSL wsl/minimax-h3-image, 6 steps)
 mira image "warm editorial ceramic vase in morning sunlight" --out ./vase.png
 mira image "change outfit to black leather jacket on a rainy Tokyo neon street, keep face identical" --ref ./portrait.jpg --out ./edited.png
+# Multi-reference scene/two-person composite (<Picture 1>, <Picture 2>, ...):
+mira image "<Picture 1> man and <Picture 2> woman talking in a warm sunlit cafe, natural 35mm film" --ref ./man.jpg --ref ./woman.jpg --out ./scene.png
 # Fast non-editing alternative on WSL:
 mira image "minimalist poster" --model Tongyi-MAI/Z-Image-Turbo --out ./poster.png
 
 # 4. Video Generation with Native 32 kHz Stereo Audio (Defaults to WSL wsl/minimax-h3-video, 8-step Turbo)
 mira video "rain on neon window with soft thunder and distant traffic" --out ./rain.mp4
 mira video "gentle smile and hair swaying in evening breeze, soft harbour ambience" --ref ./portrait.jpg --out ./portrait_vid.mp4
+# Seamless shot continuation (auto-extracts last frame of shot1.mp4 via ffmpeg as opening frame):
+mira video "camera pulls back slowly as character walks down the neon alley, footsteps and rain" --from-last-frame ./shot1.mp4 --out ./shot2.mp4
 
 # 5. Local Apple Silicon Music Generation (ACE-Step MLX + lossless FLAC/MP3/M4A export)
 mira music "warm lo-fi acoustic guitar, gentle rain, cozy evening" --instrumental --duration 30 --out ./lofi.flac
@@ -62,6 +66,15 @@ mira skill install --target auto                         # Install this SKILL.md
 ```
 
 Every generation command supports `--json` (machine-readable metadata + `local_path`) and `--no-wait` (return `job_id` immediately).
+
+## Short-Drama Production Pipeline (Zero Cloud Cost, Local Mac + WSL)
+
+When asked to produce an AI short drama / multi-shot story video with consistent characters and audio:
+1. **Script & Storyboard (`mira chat`)**: Use local Apple Silicon Splash (`Qwen4-35B-A3B-Splash`) to draft the shot list (3s per shot, camera angles, dialogue, ambient Foley/soundscape).
+2. **Character Sheets & Multi-Ref Keyframes (`mira image`)**: Generate character reference portraits first, then pass `--ref char1.png --ref char2.png --ref scene.png` using `<Picture 1>`, `<Picture 2>`, `<Picture 3>` tags to keep faces, outfits, and lighting consistent across every shot.
+3. **Animated Shots with Native 32 kHz Stereo Audio (`mira video`)**: Animate each keyframe via `--ref shot_keyframe.png`, and chain continuous shots via `--from-last-frame shot_prev.mp4`. Pass `--encoder 32b` only if a complex prompt needs the full 32B text encoder instead of the fast default Plato's Key vision encoder.
+4. **Locked Character Voice & BGM (`mira tts` + `mira music`)**: Synthesize dialogue with a fixed cloned voice (`--voice <name> --verify-asr`) for multi-line consistency, generate mood-matched instrumental BGM (`--instrumental --duration 30`), and assemble final cuts + subtitles (`mira asr --srt`) with `ffmpeg`.
+5. **Batch Queue Safety**: Submitting multiple `--no-wait` jobs is safe — WSL serializes GPU jobs cleanly in a cancellable queue and only starts the execution timeout after a job acquires the GPU.
 
 ## HTTP Endpoints Reference (Default: `http://127.0.0.1:8003`)
 
