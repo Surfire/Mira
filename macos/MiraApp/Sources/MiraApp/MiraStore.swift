@@ -24,6 +24,7 @@ final class MiraStore {
 
     var config: MiraConfig
     var gatewayOnline: Bool = false
+    var hasCompletedInitialProbe: Bool = false
     var sseConnected: Bool = false
     var telemetry: TelemetrySnapshot?
     var maxHot: Int = 2
@@ -104,6 +105,7 @@ final class MiraStore {
     }
 
     func refreshOverview(quiet: Bool) async {
+        defer { hasCompletedInitialProbe = true }
         do {
             let overview = try await client.fetchOverview()
             gatewayOnline = true

@@ -77,6 +77,15 @@ struct MiraPalette {
                 : NSColor(srgbRed: 0xFA / 255.0, green: 0xF8 / 255.0, blue: 0xF5 / 255.0, alpha: 1)
         }
     }
+
+    static func dynamicSidebarNSColor() -> NSColor {
+        NSColor(name: NSColor.Name("MiraSidebarBg")) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            return isDark
+                ? NSColor(srgbRed: 0x16 / 255.0, green: 0x16 / 255.0, blue: 0x18 / 255.0, alpha: 1)
+                : NSColor(srgbRed: 0xF5 / 255.0, green: 0xF2 / 255.0, blue: 0xED / 255.0, alpha: 1)
+        }
+    }
 }
 
 extension Color {

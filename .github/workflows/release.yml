@@ -1,0 +1,300 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0-rc.1 or v0.1.0)'
+        required: true
+        type: string
+      release_notes:
+        description: 'Optional release summary notes'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-15
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      signed: ${{ steps.meta.outputs.signed }}
+      has_homebrew_tap_token: ${{ steps.meta.outputs.has_homebrew_tap_token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-release-
+
+      - name: Run core verification gates and verify version parity
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          bash -n scripts/build-macos-app.sh
+          sh -n scripts/package-release.sh
+          python3 -B -m py_compile scripts/*.py workers/*.py
+          python3 -B scripts/check-i18n.py
+          python3 -B scripts/check-sanitized.py
+          swift test --package-path macos/MiraApp --scratch-path target/swift-macos
+
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          TARGET_VERSION="${TAG#v}"
+          CARGO_VER="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          if [[ "$TARGET_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] && [ "$CARGO_VER" != "$TARGET_VERSION" ]; then
+            echo "error: release tag version '$TARGET_VERSION' (from '$TAG') does not match Cargo.toml version '$CARGO_VER'" >&2
+            exit 1
+          fi
+
+      - name: Prepare release metadata and signing mode
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+          HAS_CERT: ${{ secrets.APPLE_CERT_P12_BASE64 != '' }}
+          HAS_PASS: ${{ secrets.APPLE_CERT_PASSWORD != '' }}
+          HAS_ID: ${{ secrets.MIRA_SIGN_IDENTITY != '' }}
+          HAS_MANIFEST_KEY: ${{ secrets.MIRA_MANIFEST_KEY_PEM != '' }}
+          HAS_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *-* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -n "$INPUT_NOTES" ]; then
+            printf '%s\n' "$INPUT_NOTES" > /tmp/mira-notes.txt
+          else
+            printf 'Mira %s (macOS 14+ Apple Silicon)\n' "$TAG" > /tmp/mira-notes.txt
+          fi
+          if [ "$HAS_CERT" = "true" ] && [ "$HAS_PASS" = "true" ] && [ "$HAS_ID" = "true" ] && [ "$HAS_MANIFEST_KEY" = "true" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$HAS_HOMEBREW_TAP_TOKEN" = "true" ]; then
+            echo "has_homebrew_tap_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_homebrew_tap_token=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Import Developer ID certificate and setup notarytool (Path A)
+        if: steps.meta.outputs.signed == 'true'
+        env:
+          CERT_B64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          CERT_PASS: ${{ secrets.APPLE_CERT_PASSWORD }}
+          MANIFEST_KEY_PEM: ${{ secrets.MIRA_MANIFEST_KEY_PEM }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+        run: |
+          RUNNER_TEMP_CLEAN="${RUNNER_TEMP:-/tmp}"
+          KEYCHAIN="$RUNNER_TEMP_CLEAN/mira-signing.keychain-db"
+          KC_PASS="$(openssl rand -hex 16)"
+          printf '%s' "$CERT_B64" | base64 --decode > "$RUNNER_TEMP_CLEAN/cert.p12"
+          printf '%s\n' "$MANIFEST_KEY_PEM" > "$RUNNER_TEMP_CLEAN/manifest-key.pem"
+          chmod 600 "$RUNNER_TEMP_CLEAN/cert.p12" "$RUNNER_TEMP_CLEAN/manifest-key.pem"
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN"
+          security import "$RUNNER_TEMP_CLEAN/cert.p12" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KC_PASS" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"' | tr '\n' ' ')
+          echo "MIRA_SIGN_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          echo "MIRA_MANIFEST_KEY=$RUNNER_TEMP_CLEAN/manifest-key.pem" >> "$GITHUB_ENV"
+          if [ -n "$NOTARY_KEY_ID" ] && [ -n "$NOTARY_ISSUER_ID" ] && [ -n "$NOTARY_KEY_P8" ]; then
+            printf '%s\n' "$NOTARY_KEY_P8" > "$RUNNER_TEMP_CLEAN/notary.p8"
+            chmod 600 "$RUNNER_TEMP_CLEAN/notary.p8"
+            xcrun notarytool store-credentials "mira-notary" \
+              --key "$RUNNER_TEMP_CLEAN/notary.p8" \
+              --key-id "$NOTARY_KEY_ID" \
+              --issuer "$NOTARY_ISSUER_ID" \
+              --keychain "$KEYCHAIN"
+            echo "MIRA_NOTARY_PROFILE=mira-notary" >> "$GITHUB_ENV"
+          fi
+
+      - name: Package macOS release artifacts
+        env:
+          MIRA_SIGN_IDENTITY: ${{ secrets.MIRA_SIGN_IDENTITY }}
+        run: |
+          if [ "${{ steps.meta.outputs.signed }}" = "true" ]; then
+            sh scripts/package-release.sh release-dist /tmp/mira-notes.txt
+          else
+            MIRA_ALLOW_UNSIGNED=1 sh scripts/package-release.sh release-dist /tmp/mira-notes.txt
+          fi
+          (cd release-dist && shasum -a 256 -c SHA256SUMS.txt)
+          MANIFEST_VER="$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("release-dist/mira-update.json").read_text())["version"])')"
+          if [ "$MANIFEST_VER" != "${{ steps.meta.outputs.version }}" ]; then
+            echo "error: packaged manifest version '$MANIFEST_VER' does not match tag version '${{ steps.meta.outputs.version }}'" >&2
+            exit 1
+          fi
+          ls -lh release-dist
+
+      - name: Cleanup temporary signing material
+        if: always() && steps.meta.outputs.signed == 'true'
+        run: |
+          RUNNER_TEMP_CLEAN="${RUNNER_TEMP:-/tmp}"
+          security delete-keychain "$RUNNER_TEMP_CLEAN/mira-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP_CLEAN/cert.p12" "$RUNNER_TEMP_CLEAN/manifest-key.pem" "$RUNNER_TEMP_CLEAN/notary.p8"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dist
+          path: release-dist
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [build-macos]
+    steps:
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-dist
+          path: release-assets
+
+      - name: Verify checksums before publishing
+        run: |
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+          ls -lh release-assets
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build-macos.outputs.tag }}
+          VERSION: ${{ needs.build-macos.outputs.version }}
+          IS_PRERELEASE: ${{ needs.build-macos.outputs.is_prerelease }}
+          SIGNED: ${{ needs.build-macos.outputs.signed }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+        run: |
+          {
+            printf '### Mira %s (%s)\n\n' "$([ "$IS_PRERELEASE" = "true" ] && echo "Prerelease" || echo "Release")" "$TAG"
+            if [ -n "$INPUT_NOTES" ]; then
+              printf '%s\n\n' "$INPUT_NOTES"
+            fi
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              printf '> **Prerelease (`%s`)**: This release candidate / preview is intended for verification before `%s` GA and is not published to Homebrew stable channels.\n\n' "$TAG" "${TAG%%-*}"
+            fi
+            cat <<'ASSETS'
+          #### macOS (Apple Silicon `arm64`, macOS 14+)
+          - **Desktop App + MenuBar + Desktop Widgets**: `Mira-macos-arm64.dmg` (drag-and-drop installer) / `Mira-macos-arm64.zip`
+          - **Standalone CLI & Control-Plane Daemon**: `mira-cli-macos-arm64.tar.gz` (includes `mira` binary + `skills/mira/SKILL.md`)
+          - **Update Feed & Checksums**: `mira-update.json`, `SHA256SUMS.txt`
+          ASSETS
+            if [ "$SIGNED" != "true" ]; then
+              cat <<'BODY'
+
+          > **First-launch note (Community ad-hoc build)**:
+          > Open Terminal once after dragging `Mira.app` to `/Applications`:
+          > ```sh
+          > xattr -dr com.apple.quarantine /Applications/Mira.app
+          > ```
+          BODY
+            fi
+          } > /tmp/release-body.md
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber -R "$GITHUB_REPOSITORY"
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --prerelease --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
+            else
+              gh release edit "$TAG" --prerelease=false --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
+            fi
+          else
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              gh release create "$TAG" release-assets/* --prerelease --title "Mira $TAG" --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
+            else
+              gh release create "$TAG" release-assets/* --title "Mira $TAG" --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
+            fi
+          fi
+
+      - name: Skip Homebrew tap sync on prerelease or unset token
+        if: needs.build-macos.outputs.is_prerelease == 'true' || needs.build-macos.outputs.has_homebrew_tap_token != 'true'
+        run: |
+          if [ "${{ needs.build-macos.outputs.is_prerelease }}" = "true" ]; then
+            echo "::notice::Release ${{ needs.build-macos.outputs.tag }} is a prerelease; skipping Surfire/homebrew-tap Casks/mira.rb sync."
+          else
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping Surfire/homebrew-tap Casks/mira.rb sync."
+          fi
+
+      - name: Checkout Surfire/homebrew-tap
+        if: needs.build-macos.outputs.is_prerelease != 'true' && needs.build-macos.outputs.has_homebrew_tap_token == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: Surfire/homebrew-tap
+          ref: main
+          path: homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+      - name: Sync Casks/mira.rb to Surfire/homebrew-tap
+        if: needs.build-macos.outputs.is_prerelease != 'true' && needs.build-macos.outputs.has_homebrew_tap_token == 'true'
+        run: |
+          if [ ! -f homebrew-tap/Casks/mira.rb ]; then
+            echo "::notice::homebrew-tap/Casks/mira.rb not found yet; skipping cask sync."
+            exit 0
+          fi
+          python3 -c '
+          import json, pathlib, re
+          manifest = json.loads(pathlib.Path("release-assets/mira-update.json").read_text(encoding="utf-8"))
+          version = str(manifest["version"]).strip()
+          sha256 = str(manifest["sha256"]).strip().lower()
+          if not version or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+              raise SystemExit(f"Invalid manifest version/sha256: {version!r} / {sha256!r}")
+          sums = pathlib.Path("release-assets/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+          expected = f"{sha256}  Mira-macos-arm64.zip"
+          if expected not in sums:
+              raise SystemExit(f"Expected entry missing in SHA256SUMS.txt: {expected}")
+          cask_path = pathlib.Path("homebrew-tap/Casks/mira.rb")
+          text = cask_path.read_text(encoding="utf-8")
+          q = chr(34)
+          text, v_count = re.subn(r"^(\s*version\s+)" + q + r"[^" + q + r"]*" + q, r"\g<1>" + q + version + q, text, count=1, flags=re.MULTILINE)
+          text, s_count = re.subn(r"^(\s*sha256\s+)" + q + r"[^" + q + r"]*" + q, r"\g<1>" + q + sha256 + q, text, count=1, flags=re.MULTILINE)
+          if v_count != 1 or s_count != 1:
+              raise SystemExit(f"Unexpected cask field replacement counts: version={v_count}, sha256={s_count}")
+          cask_path.write_text(text, encoding="utf-8")
+          print(f"Updated Casks/mira.rb to v{version} ({sha256})")
+          '
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c homebrew-tap/Casks/mira.rb
+          fi
+          if git -C homebrew-tap diff --quiet -- Casks/mira.rb; then
+            echo "::notice::Surfire/homebrew-tap Casks/mira.rb already matches v${{ needs.build-macos.outputs.version }}; skipping push."
+            exit 0
+          fi
+          VERSION="$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("release-assets/mira-update.json").read_text(encoding="utf-8"))["version"])')"
+          git -C homebrew-tap config user.name "github-actions[bot]"
+          git -C homebrew-tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C homebrew-tap add Casks/mira.rb
+          git -C homebrew-tap commit -m "chore: update mira cask to v${VERSION}"
+          git -C homebrew-tap push origin HEAD:main

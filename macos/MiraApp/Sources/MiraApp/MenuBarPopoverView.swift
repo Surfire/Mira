@@ -14,6 +14,8 @@ struct MenuBarPopoverView: View {
         MiraPalette(scheme: colorScheme)
     }
 
+    @State private var measuredHeight: CGFloat = 0
+
     var body: some View {
         VStack(spacing: 0) {
             headerSection
@@ -22,7 +24,7 @@ struct MenuBarPopoverView: View {
                 .overlay(palette.hairline)
 
             VStack(spacing: 10) {
-                if !store.gatewayOnline {
+                if store.hasCompletedInitialProbe && !store.gatewayOnline {
                     offlineBanner
                 }
 
@@ -39,6 +41,7 @@ struct MenuBarPopoverView: View {
                 }
             }
             .padding(12)
+            .background(palette.canvasBg)
 
             Divider()
                 .overlay(palette.hairline)
@@ -46,7 +49,20 @@ struct MenuBarPopoverView: View {
             footerSection
         }
         .frame(width: 340)
-        .background(palette.canvasBg)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear {
+                        measuredHeight = proxy.size.height
+                    }
+                    .onChange(of: proxy.size.height) { _, newHeight in
+                        measuredHeight = newHeight
+                    }
+            }
+        )
+        .background(MenuBarWindowFitter(targetWidth: 340, targetHeight: measuredHeight, colorScheme: colorScheme))
+        .background(palette.sidebarBg.ignoresSafeArea())
         .onAppear {
             store.onPopoverVisibilityChanged(true)
         }
@@ -779,6 +795,70 @@ struct MenuBarPopoverView: View {
         case "tts", "asr", "voice": "waveform"
         case "workflow": "terminal"
         default: "sparkles"
+        }
+    }
+}
+
+/// Synchronizes macOS `MenuBarExtra(.window)` panel height and backdrop so
+/// dynamic banners/job cards never leave translucent top/bottom gaps.
+private struct MenuBarWindowFitter: NSViewRepresentable {
+    var targetWidth: CGFloat
+    var targetHeight: CGFloat
+    var colorScheme: ColorScheme
+
+    func makeNSView(context: Context) -> FittingHostView {
+        let view = FittingHostView()
+        view.targetWidth = targetWidth
+        view.targetHeight = targetHeight
+        return view
+    }
+
+    func updateNSView(_ nsView: FittingHostView, context: Context) {
+        nsView.targetWidth = targetWidth
+        nsView.targetHeight = targetHeight
+        nsView.syncWindowIfNeeded()
+    }
+
+    final class FittingHostView: NSView {
+        var targetWidth: CGFloat = 340
+        var targetHeight: CGFloat = 0
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            syncWindowIfNeeded()
+        }
+
+        override func layout() {
+            super.layout()
+            syncWindowIfNeeded()
+        }
+
+        func syncWindowIfNeeded() {
+            guard let window else { return }
+            window.backgroundColor = MiraPalette.dynamicSidebarNSColor()
+            guard targetHeight > 10 else { return }
+            let desiredSize = NSSize(width: targetWidth, height: ceil(targetHeight))
+            let currentContent = window.contentRect(forFrameRect: window.frame).size
+            if abs(currentContent.height - desiredSize.height) > 0.5
+                || abs(currentContent.width - desiredSize.width) > 0.5
+            {
+                DispatchQueue.main.async { [weak window] in
+                    guard let window else { return }
+                    let oldFrame = window.frame
+                    let newFrameSize = window.frameRect(
+                        forContentRect: NSRect(origin: .zero, size: desiredSize)
+                    ).size
+                    // Anchor top edge under the menu bar icon while resizing.
+                    let newOriginY = oldFrame.maxY - newFrameSize.height
+                    let newFrame = NSRect(
+                        x: oldFrame.origin.x,
+                        y: newOriginY,
+                        width: newFrameSize.width,
+                        height: newFrameSize.height
+                    )
+                    window.setFrame(newFrame, display: true, animate: false)
+                }
+            }
         }
     }
 }

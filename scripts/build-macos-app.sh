@@ -9,8 +9,11 @@ WIDGET_PROJECT="$PKG_DIR/MiraWidgets.xcodeproj"
 WIDGET_ENTITLEMENTS="$PKG_DIR/Sources/MiraWidgets/MiraWidgets.entitlements"
 DIST_DIR="$ROOT/dist"
 APP_NAME="Mira.app"
-APP_DIR="$DIST_DIR/$APP_NAME"
+APP_DIR="${MIRA_BUILD_APP_DIR:-$DIST_DIR/$APP_NAME}"
 BRAND_DIR="$ROOT/docs/brand"
+EMBED_DAEMON="${MIRA_EMBED_DAEMON:-auto}"
+SIGN_IDENTITY="${MIRA_SIGN_IDENTITY:--}"
+SIGN_KEYCHAIN="${MIRA_SIGN_KEYCHAIN:-}"
 
 INSTALL=0
 for arg in "$@"; do
@@ -30,13 +33,13 @@ for arg in "$@"; do
   esac
 done
 
-VERSION="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' "$ROOT/Cargo.toml" 2>/dev/null || true)"
+VERSION="${MIRA_VERSION:-$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' "$ROOT/Cargo.toml" 2>/dev/null || true)}"
 if [[ -z "$VERSION" ]]; then
   VERSION="0.1.0-alpha.2"
 fi
 
 echo "==> Building Mira.app v${VERSION} (release)..."
-mkdir -p "$SCRATCH_DIR" "$DIST_DIR"
+mkdir -p "$SCRATCH_DIR" "$(dirname "$APP_DIR")"
 
 swift build \
   -c release \
@@ -86,6 +89,17 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Conte
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/Mira"
 chmod +x "$APP_DIR/Contents/MacOS/Mira"
 printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
+
+DAEMON_BIN="$ROOT/target/release/mira"
+if [[ "$EMBED_DAEMON" == "1" && ! -x "$DAEMON_BIN" ]]; then
+  echo "==> Building Rust daemon binary ($DAEMON_BIN)..."
+  cargo build --release --locked --manifest-path "$ROOT/Cargo.toml"
+fi
+if [[ "$EMBED_DAEMON" != "0" && -x "$DAEMON_BIN" ]]; then
+  mkdir -p "$APP_DIR/Contents/Helpers"
+  cp "$DAEMON_BIN" "$APP_DIR/Contents/Helpers/mira"
+  chmod +x "$APP_DIR/Contents/Helpers/mira"
+fi
 
 ditto "$WIDGET_APPEX" "$APP_DIR/Contents/PlugIns/MiraWidgets.appex"
 
@@ -176,9 +190,20 @@ PLIST
 
 plutil -lint "$APP_DIR/Contents/Info.plist" >/dev/null
 
-echo "==> Ad-hoc codesigning $APP_DIR (inside-out with MiraWidgets.appex)..."
-codesign --force --sign - --entitlements "$WIDGET_ENTITLEMENTS" "$APP_DIR/Contents/PlugIns/MiraWidgets.appex"
-codesign --force --sign - "$APP_DIR"
+CODESIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+  CODESIGN_ARGS+=(--options runtime --timestamp)
+  if [[ -n "$SIGN_KEYCHAIN" ]]; then
+    CODESIGN_ARGS+=(--keychain "$SIGN_KEYCHAIN")
+  fi
+fi
+
+echo "==> Codesigning $APP_DIR (identity=${SIGN_IDENTITY}, inside-out)..."
+if [[ -x "$APP_DIR/Contents/Helpers/mira" ]]; then
+  codesign "${CODESIGN_ARGS[@]}" "$APP_DIR/Contents/Helpers/mira"
+fi
+codesign "${CODESIGN_ARGS[@]}" --entitlements "$WIDGET_ENTITLEMENTS" "$APP_DIR/Contents/PlugIns/MiraWidgets.appex"
+codesign "${CODESIGN_ARGS[@]}" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
 echo "==> Built: $APP_DIR"

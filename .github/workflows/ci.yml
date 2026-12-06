@@ -38,8 +38,21 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
 
-      - name: Verify scripts, workers, i18n, and privacy sanitization
+      - name: Verify shell, Python, i18n, and privacy sanitization
         run: |
+          bash -n scripts/build-macos-app.sh
+          sh -n scripts/package-release.sh
           python3 -B -m py_compile scripts/*.py workers/*.py
           python3 -B scripts/check-i18n.py
           python3 -B scripts/check-sanitized.py
+
+      - name: Run macOS SwiftUI client tests
+        run: |
+          swift test --package-path macos/MiraApp --scratch-path target/swift-macos
+
+      - name: Verify community DMG/ZIP/CLI/SHA256 packaging pipeline
+        run: |
+          printf 'CI packaging dry-run\n' > /tmp/mira-ci-notes.txt
+          MIRA_ALLOW_UNSIGNED=1 sh scripts/package-release.sh /tmp/mira-ci-dist /tmp/mira-ci-notes.txt
+          (cd /tmp/mira-ci-dist && shasum -a 256 -c SHA256SUMS.txt)
+          ls -lh /tmp/mira-ci-dist

@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SKIP_DIRS = {".git", "target", "node_modules", ".venv", "__pycache__"}
+SKIP_DIRS = {".git", "target", ".build", "dist", "node_modules", ".venv", "__pycache__"}
 
 FORBIDDEN_PATTERNS = [
     ("absolute_macos_user_path", re.compile(r"/Users/[A-Za-z0-9._-]+/")),
