@@ -192,12 +192,12 @@ impl ColabClient {
 
         let resp = self
             .http
-            .get(format!("{base}/_gate/healthz"))
+            .get(format!("{base}/_gate/status"))
             .timeout(Duration::from_millis(1500))
             .send()
             .await;
 
-        let (reachable, state) = match resp {
+        let (reachable, state, gpu_model) = match resp {
             Ok(r) if r.status().is_success() => {
                 let data = r.json::<serde_json::Value>().await.unwrap_or_default();
                 let st = data
@@ -205,15 +205,34 @@ impl ColabClient {
                     .and_then(|v| v.as_str())
                     .unwrap_or("sleeping")
                     .to_string();
-                (true, st)
+                let accel = data
+                    .get("accelerator")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                let cands = data
+                    .get("accelerator_candidates")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" → ")
+                    })
+                    .filter(|s| !s.is_empty());
+                let gpu = if st == "ready" || st == "waking" || st == "allocating" {
+                    accel.or(cands)
+                } else {
+                    cands.or(accel)
+                };
+                (true, st, gpu)
             }
-            _ => (false, "offline".to_string()),
+            _ => (false, "offline".to_string(), profile.clone()),
         };
 
         let snap = ColabTelemetry {
             enabled: true,
             state: state.clone(),
-            gpu_model: profile.clone(),
+            gpu_model,
             cu_balance,
             cu_today,
             profile: profile.clone(),

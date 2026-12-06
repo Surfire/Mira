@@ -35,6 +35,7 @@ Two execution modes:
 from __future__ import annotations
 
 import argparse
+import base64
 import gc
 import inspect
 import json
@@ -50,6 +51,13 @@ import torch
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
+
+WAN_DEFAULT_NEGATIVE_PROMPT = (
+    "Bright tones, overexposed, static, blurred details, subtitles, style, artwork, "
+    "painting, picture, still, overall gray, worst quality, low quality, JPEG compression residue, "
+    "ugly, incomplete, extra fingers, poorly drawn hands, poorly drawn faces, deformed, disfigured, "
+    "morphing limbs, fused fingers, still picture, cluttered background, three legs, walking backwards"
+)
 
 EmitFn = Callable[[str], None]
 
@@ -268,7 +276,7 @@ class WarmCudaEngine:
         emit: EmitFn,
     ) -> tuple[Any, float, bool]:
         key = (task, model_id, lora, round(lora_scale, 3), quant_mode)
-        if self._pipe is not None and self._key == key and not input_image:
+        if self._pipe is not None and self._key == key:
             emit(f"[mira-cuda] WARM HIT: reusing resident {model_id} (0.0s load)")
             return self._pipe, 0.0, False
 
@@ -286,7 +294,7 @@ class WarmCudaEngine:
         pipe = None
 
         if task == "image":
-            from diffusers import AutoPipelineForImage2Image, AutoPipelineForText2Image, DiffusionPipeline
+            from diffusers import AutoPipelineForText2Image, DiffusionPipeline
 
             if "z-image" in lower:
                 try:
@@ -296,13 +304,10 @@ class WarmCudaEngine:
                 except Exception as exc:
                     emit(f"[mira-cuda] ZImagePipeline fallback: {exc}")
             if pipe is None:
-                if input_image:
-                    pipe = AutoPipelineForImage2Image.from_pretrained(resolved, torch_dtype=dtype)
-                else:
-                    try:
-                        pipe = AutoPipelineForText2Image.from_pretrained(resolved, torch_dtype=dtype)
-                    except Exception:
-                        pipe = DiffusionPipeline.from_pretrained(resolved, torch_dtype=dtype)
+                try:
+                    pipe = AutoPipelineForText2Image.from_pretrained(resolved, torch_dtype=dtype)
+                except Exception:
+                    pipe = DiffusionPipeline.from_pretrained(resolved, torch_dtype=dtype)
         else:
             from diffusers import DiffusionPipeline
 
@@ -327,26 +332,95 @@ class WarmCudaEngine:
         self._key = key
         return pipe, load_sec, downloaded_new
 
+    def _resolve_active_pipe(self, base_pipe: Any, task: str, model_id: str, has_ref: bool, emit: EmitFn) -> Any:
+        """Share already-loaded (and FP8-quantized / offloaded) components for I2I / I2V without re-casting."""
+        if not has_ref:
+            return base_pipe
+        lower = model_id.lower()
+
+        def attach_offload_meta(target: Any) -> Any:
+            for attr in ("_all_hooks", "_offload_gpu_id", "_offload_device"):
+                if hasattr(base_pipe, attr):
+                    setattr(target, attr, getattr(base_pipe, attr))
+            return target
+
+        if task == "image":
+            if "z-image" in lower:
+                try:
+                    from diffusers import ZImageImg2ImgPipeline
+
+                    emit("[mira-cuda] activating ZImageImg2ImgPipeline (zero-copy shared weights)")
+                    return attach_offload_meta(ZImageImg2ImgPipeline(**base_pipe.components))
+                except Exception as exc:
+                    emit(f"[mira-cuda] ZImageImg2ImgPipeline direct init failed ({exc}); trying AutoPipelineForImage2Image")
+            try:
+                from diffusers import AutoPipelineForImage2Image
+
+                return attach_offload_meta(AutoPipelineForImage2Image.from_pipe(base_pipe))
+            except Exception as exc:
+                emit(f"[mira-cuda] AutoPipelineForImage2Image.from_pipe skipped ({exc}); using base pipe")
+                return base_pipe
+        if "wan" in lower:
+            try:
+                from diffusers import WanImageToVideoPipeline
+
+                expand_ts = bool(getattr(base_pipe.config, "expand_timesteps", False))
+                sig_init = inspect.signature(WanImageToVideoPipeline.__init__)
+                init_kwargs = {k: v for k, v in base_pipe.components.items() if k in sig_init.parameters}
+                if "expand_timesteps" in sig_init.parameters:
+                    init_kwargs["expand_timesteps"] = expand_ts
+                emit(f"[mira-cuda] activating WanImageToVideoPipeline (zero-copy shared weights, expand_timesteps={expand_ts})")
+                return attach_offload_meta(WanImageToVideoPipeline(**init_kwargs))
+            except Exception as exc:
+                emit(f"[mira-cuda] WanImageToVideoPipeline direct init failed ({exc}); using base pipe")
+        return base_pipe
+
     def run_job(self, req: dict[str, Any], emit: EmitFn = default_emit) -> dict[str, Any]:
         task = str(req["task"])
         model_id = str(req["model"])
+        lower_model = model_id.lower()
         prompt = str(req["prompt"])
-        neg = str(req.get("negative_prompt") or "")
-        width = int(req.get("width", 1024 if task == "image" else 640))
-        height = int(req.get("height", 1024 if task == "image" else 384))
-        steps = int(req.get("steps", 8 if task == "image" else 16))
+        neg = str(req.get("negative_prompt") or "").strip()
+        if task == "video" and "wan" in lower_model and not neg:
+            neg = WAN_DEFAULT_NEGATIVE_PROMPT
+        width = int(req.get("width", 1024 if task == "image" else 1280))
+        height = int(req.get("height", 1024 if task == "image" else 704))
+        steps = int(req.get("steps", 8 if task == "image" else 40))
         guidance = float(req.get("guidance", 0.0 if task == "image" else 5.0))
         seed_raw = int(req.get("seed", -1))
-        num_frames = int(req.get("num_frames", 25))
-        fps = int(req.get("fps", 16))
+        num_frames = int(req.get("num_frames", 49))
+        fps = int(req.get("fps", 24))
         lora = str(req.get("lora") or "")
         lora_scale = float(req.get("lora_scale", 1.0))
         input_image = str(req.get("input_image") or "")
-        strength = float(req.get("strength", 0.7))
+        input_image_b64 = str(req.get("input_image_base64") or "")
+        strength = float(req.get("strength", 0.65))
         quant_mode = str(req.get("quant") or "auto")
         offload = str(req.get("offload") or "auto")
         out_dir = Path(str(req["out_dir"]))
         out_dir.mkdir(parents=True, exist_ok=True)
+
+        # Snap Wan2.2 dimensions cleanly to VAE 32px spatial stride and 4k+1 temporal stride
+        if task == "video" and "wan" in lower_model:
+            width = max(256, (width // 32) * 32)
+            height = max(256, (height // 32) * 32)
+            num_frames = max(9, ((num_frames - 1) // 4) * 4 + 1)
+
+        ref_path: Path | None = None
+        if input_image_b64:
+            raw_b64 = input_image_b64.split(",", 1)[1] if "," in input_image_b64 else input_image_b64
+            img_bytes = base64.b64decode(raw_b64)
+            ref_path = out_dir / "ref.png"
+            from io import BytesIO
+            from PIL import Image
+
+            Image.open(BytesIO(img_bytes)).convert("RGB").save(ref_path)
+            input_image = str(ref_path)
+        elif input_image and Path(input_image).is_file():
+            ref_path = out_dir / "ref.png"
+            from PIL import Image
+
+            Image.open(input_image).convert("RGB").save(ref_path)
 
         with self._lock:
             self._busy = True
@@ -355,9 +429,10 @@ class WarmCudaEngine:
                 if not torch.cuda.is_available():
                     raise RuntimeError("CUDA GPU is not available")
                 torch.cuda.reset_peak_memory_stats()
-                pipe, load_sec, downloaded_new = self._ensure_pipeline_locked(
+                base_pipe, load_sec, downloaded_new = self._ensure_pipeline_locked(
                     task, model_id, lora, lora_scale, quant_mode, offload, input_image, emit
                 )
+                pipe = self._resolve_active_pipe(base_pipe, task, model_id, bool(input_image), emit)
 
                 seed = seed_raw if seed_raw >= 0 else int(time.time() * 1000) % (2**31 - 1)
                 generator = torch.Generator(device="cpu").manual_seed(seed)
@@ -377,14 +452,19 @@ class WarmCudaEngine:
                 }
                 if task == "video":
                     kwargs["num_frames"] = num_frames
-                if neg and "negative_prompt" in sig.parameters and "z-image" not in model_id.lower():
+                if neg and "negative_prompt" in sig.parameters and "z-image" not in lower_model:
                     kwargs["negative_prompt"] = neg
                 if input_image and "image" in sig.parameters:
-                    from PIL import Image
+                    from PIL import Image, ImageOps
 
-                    kwargs["image"] = Image.open(input_image).convert("RGB").resize((width, height))
+                    ref_pil = ImageOps.fit(
+                        Image.open(input_image).convert("RGB"),
+                        (width, height),
+                        method=Image.Resampling.LANCZOS,
+                    )
+                    kwargs["image"] = ref_pil
                     if "strength" in sig.parameters:
-                        kwargs["strength"] = strength
+                        kwargs["strength"] = max(0.05, min(1.0, strength))
                 if "callback_on_step_end" in sig.parameters:
                     kwargs["callback_on_step_end"] = step_cb
 
@@ -415,6 +495,10 @@ class WarmCudaEngine:
                     "guidance": guidance,
                     "seed": seed,
                     "lora": lora,
+                    "lora_scale": lora_scale,
+                    "quant": quant_mode,
+                    "has_input_image": bool(input_image),
+                    "strength": round(strength, 2) if (input_image and task == "image") else None,
                     "warm_hit": load_sec == 0.0,
                     "downloaded_new": downloaded_new,
                     "load_sec": load_sec,
@@ -422,6 +506,8 @@ class WarmCudaEngine:
                     "peak_vram_mb": peak_vram_mb,
                     "artifact": out_file.name,
                 }
+                if ref_path is not None:
+                    meta["input_image_artifact"] = ref_path.name
                 if task == "video":
                     meta["num_frames"] = num_frames
                     meta["fps"] = fps

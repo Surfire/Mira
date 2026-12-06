@@ -6,9 +6,13 @@ const state = {
   voices: [],
   chatHistory: [],
   attachedImageDataUrl: null,
+  imgRefDataUrl: null,
+  vidRefDataUrl: null,
+  galleryById: {},
+  currentMetaJobId: null,
   lastSrt: "",
   imgSize: "1024x1024",
-  vidSize: "640x384",
+  vidSize: "1280x704",
   musicModel: "mlx-community/MiniMax-Music3-8bit",
   musicDur: 30,
   activeJobs: { image: null, video: null, music: null },
@@ -31,15 +35,10 @@ async function apiJson(url, opts = {}) {
   return data;
 }
 
-const SUN_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
-const MOON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
-
 function setTheme(theme) {
   state.theme = theme;
   document.documentElement.dataset.theme = theme;
   localStorage.setItem("mira.theme", theme);
-  const btn = $("btn-theme");
-  if (btn) btn.innerHTML = theme === "dark" ? MOON_SVG : SUN_SVG;
 }
 
 function modalityLabel(m) {
@@ -129,7 +128,7 @@ function renderTelemetry(snap) {
   cBadge.textContent = t(`status.${colab.state || "disabled"}`, colab.state || "disabled");
   $("colab-cu-main").textContent = colab.cu_balance != null ? `${colab.cu_balance.toFixed(1)} CU` : (colab.enabled ? "已接入" : "未启用");
   const todayTxt = colab.cu_today != null ? `今日 ${colab.cu_today.toFixed(2)} CU` : "";
-  $("colab-sub").textContent = [colab.profile, todayTxt].filter(Boolean).join(" · ") || (colab.enabled ? "18788 Gate 已就绪" : "可在 mira.toml 启用 Colab 节点");
+  $("colab-sub").textContent = [colab.gpu_model || colab.profile, todayTxt].filter(Boolean).join(" · ") || (colab.enabled ? "18788 Gate 已就绪" : "可在 mira.toml 启用 Colab 节点");
   const isSleeping = !colab.enabled || colab.state === "sleeping" || colab.state === "asleep" || colab.state === "offline";
   $("btn-colab-stop").disabled = isSleeping;
   $("btn-colab-wake").disabled = !colab.enabled || colab.state === "ready" || colab.state === "waking";
@@ -187,10 +186,32 @@ async function refreshOverview() {
     const data = await apiJson("/api/overview");
     renderTelemetry(data.telemetry);
     if (data.summary) {
-      $("kpi-total-jobs").textContent = data.summary.total_jobs ?? 0;
-      $("kpi-24h-jobs").textContent = data.summary.last_24h_jobs ?? 0;
-      $("kpi-tokens").textContent = (data.summary.total_completion_tokens ?? 0).toLocaleString();
-      $("kpi-gpu-sec").textContent = `${(data.summary.total_gpu_seconds ?? 0).toFixed(1)}s`;
+      const s = data.summary;
+      const byMod = {};
+      for (const row of s.by_modality || []) byMod[row.modality] = row;
+      const chatCnt = (byMod.chat?.total_jobs || 0) + (byMod.vision?.total_jobs || 0);
+      const imgCnt = byMod.image?.succeeded_jobs || 0;
+      const vidCnt = byMod.video?.succeeded_jobs || 0;
+      const musCnt = byMod.music?.succeeded_jobs || 0;
+      const voiceCnt = (byMod.tts?.total_jobs || 0) + (byMod.asr?.total_jobs || 0);
+      const mediaTotal = imgCnt + vidCnt + musCnt;
+
+      $("kpi-total-jobs").textContent = s.total_jobs ?? 0;
+      $("kpi-24h-sub").textContent = state.locale === "zh-CN" ? `近 24 小时 ${s.last_24h_jobs ?? 0} 次` : `Last 24h: ${s.last_24h_jobs ?? 0}`;
+      $("kpi-tokens").textContent = (s.total_completion_tokens ?? 0).toLocaleString();
+      $("kpi-speed-sub").textContent = s.avg_tok_per_sec
+        ? (state.locale === "zh-CN" ? `均速 ${s.avg_tok_per_sec.toFixed(1)} tok/s` : `Avg ${s.avg_tok_per_sec.toFixed(1)} tok/s`)
+        : (state.locale === "zh-CN" ? "暂无速率样本" : "No speed samples");
+      $("kpi-ttft").textContent = s.avg_ttft_ms ? `${Math.round(s.avg_ttft_ms)} ms` : "--";
+      $("kpi-text-jobs-sub").textContent = state.locale === "zh-CN" ? `对话与识图 ${chatCnt} 次` : `Chat & Vision: ${chatCnt}`;
+      $("kpi-gpu-sec").textContent = `${(s.total_gpu_seconds ?? 0).toFixed(1)}s`;
+      $("kpi-media-sub").textContent = state.locale === "zh-CN" ? `媒体产出 ${mediaTotal} 件` : `Media outputs: ${mediaTotal}`;
+
+      $("mod-chat-cnt").textContent = chatCnt;
+      $("mod-image-cnt").textContent = imgCnt;
+      $("mod-video-cnt").textContent = vidCnt;
+      $("mod-music-cnt").textContent = musCnt;
+      $("mod-voice-cnt").textContent = voiceCnt;
     }
     const jobs = data.recent_jobs || [];
     $("ledger-tbody").innerHTML = jobs.length
@@ -229,6 +250,7 @@ async function refreshGallery(modality) {
   try {
     const data = await apiJson(`/api/gallery?modality=${modality}&limit=24`);
     const items = data.items || [];
+    for (const it of items) state.galleryById[it.job_id] = it;
     if (!items.length) {
       stage.innerHTML = `<div class="empty-canvas"><div class="empty-title">${modality === "image" ? "作品画廊" : modality === "video" ? "视频放映台" : "音乐曲库"}</div><div class="empty-sub">暂无本地归档资产。</div></div>`;
       return;
@@ -243,8 +265,9 @@ async function refreshGallery(modality) {
             <div class="asset-foot">
               <span class="mono-input">${escapeHtml(it.job_id)}</span>
               <div class="inline-actions">
-                <a class="link-btn" href="${it.media_url}" download>下载</a>
-                <button class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="music">删除</button>
+                <button class="link-btn" data-meta-job="${escapeAttr(it.job_id)}">${t("action.details", "详情")}</button>
+                <a class="link-btn" href="${it.media_url}" download>${t("action.download", "下载")}</a>
+                <button class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="music">${t("action.delete", "删除")}</button>
               </div>
             </div>
           </div>`
@@ -258,16 +281,21 @@ async function refreshGallery(modality) {
           modality === "image"
             ? `<a href="${it.media_url}" target="_blank" rel="noopener"><img src="${it.media_url}" loading="lazy" alt="asset" /></a>`
             : `<video src="${it.media_url}" controls preload="metadata"></video>`;
-        const perf = [it.gen_sec ? `${it.gen_sec}s` : "", it.warm_hit ? "热命中" : "", it.peak_vram_mb ? `${Math.round(it.peak_vram_mb)}MiB` : ""].filter(Boolean).join(" · ");
+        const shortModel = (it.model || "").split("/").pop();
+        const dim = it.width && it.height ? `${it.width}×${it.height}` : "";
+        const perf = [dim, it.steps ? `${it.steps}步` : "", it.gen_sec ? `${it.gen_sec}s` : ""].filter(Boolean).join(" · ");
+        const refTag = it.has_input_image ? `<span class="pill pill-amber">${modality === "image" ? "I2I" : "I2V"}</span>` : "";
         return `<article class="asset-card">
           <div class="asset-media">${media}</div>
           <div class="asset-body">
+            <div class="asset-tags"><span class="pill">${escapeHtml(shortModel)}</span>${refTag}</div>
             <div class="asset-prompt" title="${escapeAttr(it.prompt)}">${escapeHtml(it.prompt || it.job_id)}</div>
             <div class="asset-foot">
               <span>${escapeHtml(perf || it.job_id)}</span>
               <div class="inline-actions">
-                <a class="link-btn" href="${it.media_url}" download>下载</a>
-                <button class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="${modality}">删除</button>
+                <button class="link-btn" data-meta-job="${escapeAttr(it.job_id)}">${t("action.details", "详情")}</button>
+                <a class="link-btn" href="${it.media_url}" download>${t("action.download", "下载")}</a>
+                <button class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="${modality}">${t("action.delete", "删除")}</button>
               </div>
             </div>
           </div>
@@ -277,6 +305,89 @@ async function refreshGallery(modality) {
   } catch (e) {
     console.error("gallery load failed", e);
   }
+}
+
+function openMetaModal(jobId) {
+  const it = state.galleryById[jobId];
+  if (!it) return;
+  state.currentMetaJobId = jobId;
+  const m = it.metadata || {};
+  const dim = it.width && it.height ? `${it.width} × ${it.height}` : "-";
+  const pairs = [
+    ["模型", it.model],
+    ["执行节点", it.node],
+    ["任务编号", it.job_id],
+    ["创建时间", (it.created_at || "").replace("T", " ").slice(0, 19)],
+    ["分辨率", dim],
+    ["步数 / CFG", [it.steps != null ? `${it.steps} 步` : null, it.guidance != null ? `CFG ${it.guidance}` : null].filter(Boolean).join(" · ") || "-"],
+    ["随机种子", it.seed != null ? String(it.seed) : "-"],
+    ["耗时", [it.load_sec != null ? `加载 ${it.load_sec}s` : null, it.gen_sec != null ? `生成 ${it.gen_sec}s` : null, it.warm_hit ? "热命中" : null].filter(Boolean).join(" · ") || (it.duration_ms ? `${(it.duration_ms / 1000).toFixed(1)}s` : "-")],
+    ["显存 / 功耗", [it.peak_vram_mb ? `${Math.round(it.peak_vram_mb)} MiB` : null, it.avg_power_w ? `${it.avg_power_w.toFixed(0)} W` : null].filter(Boolean).join(" · ") || "-"],
+    ["LoRA / 量化", [it.lora || "无", m.quant ? `Quant: ${m.quant}` : null].filter(Boolean).join(" · ")],
+  ];
+  if (it.modality === "video") {
+    pairs.push(["帧数 / 帧率", `${it.num_frames || "-"} 帧 · ${it.fps || "-"} fps`]);
+  }
+  if (it.has_input_image) {
+    const strFmt = it.strength != null ? Number(it.strength).toFixed(2) : "0.65";
+    pairs.push(["参考图模式", it.modality === "image" ? `I2I (强度 ${strFmt})` : "I2V 首帧驱动"]);
+  }
+  const gridHtml = `<div class="meta-grid">${pairs
+    .map(([k, v]) => `<div class="meta-kv"><span class="meta-k">${escapeHtml(k)}</span><span class="meta-v">${escapeHtml(v)}</span></div>`)
+    .join("")}</div>`;
+  const refHtml = it.ref_image_url
+    ? `<div><div class="meta-k" style="margin-bottom:4px">参考原图</div><img class="meta-ref-thumb" src="${it.ref_image_url}" alt="ref" /></div>`
+    : "";
+  const promptHtml = `<div><div class="meta-k" style="margin-bottom:4px">提示词</div><div class="meta-text-block">${escapeHtml(it.prompt || "(空)")}</div></div>`;
+  const negHtml = it.negative_prompt
+    ? `<div><div class="meta-k" style="margin-bottom:4px">负向提示词</div><div class="meta-text-block">${escapeHtml(it.negative_prompt)}</div></div>`
+    : "";
+  $("meta-body").innerHTML = gridHtml + refHtml + promptHtml + negHtml;
+  $("btn-meta-download").href = it.media_url;
+  $("btn-meta-reuse").classList.toggle("hidden", !["image", "video", "music"].includes(it.modality));
+  $("meta-modal").classList.remove("hidden");
+}
+
+function reuseMetaParams() {
+  const it = state.galleryById[state.currentMetaJobId];
+  if (!it) return;
+  if (it.modality === "image") {
+    switchView("image");
+    $("img-prompt").value = it.prompt || "";
+    $("img-model").value = it.model || "Tongyi-MAI/Z-Image-Turbo";
+    if (it.node === "mac_local" || it.node === "wsl_cuda") $("img-node").value = it.node;
+    if (it.steps) $("img-steps").value = it.steps;
+    if (it.guidance != null) $("img-guidance").value = it.guidance;
+    if (it.seed != null) $("img-seed").value = it.seed;
+    if (it.strength != null) $("img-strength").value = Number(it.strength).toFixed(2);
+    $("img-lora").value = it.lora || "";
+    $("img-neg").value = it.negative_prompt || "";
+    if (it.width && it.height) {
+      state.imgSize = `${it.width}x${it.height}`;
+      $("img-ratio-group").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.size === state.imgSize));
+    }
+  } else if (it.modality === "video") {
+    switchView("video");
+    $("vid-prompt").value = it.prompt || "";
+    $("vid-model").value = it.model || "Wan-AI/Wan2.2-TI2V-5B-Diffusers";
+    if (it.node === "mac_local" || it.node === "wsl_cuda") $("vid-node").value = it.node;
+    if (it.steps) $("vid-steps").value = it.steps;
+    if (it.guidance != null) $("vid-guidance").value = it.guidance;
+    if (it.seed != null) $("vid-seed").value = it.seed;
+    if (it.num_frames) $("vid-frames").value = it.num_frames;
+    if (it.fps) $("vid-fps").value = it.fps;
+    $("vid-lora").value = it.lora || "";
+    $("vid-neg").value = it.negative_prompt || "";
+    if (it.width && it.height) {
+      state.vidSize = `${it.width}x${it.height}`;
+      $("vid-ratio-group").querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.size === state.vidSize));
+    }
+  } else if (it.modality === "music") {
+    switchView("music");
+    $("music-prompt").value = it.prompt || "";
+    if (it.metadata?.lyrics != null) $("music-lyrics").value = it.metadata.lyrics;
+  }
+  $("meta-modal").classList.add("hidden");
 }
 
 async function deleteJobAsset(jobId, modality) {
@@ -462,6 +573,20 @@ function clearAttachedImage() {
   $("chat-image-preview").innerHTML = "";
 }
 
+function clearStudioRef(kind) {
+  if (kind === "image") {
+    state.imgRefDataUrl = null;
+    $("img-ref-file").value = "";
+    $("img-ref-preview").classList.add("hidden");
+    $("img-ref-preview").innerHTML = "";
+  } else {
+    state.vidRefDataUrl = null;
+    $("vid-ref-file").value = "";
+    $("vid-ref-preview").classList.add("hidden");
+    $("vid-ref-preview").innerHTML = "";
+  }
+}
+
 function watchJob(jobId, els, onDone) {
   els.monitor.classList.remove("hidden");
   els.logs.textContent = "";
@@ -520,6 +645,8 @@ async function runImageGen() {
         lora: $("img-lora").value.trim() || null,
         lora_scale: parseFloat($("img-lora-scale").value),
         negative_prompt: $("img-neg").value.trim() || null,
+        input_image_base64: state.imgRefDataUrl || null,
+        strength: parseFloat($("img-strength").value || "0.65"),
       }),
     });
     state.activeJobs.image = res.job_id;
@@ -557,7 +684,10 @@ async function runVideoGen() {
         fps: parseInt($("vid-fps").value, 10),
         steps: parseInt($("vid-steps").value, 10),
         guidance: parseFloat($("vid-guidance").value),
+        seed: parseInt($("vid-seed").value, 10),
         lora: $("vid-lora").value.trim() || null,
+        negative_prompt: $("vid-neg").value.trim() || null,
+        input_image_base64: state.vidRefDataUrl || null,
       }),
     });
     state.activeJobs.video = res.job_id;
@@ -767,8 +897,13 @@ function bindEvents() {
     try { await apiJson("/api/colab/stop", { method: "POST", body: "{}" }); refreshOverview(); } catch (e) { alert(e.message); }
   });
 
-  // Global delegated one-click delete for gallery & ledger items
+  // Global delegated one-click delete & metadata inspector
   document.addEventListener("click", async (e) => {
+    const metaBtn = e.target.closest("button[data-meta-job]");
+    if (metaBtn) {
+      openMetaModal(metaBtn.dataset.metaJob);
+      return;
+    }
     const btn = e.target.closest("button[data-del-job]");
     if (!btn) return;
     const jid = btn.dataset.delJob;
@@ -780,6 +915,11 @@ function bindEvents() {
       alert(err.message);
       btn.disabled = false;
     }
+  });
+  $("btn-meta-close").addEventListener("click", () => $("meta-modal").classList.add("hidden"));
+  $("btn-meta-reuse").addEventListener("click", reuseMetaParams);
+  $("meta-modal").addEventListener("click", (e) => {
+    if (e.target.id === "meta-modal") $("meta-modal").classList.add("hidden");
   });
 
   // Drawers
@@ -815,6 +955,12 @@ function bindEvents() {
     $("vid-node").value = c.dataset.node;
     $("vid-model").value = c.dataset.model;
     $("vid-steps").value = c.dataset.steps;
+    if (c.dataset.frames) $("vid-frames").value = c.dataset.frames;
+    if (c.dataset.fps) $("vid-fps").value = c.dataset.fps;
+    if (c.dataset.size) {
+      state.vidSize = c.dataset.size;
+      $("vid-ratio-group").querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.size === state.vidSize));
+    }
   });
   $("vid-ratio-group").addEventListener("click", (e) => {
     const b = e.target.closest(".seg-btn");
@@ -866,7 +1012,14 @@ function bindEvents() {
   // Chat
   $("chat-form").addEventListener("submit", handleChatSubmit);
   $("chat-input").addEventListener("keydown", (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); $("chat-form").requestSubmit(); }
+    if (e.isComposing) return;
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      $("chat-form").requestSubmit();
+    } else if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      $("chat-form").requestSubmit();
+    }
   });
   $("btn-chat-clear").addEventListener("click", () => {
     state.chatHistory = [];
@@ -883,6 +1036,32 @@ function bindEvents() {
       p.classList.remove("hidden");
       p.innerHTML = `<img src="${reader.result}" /><span>${escapeHtml(f.name)}</span><button class="link-btn" id="btn-rm-img">移除</button>`;
       $("btn-rm-img").onclick = clearAttachedImage;
+    };
+    reader.readAsDataURL(f);
+  });
+  $("img-ref-file").addEventListener("change", (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      state.imgRefDataUrl = reader.result;
+      const p = $("img-ref-preview");
+      p.classList.remove("hidden");
+      p.innerHTML = `<img src="${reader.result}" /><span>参考图 · ${escapeHtml(f.name)}</span><button type="button" class="link-btn" id="btn-rm-img-ref">移除</button>`;
+      $("btn-rm-img-ref").onclick = () => clearStudioRef("image");
+    };
+    reader.readAsDataURL(f);
+  });
+  $("vid-ref-file").addEventListener("change", (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      state.vidRefDataUrl = reader.result;
+      const p = $("vid-ref-preview");
+      p.classList.remove("hidden");
+      p.innerHTML = `<img src="${reader.result}" /><span>首帧图 (I2V) · ${escapeHtml(f.name)}</span><button type="button" class="link-btn" id="btn-rm-vid-ref">移除</button>`;
+      $("btn-rm-vid-ref").onclick = () => clearStudioRef("video");
     };
     reader.readAsDataURL(f);
   });

@@ -1257,6 +1257,9 @@ async fn api_gallery(
             .filter_map(|e| e.file_name().to_str().map(ToString::to_string))
             .find(|name| {
                 let low = name.to_ascii_lowercase();
+                if low == "ref.png" || low.starts_with("ref.") {
+                    return false;
+                }
                 low.ends_with(".png")
                     || low.ends_with(".jpg")
                     || low.ends_with(".webp")
@@ -1272,6 +1275,11 @@ async fn api_gallery(
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(serde_json::Value::Null);
+        let ref_image_url = if dir.join("ref.png").is_file() {
+            Some(format!("/api/artifacts/{}/ref.png", job.id))
+        } else {
+            None
+        };
 
         items.push(serde_json::json!({
             "job_id": job.id,
@@ -1281,14 +1289,26 @@ async fn api_gallery(
             "created_at": job.created_at,
             "duration_ms": job.duration_ms,
             "peak_vram_mb": job.peak_vram_mb,
+            "avg_power_w": job.avg_power_w,
             "media_url": format!("/api/artifacts/{}/{}", job.id, fname),
+            "ref_image_url": ref_image_url,
             "filename": fname,
             "prompt": meta.get("prompt").and_then(|v| v.as_str()).unwrap_or(""),
+            "negative_prompt": meta.get("negative_prompt").and_then(|v| v.as_str()).unwrap_or(""),
             "width": meta.get("width"),
             "height": meta.get("height"),
+            "steps": meta.get("steps"),
+            "guidance": meta.get("guidance"),
+            "seed": meta.get("seed"),
+            "num_frames": meta.get("num_frames"),
+            "fps": meta.get("fps"),
+            "lora": meta.get("lora"),
+            "has_input_image": meta.get("has_input_image").and_then(|v| v.as_bool()).unwrap_or(false),
+            "strength": meta.get("strength"),
             "gen_sec": meta.get("gen_sec"),
             "load_sec": meta.get("load_sec"),
             "warm_hit": meta.get("warm_hit"),
+            "metadata": meta,
         }));
     }
 

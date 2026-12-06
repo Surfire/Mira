@@ -43,6 +43,10 @@ pub struct ImageGenRequest {
     pub lora: Option<String>,
     #[serde(default = "default_lora_scale")]
     pub lora_scale: f32,
+    #[serde(default)]
+    pub input_image_base64: Option<String>,
+    #[serde(default)]
+    pub strength: Option<f32>,
 }
 
 fn default_img_width() -> u32 {
@@ -85,22 +89,24 @@ pub struct VideoGenRequest {
     pub lora: Option<String>,
     #[serde(default = "default_lora_scale")]
     pub lora_scale: f32,
+    #[serde(default)]
+    pub input_image_base64: Option<String>,
 }
 
 fn default_vid_width() -> u32 {
-    640
+    1280
 }
 fn default_vid_height() -> u32 {
-    384
+    704
 }
 fn default_vid_frames() -> u32 {
-    25
+    49
 }
 fn default_vid_fps() -> u32 {
-    16
+    24
 }
 fn default_vid_steps() -> u32 {
-    16
+    40
 }
 fn default_vid_guidance() -> f32 {
     5.0
@@ -393,6 +399,11 @@ print(json.dumps(dict(
                 3.5
             }
         });
+        if let Some(ref b64) = req.input_image_base64
+            && b64.len() > 16 * 1024 * 1024
+        {
+            return Err(anyhow!("reference image exceeds 16 MB limit"));
+        }
         let payload = serde_json::json!({
             "task": "image",
             "model": model,
@@ -405,6 +416,8 @@ print(json.dumps(dict(
             "seed": req.seed.unwrap_or(-1),
             "lora": req.lora.unwrap_or_default(),
             "lora_scale": req.lora_scale,
+            "input_image_base64": req.input_image_base64.unwrap_or_default(),
+            "strength": req.strength.unwrap_or(0.65),
             "quant": "auto",
             "offload": "auto",
         });
@@ -420,6 +433,11 @@ print(json.dumps(dict(
             .filter(|m| !m.trim().is_empty())
             .or_else(|| cfg.default_video_model.clone())
             .unwrap_or_else(|| "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_string());
+        if let Some(ref b64) = req.input_image_base64
+            && b64.len() > 16 * 1024 * 1024
+        {
+            return Err(anyhow!("reference image exceeds 16 MB limit"));
+        }
         let payload = serde_json::json!({
             "task": "video",
             "model": model,
@@ -434,6 +452,7 @@ print(json.dumps(dict(
             "seed": req.seed.unwrap_or(-1),
             "lora": req.lora.unwrap_or_default(),
             "lora_scale": req.lora_scale,
+            "input_image_base64": req.input_image_base64.unwrap_or_default(),
             "quant": "auto",
             "offload": "auto",
         });

@@ -74,6 +74,8 @@ pub struct LedgerSummary {
     pub last_24h_jobs: i64,
     pub total_gpu_seconds: f64,
     pub total_completion_tokens: i64,
+    pub avg_tok_per_sec: Option<f64>,
+    pub avg_ttft_ms: Option<f64>,
     pub by_modality: Vec<ModalitySummary>,
 }
 
@@ -235,12 +237,19 @@ impl Ledger {
     pub fn summary(&self) -> Result<LedgerSummary> {
         let conn = self.read_conn.lock().unwrap();
         let cutoff = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
-        let (total_jobs, total_gpu_seconds, total_completion_tokens): (i64, f64, i64) = conn
-            .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(gpu_seconds), 0.0), COALESCE(SUM(completion_tokens), 0) FROM jobs",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
+        let (total_jobs, total_gpu_seconds, total_completion_tokens, avg_tok_per_sec, avg_ttft_ms): (
+            i64,
+            f64,
+            i64,
+            Option<f64>,
+            Option<f64>,
+        ) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(gpu_seconds), 0.0), COALESCE(SUM(completion_tokens), 0), \
+             AVG(CASE WHEN tok_per_sec > 0 THEN tok_per_sec END), \
+             AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END) FROM jobs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
         let last_24h_jobs: i64 = conn.query_row(
             "SELECT COUNT(*) FROM jobs WHERE created_at >= ?1",
             params![cutoff],
@@ -275,6 +284,8 @@ impl Ledger {
             last_24h_jobs,
             total_gpu_seconds,
             total_completion_tokens,
+            avg_tok_per_sec,
+            avg_ttft_ms,
             by_modality,
         })
     }
