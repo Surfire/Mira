@@ -19,6 +19,16 @@ use crate::ledger::{JobRecord, Ledger, WorkflowRecord};
 use crate::telemetry::{TelemetryHub, WslGpuTelemetry};
 
 const WSL_WARM_PORT: u16 = 18091;
+const WSL_COMFY_H3_PORT: u16 = 18189;
+
+pub fn is_wsl_h3_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("wsl/minimax-h3")
+        || lower.starts_with("wsl/sulphur")
+        || lower.contains("minimax-h3")
+        || lower.contains("sulphur-3")
+        || lower.contains("sulphur3")
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImageGenRequest {
@@ -292,12 +302,16 @@ impl WslRunner {
         snap
     }
 
-    /// Immediately shut down any warm WSL worker and verify VRAM drops back to idle.
+    /// Immediately shut down any warm WSL worker (both diffusers :18091 and ComfyUI-H3 :18189)
+    /// and verify VRAM drops back to idle.
     pub async fn unload_warm_worker(&self) -> Result<WslGpuTelemetry> {
         let (_, _, host) = self.require_cfg()?;
         let cmd = format!(
             "curl -fsS --max-time 3 -X POST http://127.0.0.1:{WSL_WARM_PORT}/shutdown >/dev/null 2>&1 || true; \
-             if [ -f /tmp/mira-warm/pgid ]; then PGID=$(cat /tmp/mira-warm/pgid); kill -TERM -$PGID 2>/dev/null || true; sleep 0.5; kill -KILL -$PGID 2>/dev/null || true; rm -f /tmp/mira-warm/pgid; fi"
+             curl -fsS --max-time 3 -X POST http://127.0.0.1:{WSL_COMFY_H3_PORT}/interrupt >/dev/null 2>&1 || true; \
+             for f in /tmp/mira-warm/pgid /tmp/mira-comfy-h3/pgid; do \
+               if [ -f \"$f\" ]; then PGID=$(cat \"$f\"); kill -TERM -$PGID 2>/dev/null || true; sleep 0.4; kill -KILL -$PGID 2>/dev/null || true; rm -f \"$f\"; fi; \
+             done"
         );
         let _ = Command::new("ssh")
             .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", &host, &cmd])
@@ -759,6 +773,9 @@ if not used_ms:
             "quant": "auto",
             "offload": "auto",
         });
+        if is_wsl_h3_model(&model) {
+            return self.spawn_comfy_h3_job("image", model, payload, 1800);
+        }
         self.spawn_warm_media_job("image", model, payload, 1800)
     }
 
@@ -794,7 +811,60 @@ if not used_ms:
             "quant": "auto",
             "offload": "auto",
         });
+        if is_wsl_h3_model(&model) {
+            return self.spawn_comfy_h3_job("video", model, payload, 3600);
+        }
         self.spawn_warm_media_job("video", model, payload, 3600)
+    }
+
+    fn spawn_comfy_h3_job(
+        self: &Arc<Self>,
+        modality: &str,
+        model: String,
+        mut payload: serde_json::Value,
+        timeout_secs: u64,
+    ) -> Result<String> {
+        let (node_id, cfg, _) = self.require_cfg()?;
+        let prefix = if modality == "image" { "img" } else { "vid" };
+        let job_id = format!("{prefix}-{}", &Uuid::new_v4().to_string()[..8]);
+
+        let worker_path = self.workers_dir.join("wsl_comfy_h3.py");
+        let script = fs::read_to_string(&worker_path)
+            .with_context(|| format!("missing {}", worker_path.display()))?;
+
+        let ttl_secs = parse_duration_secs(cfg.idle_ttl.as_deref().unwrap_or("5m"), 300).max(60);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("idle_ttl_secs".to_string(), serde_json::json!(ttl_secs));
+        }
+
+        let payload_file = std::env::temp_dir().join(format!("mira_h3_payload_{job_id}.json"));
+        fs::write(&payload_file, serde_json::to_vec(&payload)?)?;
+
+        let wf_req = WorkflowRunRequest {
+            name: format!("wsl-h3-{modality}"),
+            script,
+            args: vec!["job_payload.json".to_string()],
+            input_files: vec![WorkflowInputFile {
+                name: "job_payload.json".to_string(),
+                path: payload_file.to_string_lossy().into_owned(),
+            }],
+            modality: modality.to_string(),
+            model: Some(model.clone()),
+            timeout_secs,
+        };
+
+        let cancel_rx = self
+            .jobs
+            .create_job(job_id.clone(), modality.to_string(), node_id, model);
+        let runner = Arc::clone(self);
+        let jid = job_id.clone();
+        tokio::spawn(async move {
+            runner
+                .execute_workflow_inner(jid, wf_req, cancel_rx, false, true)
+                .await;
+            let _ = fs::remove_file(&payload_file);
+        });
+        Ok(job_id)
     }
 
     fn spawn_warm_media_job(
@@ -843,6 +913,19 @@ if not used_ms:
             );
             return Ok(());
         }
+
+        // Ensure ComfyUI-H3 (:18189) releases VRAM before starting diffusers warm worker (:18091).
+        let _ = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                host,
+                "if [ -f /tmp/mira-comfy-h3/pgid ]; then PGID=$(cat /tmp/mira-comfy-h3/pgid); kill -TERM -$PGID 2>/dev/null || true; sleep 0.4; kill -KILL -$PGID 2>/dev/null || true; rm -f /tmp/mira-comfy-h3/pgid; fi",
+            ])
+            .output()
+            .await;
 
         // Upload latest wsl_cuda_runner.py and launch detached warm server with idle_ttl
         self.jobs
@@ -1284,16 +1367,20 @@ if not used_ms:
         let runner = Arc::clone(self);
         let jid = job_id.clone();
         tokio::spawn(async move {
-            runner.execute_workflow(jid, req, cancel_rx).await;
+            runner
+                .execute_workflow_inner(jid, req, cancel_rx, true, false)
+                .await;
         });
         Ok(job_id)
     }
 
-    async fn execute_workflow(
+    async fn execute_workflow_inner(
         self: Arc<Self>,
         job_id: String,
         req: WorkflowRunRequest,
         mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+        unload_before: bool,
+        use_system_python: bool,
     ) {
         let Ok((node_name, cfg, host)) = self.require_cfg() else {
             self.jobs.finish_job(
@@ -1310,7 +1397,9 @@ if not used_ms:
         let _gpu_guard = self.gpu_lock.lock().await;
 
         // Free warm worker VRAM before running an arbitrary custom GPU workflow
-        let _ = self.unload_warm_worker().await;
+        if unload_before {
+            let _ = self.unload_warm_worker().await;
+        }
 
         let created_at = Utc::now().to_rfc3339();
         let wf_id = format!("wfr-{}", &Uuid::new_v4().to_string()[..8]);
@@ -1499,6 +1588,15 @@ if not used_ms:
         } else {
             ""
         };
+        let exec_invocation = if use_system_python {
+            format!(
+                "setsid -w bash -c 'echo $$ > {remote_pid}; exec \"$@\"' _ python3 {remote_dir}/workflow.py {escaped_args}"
+            )
+        } else {
+            format!(
+                "UV_BIN=$({uv_expr}); setsid -w bash -c 'echo $$ > {remote_pid}; exec \"$@\"' _ \"$UV_BIN\" run --script {remote_dir}/workflow.py {escaped_args}"
+            )
+        };
         let remote_exec = format!(
             "set -euo pipefail; \
              export PATH=\"$HOME/.local/bin:/usr/lib/wsl/lib:/usr/local/cuda/bin:$PATH\"; \
@@ -1514,9 +1612,8 @@ if not used_ms:
              export MIRA_JOB_DIR={remote_dir}; \
              export PYTHONUNBUFFERED=1; \
              mkdir -p \"$HF_HOME\" \"$MODELSCOPE_CACHE\" \"$UV_CACHE_DIR\" \"$MIRA_OUT_DIR\"; \
-             UV_BIN=$({uv_expr}); \
              cd {remote_dir}; \
-             setsid bash -c 'echo $$ > {remote_pid}; exec \"$@\"' _ \"$UV_BIN\" run --script {remote_dir}/workflow.py {escaped_args}",
+             {exec_invocation}",
             cache_dir = shell_quote(&cache_dir),
             hf_ep = shell_quote(&hf_endpoint),
         );
@@ -1697,6 +1794,17 @@ if not used_ms:
             )
         };
 
+        let primary_art = artifacts
+            .iter()
+            .find(|a| {
+                a.ends_with(".png")
+                    || a.ends_with(".jpg")
+                    || a.ends_with(".mp4")
+                    || a.ends_with(".wav")
+            })
+            .cloned()
+            .or_else(|| artifacts.first().cloned());
+
         self.jobs
             .finish_job(&job_id, final_status, artifacts.clone(), err_msg.clone());
         self.ledger
@@ -1718,7 +1826,7 @@ if not used_ms:
                 avg_power_w: avg_pw,
                 gpu_seconds: Some((elapsed * 100.0).round() / 100.0),
                 estimated_cu: None,
-                artifact_path: artifacts.first().cloned(),
+                artifact_path: primary_art,
                 summary: Some(req.name.clone()),
                 error: err_msg,
             })
@@ -1856,5 +1964,14 @@ mod tests {
     #[test]
     fn shell_quote_escapes_single_quotes() {
         assert_eq!(shell_quote("a'b"), "'a'\"'\"'b'");
+    }
+
+    #[test]
+    fn detects_wsl_h3_and_sulphur_models() {
+        assert!(is_wsl_h3_model("wsl/minimax-h3-image"));
+        assert!(is_wsl_h3_model("wsl/minimax-h3-video"));
+        assert!(is_wsl_h3_model("wsl/sulphur-3"));
+        assert!(!is_wsl_h3_model("Tongyi-MAI/Z-Image-Turbo"));
+        assert!(!is_wsl_h3_model("Wan-AI/Wan2.2-TI2V-5B-Diffusers"));
     }
 }

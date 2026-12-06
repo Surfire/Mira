@@ -319,7 +319,8 @@
 
         <div class="studio-composer surface">
           <div class="preset-row" id="img-presets">
-            <button type="button" class="chip active" data-node="wsl_cuda" data-model="Tongyi-MAI/Z-Image-Turbo" data-steps="8" data-guidance="0.0">WSL · Z-Image-Turbo (快)</button>
+            <button type="button" class="chip active" data-node="wsl_cuda" data-model="wsl/minimax-h3-image" data-steps="6" data-guidance="1.0">WSL · MiniMax-H3-Image Q4 (参考编辑推荐 · 6步)</button>
+            <button type="button" class="chip" data-node="wsl_cuda" data-model="Tongyi-MAI/Z-Image-Turbo" data-steps="8" data-guidance="0.0">WSL · Z-Image-Turbo (快)</button>
             <button type="button" class="chip" data-node="mac_local" data-model="nativ-community/MiniMax-H3-Image-8bit" data-steps="6" data-guidance="0.0">Mac · MiniMax-H3-Image 8-bit</button>
             <button type="button" class="chip" data-node="mac_local" data-model="cguldogan/MiniMax-H3-Image-MLX-4bit" data-steps="6" data-guidance="0.0">Mac · MiniMax-H3-Image 4-bit</button>
             <button type="button" class="chip chip-colab" data-node="colab" data-model="colab/minimax-h3-image" data-steps="6" data-guidance="0.0">Colab · MiniMax-H3-Image (2K 精品)</button>
@@ -350,10 +351,10 @@
             </div>
           </div>
           <div class="inline-drawer hidden" id="img-opts-drawer">
-            <div class="mini-field wide"><label>自定义模型（HF / ModelScope / 无审查权重）</label><input id="img-model" type="text" value="Tongyi-MAI/Z-Image-Turbo" /></div>
+            <div class="mini-field wide"><label>自定义模型（HF / ModelScope / 无审查权重）</label><input id="img-model" type="text" value="wsl/minimax-h3-image" /></div>
             <div class="mini-field"><label>节点</label><select id="img-node"><option value="wsl_cuda">WSL 4070 Ti Super</option><option value="mac_local">Mac M5 Max MLX</option><option value="colab" data-i18n="node.colab_gpu">Colab 弹性云端 GPU</option></select></div>
-            <div class="mini-field"><label>Steps</label><input id="img-steps" type="number" value="8" min="1" max="60" /></div>
-            <div class="mini-field"><label>Guidance</label><input id="img-guidance" type="number" step="0.5" value="0.0" /></div>
+            <div class="mini-field"><label>Steps</label><input id="img-steps" type="number" value="6" min="1" max="60" /></div>
+            <div class="mini-field"><label>Guidance</label><input id="img-guidance" type="number" step="0.5" value="1.0" /></div>
             <div class="mini-field"><label>Seed (-1 随机)</label><input id="img-seed" type="number" value="-1" /></div>
             <div class="mini-field"><label>参考图重绘强度</label><input id="img-strength" type="number" step="0.05" min="0.1" max="1.0" value="0.65" /></div>
             <div class="mini-field wide"><label>加速 / 风格 LoRA</label><input id="img-lora" type="text" placeholder="可选 HF 仓库或本地 .safetensors" /></div>
@@ -388,8 +389,9 @@
 
         <div class="studio-composer surface">
           <div class="preset-row" id="vid-presets">
-            <button type="button" class="chip active" data-node="wsl_cuda" data-model="Wan-AI/Wan2.2-TI2V-5B-Diffusers" data-steps="40" data-frames="49" data-fps="24" data-size="1280x704">WSL · Wan2.2 5B 720P 精品 (40步)</button>
-            <button type="button" class="chip" data-node="wsl_cuda" data-model="Wan-AI/Wan2.2-TI2V-5B-Diffusers" data-steps="32" data-frames="49" data-fps="24" data-size="960x544">WSL · Wan2.2 5B 均衡 (32步)</button>
+            <button type="button" class="chip active" data-node="wsl_cuda" data-model="wsl/minimax-h3-video" data-steps="8" data-frames="90" data-fps="24" data-size="960x544">WSL · MiniMax-H3 Q4 (8步有声)</button>
+            <button type="button" class="chip" data-node="wsl_cuda" data-model="wsl/sulphur-3" data-steps="8" data-frames="90" data-fps="24" data-size="960x544">WSL · Sulphur-3 Q4 (无审查有声)</button>
+            <button type="button" class="chip" data-node="wsl_cuda" data-model="Wan-AI/Wan2.2-TI2V-5B-Diffusers" data-steps="40" data-frames="49" data-fps="24" data-size="1280x704">WSL · Wan2.2 5B 720P 精品 (40步)</button>
             <button type="button" class="chip" data-node="mac_local" data-model="PipeNetwork/MiniMax-H3-MLX-8bit" data-steps="24" data-frames="49" data-fps="24" data-size="1280x704">Mac · MiniMax-H3 8-bit (音画同步)</button>
             <button type="button" class="chip chip-colab" data-node="colab" data-model="colab/minimax-h3-video" data-steps="8" data-frames="121" data-fps="24" data-size="1280x704">Colab · MiniMax-H3 (音画同步)</button>
             <button type="button" class="chip chip-colab" data-node="colab" data-model="colab/sulphur-3" data-steps="8" data-frames="121" data-fps="24" data-size="1280x704">Colab · Sulphur-3 (无审查有声)</button>
@@ -419,11 +421,11 @@
             </div>
           </div>
           <div class="inline-drawer hidden" id="vid-opts-drawer">
-            <div class="mini-field wide"><label>模型（HF / ModelScope / 自定义）</label><input id="vid-model" type="text" value="Wan-AI/Wan2.2-TI2V-5B-Diffusers" /></div>
+            <div class="mini-field wide"><label>模型（HF / ModelScope / 自定义）</label><input id="vid-model" type="text" value="wsl/minimax-h3-video" /></div>
             <div class="mini-field"><label>节点</label><select id="vid-node"><option value="wsl_cuda">WSL 4070 Ti Super</option><option value="mac_local">Mac M5 Max MLX</option><option value="colab" data-i18n="node.colab_gpu">Colab 弹性云端 GPU</option></select></div>
-            <div class="mini-field"><label>帧数 (4k+1)</label><input id="vid-frames" type="number" value="49" min="9" max="121" step="4" /></div>
+            <div class="mini-field"><label>帧数 (4k+1)</label><input id="vid-frames" type="number" value="90" min="9" max="124" step="1" /></div>
             <div class="mini-field"><label>FPS</label><input id="vid-fps" type="number" value="24" min="8" max="30" /></div>
-            <div class="mini-field"><label>Steps</label><input id="vid-steps" type="number" value="40" min="4" max="60" /></div>
+            <div class="mini-field"><label>Steps</label><input id="vid-steps" type="number" value="8" min="4" max="60" /></div>
             <div class="mini-field"><label>Guidance</label><input id="vid-guidance" type="number" step="0.5" value="5.0" /></div>
             <div class="mini-field"><label>Seed (-1 随机)</label><input id="vid-seed" type="number" value="-1" /></div>
             <div class="mini-field wide"><label>加速 / 风格 LoRA</label><input id="vid-lora" type="text" placeholder="可选 4 步加速 LoRA" /></div>

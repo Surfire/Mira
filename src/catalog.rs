@@ -1008,6 +1008,52 @@ pub async fn build_unified_catalog(
     if let Some(ref report) = wsl_report {
         models.extend(wsl_report_to_catalog(report));
     }
+    if wsl.is_enabled() {
+        for (id, name, modality, size_gb, steps, detail) in [
+            (
+                "wsl/minimax-h3-image",
+                "MiniMax-H3-Image Q4_K_M (WSL)",
+                "image",
+                10.78,
+                6,
+                "WSL RTX GGUF · 6步 · 参考人像编辑推荐",
+            ),
+            (
+                "wsl/minimax-h3-video",
+                "MiniMax-H3-Video Q4_K (WSL)",
+                "video",
+                10.64,
+                8,
+                "WSL RTX GGUF · 8步 Turbo 音画同步",
+            ),
+            (
+                "wsl/sulphur-3",
+                "Sulphur-3 Q4_K_M (WSL)",
+                "video",
+                10.77,
+                8,
+                "WSL RTX GGUF · 无审查音画同步",
+            ),
+        ] {
+            if !models.iter().any(|m| m.node == "wsl_cuda" && m.id == id) {
+                models.push(CatalogModel {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    node: "wsl_cuda".to_string(),
+                    modality: modality.to_string(),
+                    source: "builtin".to_string(),
+                    repo_or_url: id.to_string(),
+                    size_gb: Some(size_gb),
+                    status: "available".to_string(),
+                    pinned: false,
+                    deletable: false,
+                    default_steps: Some(steps),
+                    default_guidance: Some(1.0),
+                    detail: detail.to_string(),
+                });
+            }
+        }
+    }
 
     // 4. colab Drive receipt + gate profiles
     if colab.is_enabled() {
