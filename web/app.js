@@ -20,6 +20,21 @@ const state = {
   vidSize: "1280x704",
   musicModel: "mlx-community/MiniMax-Music3-8bit",
   musicDur: 30,
+  musicChips: { genre: null, vocal: null, tempo: null },
+  musicUndo: null,
+  musicInspireIdx: 0,
+  ledgerCollapsed: localStorage.getItem("mira.ledgerCollapsed") !== "false",
+  overviewCharts: null,
+  lastOverviewSummary: null,
+  versionInfo: {
+    name: "Mira",
+    version: "0.1.0-alpha.2",
+    slogan_zh: "用爱与 Gemini 打造",
+    slogan_en: "Crafted with ♥ and Gemini",
+    repo: "https://github.com/Surfire/Mira",
+    license: "MIT",
+  },
+  updateInfo: null,
   activeJobs: { image: null, video: null, music: null },
 };
 
@@ -63,7 +78,15 @@ async function loadLocale(loc) {
       const k = el.dataset.i18n;
       if (state.dict[k]) el.textContent = state.dict[k];
     });
+    document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
+      const k = el.dataset.i18nPlaceholder;
+      if (state.dict[k]) el.placeholder = state.dict[k];
+    });
     populateModelSelects();
+    applyLedgerCollapseState();
+    renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
+    renderAboutModal();
+    if (state.updateInfo) renderUpdateStatus(state.updateInfo);
     if (state.models.length) renderModelsTable();
     if (state.nodes.length) renderComputeNodes();
     const activeView = document.querySelector(".view.active")?.id?.replace("view-", "");
@@ -209,9 +232,267 @@ function renderModelsTable() {
     .join("");
 }
 
+function applyLedgerCollapseState() {
+  const sec = $("ledger-section");
+  const wrap = $("ledger-body-wrap");
+  const btn = $("btn-toggle-ledger");
+  if (!sec || !wrap || !btn) return;
+  const collapsed = Boolean(state.ledgerCollapsed);
+  sec.classList.toggle("is-collapsed", collapsed);
+  wrap.classList.toggle("hidden", collapsed);
+  btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  btn.textContent = collapsed ? t("ledger.expand", "展开") : t("ledger.collapse", "收起");
+}
+
+function toggleLedgerCollapse() {
+  state.ledgerCollapsed = !state.ledgerCollapsed;
+  localStorage.setItem("mira.ledgerCollapsed", state.ledgerCollapsed ? "true" : "false");
+  applyLedgerCollapseState();
+}
+
+function parseChartTs(ts) {
+  if (ts == null) return 0;
+  if (typeof ts === "number") return ts < 1e12 ? ts * 1000 : ts;
+  const n = Number(ts);
+  if (!Number.isNaN(n) && String(ts).trim() !== "") return n < 1e12 ? n * 1000 : n;
+  const d = Date.parse(ts);
+  return Number.isNaN(d) ? 0 : d;
+}
+
+function fmtShortClock(ms) {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function renderMemoryChart(series) {
+  const el = $("chart-memory");
+  const pillsEl = $("chart-memory-pills");
+  if (!el || !pillsEl) return;
+  const rows = Array.isArray(series) ? series : [];
+  const macPts = rows
+    .filter((r) => /mac|local|apple/i.test(String(r.node || "")))
+    .map((r) => ({ ts: parseChartTs(r.ts), val: Number(r.used_gb) || 0, total: Number(r.total_gb) || 0 }))
+    .sort((a, b) => a.ts - b.ts);
+  const wslPts = rows
+    .filter((r) => /wsl|cuda|remote|gpu/i.test(String(r.node || "")))
+    .map((r) => ({ ts: parseChartTs(r.ts), val: Number(r.used_gb) || 0, total: Number(r.total_gb) || 0 }))
+    .sort((a, b) => a.ts - b.ts);
+
+  const pills = [];
+  if (macPts.length) {
+    const lastMac = macPts[macPts.length - 1];
+    pills.push(`<span class="chart-pill is-green">Mac ${lastMac.val.toFixed(1)} GB</span>`);
+  }
+  if (wslPts.length) {
+    const lastWsl = wslPts[wslPts.length - 1];
+    pills.push(`<span class="chart-pill is-amber">WSL ${lastWsl.val.toFixed(1)} GB</span>`);
+  }
+  pillsEl.innerHTML = pills.join("");
+
+  if (!macPts.length && !wslPts.length) {
+    el.innerHTML = `<div class="chart-empty">${escapeHtml(t("charts.empty", "暂无采样数据"))}</div>`;
+    return;
+  }
+
+  const allVals = [...macPts, ...wslPts].map((p) => p.val);
+  const maxVal = Math.max(...allVals, 1);
+  const maxY = Math.max(8, Math.ceil((maxVal * 1.18) / 8) * 8);
+  const W = 340, H = 122, L = 34, R = 332, T = 10, B = 100;
+  const plotW = R - L, plotH = B - T;
+
+  const buildPath = (pts) => {
+    if (!pts.length) return { line: "", area: "", last: null };
+    const coords = pts.map((p, i) => {
+      const x = pts.length === 1 ? L + plotW / 2 : L + (i / (pts.length - 1)) * plotW;
+      const y = B - Math.min(1, Math.max(0, p.val / maxY)) * plotH;
+      return [x, y];
+    });
+    const line = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+    const area = coords.length > 1
+      ? `${L},${B} ${line} ${coords[coords.length - 1][0].toFixed(1)},${B}`
+      : "";
+    return { line, area, last: coords[coords.length - 1] };
+  };
+
+  const macSvg = buildPath(macPts);
+  const wslSvg = buildPath(wslPts);
+  const allTs = [...macPts, ...wslPts].map((p) => p.ts).filter(Boolean).sort((a, b) => a - b);
+  const tStart = allTs.length ? fmtShortClock(allTs[0]) : "";
+  const tEnd = allTs.length ? fmtShortClock(allTs[allTs.length - 1]) : "";
+  const midYVal = Math.round(maxY / 2);
+
+  el.innerHTML = `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${escapeAttr(t("charts.memory_title", "节点资源趋势"))}">
+    <line class="chart-grid-line" x1="${L}" y1="${T}" x2="${R}" y2="${T}" />
+    <line class="chart-grid-line" x1="${L}" y1="${(T + B) / 2}" x2="${R}" y2="${(T + B) / 2}" />
+    <line class="chart-grid-line" x1="${L}" y1="${B}" x2="${R}" y2="${B}" />
+    <text class="chart-axis-text" x="${L - 4}" y="${T + 3}" text-anchor="end">${maxY}G</text>
+    <text class="chart-axis-text" x="${L - 4}" y="${(T + B) / 2 + 3}" text-anchor="end">${midYVal}G</text>
+    <text class="chart-axis-text" x="${L - 4}" y="${B + 3}" text-anchor="end">0G</text>
+    ${macSvg.area ? `<polygon points="${macSvg.area}" fill="var(--green)" fill-opacity="0.11" />` : ""}
+    ${wslSvg.area ? `<polygon points="${wslSvg.area}" fill="var(--amber)" fill-opacity="0.14" />` : ""}
+    ${macSvg.line ? `<polyline points="${macSvg.line}" fill="none" stroke="var(--green)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />` : ""}
+    ${wslSvg.line ? `<polyline points="${wslSvg.line}" fill="none" stroke="var(--amber)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />` : ""}
+    ${macSvg.last ? `<circle cx="${macSvg.last[0].toFixed(1)}" cy="${macSvg.last[1].toFixed(1)}" r="3.2" fill="var(--green)" />` : ""}
+    ${wslSvg.last ? `<circle cx="${wslSvg.last[0].toFixed(1)}" cy="${wslSvg.last[1].toFixed(1)}" r="3.2" fill="var(--amber)" />` : ""}
+    ${tStart ? `<text class="chart-axis-text" x="${L}" y="${H - 4}" text-anchor="start">${escapeHtml(tStart)}</text>` : ""}
+    ${tEnd && tEnd !== tStart ? `<text class="chart-axis-text" x="${R}" y="${H - 4}" text-anchor="end">${escapeHtml(tEnd)}</text>` : ""}
+  </svg>
+  <div class="chart-legend">
+    <div class="chart-legend-items">
+      <span class="chart-legend-item"><span class="chart-legend-dot" style="background:var(--green)"></span>${escapeHtml(t("charts.mac_mem", "Mac 内存"))}</span>
+      <span class="chart-legend-item"><span class="chart-legend-dot" style="background:var(--amber)"></span>${escapeHtml(t("charts.wsl_vram", "WSL 显存"))}</span>
+    </div>
+    <span>GB</span>
+  </div>`;
+}
+
+function renderModalityChart(modalityCounts, summary) {
+  const el = $("chart-modality");
+  const pillsEl = $("chart-modality-pills");
+  if (!el || !pillsEl) return;
+
+  const counts = { chat: 0, image: 0, video: 0, music: 0, voice: 0 };
+  const addRow = (mod, cnt) => {
+    const m = String(mod || "").toLowerCase();
+    const n = Number(cnt) || 0;
+    if (m === "chat" || m === "vision") counts.chat += n;
+    else if (m === "image") counts.image += n;
+    else if (m === "video") counts.video += n;
+    else if (m === "music") counts.music += n;
+    else if (m === "tts" || m === "asr" || m === "voice") counts.voice += n;
+  };
+
+  if (Array.isArray(modalityCounts) && modalityCounts.length) {
+    for (const r of modalityCounts) addRow(r.modality, r.total ?? r.total_jobs ?? r.succeeded ?? 0);
+  } else if (Array.isArray(summary?.by_modality)) {
+    for (const r of summary.by_modality) addRow(r.modality, r.total_jobs ?? r.succeeded_jobs ?? 0);
+  }
+
+  const rows = [
+    { key: "chat", label: t("mod.chat", "对话 · 识图"), val: counts.chat, color: "var(--amber)" },
+    { key: "image", label: t("mod.image", "生图"), val: counts.image, color: "#D48A34" },
+    { key: "video", label: t("mod.video", "生视频"), val: counts.video, color: "#B87222" },
+    { key: "music", label: t("mod.music", "音乐"), val: counts.music, color: "var(--green)" },
+    { key: "voice", label: t("mod.voice", "语音 · 转写"), val: counts.voice, color: "#6F8A73" },
+  ];
+  const total = rows.reduce((acc, r) => acc + r.val, 0);
+  pillsEl.innerHTML = `<span class="chart-pill">${total}</span>`;
+
+  if (total === 0) {
+    el.innerHTML = `<div class="chart-empty">${escapeHtml(t("charts.empty", "暂无采样数据"))}</div>`;
+    return;
+  }
+
+  const maxVal = Math.max(...rows.map((r) => r.val), 1);
+  const W = 340, H = 136, labelX = 76, trackX = 82, trackW = 220;
+  const barRows = rows
+    .map((r, idx) => {
+      const y = 8 + idx * 25;
+      const bw = r.val > 0 ? Math.max(4, (r.val / maxVal) * trackW) : 0;
+      return `<text class="chart-bar-label" x="${labelX}" y="${y + 12}" text-anchor="end">${escapeHtml(r.label)}</text>
+        <rect x="${trackX}" y="${y + 3}" width="${trackW}" height="12" rx="4" fill="var(--well-bg)" />
+        ${bw > 0 ? `<rect x="${trackX}" y="${y + 3}" width="${bw.toFixed(1)}" height="12" rx="4" fill="${r.color}" />` : ""}
+        <text class="chart-bar-val" x="${trackX + trackW + 8}" y="${y + 12}" text-anchor="start">${r.val}</text>`;
+    })
+    .join("");
+
+  el.innerHTML = `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${escapeAttr(t("charts.modality_title", "模态产出分布"))}">${barRows}</svg>`;
+}
+
+function renderLlmChart(series) {
+  const el = $("chart-llm");
+  const pillsEl = $("chart-llm-pills");
+  if (!el || !pillsEl) return;
+
+  const pts = (Array.isArray(series) ? series : [])
+    .filter((r) => r.tok_per_sec != null && Number(r.tok_per_sec) > 0)
+    .map((r) => ({
+      ts: parseChartTs(r.ts),
+      tps: Number(r.tok_per_sec) || 0,
+      ttft: r.ttft_ms != null && Number(r.ttft_ms) > 0 ? Number(r.ttft_ms) : null,
+    }))
+    .sort((a, b) => a.ts - b.ts);
+
+  if (!pts.length) {
+    pillsEl.innerHTML = "";
+    el.innerHTML = `<div class="chart-empty">${escapeHtml(t("charts.empty", "暂无采样数据"))}</div>`;
+    return;
+  }
+
+  const tpsVals = pts.map((p) => p.tps);
+  const peakTps = Math.max(...tpsVals);
+  const avgTps = tpsVals.reduce((a, b) => a + b, 0) / tpsVals.length;
+  const ttftPts = pts.filter((p) => p.ttft != null);
+  const avgTtft = ttftPts.length ? ttftPts.reduce((a, b) => a + b.ttft, 0) / ttftPts.length : null;
+
+  pillsEl.innerHTML = [
+    `<span class="chart-pill is-amber">${escapeHtml(t("charts.peak", "峰值"))} ${peakTps.toFixed(1)} tok/s</span>`,
+    `<span class="chart-pill">${escapeHtml(t("charts.avg", "均值"))} ${avgTps.toFixed(1)}</span>`,
+    avgTtft != null ? `<span class="chart-pill is-green">TTFT ${Math.round(avgTtft)}ms</span>` : "",
+  ].filter(Boolean).join("");
+
+  const maxY = Math.max(20, Math.ceil((peakTps * 1.18) / 10) * 10);
+  const maxTtft = ttftPts.length ? Math.max(...ttftPts.map((p) => p.ttft), 50) * 1.15 : 100;
+  const W = 340, H = 122, L = 34, R = 332, T = 10, B = 100;
+  const plotW = R - L, plotH = B - T;
+
+  const coords = pts.map((p, i) => {
+    const x = pts.length === 1 ? L + plotW / 2 : L + (i / (pts.length - 1)) * plotW;
+    const y = B - Math.min(1, Math.max(0, p.tps / maxY)) * plotH;
+    const ty = p.ttft != null ? B - Math.min(1, Math.max(0, p.ttft / maxTtft)) * plotH : null;
+    return { x, y, ty };
+  });
+
+  const line = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+  const area = coords.length > 1 ? `${L},${B} ${line} ${coords[coords.length - 1].x.toFixed(1)},${B}` : "";
+  const ttftLine = coords.filter((c) => c.ty != null).map((c) => `${c.x.toFixed(1)},${c.ty.toFixed(1)}`).join(" ");
+  const dots = coords.map((c) => `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="2.6" fill="var(--amber)" />`).join("");
+
+  el.innerHTML = `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${escapeAttr(t("charts.llm_title", "文本推理性能走势"))}">
+    <line class="chart-grid-line" x1="${L}" y1="${T}" x2="${R}" y2="${T}" />
+    <line class="chart-grid-line" x1="${L}" y1="${(T + B) / 2}" x2="${R}" y2="${(T + B) / 2}" />
+    <line class="chart-grid-line" x1="${L}" y1="${B}" x2="${R}" y2="${B}" />
+    <text class="chart-axis-text" x="${L - 4}" y="${T + 3}" text-anchor="end">${maxY}</text>
+    <text class="chart-axis-text" x="${L - 4}" y="${(T + B) / 2 + 3}" text-anchor="end">${Math.round(maxY / 2)}</text>
+    <text class="chart-axis-text" x="${L - 4}" y="${B + 3}" text-anchor="end">0</text>
+    ${area ? `<polygon points="${area}" fill="var(--amber)" fill-opacity="0.14" />` : ""}
+    ${ttftLine && coords.filter((c) => c.ty != null).length > 1 ? `<polyline points="${ttftLine}" fill="none" stroke="var(--green)" stroke-width="1.5" stroke-dasharray="3 3" stroke-linecap="round" />` : ""}
+    ${coords.length > 1 ? `<polyline points="${line}" fill="none" stroke="var(--amber)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />` : ""}
+    ${dots}
+    <text class="chart-axis-text" x="${L}" y="${H - 4}" text-anchor="start">#1</text>
+    ${pts.length > 1 ? `<text class="chart-axis-text" x="${R}" y="${H - 4}" text-anchor="end">#${pts.length}</text>` : ""}
+  </svg>
+  <div class="chart-legend">
+    <div class="chart-legend-items">
+      <span class="chart-legend-item"><span class="chart-legend-dot" style="background:var(--amber)"></span>tok/s</span>
+      <span class="chart-legend-item"><span class="chart-legend-dot" style="background:var(--green)"></span>TTFT ms</span>
+    </div>
+    <span>${pts.length} ${state.locale === "zh-CN" ? "次" : "runs"}</span>
+  </div>`;
+}
+
+function renderOverviewCharts(charts, summary) {
+  renderMemoryChart(charts?.memory_series || []);
+  renderModalityChart(charts?.modality_counts || [], summary);
+  renderLlmChart(charts?.llm_series || []);
+}
+
 async function refreshOverview() {
   try {
-    const data = await apiJson("/api/overview");
+    const [overviewRes, chartsRes] = await Promise.allSettled([
+      apiJson("/api/overview"),
+      apiJson("/api/overview/charts"),
+    ]);
+    if (overviewRes.status !== "fulfilled") throw overviewRes.reason;
+    const data = overviewRes.value;
+    state.lastOverviewSummary = data.summary || null;
+    if (chartsRes.status === "fulfilled") {
+      state.overviewCharts = chartsRes.value;
+    }
+
     renderTelemetry(data.telemetry);
     if (data.summary) {
       const s = data.summary;
@@ -241,7 +522,14 @@ async function refreshOverview() {
       $("mod-music-cnt").textContent = musCnt;
       $("mod-voice-cnt").textContent = voiceCnt;
     }
+
+    renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
+
     const jobs = data.recent_jobs || [];
+    const totalCount = data.summary?.total_jobs ?? jobs.length;
+    if ($("ledger-count-badge")) $("ledger-count-badge").textContent = String(totalCount);
+    applyLedgerCollapseState();
+
     $("ledger-tbody").innerHTML = jobs.length
       ? jobs
           .map((j) => {
@@ -261,7 +549,7 @@ async function refreshOverview() {
               <td>${pill(j.status)}</td>
               <td>${escapeHtml(speed)}</td>
               <td>${escapeHtml(vram)}</td>
-              <td>${j.status !== "running" ? `<button class="danger-link" data-del-job="${escapeAttr(j.id)}">删除</button>` : ""}</td>
+              <td>${j.status !== "running" ? `<button class="danger-link" data-del-job="${escapeAttr(j.id)}">${escapeHtml(t("action.delete", "删除"))}</button>` : ""}</td>
             </tr>`;
           })
           .join("")
@@ -578,12 +866,36 @@ function syncStudioNodeSelects() {
   }
 }
 
+const COLAB_PRIORITY_PRESETS = ["A100", "G4,A100", "G4,H100,A100"];
+
+function parseColabOrderCsv(str) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of String(str || "").split(",")) {
+    const tok = raw.trim().toUpperCase();
+    if (tok && !seen.has(tok)) {
+      seen.add(tok);
+      out.push(tok);
+    }
+  }
+  return out;
+}
+
+function syncColabPriorityCustomVisibility() {
+  const sel = $("node-colab-priority-preset");
+  const wrap = $("node-colab-priority-custom-wrap");
+  if (!sel || !wrap) return;
+  wrap.classList.toggle("hidden", sel.value !== "custom");
+}
+
 function renderColabWorkbenchHtml(node) {
   const cw = state.colabWorkbench || {};
   const cState = cw.state || node.status || (node.enabled ? "sleeping" : "disabled");
-  const candidates = Array.isArray(cw.accelerator_candidates) && cw.accelerator_candidates.length
-    ? cw.accelerator_candidates
-    : ["G4", "H100", "A100"];
+  const nodeOrder = Array.isArray(node.accelerator_order) && node.accelerator_order.length ? node.accelerator_order : null;
+  const candidates = nodeOrder
+    || (Array.isArray(cw.accelerator_candidates) && cw.accelerator_candidates.length ? cw.accelerator_candidates : ["G4", "H100", "A100"]);
+  const fallbackSecs = node.fallback_timeout_secs ?? cw.fallback_timeout_secs ?? 60;
+  const idleMin = node.idle_timeout_min ?? cw.idle_timeout_min ?? 10;
   const activeAcc = (cw.accelerator || "").toUpperCase();
   const chainHtml = candidates
     .map((acc) => {
@@ -618,13 +930,17 @@ function renderColabWorkbenchHtml(node) {
   return `<div class="colab-workbench" data-colab-panel>
     <div class="colab-control-row">
       <div class="colab-chain">
-        <span class="node-meta-k" style="margin-right:4px">${escapeHtml(t("colab.fallback_chain", "GPU 回退链"))}</span>
+        <span class="node-meta-k" style="margin-right:4px">${escapeHtml(t("colab.priority_label", "GPU 优先级"))}</span>
         ${chainHtml}
       </div>
       <div class="inline-actions">
         <button type="button" class="btn-soft" data-colab-act="wake" ${canWake ? "" : "disabled"}>${escapeHtml(t("action.wake", "唤醒"))}</button>
         <button type="button" class="btn-soft" data-colab-act="stop" ${isSleeping ? "disabled" : ""}>${escapeHtml(t("action.stop", "休眠"))}</button>
       </div>
+    </div>
+    <div class="colab-policy-row">
+      <span class="pill">${escapeHtml(t("colab.fallback_badge", "单卡探测"))} ${escapeHtml(String(fallbackSecs))}s</span>
+      <span class="pill">${escapeHtml(t("colab.idle_badge", "空闲自动释放"))} ${escapeHtml(String(idleMin))} min</span>
     </div>
     <div class="colab-vlm-bar">
       <div class="inline-actions">
@@ -637,6 +953,7 @@ function renderColabWorkbenchHtml(node) {
         <button type="button" class="btn-soft" data-colab-vlm="sleep">${escapeHtml(t("colab.vlm_sleep", "休眠 VLM"))}</button>
       </div>
     </div>
+    <div class="colab-autowake-hint">⚡ ${escapeHtml(t("colab.autowake_hint", "colab/qwen3.8-27b-heretic 请求自动拉起"))}</div>
     <div class="node-foot hidden" data-colab-status></div>
     <details class="colab-wf-details">
       <summary>
@@ -678,9 +995,16 @@ function renderComputeNodes() {
       const endpoint = n.ssh_host || n.base_url || (kind === "local_mac" ? "127.0.0.1 (Local)" : "-");
       const caps = Array.isArray(n.capabilities) ? n.capabilities : [];
       const cacheParts = [];
-      if (n.model_cache_dir) cacheParts.push(n.model_cache_dir);
-      if (n.model_cache_max_gb) cacheParts.push(`${n.model_cache_max_gb} GB`);
-      if (n.idle_ttl != null) cacheParts.push(`TTL ${n.idle_ttl}s`);
+      if (kind === "colab_gate") {
+        const ord = Array.isArray(n.accelerator_order) && n.accelerator_order.length ? n.accelerator_order : ["G4", "H100", "A100"];
+        cacheParts.push(ord.join(" → "));
+        cacheParts.push(`${n.fallback_timeout_secs ?? 60}s`);
+        cacheParts.push(`${n.idle_timeout_min ?? 10}m idle`);
+      } else {
+        if (n.model_cache_dir) cacheParts.push(n.model_cache_dir);
+        if (n.model_cache_max_gb) cacheParts.push(`${n.model_cache_max_gb} GB`);
+        if (n.idle_ttl != null) cacheParts.push(`TTL ${n.idle_ttl}s`);
+      }
       const defaultModels = [n.default_image_model, n.default_video_model].filter(Boolean).map((m) => m.split("/").pop()).join(" · ");
       const probe = state.nodeProbes[n.id];
       const probeHtml = probe
@@ -774,8 +1098,11 @@ function setNodeModalKind(kind) {
   const isColab = kind === "colab_gate";
   $("node-field-ssh").classList.toggle("hidden", !isRemote);
   $("node-field-url").classList.toggle("hidden", isRemote);
+  $("node-colab-config")?.classList.toggle("hidden", !isColab);
+  $("node-field-idle-ttl")?.classList.toggle("hidden", isColab);
   $("node-field-cache-dir").classList.toggle("hidden", isColab);
   $("node-field-cache-max").classList.toggle("hidden", isColab);
+  if (isColab) syncColabPriorityCustomVisibility();
   if (state.nodeModal.mode === "create") {
     if (isColab && !$("node-base-url").value.trim()) {
       $("node-base-url").value = "http://127.0.0.1:18788";
@@ -832,6 +1159,19 @@ function openNodeModal(existingNode = null) {
     $("node-hf-endpoint").value = existingNode.hf_endpoint || "";
     $("node-default-img").value = existingNode.default_image_model || "";
     $("node-default-vid").value = existingNode.default_video_model || "";
+    const orderArr = Array.isArray(existingNode.accelerator_order) && existingNode.accelerator_order.length
+      ? existingNode.accelerator_order.map((x) => String(x).trim().toUpperCase()).filter(Boolean)
+      : ["G4", "H100", "A100"];
+    const orderCsv = orderArr.join(",");
+    if (COLAB_PRIORITY_PRESETS.includes(orderCsv)) {
+      $("node-colab-priority-preset").value = orderCsv;
+      $("node-colab-priority-custom").value = orderCsv;
+    } else {
+      $("node-colab-priority-preset").value = "custom";
+      $("node-colab-priority-custom").value = orderCsv;
+    }
+    $("node-colab-fallback-timeout").value = String(existingNode.fallback_timeout_secs ?? 60);
+    $("node-colab-idle-timeout").value = String(existingNode.idle_timeout_min ?? 10);
     setNodeModalKind(kind);
     setNodeWizardStep(2);
   } else {
@@ -852,6 +1192,10 @@ function openNodeModal(existingNode = null) {
     $("node-hf-endpoint").value = "";
     $("node-default-img").value = "Tongyi-MAI/Z-Image-Turbo";
     $("node-default-vid").value = "Wan-AI/Wan2.2-TI2V-5B-Diffusers";
+    $("node-colab-priority-preset").value = "G4,A100";
+    $("node-colab-priority-custom").value = "G4,A100";
+    $("node-colab-fallback-timeout").value = "60";
+    $("node-colab-idle-timeout").value = "10";
     setNodeModalKind("remote_ssh");
     setNodeWizardStep(1);
   }
@@ -864,6 +1208,21 @@ function collectNodeDraft() {
   const id = ($("node-id").value.trim() || slugifyNodeId(label, kind));
   const idleRaw = $("node-idle-ttl").value.trim();
   const cacheMaxRaw = $("node-cache-max-gb").value.trim();
+  let acceleratorOrder = null;
+  let fallbackTimeoutSecs = null;
+  let idleTimeoutMin = null;
+  if (kind === "colab_gate") {
+    const presetVal = $("node-colab-priority-preset")?.value || "G4,H100,A100";
+    const csv = presetVal === "custom" ? ($("node-colab-priority-custom")?.value || "") : presetVal;
+    const parsed = parseColabOrderCsv(csv);
+    acceleratorOrder = parsed.length ? parsed : ["G4", "H100", "A100"];
+    const fbRaw = $("node-colab-fallback-timeout")?.value.trim();
+    const idRaw = $("node-colab-idle-timeout")?.value.trim();
+    const fbNum = fbRaw ? parseInt(fbRaw, 10) : 60;
+    const idNum = idRaw ? parseInt(idRaw, 10) : 10;
+    fallbackTimeoutSecs = Number.isFinite(fbNum) && fbNum > 0 ? fbNum : 60;
+    idleTimeoutMin = Number.isFinite(idNum) && idNum > 0 ? idNum : 10;
+  }
   const payload = {
     id,
     kind,
@@ -871,12 +1230,15 @@ function collectNodeDraft() {
     enabled: $("node-enabled").checked,
     ssh_host: kind === "remote_ssh" ? ($("node-ssh-host").value.trim() || null) : null,
     base_url: kind !== "remote_ssh" ? ($("node-base-url").value.trim() || null) : null,
-    idle_ttl: idleRaw !== "" ? parseInt(idleRaw, 10) : null,
+    idle_ttl: kind !== "colab_gate" && idleRaw !== "" ? parseInt(idleRaw, 10) : null,
     model_cache_dir: kind !== "colab_gate" ? ($("node-cache-dir").value.trim() || null) : null,
     model_cache_max_gb: kind !== "colab_gate" && cacheMaxRaw !== "" ? parseFloat(cacheMaxRaw) : null,
     hf_endpoint: $("node-hf-endpoint").value.trim() || null,
     default_image_model: $("node-default-img").value.trim() || null,
     default_video_model: $("node-default-vid").value.trim() || null,
+    accelerator_order: acceleratorOrder,
+    fallback_timeout_secs: fallbackTimeoutSecs,
+    idle_timeout_min: idleTimeoutMin,
   };
   return payload;
 }
@@ -1333,6 +1695,498 @@ async function runVideoGen() {
   }
 }
 
+/* --- Music Studio AI Songwriter, Style Chips & Random Inspiration --- */
+const MUSIC_CHIP_META = {
+  genre: {
+    indie_folk: { zh: "独立民谣", en: "Indie Folk", tag: "Warm acoustic indie folk, fingerpicked acoustic guitar, soft upright piano" },
+    city_pop: { zh: "City Pop", en: "City Pop", tag: "Retro 80s Japanese City Pop, glossy Rhodes electric piano, funky slap bass, breezy groove" },
+    guofeng: { zh: "国风抒情", en: "Guofeng Ballad", tag: "Cinematic Chinese Guofeng ballad, expressive guzheng, bamboo dizi flute, lush orchestral strings" },
+    lofi: { zh: "Lo-Fi", en: "Lo-Fi", tag: "Chill Lo-Fi hip-hop beats, warm dusty vinyl texture, mellow jazz Rhodes chords" },
+    cinematic: { zh: "影视配乐", en: "Cinematic Score", tag: "Sweeping orchestral cinematic soundtrack, soaring strings, warm brass swell, resonant percussion" },
+    electronic: { zh: "电子氛围", en: "Ambient Synth", tag: "Dreamy ambient synthwave, shimmering arpeggios, wide atmospheric pads, crisp electronic pulse" },
+  },
+  vocal: {
+    female: { zh: "温柔女声", en: "Soft Female Vocal", tag: "intimate gentle female vocal" },
+    male: { zh: "磁性男声", en: "Warm Male Vocal", tag: "warm husky baritone male vocal" },
+    cantonese: { zh: "粤语人声", en: "Cantonese Vocal", tag: "expressive Cantonese vocal, classic Hong Kong pop timbre" },
+    instrumental: { zh: "纯音乐", en: "Instrumental", tag: "pure instrumental arrangement, no vocals" },
+  },
+  tempo: {
+    slow: { zh: "慢板", en: "Slow", tag: "slow tender ballad tempo, 72 BPM" },
+    medium: { zh: "中板", en: "Medium", tag: "relaxed mid-tempo groove, 96 BPM" },
+    upbeat: { zh: "轻快", en: "Upbeat", tag: "upbeat bright energetic tempo, 122 BPM" },
+  },
+};
+
+const MUSIC_INSPIRATIONS = [
+  {
+    titleZh: "夏夜雨后单车民谣",
+    titleEn: "Summer Rain Indie Folk",
+    idea: "夏夜雨后骑着单车穿过橘色路灯回家的温柔心情",
+    genre: "indie_folk",
+    vocal: "female",
+    tempo: "medium",
+    instrumental: false,
+    duration: 60,
+    prompt: "Warm acoustic indie folk, 94 BPM, fingerpicked acoustic guitar, soft upright piano, subtle brush drums, intimate Mandarin female vocal, nostalgic summer evening warmth",
+    lyrics: `[Intro]
+(轻柔木吉他分解和弦与夏夜微风)
+
+[Verse]
+阵雨刚刚停在街角便利店门口
+积水倒映着橘黄路灯轻轻颤抖
+单车链条转动着未说完的温柔
+晚风把湿漉漉的发梢吹向身后
+
+[Chorus]
+踩着星光慢慢往回家的路走
+所有疲惫都融化在夏夜的微风
+如果时间能停在这首歌的节奏
+就让今晚的月色陪我多停留一分钟
+
+[Bridge]
+远处高架桥的车灯连成一条银河
+耳边回响着那句轻轻的晚安承诺
+
+[Outro]
+(吉他渐弱，轻声哼唱收尾)`,
+  },
+  {
+    titleZh: "霓虹海滨 City Pop",
+    titleEn: "Neon Coastline City Pop",
+    idea: "傍晚沿着海滨公路开车兜风，粉色晚霞与霓虹闪烁的复古浪漫",
+    genre: "city_pop",
+    vocal: "female",
+    tempo: "upbeat",
+    instrumental: false,
+    duration: 60,
+    prompt: "Retro 80s Japanese City Pop, 118 BPM, glossy Rhodes electric piano, funky slap bass, crisp snare groove, shimmering synth brass, breezy Mandarin female vocal",
+    lyrics: `[Intro]
+(复古合成器铜管与轻快贝斯律动切入)
+
+[Verse]
+晚霞把海平面染成微醺的粉红
+摇下车窗听见海浪拍打着节奏
+收音机正播放八十年代的旧梦
+后视镜里的城市亮起霓虹闪烁
+
+[Chorus]
+沿着海岸线一直开到夜色尽头
+把烦恼丢进咸咸海风里随波漂流
+心跳跟着复古鼓点自由地舞动
+这一刻你就是夏夜最亮的霓虹
+
+[Bridge]
+挡风玻璃映出漫天流动的星河
+副驾驶的笑声让夜色不再寂寞
+
+[Outro]
+(电钢琴solo与贝斯律动缓缓淡出)`,
+  },
+  {
+    titleZh: "江南烟雨国风抒情",
+    titleEn: "Misty Jiangnan Guofeng",
+    idea: "烟雨朦胧的江南古镇，石板桥边一袭青衫遥望故人的思念",
+    genre: "guofeng",
+    vocal: "male",
+    tempo: "slow",
+    instrumental: false,
+    duration: 60,
+    prompt: "Cinematic Chinese Guofeng ballad, 74 BPM, expressive guzheng plucks, melancholic bamboo dizi flute, sweeping strings, warm husky Mandarin male vocal, poetic atmosphere",
+    lyrics: `[Intro]
+(古筝流水泛音，竹笛悠远吹响)
+
+[Verse]
+细雨打湿青石板与画舫船篷
+远山如墨晕开在江南的朦胧
+折一枝柳色寄给渡口的秋风
+灯火阑珊处谁曾与我共茶浓
+
+[Chorus]
+烟雨落满桥头，旧梦何处重逢
+一曲离愁随流水淌过岁月匆匆
+哪怕山海相隔，心事仍与你相通
+待来年春风再起，仍记初见惊鸿
+
+[Bridge]
+檐下风铃轻响，翻开泛黄的诗行
+墨迹未干处，仍是那年星河滚烫
+
+[Outro]
+(竹笛与弦乐渐远，余韵悠长)`,
+  },
+  {
+    titleZh: "午夜港风粤语情歌",
+    titleEn: "Midnight Hong Kong Cantonese Ballad",
+    idea: "凌晨维港渡轮与叮叮车灯影中，克制而深情的粤语思念",
+    genre: "indie_folk",
+    vocal: "cantonese",
+    tempo: "slow",
+    instrumental: false,
+    duration: 60,
+    prompt: "Classic Hong Kong Cantonese pop ballad, 76 BPM, warm grand piano, lush acoustic strings, soft electric guitar fills, expressive emotional Cantonese vocal",
+    lyrics: `[Intro]
+(清澈钢琴独奏与温暖弦乐铺垫)
+
+[Verse]
+夜色轻轻落喺维港嘅微风里
+街灯拉长我独自归家嘅背影
+叮叮车声穿过霓虹闪烁嘅城
+脑海依然记得你温柔嘅笑声
+
+[Chorus]
+纵使岁月匆匆流走唔肯暂停
+仍想为你留住这一刻最真心情
+夜深人静听见海浪轻声回应
+你系我生命里最温柔嘅风景
+
+[Bridge]
+如果某天街角再次与你擦肩
+愿这一句保重仍能温暖彼此心田
+
+[Outro]
+(钢琴轻缓收束，人声低吟渐隐)`,
+  },
+  {
+    titleZh: "Midnight Rain Lo-Fi (EN)",
+    titleEn: "Midnight Rain Lo-Fi (EN)",
+    idea: "Late-night study session by a rain-streaked window with warm tea and quiet hope",
+    genre: "lofi",
+    vocal: "female",
+    tempo: "medium",
+    instrumental: false,
+    duration: 60,
+    prompt: "Chill Lo-Fi indie pop, 88 BPM, warm vinyl crackle, mellow Rhodes chords, soft muted bass, airy intimate English female vocal, cozy midnight rain atmosphere",
+    lyrics: `[Intro]
+(Soft rain drops and warm vinyl Rhodes chords)
+
+[Verse]
+Raindrops trace a silver line across the glass
+Streetlights blur in amber while the hours pass
+Steam curls slowly upward from a porcelain cup
+Quiet little melodies to lift my spirit up
+
+[Chorus]
+Hold on to the midnight glow, breathe it in slow
+Every scattered thought can find a gentle flow
+Underneath the falling rain we are safe and warm
+Finding little pockets of peace inside the storm
+
+[Bridge]
+Pages turn in rhythm with the distant train
+Tomorrow waits in sunlight past the windowpane
+
+[Outro]
+(Mellow Rhodes chords fade with gentle rain)`,
+  },
+  {
+    titleZh: "Starlight Horizon Synthwave (EN)",
+    titleEn: "Starlight Horizon Synthwave (EN)",
+    idea: "Cruising beneath a starry desert sky toward a glowing golden sunrise",
+    genre: "electronic",
+    vocal: "male",
+    tempo: "upbeat",
+    instrumental: false,
+    duration: 60,
+    prompt: "Dreamy melodic synthwave, 118 BPM, shimmering analog arpeggios, wide atmospheric pads, crisp retro drums, soaring warm English male vocal, cinematic horizon feel",
+    lyrics: `[Intro]
+(Shimmering analog synth arpeggios rising over wide pads)
+
+[Verse]
+Headlights cutting through the silver desert night
+Countless constellations burning clear and bright
+Every mile behind us turns to fading dust
+Chasing down a skyline built on hope and trust
+
+[Chorus]
+We are racing toward the starlight horizon
+Feel the midnight pulse begin to rise again
+Hands up to the wind beneath the open sky
+Watch the golden morning wake and come alive
+
+[Bridge]
+Static clears away and every shadow breaks
+A brand new song is waiting as the sunrise wakes
+
+[Outro]
+(Soaring synth lead and warm pads fading into dawn)`,
+  },
+];
+
+function setMusicDuration(dur) {
+  const allowed = [15, 30, 60, 120];
+  let best = 30;
+  let minDiff = Infinity;
+  const target = Number(dur) || 30;
+  for (const d of allowed) {
+    const diff = Math.abs(d - target);
+    if (diff < minDiff) {
+      minDiff = diff;
+      best = d;
+    }
+  }
+  state.musicDur = best;
+  $("music-dur-group")?.querySelectorAll(".seg-btn").forEach((b) => {
+    b.classList.toggle("active", parseInt(b.dataset.dur, 10) === best);
+  });
+}
+
+function syncMusicChipUi() {
+  for (const group of ["genre", "vocal", "tempo"]) {
+    const row = $(`music-${group}-chips`);
+    if (!row) continue;
+    row.querySelectorAll(".style-chip").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.val === state.musicChips[group]);
+    });
+  }
+}
+
+function applyMusicChipsToPrompt() {
+  const parts = [];
+  if (state.musicChips.genre && MUSIC_CHIP_META.genre[state.musicChips.genre]) {
+    parts.push(MUSIC_CHIP_META.genre[state.musicChips.genre].tag);
+  }
+  if (state.musicChips.tempo && MUSIC_CHIP_META.tempo[state.musicChips.tempo]) {
+    parts.push(MUSIC_CHIP_META.tempo[state.musicChips.tempo].tag);
+  }
+  if (state.musicChips.vocal && MUSIC_CHIP_META.vocal[state.musicChips.vocal]) {
+    parts.push(MUSIC_CHIP_META.vocal[state.musicChips.vocal].tag);
+  }
+  if (parts.length) {
+    $("music-prompt").value = parts.join(", ");
+  }
+}
+
+function saveMusicUndoSnapshot() {
+  state.musicUndo = {
+    prompt: $("music-prompt").value,
+    lyrics: $("music-lyrics").value,
+    instrumental: $("music-instrumental").checked,
+    duration: state.musicDur,
+    chips: { ...state.musicChips },
+  };
+}
+
+function undoMusicCompose() {
+  const saved = state.musicUndo;
+  if (!saved) return;
+  $("music-prompt").value = saved.prompt;
+  $("music-lyrics").value = saved.lyrics;
+  $("music-instrumental").checked = Boolean(saved.instrumental);
+  setMusicDuration(saved.duration);
+  state.musicChips = { ...(saved.chips || { genre: null, vocal: null, tempo: null }) };
+  syncMusicChipUi();
+  state.musicUndo = null;
+  $("btn-music-undo")?.classList.add("hidden");
+  const metaEl = $("music-ai-meta");
+  if (metaEl) {
+    metaEl.textContent = "";
+    metaEl.classList.add("hidden");
+    metaEl.classList.remove("is-error");
+  }
+}
+
+async function generateMusicWithAi() {
+  const btn = $("btn-music-ai");
+  const undoBtn = $("btn-music-undo");
+  const metaEl = $("music-ai-meta");
+  const rawIdea = $("music-idea").value.trim();
+  const chipGenre = state.musicChips.genre ? MUSIC_CHIP_META.genre[state.musicChips.genre] : null;
+  const chipVocal = state.musicChips.vocal ? MUSIC_CHIP_META.vocal[state.musicChips.vocal] : null;
+  const chipTempo = state.musicChips.tempo ? MUSIC_CHIP_META.tempo[state.musicChips.tempo] : null;
+  const locKey = state.locale === "zh-CN" ? "zh" : "en";
+  const fallbackIdea = [chipGenre?.[locKey], chipVocal?.[locKey], chipTempo?.[locKey]].filter(Boolean).join(" · ")
+    || $("music-prompt").value.trim()
+    || (state.locale === "zh-CN" ? "温柔治愈的独立民谣歌曲" : "Warm healing acoustic song");
+
+  btn.disabled = true;
+  btn.textContent = t("music.ai_working", "作曲写词中...");
+  metaEl.classList.add("hidden");
+  metaEl.classList.remove("is-error");
+
+  try {
+    const res = await apiJson("/api/prompts/music", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        idea: rawIdea || fallbackIdea,
+        genre: chipGenre ? chipGenre[locKey] : null,
+        mood: null,
+        vocal: chipVocal ? chipVocal[locKey] : ($("music-instrumental").checked ? (state.locale === "zh-CN" ? "纯音乐" : "Instrumental") : null),
+        tempo: chipTempo ? chipTempo[locKey] : null,
+        language: state.locale,
+        chat_model: null,
+      }),
+    });
+
+    saveMusicUndoSnapshot();
+    if (res.prompt) $("music-prompt").value = res.prompt;
+    if (res.lyrics != null) $("music-lyrics").value = res.lyrics;
+    if (typeof res.instrumental === "boolean") {
+      $("music-instrumental").checked = res.instrumental;
+      if (res.instrumental) {
+        state.musicChips.vocal = "instrumental";
+        syncMusicChipUi();
+      } else if (state.musicChips.vocal === "instrumental") {
+        state.musicChips.vocal = null;
+        syncMusicChipUi();
+      }
+    }
+    if (res.duration_sec) setMusicDuration(res.duration_sec);
+
+    undoBtn.classList.remove("hidden");
+    const shortChat = (res.chat_model || "").split("/").pop();
+    const sec = res.duration_ms != null ? `${(res.duration_ms / 1000).toFixed(1)}s` : "";
+    metaEl.textContent = [shortChat, sec].filter(Boolean).join(" · ");
+    metaEl.classList.toggle("hidden", !metaEl.textContent);
+  } catch (err) {
+    metaEl.textContent = err.message;
+    metaEl.classList.remove("hidden");
+    metaEl.classList.add("is-error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t("music.ai_compose", "✨ AI 作曲写词");
+  }
+}
+
+function applyRandomMusicInspiration() {
+  saveMusicUndoSnapshot();
+  const tpl = MUSIC_INSPIRATIONS[state.musicInspireIdx % MUSIC_INSPIRATIONS.length];
+  state.musicInspireIdx = (state.musicInspireIdx + 1) % MUSIC_INSPIRATIONS.length;
+
+  state.musicChips = { genre: tpl.genre, vocal: tpl.vocal, tempo: tpl.tempo };
+  syncMusicChipUi();
+  $("music-idea").value = tpl.idea;
+  $("music-prompt").value = tpl.prompt;
+  $("music-lyrics").value = tpl.lyrics;
+  $("music-instrumental").checked = Boolean(tpl.instrumental);
+  setMusicDuration(tpl.duration);
+
+  $("btn-music-undo")?.classList.remove("hidden");
+  const metaEl = $("music-ai-meta");
+  if (metaEl) {
+    metaEl.textContent = `🎲 ${state.locale === "zh-CN" ? tpl.titleZh : tpl.titleEn}`;
+    metaEl.classList.remove("hidden", "is-error");
+  }
+}
+
+/* --- Version Pill, Auto-Update Check & About Mira Modal --- */
+function formatVersionTag(ver) {
+  const s = String(ver || "").trim();
+  if (!s) return "v0.1.0-alpha.2";
+  return s.startsWith("v") ? s : `v${s}`;
+}
+
+function renderAboutModal() {
+  const info = state.versionInfo || {};
+  const tag = formatVersionTag(info.version);
+  if ($("sidebar-version-text")) $("sidebar-version-text").textContent = tag;
+  if ($("about-version-badge")) $("about-version-badge").textContent = tag;
+  if ($("about-slogan")) {
+    $("about-slogan").textContent = state.locale === "zh-CN"
+      ? (info.slogan_zh || t("about.slogan", "用爱与 Gemini 打造"))
+      : (info.slogan_en || t("about.slogan", "Crafted with ♥ and Gemini"));
+  }
+  if ($("about-license-badge")) {
+    $("about-license-badge").textContent = info.license
+      ? (state.locale === "zh-CN" ? `${info.license} 开源协议` : `${info.license} License`)
+      : t("about.license", "MIT 开源协议");
+  }
+  if ($("about-repo-link") && info.repo) {
+    $("about-repo-link").href = info.repo;
+  }
+}
+
+async function loadVersionInfo() {
+  try {
+    const data = await apiJson("/api/version");
+    if (data && typeof data === "object") {
+      state.versionInfo = { ...state.versionInfo, ...data };
+    }
+  } catch {
+    // Keep built-in fallback version metadata
+  }
+  renderAboutModal();
+}
+
+function renderUpdateStatus(info, errMsg = null) {
+  const statusEl = $("about-update-status");
+  const notesEl = $("about-release-notes");
+  const dotEl = $("sidebar-update-dot");
+  if (!statusEl || !notesEl) return;
+
+  statusEl.className = "about-update-msg";
+  notesEl.classList.add("hidden");
+  notesEl.textContent = "";
+
+  if (errMsg) {
+    statusEl.classList.add("is-err");
+    statusEl.textContent = errMsg;
+    return;
+  }
+  if (!info) {
+    statusEl.textContent = "";
+    return;
+  }
+
+  if (dotEl) dotEl.classList.toggle("hidden", !info.update_available);
+
+  if (info.update_available) {
+    statusEl.classList.add("is-update");
+    const latestTag = formatVersionTag(info.latest);
+    const linkHtml = info.release_url
+      ? ` <a class="link-btn" href="${escapeAttr(info.release_url)}" target="_blank" rel="noopener">${escapeHtml(t("about.open_release", "查看 Release ↗"))}</a>`
+      : "";
+    statusEl.innerHTML = `${escapeHtml(t("about.update_available", "发现新版本"))}: <strong class="mono-input">${escapeHtml(latestTag)}</strong>${linkHtml}`;
+    if (info.release_notes) {
+      notesEl.textContent = String(info.release_notes).trim().slice(0, 600);
+      notesEl.classList.remove("hidden");
+    }
+  } else if (info.status === "no_releases") {
+    statusEl.classList.add("is-ok");
+    statusEl.textContent = `✓ ${t("about.no_releases", "当前为最新开发版（尚未发布正式 Release）")}`;
+  } else {
+    statusEl.classList.add("is-ok");
+    const curTag = formatVersionTag(info.current || state.versionInfo?.version);
+    statusEl.textContent = `✓ ${t("about.up_to_date", "当前已是最新版本")} (${curTag})`;
+  }
+}
+
+async function checkForUpdates(force = true) {
+  const btn = $("btn-check-update");
+  const statusEl = $("about-update-status");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = t("about.checking", "正在检查更新...");
+  }
+  if (statusEl) {
+    statusEl.className = "about-update-msg";
+    statusEl.textContent = t("about.checking", "正在检查更新...");
+  }
+  try {
+    const res = await apiJson(`/api/update/check${force ? "?force=true" : ""}`);
+    state.updateInfo = res;
+    renderUpdateStatus(res);
+  } catch (err) {
+    renderUpdateStatus(null, err.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = t("about.check_update", "检查更新");
+    }
+  }
+}
+
+function openAboutModal() {
+  renderAboutModal();
+  if (state.updateInfo) {
+    renderUpdateStatus(state.updateInfo);
+  } else {
+    renderUpdateStatus(null);
+  }
+  $("about-modal").classList.remove("hidden");
+}
+
 async function runMusicGen() {
   const prompt = $("music-prompt").value.trim();
   if (!prompt) return;
@@ -1507,6 +2361,7 @@ function bindEvents() {
       closeVideoLightbox();
       $("meta-modal").classList.add("hidden");
       $("node-modal").classList.add("hidden");
+      $("about-modal").classList.add("hidden");
       return;
     }
     if ((e.metaKey || e.altKey) && e.key >= "1" && e.key <= "7") {
@@ -1518,8 +2373,15 @@ function bindEvents() {
   $("btn-theme").addEventListener("click", () => setTheme(state.theme === "dark" ? "light" : "dark"));
   $("btn-locale").addEventListener("click", () => loadLocale(state.locale === "zh-CN" ? "en-US" : "zh-CN"));
   $("btn-settings").addEventListener("click", () => $("settings-popover").classList.toggle("hidden"));
+  $("btn-about-mira").addEventListener("click", openAboutModal);
+  $("btn-about-close").addEventListener("click", () => $("about-modal").classList.add("hidden"));
+  $("about-modal").addEventListener("click", (e) => {
+    if (e.target.id === "about-modal") $("about-modal").classList.add("hidden");
+  });
+  $("btn-check-update").addEventListener("click", () => checkForUpdates(true));
 
   $("btn-refresh-overview").addEventListener("click", refreshOverview);
+  $("btn-toggle-ledger").addEventListener("click", toggleLedgerCollapse);
   $("btn-probe-wsl").addEventListener("click", async () => { await apiJson("/api/wsl/probe"); refreshOverview(); });
   $("btn-wsl-unload").addEventListener("click", async () => { await apiJson("/api/wsl/unload", { method: "POST" }); refreshOverview(); });
   $("btn-colab-probe").addEventListener("click", async () => { await apiJson("/api/colab/status"); refreshOverview(); });
@@ -1598,6 +2460,7 @@ function bindEvents() {
     state.nodeModal.idTouched = true;
     $("node-id-preview").textContent = `id: ${$("node-id").value.trim() || "..."}`;
   });
+  $("node-colab-priority-preset").addEventListener("change", syncColabPriorityCustomVisibility);
   $("btn-node-test").addEventListener("click", testNodeDraft);
   $("node-step-2").addEventListener("submit", saveNodeDraft);
 
@@ -1739,6 +2602,37 @@ function bindEvents() {
     ta.value = `${ta.value.trimEnd()}\n${b.textContent}\n`;
     ta.focus();
   });
+  $("music-style-chips").addEventListener("click", (e) => {
+    const btn = e.target.closest(".style-chip");
+    const row = btn?.closest("[data-chip-group]");
+    if (!btn || !row) return;
+    const group = row.dataset.chipGroup;
+    const val = btn.dataset.val;
+    state.musicChips[group] = state.musicChips[group] === val ? null : val;
+    if (group === "vocal") {
+      $("music-instrumental").checked = state.musicChips.vocal === "instrumental";
+    }
+    syncMusicChipUi();
+    applyMusicChipsToPrompt();
+  });
+  $("music-instrumental").addEventListener("change", (e) => {
+    if (e.target.checked) {
+      state.musicChips.vocal = "instrumental";
+    } else if (state.musicChips.vocal === "instrumental") {
+      state.musicChips.vocal = null;
+    }
+    syncMusicChipUi();
+  });
+  $("btn-music-ai").addEventListener("click", generateMusicWithAi);
+  $("btn-music-undo").addEventListener("click", undoMusicCompose);
+  $("btn-music-inspire").addEventListener("click", applyRandomMusicInspiration);
+  $("music-idea").addEventListener("keydown", (e) => {
+    if (e.isComposing) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      generateMusicWithAi();
+    }
+  });
 
   // Voice & Models tabs
   $("voice-tabs").addEventListener("click", (e) => {
@@ -1870,7 +2764,8 @@ function bindEvents() {
 (async function init() {
   setTheme(state.theme);
   bindEvents();
+  applyLedgerCollapseState();
   await loadLocale(state.locale);
-  await Promise.all([refreshOverview(), refreshVoices(), refreshNodes()]);
+  await Promise.all([refreshOverview(), refreshVoices(), refreshNodes(), loadVersionInfo()]);
   connectTelemetrySse();
 })();
