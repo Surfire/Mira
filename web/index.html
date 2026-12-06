@@ -281,7 +281,10 @@
                 <button type="button" class="seg-btn" data-size="768x1024">3:4</button>
                 <button type="button" class="seg-btn" data-size="768x768">768px</button>
               </div>
+              <button type="button" class="chip-btn chip-enhance" id="btn-img-enhance" data-i18n="enhance.btn">✨ 优化提示词</button>
+              <button type="button" class="chip-btn hidden" id="btn-img-undo-enhance" data-i18n="enhance.undo">撤销优化</button>
               <button type="button" class="chip-btn" id="btn-img-opts" data-i18n="action.advanced">参数</button>
+              <span class="enhance-meta hidden" id="img-enhance-meta"></span>
             </div>
             <div class="inline-actions">
               <button class="btn-soft hidden" id="btn-img-cancel" data-i18n="action.cancel">取消</button>
@@ -297,6 +300,7 @@
             <div class="mini-field"><label>参考图重绘强度</label><input id="img-strength" type="number" step="0.05" min="0.1" max="1.0" value="0.65" /></div>
             <div class="mini-field wide"><label>加速 / 风格 LoRA</label><input id="img-lora" type="text" placeholder="可选 HF 仓库或本地 .safetensors" /></div>
             <div class="mini-field"><label>LoRA 权重</label><input id="img-lora-scale" type="number" step="0.1" value="1.0" /></div>
+            <div class="mini-field wide"><label data-i18n="enhance.model_label">提示词优化模型</label><select id="img-enhance-model"><option value="" data-i18n="enhance.auto_model">自动选择本地对话模型</option></select></div>
             <div class="mini-field wide"><label>负向提示词</label><input id="img-neg" type="text" placeholder="可选" /></div>
           </div>
           <div class="job-strip hidden" id="img-monitor">
@@ -344,7 +348,10 @@
                 <button type="button" class="seg-btn" data-size="960x544">16:9 均衡</button>
                 <button type="button" class="seg-btn" data-size="704x1280">9:16 竖屏</button>
               </div>
+              <button type="button" class="chip-btn chip-enhance" id="btn-vid-enhance" data-i18n="enhance.btn">✨ 优化提示词</button>
+              <button type="button" class="chip-btn hidden" id="btn-vid-undo-enhance" data-i18n="enhance.undo">撤销优化</button>
               <button type="button" class="chip-btn" id="btn-vid-opts" data-i18n="action.advanced">参数</button>
+              <span class="enhance-meta hidden" id="vid-enhance-meta"></span>
             </div>
             <div class="inline-actions">
               <button class="btn-soft hidden" id="btn-vid-cancel" data-i18n="action.cancel">取消</button>
@@ -360,6 +367,7 @@
             <div class="mini-field"><label>Guidance</label><input id="vid-guidance" type="number" step="0.5" value="5.0" /></div>
             <div class="mini-field"><label>Seed (-1 随机)</label><input id="vid-seed" type="number" value="-1" /></div>
             <div class="mini-field wide"><label>加速 / 风格 LoRA</label><input id="vid-lora" type="text" placeholder="可选 4 步加速 LoRA" /></div>
+            <div class="mini-field wide"><label data-i18n="enhance.model_label">提示词优化模型</label><select id="vid-enhance-model"><option value="" data-i18n="enhance.auto_model">自动选择本地对话模型</option></select></div>
             <div class="mini-field wide"><label>负向提示词（Wan2.2 留空自动注入官方高质量负向词）</label><input id="vid-neg" type="text" placeholder="留空自动注入官方防伪影负向提示词" /></div>
           </div>
           <div class="job-strip hidden" id="vid-monitor">
@@ -534,13 +542,28 @@
             <p data-i18n="models.desc">管理本地模型热驻、WSL 磁盘缓存与 Agent PEP 723 脚本任务。</p>
           </div>
           <div class="seg-tabs" id="models-tabs">
-            <button class="seg-tab active" data-mtab="local" data-i18n="tab.local_models">本地模型</button>
+            <button class="seg-tab active" data-mtab="nodes" data-i18n="tab.compute_nodes">算力节点</button>
+            <button class="seg-tab" data-mtab="local" data-i18n="tab.local_models">本地模型</button>
             <button class="seg-tab" data-mtab="cache" data-i18n="tab.wsl_cache">WSL 缓存</button>
             <button class="seg-tab" data-mtab="flows" data-i18n="tab.workflows">Agent 工作流</button>
           </div>
         </header>
 
-        <div class="models-pane active" id="mtab-local">
+        <div class="models-pane active" id="mtab-nodes">
+          <div class="nodes-toolbar">
+            <div>
+              <h2 class="nodes-toolbar-title" data-i18n="nodes.section_title">已接入算力节点</h2>
+              <div class="node-foot" data-i18n="nodes.section_sub">统一管理本机 Apple Silicon、远端 SSH GPU 与弹性云端 Colab 网关。</div>
+            </div>
+            <div class="inline-actions">
+              <button class="btn-soft" id="btn-refresh-nodes" data-i18n="action.refresh">刷新</button>
+              <button class="btn-cta" id="btn-add-node" data-i18n="nodes.add">+ 添加算力节点</button>
+            </div>
+          </div>
+          <div class="compute-nodes-grid" id="compute-nodes-grid"></div>
+        </div>
+
+        <div class="models-pane" id="mtab-local">
           <section class="surface">
             <div class="section-head">
               <h2>Splash 自适应模型池</h2>
@@ -630,9 +653,153 @@ print("GPU:", gpu)
       </div>
       <div id="meta-body" class="meta-body"></div>
       <div class="composer-bar" style="margin-top:14px">
-        <a class="btn-soft" id="btn-meta-download" href="#" download data-i18n="action.download">下载</a>
+        <div class="inline-actions">
+          <div class="format-download-group hidden" id="meta-music-format-wrap">
+            <select class="format-select" id="meta-music-format" aria-label="Audio format">
+              <option value="flac" data-i18n="format.flac">FLAC 无损</option>
+              <option value="m4a" data-i18n="format.m4a">M4A 音频</option>
+              <option value="mp3" data-i18n="format.mp3">MP3 320k</option>
+              <option value="wav" data-i18n="format.wav">WAV 原档</option>
+            </select>
+            <a class="link-btn" id="btn-meta-music-download" href="#" download data-i18n="action.download">下载</a>
+          </div>
+          <a class="btn-soft" id="btn-meta-download" href="#" download data-i18n="action.download">下载</a>
+        </div>
         <button class="btn-cta" id="btn-meta-reuse" data-i18n="action.reuse_params">复用参数</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Video Theater Lightbox Modal -->
+  <div class="modal-backdrop lightbox-backdrop hidden" id="video-lightbox">
+    <div class="lightbox-card" role="dialog" aria-modal="true" aria-labelledby="lightbox-title">
+      <div class="lightbox-head">
+        <div class="inline-actions">
+          <h2 id="lightbox-title" data-i18n="lightbox.title">视频放映</h2>
+          <span class="pill" id="lightbox-meta-pill"></span>
+        </div>
+        <div class="inline-actions">
+          <a class="btn-soft" id="btn-lightbox-download" href="#" download data-i18n="action.download">下载</a>
+          <button class="btn-soft" id="btn-lightbox-close" data-i18n="action.close">关闭</button>
+        </div>
+      </div>
+      <div class="lightbox-stage">
+        <video id="lightbox-video" controls playsinline></video>
+      </div>
+      <div class="lightbox-caption" id="lightbox-caption"></div>
+    </div>
+  </div>
+
+  <!-- Compute Node Guided Onboarding / Edit Modal -->
+  <div class="modal-backdrop hidden" id="node-modal">
+    <div class="modal-card node-modal-card surface" role="dialog" aria-modal="true" aria-labelledby="node-modal-title">
+      <div class="section-head" style="margin-bottom:12px">
+        <div>
+          <h2 id="node-modal-title" data-i18n="nodes.wizard.add_title">添加算力节点</h2>
+          <div class="wizard-steps" id="node-wizard-steps">
+            <span class="wizard-step active" id="node-step-ind-1" data-i18n="nodes.wizard.step1">1. 选择节点类型</span>
+            <span class="wizard-step-sep">→</span>
+            <span class="wizard-step" id="node-step-ind-2" data-i18n="nodes.wizard.step2">2. 连接配置与测试</span>
+          </div>
+        </div>
+        <button type="button" class="btn-soft" id="btn-node-close" data-i18n="action.close">关闭</button>
+      </div>
+
+      <!-- Step 1: Choose Node Type -->
+      <div id="node-step-1" class="stack">
+        <div class="node-type-grid" id="node-type-grid">
+          <button type="button" class="node-type-card active" data-node-kind="remote_ssh">
+            <div class="node-type-top">
+              <span class="node-kicker">REMOTE SSH · CUDA</span>
+              <span class="pill pill-amber">SSH + uv</span>
+            </div>
+            <div class="node-type-title" data-i18n="nodes.wizard.remote_title">远端 SSH / WSL CUDA 节点</div>
+            <div class="node-type-desc" data-i18n="nodes.wizard.remote_desc">需提前配置 SSH 免密登录，并在远端主机安装 uv 与 NVIDIA 驱动。</div>
+          </button>
+          <button type="button" class="node-type-card" data-node-kind="colab_gate">
+            <div class="node-type-top">
+              <span class="node-kicker">ELASTIC CLOUD · GATE</span>
+              <span class="pill pill-green">G4 → H100 → A100</span>
+            </div>
+            <div class="node-type-title" data-i18n="nodes.wizard.colab_title">弹性云端 Colab 网关</div>
+            <div class="node-type-desc" data-i18n="nodes.wizard.colab_desc">接入本机运行的 Colab 18788 Gate 服务，自动按 G4 → H100 → A100 调度云端算力。</div>
+          </button>
+        </div>
+        <div class="composer-bar" style="margin-top:4px">
+          <span></span>
+          <button type="button" class="btn-cta" id="btn-node-next" data-i18n="nodes.wizard.next">下一步</button>
+        </div>
+      </div>
+
+      <!-- Step 2: Essential Fields + Advanced Details + Live Probe -->
+      <form id="node-step-2" class="stack hidden" novalidate>
+        <div class="node-form-grid">
+          <div class="mini-field">
+            <div class="node-foot-row">
+              <label for="node-label" data-i18n="nodes.wizard.label">节点名称</label>
+              <span class="mono-pill" id="node-id-preview"></span>
+            </div>
+            <input id="node-label" type="text" placeholder="e.g. Lab RTX GPU" required />
+          </div>
+          <div class="mini-field" id="node-field-ssh">
+            <label for="node-ssh-host" data-i18n="nodes.wizard.ssh_host">SSH 主机别名</label>
+            <input id="node-ssh-host" type="text" placeholder="e.g. gpu-host" />
+          </div>
+          <div class="mini-field hidden" id="node-field-url">
+            <label for="node-base-url" data-i18n="nodes.wizard.base_url">网关 Base URL</label>
+            <input id="node-base-url" type="text" placeholder="http://127.0.0.1:18788" />
+          </div>
+        </div>
+
+        <label class="check-pill">
+          <input type="checkbox" id="node-enabled" checked />
+          <span data-i18n="nodes.wizard.enabled">启用此节点</span>
+        </label>
+
+        <details class="node-adv-details" id="node-adv-details">
+          <summary data-i18n="nodes.wizard.advanced">高级配置（节点 ID、缓存与默认模型）</summary>
+          <div class="node-form-grid" style="margin-top:12px">
+            <div class="mini-field">
+              <label for="node-id" data-i18n="nodes.wizard.id">节点 ID</label>
+              <input id="node-id" type="text" class="mono-input" placeholder="remote_gpu" />
+            </div>
+            <div class="mini-field">
+              <label for="node-idle-ttl" data-i18n="nodes.wizard.idle_ttl">空闲自动释放 (秒)</label>
+              <input id="node-idle-ttl" type="number" min="0" step="30" placeholder="300" />
+            </div>
+            <div class="mini-field" id="node-field-cache-dir">
+              <label for="node-cache-dir" data-i18n="nodes.wizard.cache_dir">模型缓存目录</label>
+              <input id="node-cache-dir" type="text" class="mono-input" placeholder="~/.cache/mira/models" />
+            </div>
+            <div class="mini-field" id="node-field-cache-max">
+              <label for="node-cache-max-gb" data-i18n="nodes.wizard.cache_max_gb">缓存上限 (GB)</label>
+              <input id="node-cache-max-gb" type="number" min="0" step="5" placeholder="80" />
+            </div>
+            <div class="mini-field wide">
+              <label for="node-hf-endpoint" data-i18n="nodes.wizard.hf_endpoint">HF 镜像源 (可选)</label>
+              <input id="node-hf-endpoint" type="text" placeholder="https://hf-mirror.com" />
+            </div>
+            <div class="mini-field">
+              <label for="node-default-img" data-i18n="nodes.wizard.default_image">默认生图模型</label>
+              <input id="node-default-img" type="text" placeholder="Tongyi-MAI/Z-Image-Turbo" />
+            </div>
+            <div class="mini-field">
+              <label for="node-default-vid" data-i18n="nodes.wizard.default_video">默认生视频模型</label>
+              <input id="node-default-vid" type="text" placeholder="Wan-AI/Wan2.2-TI2V-5B-Diffusers" />
+            </div>
+          </div>
+        </details>
+
+        <div class="probe-banner hidden" id="node-probe-banner"></div>
+
+        <div class="composer-bar" style="margin-top:4px">
+          <button type="button" class="btn-soft" id="btn-node-back" data-i18n="nodes.wizard.back">上一步</button>
+          <div class="inline-actions">
+            <button type="button" class="btn-soft" id="btn-node-test" data-i18n="nodes.wizard.test">测试连通性</button>
+            <button type="submit" class="btn-cta" id="btn-node-save" data-i18n="nodes.wizard.save">保存节点</button>
+          </div>
+        </div>
+      </form>
     </div>
   </div>
 
