@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="docs/brand/mira-favicon.svg" alt="Mira" width="56" height="56" />
+</p>
+
 # Mira
 
 > **个人多节点、多模态本地 AI 中枢（MIT 开源）** —— 以超轻 Rust 核心统一编排本机 Apple Silicon（LLM / VLM / 声音克隆 TTS / ASR）、零常驻按需 CUDA 节点（WSL / Linux GPU）与云端弹性 GPU（Colab），自带内置工作台与算力消耗账本。

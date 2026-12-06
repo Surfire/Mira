@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Mira Concept A: Deep Espresso Squircle (#231206) + 16-Facet 4-Point Origami Star -->
+  <path d="M 41.09 0.00 C 49.11 0.00 53.12 0.00 56.18 1.56 A 14.32 14.32 0 0 1 62.44 7.82 C 64.00 10.88 64.00 14.89 64.00 22.91 L 64.00 41.09 C 64.00 49.11 64.00 53.12 62.44 56.18 A 14.32 14.32 0 0 1 56.18 62.44 C 53.12 64.00 49.11 64.00 41.09 64.00 L 22.91 64.00 C 14.89 64.00 10.88 64.00 7.82 62.44 A 14.32 14.32 0 0 1 1.56 56.18 C 0.00 53.12 0.00 49.11 0.00 41.09 L 0.00 22.91 C 0.00 14.89 0.00 10.88 1.56 7.82 A 14.32 14.32 0 0 1 7.82 1.56 C 10.88 0.00 14.89 0.00 22.91 0.00 Z" fill="#231206"/>
+  <g id="mira-origami-star">
+    <polygon id="blade-n-right" points="32,7 38.6,25.4 31.85,32" fill="#DF953C"/>
+    <polygon id="blade-n-left" points="32,7 32,32 25.4,25.4" fill="#FFD482"/>
+    <polygon id="blade-w-bottom" points="7,32 32,31.85 25.4,38.6" fill="#CC802B"/>
+    <polygon id="blade-w-top" points="7,32 25.4,25.4 32,32" fill="#F5B95B"/>
+    <polygon id="blade-e-bottom" points="57,32 38.6,38.6 32,31.85" fill="#9B5315"/>
+    <polygon id="blade-e-top" points="57,32 32,32 38.6,25.4" fill="#C47B29"/>
+    <polygon id="blade-s-right" points="32,57 31.85,32 38.6,38.6" fill="#824210"/>
+    <polygon id="blade-s-left" points="32,57 25.4,38.6 32,32" fill="#B0641C"/>
+    <polygon id="crown-se-bottom" points="32,32 32,45.2 38.6,38.6" fill="#934C13"/>
+    <polygon id="crown-se-right" points="32,32 38.6,38.6 45.2,32" fill="#AC601A"/>
+    <polygon id="crown-sw-bottom" points="32,32 25.4,38.6 32,45.2" fill="#C47826"/>
+    <polygon id="crown-sw-left" points="32,32 18.8,32 25.4,38.6" fill="#E59E44"/>
+    <polygon id="crown-ne-right" points="32,32 45.2,32 38.6,25.4" fill="#D48932"/>
+    <polygon id="crown-ne-top" points="32,32 38.6,25.4 32,18.8" fill="#F0AE52"/>
+    <polygon id="crown-nw-left" points="32,32 25.4,25.4 18.8,32" fill="#FFCE74"/>
+    <polygon id="crown-nw-top" points="32,32 32,18.8 25.4,25.4" fill="#FFE4A3"/>
+  </g>
+</svg>

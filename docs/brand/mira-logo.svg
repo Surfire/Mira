@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Mira Concept A: Deep Espresso Squircle (#231206) + 16-Facet 4-Point Origami Star -->
+  <path d="M 629.07 100.00 C 732.31 100.00 783.92 100.00 823.35 120.09 A 184.33 184.33 0 0 1 903.91 200.65 C 924.00 240.08 924.00 291.69 924.00 394.93 L 924.00 629.07 C 924.00 732.31 924.00 783.92 903.91 823.35 A 184.33 184.33 0 0 1 823.35 903.91 C 783.92 924.00 732.31 924.00 629.07 924.00 L 394.93 924.00 C 291.69 924.00 240.08 924.00 200.65 903.91 A 184.33 184.33 0 0 1 120.09 823.35 C 100.00 783.92 100.00 732.31 100.00 629.07 L 100.00 394.93 C 100.00 291.69 100.00 240.08 120.09 200.65 A 184.33 184.33 0 0 1 200.65 120.09 C 240.08 100.00 291.69 100.00 394.93 100.00 Z" fill="#231206"/>
+  <g id="mira-origami-star">
+    <polygon id="blade-n-right" points="512,194 596,428 510.2,512" fill="#DF953C"/>
+    <polygon id="blade-n-left" points="512,194 512,512 428,428" fill="#FFD482"/>
+    <polygon id="blade-w-bottom" points="194,512 512,510.2 428,596" fill="#CC802B"/>
+    <polygon id="blade-w-top" points="194,512 428,428 512,512" fill="#F5B95B"/>
+    <polygon id="blade-e-bottom" points="830,512 596,596 512,510.2" fill="#9B5315"/>
+    <polygon id="blade-e-top" points="830,512 512,512 596,428" fill="#C47B29"/>
+    <polygon id="blade-s-right" points="512,830 510.2,512 596,596" fill="#824210"/>
+    <polygon id="blade-s-left" points="512,830 428,596 512,512" fill="#B0641C"/>
+    <polygon id="crown-se-bottom" points="512,512 512,680 596,596" fill="#934C13"/>
+    <polygon id="crown-se-right" points="512,512 596,596 680,512" fill="#AC601A"/>
+    <polygon id="crown-sw-bottom" points="512,512 428,596 512,680" fill="#C47826"/>
+    <polygon id="crown-sw-left" points="512,512 344,512 428,596" fill="#E59E44"/>
+    <polygon id="crown-ne-right" points="512,512 680,512 596,428" fill="#D48932"/>
+    <polygon id="crown-ne-top" points="512,512 596,428 512,344" fill="#F0AE52"/>
+    <polygon id="crown-nw-left" points="512,512 428,428 344,512" fill="#FFCE74"/>
+    <polygon id="crown-nw-top" points="512,512 512,344 428,428" fill="#FFE4A3"/>
+  </g>
+</svg>
