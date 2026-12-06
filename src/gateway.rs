@@ -3940,6 +3940,10 @@ mod tests {
             .unwrap();
         assert_eq!(bad_fmt.status(), StatusCode::BAD_REQUEST);
 
+        let has_ffmpeg = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success());
         let flac_resp = client
             .get(format!(
                 "{base}/api/artifacts/mus-test01/track.wav?format=flac"
@@ -3947,30 +3951,34 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(flac_resp.status(), StatusCode::OK);
-        assert_eq!(
-            flac_resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-            Some("audio/flac")
-        );
-        assert_eq!(
-            flac_resp
-                .headers()
-                .get(header::CONTENT_DISPOSITION)
-                .and_then(|v| v.to_str().ok()),
-            Some("attachment; filename=\"mus-test01.flac\"")
-        );
-        let flac_bytes = flac_resp.bytes().await.unwrap();
-        assert!(
-            flac_bytes.starts_with(b"fLaC"),
-            "expected valid FLAC header"
-        );
-        assert!(
-            mus_dir.join("track.flac").is_file(),
-            "expected cached FLAC sibling"
-        );
+        if has_ffmpeg {
+            assert_eq!(flac_resp.status(), StatusCode::OK);
+            assert_eq!(
+                flac_resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("audio/flac")
+            );
+            assert_eq!(
+                flac_resp
+                    .headers()
+                    .get(header::CONTENT_DISPOSITION)
+                    .and_then(|v| v.to_str().ok()),
+                Some("attachment; filename=\"mus-test01.flac\"")
+            );
+            let flac_bytes = flac_resp.bytes().await.unwrap();
+            assert!(
+                flac_bytes.starts_with(b"fLaC"),
+                "expected valid FLAC header"
+            );
+            assert!(
+                mus_dir.join("track.flac").is_file(),
+                "expected cached FLAC sibling"
+            );
+        } else {
+            assert_eq!(flac_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);

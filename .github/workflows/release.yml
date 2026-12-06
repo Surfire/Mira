@@ -49,6 +49,10 @@ jobs:
           key: ${{ runner.os }}-cargo-release-${{ hashFiles('Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-release-
 
+      - name: Install runtime test & icon tools (ffmpeg, librsvg)
+        run: |
+          command -v ffmpeg >/dev/null 2>&1 && command -v rsvg-convert >/dev/null 2>&1 || brew install ffmpeg librsvg
+
       - name: Run core verification gates and verify version parity
         env:
           INPUT_TAG: ${{ inputs.tag }}
