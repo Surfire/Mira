@@ -22,6 +22,8 @@ use crate::telemetry::{TelemetryHub, WslGpuTelemetry};
 pub struct ImageGenRequest {
     pub prompt: String,
     #[serde(default)]
+    pub node: Option<String>,
+    #[serde(default)]
     pub negative_prompt: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
@@ -57,6 +59,8 @@ fn default_lora_scale() -> f32 {
 #[derive(Debug, Clone, Deserialize)]
 pub struct VideoGenRequest {
     pub prompt: String,
+    #[serde(default)]
+    pub node: Option<String>,
     #[serde(default)]
     pub negative_prompt: Option<String>,
     #[serde(default)]

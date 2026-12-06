@@ -7,46 +7,52 @@ const state = {
   chatHistory: [],
   attachedImageDataUrl: null,
   lastSrt: "",
-  activeImageJob: null,
-  activeVideoJob: null,
+  imgSize: "1024x1024",
+  vidSize: "640x384",
+  musicModel: "mlx-community/MiniMax-Music3-8bit",
+  musicDur: 30,
+  activeJobs: { image: null, video: null, music: null },
 };
 
 const $ = (id) => document.getElementById(id);
-const views = ["overview", "chat", "image", "video", "voice", "models"];
-
-function apiKey() {
-  return $("api-key-input").value.trim();
-}
+const views = ["overview", "chat", "image", "video", "music", "voice", "models"];
 
 function authHeaders(extra = {}) {
   const h = { ...extra };
-  const k = apiKey();
+  const k = $("api-key-input")?.value.trim();
   if (k) h["Authorization"] = `Bearer ${k}`;
   return h;
 }
 
 async function apiJson(url, opts = {}) {
-  const resp = await fetch(url, {
-    ...opts,
-    headers: authHeaders(opts.headers || {}),
-  });
+  const resp = await fetch(url, { ...opts, headers: authHeaders(opts.headers || {}) });
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    throw new Error(data?.error?.message || `HTTP ${resp.status}`);
-  }
+  if (!resp.ok) throw new Error(data?.error?.message || `HTTP ${resp.status}`);
   return data;
 }
+
+const SUN_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
+const MOON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
 
 function setTheme(theme) {
   state.theme = theme;
   document.documentElement.dataset.theme = theme;
   localStorage.setItem("mira.theme", theme);
+  const btn = $("btn-theme");
+  if (btn) btn.innerHTML = theme === "dark" ? MOON_SVG : SUN_SVG;
+}
+
+function modalityLabel(m) {
+  if (state.locale !== "zh-CN") return m;
+  const map = { chat: "对话", vision: "识图", image: "生图", video: "生视频", music: "音乐", tts: "配音", asr: "转写", workflow: "工作流" };
+  return map[m] || m;
 }
 
 async function loadLocale(loc) {
   state.locale = loc;
   localStorage.setItem("mira.locale", loc);
   document.documentElement.lang = loc;
+  $("btn-locale").textContent = loc === "zh-CN" ? "EN" : "中";
   try {
     state.dict = await fetch(`/api/i18n/${loc}`).then((r) => r.json());
     document.querySelectorAll("[data-i18n]").forEach((el) => {
@@ -64,12 +70,8 @@ function t(key, fallback) {
 
 function switchView(name) {
   if (!views.includes(name)) return;
-  document.querySelectorAll(".nav-item").forEach((b) => {
-    b.classList.toggle("active", b.dataset.view === name);
-  });
-  document.querySelectorAll(".view").forEach((v) => {
-    v.classList.toggle("active", v.id === `view-${name}`);
-  });
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
+  document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
   if (name === "models") {
     refreshModels();
     refreshWorkflows();
@@ -78,17 +80,12 @@ function switchView(name) {
   }
 }
 
-function stateBadge(st) {
-  if (st === "loaded" || st === "succeeded" || st === "online") {
-    return `<span class="badge badge-green">${t(`status.${st}`, st)}</span>`;
-  }
-  if (st === "released" || st === "running" || st === "waking") {
-    return `<span class="badge badge-amber">${t(`status.${st}`, st)}</span>`;
-  }
-  if (st === "failed" || st === "offline") {
-    return `<span class="badge badge-red">${t(`status.${st}`, st)}</span>`;
-  }
-  return `<span class="badge">${t(`status.${st}`, st)}</span>`;
+function pill(st) {
+  const label = t(`status.${st}`, st);
+  if (["loaded", "succeeded", "online", "ready"].includes(st)) return `<span class="pill pill-green">${escapeHtml(label)}</span>`;
+  if (["released", "running", "waking", "sleeping", "asleep"].includes(st)) return `<span class="pill pill-amber">${escapeHtml(label)}</span>`;
+  if (["failed", "offline"].includes(st)) return `<span class="pill pill-red">${escapeHtml(label)}</span>`;
+  return `<span class="pill">${escapeHtml(label)}</span>`;
 }
 
 function renderTelemetry(snap) {
@@ -99,30 +96,41 @@ function renderTelemetry(snap) {
   const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
   $("mac-mem-main").textContent = `${used.toFixed(1)} / ${total.toFixed(0)} GB`;
   $("mac-mem-bar").style.width = `${pct.toFixed(1)}%`;
-  $("mac-mem-sub").textContent = `Wired ${(mac.wired_gb ?? 0).toFixed(1)} GB · Compressed ${(mac.compressed_gb ?? 0).toFixed(1)} GB · Pressure ${mac.memory_pressure || "normal"}`;
-  $("mac-thermal").textContent = mac.thermal_state || "nominal";
+  $("mac-mem-sub").textContent = state.locale === "zh-CN"
+    ? `联动内存 ${(mac.wired_gb ?? 0).toFixed(1)} GB · 压缩 ${(mac.compressed_gb ?? 0).toFixed(1)} GB`
+    : `Wired ${(mac.wired_gb ?? 0).toFixed(1)} GB · Compressed ${(mac.compressed_gb ?? 0).toFixed(1)} GB`;
+  $("mac-thermal").textContent = mac.thermal_state === "nominal" ? (state.locale === "zh-CN" ? "正常" : "Nominal") : (mac.thermal_state || "normal");
 
   const wsl = snap.wsl || {};
   const wBadge = $("wsl-badge");
   if (!wsl.enabled) {
-    wBadge.className = "badge";
-    wBadge.textContent = t("status.disabled", "disabled");
-    $("wsl-gpu-main").textContent = "Disabled";
+    wBadge.className = "pill";
+    wBadge.textContent = t("status.disabled", "未启用");
+    $("wsl-vram-stat").textContent = "--";
   } else if (wsl.reachable) {
-    wBadge.className = wsl.active_job_id ? "badge badge-amber" : "badge badge-green";
-    wBadge.textContent = wsl.active_job_id ? `Busy (${wsl.active_job_id})` : t("status.online", "Online");
-    $("wsl-gpu-main").textContent = (wsl.gpu_name || "CUDA GPU").replace("NVIDIA GeForce ", "");
+    wBadge.className = wsl.active_job_id ? "pill pill-amber" : "pill pill-green";
+    wBadge.textContent = wsl.active_job_id ? t("status.running", "运行中") : t("status.online", "在线");
+    $("wsl-gpu-main").textContent = (wsl.gpu_name || "WSL CUDA").replace("NVIDIA GeForce ", "");
+    $("wsl-vram-stat").textContent = `${Math.round(wsl.vram_used_mb)} / ${Math.round(wsl.vram_total_mb)} MiB`;
     const vPct = wsl.vram_total_mb > 0 ? Math.min(100, (wsl.vram_used_mb / wsl.vram_total_mb) * 100) : 0;
     $("wsl-vram-bar").style.width = `${vPct.toFixed(1)}%`;
-    $("wsl-gpu-sub").textContent = `VRAM ${Math.round(wsl.vram_used_mb)} / ${Math.round(wsl.vram_total_mb)} MiB · ${Math.round(wsl.gpu_util_pct)}% · ${Math.round(wsl.temp_c)}°C · ${wsl.power_w.toFixed(1)} W`;
+    $("wsl-gpu-sub").textContent = `${Math.round(wsl.gpu_util_pct)}% · ${Math.round(wsl.temp_c)}°C · ${wsl.power_w.toFixed(1)} W`;
   } else {
-    wBadge.className = "badge badge-red";
-    wBadge.textContent = t("status.offline", "Offline");
-    $("wsl-gpu-main").textContent = "Unreachable";
+    wBadge.className = "pill pill-red";
+    wBadge.textContent = t("status.offline", "离线");
+    $("wsl-vram-stat").textContent = "--";
   }
 
   const colab = snap.colab || {};
-  $("colab-badge").textContent = colab.state || "disabled";
+  const cBadge = $("colab-badge");
+  cBadge.className = colab.state === "ready" ? "pill pill-green" : colab.enabled ? "pill pill-amber" : "pill";
+  cBadge.textContent = t(`status.${colab.state || "disabled"}`, colab.state || "disabled");
+  $("colab-cu-main").textContent = colab.cu_balance != null ? `${colab.cu_balance.toFixed(1)} CU` : (colab.enabled ? "已接入" : "未启用");
+  const todayTxt = colab.cu_today != null ? `今日 ${colab.cu_today.toFixed(2)} CU` : "";
+  $("colab-sub").textContent = [colab.profile, todayTxt].filter(Boolean).join(" · ") || (colab.enabled ? "18788 Gate 已就绪" : "可在 mira.toml 启用 Colab 节点");
+  const isSleeping = !colab.enabled || colab.state === "sleeping" || colab.state === "asleep" || colab.state === "offline";
+  $("btn-colab-stop").disabled = isSleeping;
+  $("btn-colab-wake").disabled = !colab.enabled || colab.state === "ready" || colab.state === "waking";
 
   if (Array.isArray(snap.models)) {
     state.models = snap.models;
@@ -137,15 +145,16 @@ function populateModelSelects() {
   const curA = selA.value;
   const curB = selB.value;
   selA.innerHTML = "";
-  selB.innerHTML = `<option value="">Single Model</option>`;
+  selB.innerHTML = `<option value="">${state.locale === "zh-CN" ? "单模型" : "Single"}</option>`;
   for (const m of state.models) {
+    const shortName = m.model_id.split("/").pop();
     const optA = document.createElement("option");
     optA.value = m.model_id;
-    optA.textContent = `${m.model_id} [${m.state}]`;
+    optA.textContent = shortName;
     selA.appendChild(optA);
     const optB = document.createElement("option");
     optB.value = m.model_id;
-    optB.textContent = m.model_id;
+    optB.textContent = `+ 对比 ${shortName}`;
     selB.appendChild(optB);
   }
   if (curA && state.models.some((m) => m.model_id === curA)) selA.value = curA;
@@ -153,21 +162,19 @@ function populateModelSelects() {
 }
 
 function renderModelsTable() {
-  const tbody = $("models-tbody");
-  tbody.innerHTML = state.models
+  $("models-tbody").innerHTML = state.models
     .map(
-      (m) => `
-      <tr>
-        <td><strong>${escapeHtml(m.model_id)}</strong>${m.pinned ? ' <span class="badge badge-amber">PIN</span>' : ""}</td>
+      (m) => `<tr>
+        <td><strong>${escapeHtml(m.model_id)}</strong>${m.pinned ? ' <span class="pill pill-amber">PIN</span>' : ""}</td>
         <td>${escapeHtml(m.family)}</td>
         <td>${m.port}</td>
-        <td>${stateBadge(m.state)}</td>
+        <td>${pill(m.state)}</td>
         <td>${m.inflight}</td>
-        <td class="btn-group">
-          <button class="btn-secondary btn-sm" data-mact="pin" data-mid="${escapeAttr(m.model_id)}" data-pinned="${!m.pinned}">${m.pinned ? t("action.unpin", "Unpin") : t("action.pin", "Pin")}</button>
-          <button class="btn-secondary btn-sm" data-mact="load" data-mid="${escapeAttr(m.model_id)}">${t("action.load", "Load")}</button>
-          <button class="btn-secondary btn-sm" data-mact="release" data-mid="${escapeAttr(m.model_id)}">${t("action.release", "Release")}</button>
-        </td>
+        <td><div class="inline-actions">
+          <button class="btn-soft" data-mact="pin" data-mid="${escapeAttr(m.model_id)}" data-pinned="${!m.pinned}">${m.pinned ? t("action.unpin", "取消常驻") : t("action.pin", "常驻")}</button>
+          <button class="btn-soft" data-mact="load" data-mid="${escapeAttr(m.model_id)}">${t("action.load", "加载")}</button>
+          <button class="btn-soft" data-mact="release" data-mid="${escapeAttr(m.model_id)}">${t("action.release", "释放")}</button>
+        </div></td>
       </tr>`
     )
     .join("");
@@ -188,27 +195,25 @@ async function refreshOverview() {
       ? jobs
           .map((j) => {
             const speed = j.tok_per_sec
-              ? `${j.tok_per_sec.toFixed(1)} tok/s${j.ttft_ms ? ` · TTFT ${j.ttft_ms}ms` : ""}`
+              ? `${j.tok_per_sec.toFixed(1)} tok/s${j.ttft_ms ? ` · ${j.ttft_ms}ms` : ""}`
               : j.rtf
               ? `RTF ${j.rtf.toFixed(2)}`
               : j.duration_ms
-              ? `${(j.duration_ms / 1000).toFixed(2)}s`
+              ? `${(j.duration_ms / 1000).toFixed(1)}s`
               : "-";
-            const vram = j.peak_vram_mb
-              ? `${Math.round(j.peak_vram_mb)} MiB${j.avg_power_w ? ` · ${j.avg_power_w.toFixed(0)}W` : ""}`
-              : "-";
+            const vram = j.peak_vram_mb ? `${Math.round(j.peak_vram_mb)} MiB${j.avg_power_w ? ` · ${j.avg_power_w.toFixed(0)}W` : ""}` : "-";
             return `<tr>
               <td class="mono-input">${escapeHtml(j.id)}</td>
-              <td><span class="badge">${escapeHtml(j.modality)}</span></td>
+              <td><span class="pill">${escapeHtml(modalityLabel(j.modality))}</span></td>
               <td>${escapeHtml(j.node)}</td>
               <td>${escapeHtml(j.model)}</td>
-              <td>${stateBadge(j.status)}</td>
+              <td>${pill(j.status)}</td>
               <td>${escapeHtml(speed)}</td>
               <td>${escapeHtml(vram)}</td>
             </tr>`;
           })
           .join("")
-      : `<tr><td colspan="7" class="empty-hint">No jobs recorded yet.</td></tr>`;
+      : `<tr><td colspan="7" class="empty-sub" style="text-align:center;padding:24px">${t("ledger.empty", "暂无任务记录")}</td></tr>`;
   } catch (e) {
     console.error("overview refresh failed", e);
   }
@@ -229,11 +234,9 @@ async function refreshVoices() {
   try {
     const data = await apiJson("/api/voices");
     state.voices = data.voices || [];
-    const sel = $("tts-voice");
-    sel.innerHTML = state.voices
+    $("tts-voice").innerHTML = state.voices
       .map((v) => {
-        const hasTag = v.name.toLowerCase().includes(`(${v.mode.toLowerCase()})`) ||
-          (v.mode === "custom" && v.name.toLowerCase().includes("customvoice"));
+        const hasTag = v.name.toLowerCase().includes(`(${v.mode.toLowerCase()})`) || (v.mode === "custom" && v.name.toLowerCase().includes("customvoice"));
         const label = hasTag ? v.name : `${v.name} (${v.mode})`;
         return `<option value="${escapeAttr(v.id)}">${escapeHtml(label)}</option>`;
       })
@@ -253,14 +256,13 @@ async function refreshWorkflows() {
             (w) => `<tr>
             <td class="mono-input">${escapeHtml(w.job_id)}</td>
             <td>${escapeHtml(w.name)}</td>
-            <td>${escapeHtml(w.node)}</td>
-            <td>${stateBadge(w.status)}</td>
+            <td>${pill(w.status)}</td>
             <td>${w.duration_ms ? `${(w.duration_ms / 1000).toFixed(1)}s` : "-"}</td>
-            <td><button class="btn-secondary btn-sm" data-wf-load="${escapeAttr(w.id)}">Load</button></td>
+            <td><button class="link-btn" data-wf-load="${escapeAttr(w.id)}">载入</button></td>
           </tr>`
           )
           .join("")
-      : `<tr><td colspan="6" class="empty-hint">No workflows run yet.</td></tr>`;
+      : `<tr><td colspan="5" class="empty-sub" style="text-align:center;padding:20px">暂无历史工作流</td></tr>`;
     window.__miraWorkflows = list;
   } catch (e) {
     console.error(e);
@@ -272,31 +274,28 @@ async function streamCompletion(model, messages, targetEl, metricsEl) {
   let ttft = null;
   let content = "";
   let tokens = 0;
-
-  const body = {
-    model,
-    messages,
-    stream: true,
-    temperature: parseFloat($("chat-temp").value || "0.7"),
-    max_tokens: parseInt($("chat-max-tokens").value || "1024", 10),
-    reasoning_effort: $("chat-reasoning").value,
-  };
+  let usageTokens = null;
 
   const resp = await fetch("/v1/chat/completions", {
     method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify(body),
+    body: JSON.stringify({
+      model,
+      messages,
+      stream: true,
+      temperature: parseFloat($("chat-temp").value || "0.7"),
+      max_tokens: parseInt($("chat-max-tokens").value || "1024", 10),
+      reasoning_effort: $("chat-reasoning").value,
+    }),
   });
   if (!resp.ok) {
-    const err = await resp.text();
-    targetEl.textContent = `Error (${resp.status}): ${err}`;
+    targetEl.textContent = `Error (${resp.status}): ${await resp.text()}`;
     return "";
   }
 
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
-  let usageTokens = null;
 
   while (true) {
     const { value, done } = await reader.read();
@@ -311,9 +310,7 @@ async function streamCompletion(model, messages, targetEl, metricsEl) {
       if (!payload || payload === "[DONE]") continue;
       try {
         const chunk = JSON.parse(payload);
-        if (chunk.usage?.completion_tokens) {
-          usageTokens = chunk.usage.completion_tokens;
-        }
+        if (chunk.usage?.completion_tokens) usageTokens = chunk.usage.completion_tokens;
         const delta = chunk.choices?.[0]?.delta;
         const piece = delta?.content || delta?.reasoning_content || "";
         if (piece) {
@@ -326,9 +323,8 @@ async function streamCompletion(model, messages, targetEl, metricsEl) {
     }
     const elapsedSec = Math.max(0.05, (performance.now() - t0) / 1000);
     const decodeSec = Math.max(0.05, elapsedSec - (ttft || 0) / 1000);
-    const shownTokens = usageTokens || tokens;
-    const tps = (shownTokens / decodeSec).toFixed(1);
-    metricsEl.textContent = `TTFT ${ttft ?? "-"} ms · ${tps} tok/s · ${shownTokens} tok`;
+    const shown = usageTokens || tokens;
+    metricsEl.textContent = `TTFT ${ttft ?? "-"} ms · ${(shown / decodeSec).toFixed(1)} tok/s · ${shown} tok`;
   }
   refreshOverview();
   return content;
@@ -344,19 +340,16 @@ async function handleChatSubmit(e) {
   if (!modelA) return;
 
   const feed = $("chat-feed");
-  if (feed.querySelector(".empty-hint")) feed.innerHTML = "";
+  if (feed.querySelector(".empty-canvas")) feed.innerHTML = "";
 
   const userContent = state.attachedImageDataUrl
-    ? [
-        { type: "text", text: text || "Describe this image." },
-        { type: "image_url", image_url: { url: state.attachedImageDataUrl } },
-      ]
+    ? [{ type: "text", text: text || "Describe this image." }, { type: "image_url", image_url: { url: state.attachedImageDataUrl } }]
     : text;
 
   const userDiv = document.createElement("div");
   userDiv.className = "msg user";
-  userDiv.innerHTML = `<div class="msg-head"><span>You</span><span>${state.attachedImageDataUrl ? "Vision" : "Text"}</span></div><div class="msg-body"></div>`;
-  userDiv.querySelector(".msg-body").textContent = text || "[Image attached]";
+  userDiv.innerHTML = `<div class="msg-body"></div>`;
+  userDiv.querySelector(".msg-body").textContent = text || "[已附图片]";
   feed.appendChild(userDiv);
 
   const messages = [];
@@ -374,8 +367,8 @@ async function handleChatSubmit(e) {
       const wrap = document.createElement("div");
       wrap.className = "compare-grid";
       wrap.innerHTML = `
-        <div class="msg"><div class="msg-head"><strong>${escapeHtml(modelA)}</strong><span class="m-a">...</span></div><div class="msg-body b-a"></div></div>
-        <div class="msg"><div class="msg-head"><strong>${escapeHtml(modelB)}</strong><span class="m-b">...</span></div><div class="msg-body b-b"></div></div>`;
+        <div class="msg"><div class="msg-head"><strong>${escapeHtml(modelA.split("/").pop())}</strong><span class="m-a">...</span></div><div class="msg-body b-a"></div></div>
+        <div class="msg"><div class="msg-head"><strong>${escapeHtml(modelB.split("/").pop())}</strong><span class="m-b">...</span></div><div class="msg-body b-b"></div></div>`;
       feed.appendChild(wrap);
       feed.scrollTop = feed.scrollHeight;
       const ansA = await streamCompletion(modelA, messages, wrap.querySelector(".b-a"), wrap.querySelector(".m-a"));
@@ -384,7 +377,7 @@ async function handleChatSubmit(e) {
     } else {
       const box = document.createElement("div");
       box.className = "msg";
-      box.innerHTML = `<div class="msg-head"><strong>${escapeHtml(modelA)}</strong><span class="m-a">...</span></div><div class="msg-body"></div>`;
+      box.innerHTML = `<div class="msg-head"><strong>${escapeHtml(modelA.split("/").pop())}</strong><span class="m-a">...</span></div><div class="msg-body"></div>`;
       feed.appendChild(box);
       feed.scrollTop = feed.scrollHeight;
       const ans = await streamCompletion(modelA, messages, box.querySelector(".msg-body"), box.querySelector(".m-a"));
@@ -406,25 +399,20 @@ function clearAttachedImage() {
 function watchJob(jobId, els, onDone) {
   els.monitor.classList.remove("hidden");
   els.logs.textContent = "";
-  els.bar.style.width = "2%";
-  els.step.textContent = `Job ${jobId} running...`;
+  els.bar.style.width = "3%";
+  els.step.textContent = `任务 ${jobId} 运行中...`;
   els.cancelBtn?.classList.remove("hidden");
 
   const es = new EventSource(`/api/jobs/${jobId}/events`);
-  const appendLog = (line) => {
-    els.logs.textContent += line + "\n";
-    els.logs.scrollTop = els.logs.scrollHeight;
-  };
   es.addEventListener("log", (ev) => {
     const d = JSON.parse(ev.data);
-    appendLog(d.message);
+    els.logs.textContent += d.message + "\n";
+    els.logs.scrollTop = els.logs.scrollHeight;
   });
   es.addEventListener("status", (ev) => {
     const d = JSON.parse(ev.data);
     els.step.textContent = d.message;
-    if (d.data?.progress_pct != null) {
-      els.bar.style.width = `${Math.min(100, d.data.progress_pct)}%`;
-    }
+    if (d.data?.progress_pct != null) els.bar.style.width = `${Math.min(100, d.data.progress_pct)}%`;
   });
   es.addEventListener("telemetry", (ev) => {
     const d = JSON.parse(ev.data);
@@ -436,21 +424,19 @@ function watchJob(jobId, els, onDone) {
     es.close();
     els.cancelBtn?.classList.add("hidden");
     const d = JSON.parse(ev.data);
-    els.step.textContent = `${d.data?.status || d.kind}: ${d.message}`;
+    els.step.textContent = `${t(`status.${d.data?.status || d.kind}`, d.data?.status || d.kind)} · ${d.message}`;
     if (d.kind === "done") els.bar.style.width = "100%";
     refreshOverview();
     onDone(d);
   };
   es.addEventListener("done", finish);
-  es.addEventListener("error", (ev) => {
-    if (ev.data) finish(ev);
-  });
+  es.addEventListener("error", (ev) => { if (ev.data) finish(ev); });
 }
 
 async function runImageGen() {
   const prompt = $("img-prompt").value.trim();
   if (!prompt) return;
-  const [w, h] = $("img-size").value.split("x").map(Number);
+  const [w, h] = state.imgSize.split("x").map(Number);
   $("btn-img-gen").disabled = true;
   try {
     const res = await apiJson("/api/images/generate", {
@@ -458,6 +444,7 @@ async function runImageGen() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         prompt,
+        node: $("img-node").value,
         model: $("img-model").value.trim(),
         width: w,
         height: h,
@@ -469,22 +456,15 @@ async function runImageGen() {
         negative_prompt: $("img-neg").value.trim() || null,
       }),
     });
-    state.activeImageJob = res.job_id;
+    state.activeJobs.image = res.job_id;
     watchJob(
       res.job_id,
-      {
-        monitor: $("img-monitor"),
-        step: $("img-step-text"),
-        gpu: $("img-gpu-live"),
-        bar: $("img-progress-bar"),
-        logs: $("img-logs"),
-        cancelBtn: $("btn-img-cancel"),
-      },
+      { monitor: $("img-monitor"), step: $("img-step-text"), gpu: $("img-gpu-live"), bar: $("img-progress-bar"), logs: $("img-logs"), cancelBtn: $("btn-img-cancel") },
       (d) => {
         $("btn-img-gen").disabled = false;
-        const imgUrl = (d.data?.artifacts || []).find((a) => a.endsWith(".png") || a.endsWith(".jpg") || a.endsWith(".webp"));
+        const imgUrl = (d.data?.artifacts || []).find((a) => /\.(png|jpg|webp)$/i.test(a));
         if (imgUrl) {
-          $("img-preview").innerHTML = `<img src="${imgUrl}" alt="Generated" /><a class="btn-secondary btn-sm" href="${imgUrl}" download>Download PNG</a>`;
+          $("img-preview").innerHTML = `<img src="${imgUrl}" alt="Generated" /><a class="btn-soft" href="${imgUrl}" download>${t("action.download", "下载")}</a>`;
         }
       }
     );
@@ -497,7 +477,7 @@ async function runImageGen() {
 async function runVideoGen() {
   const prompt = $("vid-prompt").value.trim();
   if (!prompt) return;
-  const [w, h] = $("vid-size").value.split("x").map(Number);
+  const [w, h] = state.vidSize.split("x").map(Number);
   $("btn-vid-gen").disabled = true;
   try {
     const res = await apiJson("/api/videos/generate", {
@@ -505,6 +485,7 @@ async function runVideoGen() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         prompt,
+        node: $("vid-node").value,
         model: $("vid-model").value.trim(),
         width: w,
         height: h,
@@ -515,22 +496,15 @@ async function runVideoGen() {
         lora: $("vid-lora").value.trim() || null,
       }),
     });
-    state.activeVideoJob = res.job_id;
+    state.activeJobs.video = res.job_id;
     watchJob(
       res.job_id,
-      {
-        monitor: $("vid-monitor"),
-        step: $("vid-step-text"),
-        gpu: $("vid-gpu-live"),
-        bar: $("vid-progress-bar"),
-        logs: $("vid-logs"),
-        cancelBtn: $("btn-vid-cancel"),
-      },
+      { monitor: $("vid-monitor"), step: $("vid-step-text"), gpu: $("vid-gpu-live"), bar: $("vid-progress-bar"), logs: $("vid-logs"), cancelBtn: $("btn-vid-cancel") },
       (d) => {
         $("btn-vid-gen").disabled = false;
-        const vidUrl = (d.data?.artifacts || []).find((a) => a.endsWith(".mp4") || a.endsWith(".webm"));
+        const vidUrl = (d.data?.artifacts || []).find((a) => /\.(mp4|webm)$/i.test(a));
         if (vidUrl) {
-          $("vid-preview").innerHTML = `<video src="${vidUrl}" controls autoplay loop></video><a class="btn-secondary btn-sm" href="${vidUrl}" download>Download MP4</a>`;
+          $("vid-preview").innerHTML = `<video src="${vidUrl}" controls autoplay loop></video><a class="btn-soft" href="${vidUrl}" download>${t("action.download", "下载")}</a>`;
         }
       }
     );
@@ -540,11 +514,50 @@ async function runVideoGen() {
   }
 }
 
+async function runMusicGen() {
+  const prompt = $("music-prompt").value.trim();
+  if (!prompt) return;
+  $("btn-music-gen").disabled = true;
+  try {
+    const res = await apiJson("/api/music/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompt,
+        model: state.musicModel,
+        lyrics: $("music-lyrics").value,
+        instrumental: $("music-instrumental").checked,
+        duration_sec: state.musicDur,
+        steps: 30,
+      }),
+    });
+    state.activeJobs.music = res.job_id;
+    watchJob(
+      res.job_id,
+      { monitor: $("music-monitor"), step: $("music-step-text"), gpu: null, bar: $("music-progress-bar"), logs: $("music-logs"), cancelBtn: $("btn-music-cancel") },
+      (d) => {
+        $("btn-music-gen").disabled = false;
+        const wavUrl = (d.data?.artifacts || []).find((a) => /\.(wav|mp3|flac)$/i.test(a));
+        if (wavUrl) {
+          $("music-preview").innerHTML = `
+            <div class="vinyl-icon">♪</div>
+            <div class="empty-title">${escapeHtml(state.musicModel.split("/").pop())}</div>
+            <audio src="${wavUrl}" controls style="width:100%"></audio>
+            <a class="btn-soft" href="${wavUrl}" download>${t("action.download", "下载")}</a>`;
+        }
+      }
+    );
+  } catch (err) {
+    $("btn-music-gen").disabled = false;
+    alert(err.message);
+  }
+}
+
 async function runTts() {
   const input = $("tts-text").value.trim();
   if (!input) return;
   $("btn-tts-run").disabled = true;
-  $("tts-status").textContent = "Synthesizing...";
+  $("tts-status").textContent = "合成中...";
   try {
     const res = await apiJson("/api/voice/synthesize", {
       method: "POST",
@@ -562,23 +575,21 @@ async function runTts() {
     });
     $("tts-result").classList.remove("hidden");
     $("tts-audio").src = res.artifact_url;
-    $("tts-meta").innerHTML = `<span>${res.duration_sec}s audio · ${res.elapsed_sec}s elapsed · RTF ${res.rtf}</span><a href="${res.artifact_url}" download>Download WAV</a>`;
+    $("tts-meta").innerHTML = `<span>${res.duration_sec}s · RTF ${res.rtf}</span><a class="link-btn" href="${res.artifact_url}" download>下载 WAV</a>`;
     const diffBox = $("tts-diff-box");
     if (res.verification) {
       diffBox.classList.remove("hidden");
       const v = res.verification;
-      const badge = v.passed ? `<span class="badge badge-green">ASR ${(v.similarity * 100).toFixed(1)}% (${v.attempts}x)</span>` : `<span class="badge badge-amber">ASR ${(v.similarity * 100).toFixed(1)}% (${v.attempts}x)</span>`;
-      const htmlSpans = (v.diff || [])
-        .map((s) => `<span class="diff-${s.op}">${escapeHtml(s.text)}</span>`)
-        .join("");
-      diffBox.innerHTML = `<div class="meta-row"><span>ASR Verification Diff</span>${badge}</div><div style="margin-top:6px">${htmlSpans}</div>`;
+      const badge = `<span class="pill ${v.passed ? "pill-green" : "pill-amber"}">复听 ${(v.similarity * 100).toFixed(1)}% (${v.attempts}x)</span>`;
+      const spans = (v.diff || []).map((s) => `<span class="diff-${s.op}">${escapeHtml(s.text)}</span>`).join("");
+      diffBox.innerHTML = `<div class="node-foot-row"><span>ASR 核字对比</span>${badge}</div><div style="margin-top:6px">${spans}</div>`;
     } else {
       diffBox.classList.add("hidden");
     }
-    $("tts-status").textContent = "Done";
+    $("tts-status").textContent = "";
     refreshOverview();
   } catch (err) {
-    $("tts-status").textContent = `Error: ${err.message}`;
+    $("tts-status").textContent = err.message;
   } finally {
     $("btn-tts-run").disabled = false;
   }
@@ -588,7 +599,7 @@ async function runAsr() {
   const file = $("asr-file").files?.[0];
   if (!file) return;
   $("btn-asr-run").disabled = true;
-  $("asr-status").textContent = "Transcribing...";
+  $("asr-status").textContent = "转写中...";
   try {
     const fd = new FormData();
     fd.append("file", file);
@@ -596,32 +607,28 @@ async function runAsr() {
     const res = await apiJson("/api/voice/transcribe", { method: "POST", body: fd });
     $("asr-output").value = res.text || "";
     state.lastSrt = res.srt || "";
-    $("asr-status").textContent = `Done · ${res.duration_sec}s · RTF ${res.rtf}`;
+    $("asr-status").textContent = `${res.duration_sec}s · RTF ${res.rtf}`;
     refreshOverview();
   } catch (err) {
-    $("asr-status").textContent = `Error: ${err.message}`;
+    $("asr-status").textContent = err.message;
   } finally {
     $("btn-asr-run").disabled = false;
   }
 }
 
 async function refreshWslCache(prune = false) {
-  $("wsl-cache-summary").textContent = prune ? "Pruning LRU cache on WSL..." : "Inspecting WSL cache...";
+  $("wsl-cache-summary").textContent = prune ? "正在清理 WSL 缓存..." : "正在读取 WSL 缓存...";
   try {
-    const res = await apiJson(prune ? "/api/wsl/cache" : "/api/wsl/cache?prune=false", {
-      method: prune ? "POST" : "GET",
-    });
+    const res = await apiJson(prune ? "/api/wsl/cache" : "/api/wsl/cache?prune=false", { method: prune ? "POST" : "GET" });
     const pct = res.max_gb > 0 ? Math.min(100, (res.total_gb / res.max_gb) * 100) : 0;
-    $("wsl-cache-track")?.classList.remove("hidden");
-    $("wsl-cache-summary").textContent = `${res.total_gb} / ${res.max_gb} GB (${res.entries.length} models)${res.pruned?.length ? ` · Pruned: ${res.pruned.join(", ")}` : ""}`;
+    $("wsl-cache-track").classList.remove("hidden");
     $("wsl-cache-bar").style.width = `${pct.toFixed(1)}%`;
+    $("wsl-cache-summary").textContent = `已用 ${res.total_gb} / ${res.max_gb} GB（共 ${res.entries.length} 个模型）`;
     $("wsl-cache-list").innerHTML = res.entries.length
-      ? res.entries
-          .map((e) => `<div class="cache-row"><span>${escapeHtml(e.name.replace("models--", "").replace(/--/g, "/"))}</span><strong>${(e.size_mb / 1024).toFixed(2)} GB</strong></div>`)
-          .join("")
-      : `<div class="empty-hint">Cache is empty.</div>`;
+      ? res.entries.map((e) => `<div class="cache-row"><span>${escapeHtml(e.name.replace("models--", "").replace(/--/g, "/"))}</span><strong>${(e.size_mb / 1024).toFixed(2)} GB</strong></div>`).join("")
+      : `<div class="empty-sub">缓存为空</div>`;
   } catch (err) {
-    $("wsl-cache-summary").textContent = `Error: ${err.message}`;
+    $("wsl-cache-summary").textContent = err.message;
   }
 }
 
@@ -630,7 +637,7 @@ async function runCustomWorkflow() {
   const name = $("wf-name").value.trim() || "workflow.py";
   if (!script.trim()) return;
   $("btn-wf-run").disabled = true;
-  $("wf-status").textContent = "Submitting...";
+  $("wf-status").textContent = "提交中...";
   const logEl = $("wf-logs");
   logEl.classList.remove("hidden");
   logEl.textContent = "";
@@ -640,7 +647,7 @@ async function runCustomWorkflow() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name, script, modality: "workflow" }),
     });
-    $("wf-status").textContent = `Running ${res.job_id}...`;
+    $("wf-status").textContent = `运行中 ${res.job_id}`;
     const es = new EventSource(`/api/jobs/${res.job_id}/events`);
     es.addEventListener("log", (ev) => {
       const d = JSON.parse(ev.data);
@@ -651,7 +658,7 @@ async function runCustomWorkflow() {
       es.close();
       $("btn-wf-run").disabled = false;
       const d = JSON.parse(ev.data);
-      $("wf-status").textContent = `${d.data?.status || d.kind}`;
+      $("wf-status").textContent = t(`status.${d.data?.status || d.kind}`, d.kind);
       refreshWorkflows();
       refreshOverview();
     };
@@ -659,43 +666,31 @@ async function runCustomWorkflow() {
     es.addEventListener("error", (ev) => { if (ev.data) done(ev); });
   } catch (err) {
     $("btn-wf-run").disabled = false;
-    $("wf-status").textContent = `Error: ${err.message}`;
+    $("wf-status").textContent = err.message;
   }
 }
 
 function connectTelemetrySse() {
   const es = new EventSource("/api/telemetry/stream");
   es.addEventListener("telemetry", (ev) => {
-    $("sse-text").textContent = "Live SSE";
-    try {
-      renderTelemetry(JSON.parse(ev.data));
-    } catch {}
+    $("sse-text").textContent = t("status.live", "实时连接");
+    try { renderTelemetry(JSON.parse(ev.data)); } catch {}
   });
-  es.onerror = () => {
-    $("sse-text").textContent = "Reconnecting...";
-  };
+  es.onerror = () => { $("sse-text").textContent = t("status.reconnecting", "重连中..."); };
 }
 
 function escapeHtml(s) {
-  return String(s ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
-
-function escapeAttr(s) {
-  return escapeHtml(s).replace(/'/g, "&#39;");
-}
+function escapeAttr(s) { return escapeHtml(s).replace(/'/g, "&#39;"); }
 
 function bindEvents() {
   $("main-nav").addEventListener("click", (e) => {
     const btn = e.target.closest(".nav-item");
     if (btn) switchView(btn.dataset.view);
   });
-
   window.addEventListener("keydown", (e) => {
-    if ((e.metaKey || e.altKey) && e.key >= "1" && e.key <= "6") {
+    if ((e.metaKey || e.altKey) && e.key >= "1" && e.key <= "7") {
       e.preventDefault();
       switchView(views[Number(e.key) - 1]);
     }
@@ -703,25 +698,106 @@ function bindEvents() {
 
   $("btn-theme").addEventListener("click", () => setTheme(state.theme === "dark" ? "light" : "dark"));
   $("btn-locale").addEventListener("click", () => loadLocale(state.locale === "zh-CN" ? "en-US" : "zh-CN"));
+  $("btn-settings").addEventListener("click", () => $("settings-popover").classList.toggle("hidden"));
+
   $("btn-refresh-overview").addEventListener("click", refreshOverview);
-  $("btn-refresh-models").addEventListener("click", refreshModels);
-  $("btn-probe-wsl").addEventListener("click", async () => {
-    const snap = await apiJson("/api/wsl/probe");
-    const cur = { mac: null, wsl: snap };
-    if (snap) refreshOverview();
-    void cur;
+  $("btn-probe-wsl").addEventListener("click", async () => { await apiJson("/api/wsl/probe"); refreshOverview(); });
+  $("btn-colab-wake").addEventListener("click", async () => {
+    try { await apiJson("/api/colab/wake", { method: "POST", body: "{}" }); refreshOverview(); } catch (e) { alert(e.message); }
+  });
+  $("btn-colab-stop").addEventListener("click", async () => {
+    try { await apiJson("/api/colab/stop", { method: "POST", body: "{}" }); refreshOverview(); } catch (e) { alert(e.message); }
   });
 
+  // Drawers
+  $("btn-chat-opts").addEventListener("click", () => $("chat-opts-drawer").classList.toggle("hidden"));
+  $("btn-img-opts").addEventListener("click", () => $("img-opts-drawer").classList.toggle("hidden"));
+  $("btn-vid-opts").addEventListener("click", () => $("vid-opts-drawer").classList.toggle("hidden"));
+  $("btn-tts-opts").addEventListener("click", () => $("tts-opts-drawer").classList.toggle("hidden"));
+
+  // Presets & segmented controls
+  $("img-presets").addEventListener("click", (e) => {
+    const c = e.target.closest(".chip");
+    if (!c) return;
+    $("img-presets").querySelectorAll(".chip").forEach((x) => x.classList.remove("active"));
+    c.classList.add("active");
+    $("img-node").value = c.dataset.node;
+    $("img-model").value = c.dataset.model;
+    $("img-steps").value = c.dataset.steps;
+    $("img-guidance").value = c.dataset.guidance;
+  });
+  $("img-ratio-group").addEventListener("click", (e) => {
+    const b = e.target.closest(".seg-btn");
+    if (!b) return;
+    $("img-ratio-group").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+    b.classList.add("active");
+    state.imgSize = b.dataset.size;
+  });
+
+  $("vid-presets").addEventListener("click", (e) => {
+    const c = e.target.closest(".chip");
+    if (!c) return;
+    $("vid-presets").querySelectorAll(".chip").forEach((x) => x.classList.remove("active"));
+    c.classList.add("active");
+    $("vid-node").value = c.dataset.node;
+    $("vid-model").value = c.dataset.model;
+    $("vid-steps").value = c.dataset.steps;
+  });
+  $("vid-ratio-group").addEventListener("click", (e) => {
+    const b = e.target.closest(".seg-btn");
+    if (!b) return;
+    $("vid-ratio-group").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+    b.classList.add("active");
+    state.vidSize = b.dataset.size;
+  });
+
+  $("music-presets").addEventListener("click", (e) => {
+    const c = e.target.closest(".chip");
+    if (!c) return;
+    $("music-presets").querySelectorAll(".chip").forEach((x) => x.classList.remove("active"));
+    c.classList.add("active");
+    state.musicModel = c.dataset.model;
+  });
+  $("music-dur-group").addEventListener("click", (e) => {
+    const b = e.target.closest(".seg-btn");
+    if (!b) return;
+    $("music-dur-group").querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+    b.classList.add("active");
+    state.musicDur = parseInt(b.dataset.dur, 10);
+  });
+  $("music-tags").addEventListener("click", (e) => {
+    const b = e.target.closest(".tag-chip");
+    if (!b) return;
+    const ta = $("music-lyrics");
+    ta.value = `${ta.value.trimEnd()}\n${b.textContent}\n`;
+    ta.focus();
+  });
+
+  // Voice & Models tabs
+  $("voice-tabs").addEventListener("click", (e) => {
+    const b = e.target.closest(".seg-tab");
+    if (!b) return;
+    $("voice-tabs").querySelectorAll(".seg-tab").forEach((x) => x.classList.remove("active"));
+    b.classList.add("active");
+    document.querySelectorAll(".voice-pane").forEach((p) => p.classList.toggle("active", p.id === `vtab-${b.dataset.vtab}`));
+  });
+  $("models-tabs").addEventListener("click", (e) => {
+    const b = e.target.closest(".seg-tab");
+    if (!b) return;
+    $("models-tabs").querySelectorAll(".seg-tab").forEach((x) => x.classList.remove("active"));
+    b.classList.add("active");
+    document.querySelectorAll(".models-pane").forEach((p) => p.classList.toggle("active", p.id === `mtab-${b.dataset.mtab}`));
+    if (b.dataset.mtab === "cache") refreshWslCache(false);
+  });
+
+  // Chat
   $("chat-form").addEventListener("submit", handleChatSubmit);
   $("chat-input").addEventListener("keydown", (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-      e.preventDefault();
-      $("chat-form").requestSubmit();
-    }
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") { e.preventDefault(); $("chat-form").requestSubmit(); }
   });
   $("btn-chat-clear").addEventListener("click", () => {
     state.chatHistory = [];
-    $("chat-feed").innerHTML = `<div class="empty-hint">Cleared.</div>`;
+    $("chat-feed").innerHTML = `<div class="empty-canvas"><div class="empty-title">已清空会话</div></div>`;
     clearAttachedImage();
   });
   $("chat-image-file").addEventListener("change", (e) => {
@@ -732,55 +808,45 @@ function bindEvents() {
       state.attachedImageDataUrl = reader.result;
       const p = $("chat-image-preview");
       p.classList.remove("hidden");
-      p.innerHTML = `<img src="${reader.result}" /><span>${escapeHtml(f.name)}</span><button class="btn-ghost btn-sm" id="btn-rm-img">×</button>`;
+      p.innerHTML = `<img src="${reader.result}" /><span>${escapeHtml(f.name)}</span><button class="link-btn" id="btn-rm-img">移除</button>`;
       $("btn-rm-img").onclick = clearAttachedImage;
     };
     reader.readAsDataURL(f);
   });
 
+  // Studio actions
   $("btn-img-gen").addEventListener("click", runImageGen);
-  $("btn-img-cancel").addEventListener("click", () => {
-    if (state.activeImageJob) apiJson(`/api/jobs/${state.activeImageJob}/cancel`, { method: "POST" });
-  });
+  $("btn-img-cancel").addEventListener("click", () => state.activeJobs.image && apiJson(`/api/jobs/${state.activeJobs.image}/cancel`, { method: "POST" }));
   $("btn-vid-gen").addEventListener("click", runVideoGen);
-  $("btn-vid-cancel").addEventListener("click", () => {
-    if (state.activeVideoJob) apiJson(`/api/jobs/${state.activeVideoJob}/cancel`, { method: "POST" });
-  });
+  $("btn-vid-cancel").addEventListener("click", () => state.activeJobs.video && apiJson(`/api/jobs/${state.activeJobs.video}/cancel`, { method: "POST" }));
+  $("btn-music-gen").addEventListener("click", runMusicGen);
+  $("btn-music-cancel").addEventListener("click", () => state.activeJobs.music && apiJson(`/api/jobs/${state.activeJobs.music}/cancel`, { method: "POST" }));
 
   $("btn-tts-run").addEventListener("click", runTts);
   $("btn-asr-run").addEventListener("click", runAsr);
-  $("btn-voice-unload").addEventListener("click", async () => {
-    await apiJson("/api/voice/unload", { method: "POST" });
-    $("tts-status").textContent = "Voice models unloaded";
-  });
+  $("btn-voice-unload").addEventListener("click", async () => { await apiJson("/api/voice/unload", { method: "POST" }); $("tts-status").textContent = "语音模型已释放"; });
   $("btn-asr-copy").addEventListener("click", () => navigator.clipboard.writeText($("asr-output").value));
   $("btn-asr-srt").addEventListener("click", () => {
     if (!state.lastSrt) return;
-    const blob = new Blob([state.lastSrt], { type: "text/plain;charset=utf-8" });
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
+    a.href = URL.createObjectURL(new Blob([state.lastSrt], { type: "text/plain;charset=utf-8" }));
     a.download = "transcript.srt";
     a.click();
   });
 
+  $("btn-refresh-models").addEventListener("click", refreshModels);
   $("models-tbody").addEventListener("click", async (e) => {
     const btn = e.target.closest("button[data-mact]");
     if (!btn) return;
-    const mid = btn.dataset.mid;
-    const act = btn.dataset.mact;
     btn.disabled = true;
     try {
-      await apiJson(`/api/models/${mid}/${act}`, {
+      await apiJson(`/api/models/${btn.dataset.mid}/${btn.dataset.mact}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: act === "pin" ? JSON.stringify({ pinned: btn.dataset.pinned === "true" }) : "{}",
+        body: btn.dataset.mact === "pin" ? JSON.stringify({ pinned: btn.dataset.pinned === "true" }) : "{}",
       });
       await refreshModels();
-    } catch (err) {
-      alert(err.message);
-    } finally {
-      btn.disabled = false;
-    }
+    } catch (err) { alert(err.message); } finally { btn.disabled = false; }
   });
 
   $("btn-cache-refresh").addEventListener("click", () => refreshWslCache(false));
@@ -790,10 +856,7 @@ function bindEvents() {
     const btn = e.target.closest("button[data-wf-load]");
     if (!btn) return;
     const wf = (window.__miraWorkflows || []).find((x) => x.id === btn.dataset.wfLoad);
-    if (wf) {
-      $("wf-name").value = wf.name;
-      $("wf-script").value = wf.script_source;
-    }
+    if (wf) { $("wf-name").value = wf.name; $("wf-script").value = wf.script_source; }
   });
 }
 

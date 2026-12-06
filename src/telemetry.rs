@@ -56,6 +56,9 @@ pub struct ColabTelemetry {
     pub enabled: bool,
     pub state: String,
     pub gpu_model: Option<String>,
+    pub cu_balance: Option<f64>,
+    pub cu_today: Option<f64>,
+    pub profile: Option<String>,
     pub detail: Option<String>,
 }
 
@@ -65,6 +68,9 @@ impl Default for ColabTelemetry {
             enabled: false,
             state: "disabled".to_string(),
             gpu_model: None,
+            cu_balance: None,
+            cu_today: None,
+            profile: None,
             detail: None,
         }
     }
@@ -103,12 +109,11 @@ impl TelemetryHub {
         let colab = ColabTelemetry {
             enabled: colab_enabled,
             state: if colab_enabled {
-                "asleep".to_string()
+                "sleeping".to_string()
             } else {
                 "disabled".to_string()
             },
-            gpu_model: None,
-            detail: None,
+            ..Default::default()
         };
         Arc::new(Self {
             arbiter,
@@ -142,6 +147,10 @@ impl TelemetryHub {
 
     pub fn current_wsl(&self) -> WslGpuTelemetry {
         self.wsl_state.read().unwrap().clone()
+    }
+
+    pub fn update_colab(&self, snapshot: ColabTelemetry) {
+        *self.colab_state.write().unwrap() = snapshot;
     }
 
     pub fn latest_snapshot(&self) -> Option<TelemetrySnapshot> {

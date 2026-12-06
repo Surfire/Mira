@@ -3,64 +3,78 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Mira — Personal Multimodal AI Hub</title>
+  <title>Mira Studio</title>
   <link rel="stylesheet" href="/assets/styles.css" />
 </head>
 <body>
   <div class="shell">
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-mark">M</div>
-        <div>
+        <div class="brand-mark">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L14.8 9.2L22 12L14.8 14.8L12 22L9.2 14.8L2 12L9.2 9.2Z"/></svg>
+        </div>
+        <div class="brand-copy">
           <div class="brand-title" data-i18n="app.name">Mira</div>
-          <div class="brand-sub" data-i18n="app.tagline">个人多节点多模态本地 AI 中枢</div>
+          <div class="brand-sub" data-i18n="app.tagline">多节点个人 AI 算力中枢</div>
         </div>
       </div>
 
       <nav class="nav" id="main-nav">
         <button class="nav-item active" data-view="overview">
-          <span class="nav-dot"></span>
-          <span class="nav-label" data-i18n="nav.overview">算力大盘</span>
+          <svg class="nav-ico" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+          <span class="nav-label" data-i18n="nav.overview">总览</span>
           <span class="nav-key">⌘1</span>
         </button>
         <button class="nav-item" data-view="chat">
-          <span class="nav-dot"></span>
-          <span class="nav-label" data-i18n="nav.chat">对话与视觉</span>
+          <svg class="nav-ico" viewBox="0 0 24 24"><path d="M21 12a8.5 8.5 0 0 1-12.4 7.5L3 21l1.5-5.6A8.5 8.5 0 1 1 21 12z"/></svg>
+          <span class="nav-label" data-i18n="nav.chat">对话</span>
           <span class="nav-key">⌘2</span>
         </button>
         <button class="nav-item" data-view="image">
-          <span class="nav-dot"></span>
-          <span class="nav-label" data-i18n="nav.image">生图工坊</span>
+          <svg class="nav-ico" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+          <span class="nav-label" data-i18n="nav.image">生图</span>
           <span class="nav-key">⌘3</span>
         </button>
         <button class="nav-item" data-view="video">
-          <span class="nav-dot"></span>
-          <span class="nav-label" data-i18n="nav.video">生视频工坊</span>
+          <svg class="nav-ico" viewBox="0 0 24 24"><rect x="2" y="5" width="15" height="14" rx="2.5"/><path d="M17 10l5-3v10l-5-3z"/></svg>
+          <span class="nav-label" data-i18n="nav.video">生视频</span>
           <span class="nav-key">⌘4</span>
         </button>
-        <button class="nav-item" data-view="voice">
-          <span class="nav-dot"></span>
-          <span class="nav-label" data-i18n="nav.voice">语音与克隆</span>
+        <button class="nav-item" data-view="music">
+          <svg class="nav-ico" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+          <span class="nav-label" data-i18n="nav.music">音乐</span>
           <span class="nav-key">⌘5</span>
         </button>
-        <button class="nav-item" data-view="models">
-          <span class="nav-dot"></span>
-          <span class="nav-label" data-i18n="nav.models">模型与工作流</span>
+        <button class="nav-item" data-view="voice">
+          <svg class="nav-ico" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+          <span class="nav-label" data-i18n="nav.voice">语音</span>
           <span class="nav-key">⌘6</span>
+        </button>
+        <button class="nav-item" data-view="models">
+          <svg class="nav-ico" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="6" rx="2"/><rect x="4" y="14" width="16" height="6" rx="2"/><circle cx="8" cy="7" r="0.8"/><circle cx="8" cy="17" r="0.8"/></svg>
+          <span class="nav-label" data-i18n="nav.models">算力与工作流</span>
+          <span class="nav-key">⌘7</span>
         </button>
       </nav>
 
       <div class="sidebar-footer">
-        <div class="sse-pill" id="sse-indicator">
+        <div class="live-status" id="sse-indicator">
           <span class="pulse-dot"></span>
-          <span id="sse-text">Live SSE</span>
+          <span id="sse-text" data-i18n="status.live">实时连接</span>
         </div>
-        <div class="footer-controls">
-          <button class="btn-ghost" id="btn-locale" title="Switch language">中 / EN</button>
-          <button class="btn-ghost" id="btn-theme" title="Toggle theme">☀ / ☾</button>
+        <div class="icon-bar">
+          <button class="icon-btn" id="btn-locale" title="中文 / English">中</button>
+          <button class="icon-btn" id="btn-theme" title="Light / Dark">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          </button>
+          <button class="icon-btn" id="btn-settings" title="Settings">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+          </button>
         </div>
-        <div class="api-key-box">
-          <label for="api-key-input">API Key (/v1)</label>
+
+        <div class="settings-popover hidden" id="settings-popover">
+          <div class="popover-title" data-i18n="action.settings">设置</div>
+          <label class="field-label" for="api-key-input">API Bearer Token</label>
           <input id="api-key-input" type="password" value="splash" placeholder="Bearer token" />
         </div>
       </div>
@@ -69,417 +83,462 @@
     <main class="canvas">
       <!-- 1. OVERVIEW -->
       <section class="view active" id="view-overview">
-        <header class="editorial-header">
-          <div class="kicker" data-i18n="overview.kicker">COMPUTE OVERVIEW</div>
-          <h1 data-i18n="overview.title">三节点算力与消耗大盘</h1>
-          <p data-i18n="overview.desc">实时观测本机 Apple Silicon 统一内存、WSL 按需 CUDA 显存与 SQLite 任务消耗账本。</p>
+        <header class="page-head">
+          <div>
+            <div class="kicker" data-i18n="overview.kicker">COMPUTE OVERVIEW</div>
+            <h1 data-i18n="overview.title">算力总览</h1>
+            <p data-i18n="overview.desc">Mac 统一内存、WSL 按需独显与 Colab 弹性算力实时状态及消耗账本。</p>
+          </div>
+          <button class="btn-soft" id="btn-refresh-overview" data-i18n="action.refresh">刷新</button>
         </header>
 
-        <div class="grid-3" id="node-cards">
-          <div class="card">
-            <div class="card-head">
-              <span class="card-title">Node A · Apple Silicon</span>
-              <span class="badge badge-green" id="mac-thermal">nominal</span>
+        <div class="nodes-grid">
+          <article class="surface node-card">
+            <div class="node-top">
+              <div>
+                <div class="node-kicker">NODE A · LOCAL</div>
+                <div class="node-name">Apple Silicon Mac</div>
+              </div>
+              <span class="pill pill-green" id="mac-thermal">正常</span>
             </div>
-            <div class="metric-big" id="mac-mem-main">-- / -- GB</div>
-            <div class="progress-track"><div class="progress-fill" id="mac-mem-bar" style="width:0%"></div></div>
-            <div class="meta-row" id="mac-mem-sub">Wired -- GB · Compressed -- GB</div>
-          </div>
+            <div class="node-stat" id="mac-mem-main">-- / -- GB</div>
+            <div class="meter"><div class="meter-bar" id="mac-mem-bar" style="width:0%"></div></div>
+            <div class="node-foot" id="mac-mem-sub">联动内存 -- GB · 压缩 -- GB</div>
+          </article>
 
-          <div class="card">
-            <div class="card-head">
-              <span class="card-title">Node B · WSL CUDA</span>
-              <span class="badge" id="wsl-badge">--</span>
+          <article class="surface node-card">
+            <div class="node-top">
+              <div>
+                <div class="node-kicker">NODE B · EPHEMERAL CUDA</div>
+                <div class="node-name" id="wsl-gpu-main">WSL CUDA</div>
+              </div>
+              <span class="pill" id="wsl-badge">--</span>
             </div>
-            <div class="metric-big" id="wsl-gpu-main">--</div>
-            <div class="progress-track"><div class="progress-fill amber" id="wsl-vram-bar" style="width:0%"></div></div>
-            <div class="meta-row" id="wsl-gpu-sub">VRAM -- / -- MiB · --°C · -- W</div>
-            <div class="card-actions">
-              <button class="btn-secondary btn-sm" id="btn-probe-wsl" data-i18n="action.probe_gpu">探测 GPU</button>
+            <div class="node-stat" id="wsl-vram-stat">-- / -- MiB</div>
+            <div class="meter"><div class="meter-bar amber" id="wsl-vram-bar" style="width:0%"></div></div>
+            <div class="node-foot-row">
+              <span class="node-foot" id="wsl-gpu-sub">温度 --°C · 功耗 -- W</span>
+              <button class="link-btn" id="btn-probe-wsl" data-i18n="action.probe">探测</button>
             </div>
-          </div>
+          </article>
 
-          <div class="card">
-            <div class="card-head">
-              <span class="card-title">Node C · Elastic Colab</span>
-              <span class="badge" id="colab-badge">disabled</span>
+          <article class="surface node-card">
+            <div class="node-top">
+              <div>
+                <div class="node-kicker">NODE C · ELASTIC CLOUD</div>
+                <div class="node-name">Colab Studio</div>
+              </div>
+              <span class="pill" id="colab-badge">未启用</span>
             </div>
-            <div class="metric-big" id="colab-main">Phase 3 Ready</div>
-            <div class="meta-row" id="colab-sub">On-demand wake/sleep &amp; CU ledger slot reserved</div>
-          </div>
+            <div class="node-stat" id="colab-cu-main">-- CU</div>
+            <div class="node-foot-row">
+              <span class="node-foot" id="colab-sub">等待探测 18788 网关</span>
+              <div class="inline-actions">
+                <button class="link-btn" id="btn-colab-wake" data-i18n="action.wake">唤醒</button>
+                <button class="link-btn" id="btn-colab-stop" data-i18n="action.stop">休眠</button>
+              </div>
+            </div>
+          </article>
         </div>
 
-        <div class="grid-4" id="kpi-row">
-          <div class="well kpi">
-            <div class="kpi-label" data-i18n="kpi.total_jobs">总任务数</div>
-            <div class="kpi-val" id="kpi-total-jobs">0</div>
-          </div>
-          <div class="well kpi">
-            <div class="kpi-label" data-i18n="kpi.last_24h">近 24 小时</div>
-            <div class="kpi-val" id="kpi-24h-jobs">0</div>
-          </div>
-          <div class="well kpi">
-            <div class="kpi-label" data-i18n="kpi.tokens">累计生成 Tokens</div>
-            <div class="kpi-val" id="kpi-tokens">0</div>
-          </div>
-          <div class="well kpi">
-            <div class="kpi-label" data-i18n="kpi.compute_sec">算力耗时</div>
-            <div class="kpi-val" id="kpi-gpu-sec">0.0s</div>
-          </div>
+        <div class="kpi-ribbon">
+          <div class="kpi-item"><span class="kpi-label" data-i18n="kpi.total_jobs">累计任务</span><strong class="kpi-num" id="kpi-total-jobs">0</strong></div>
+          <div class="kpi-item"><span class="kpi-label" data-i18n="kpi.last_24h">近 24 小时</span><strong class="kpi-num" id="kpi-24h-jobs">0</strong></div>
+          <div class="kpi-item"><span class="kpi-label" data-i18n="kpi.tokens">生成 Tokens</span><strong class="kpi-num" id="kpi-tokens">0</strong></div>
+          <div class="kpi-item"><span class="kpi-label" data-i18n="kpi.compute_sec">算力耗时</span><strong class="kpi-num" id="kpi-gpu-sec">0.0s</strong></div>
         </div>
 
-        <div class="card">
-          <div class="card-head">
-            <span class="card-title">Recent Compute Ledger (SQLite mira.db)</span>
-            <button class="btn-secondary btn-sm" id="btn-refresh-overview" data-i18n="action.refresh">刷新</button>
+        <section class="surface">
+          <div class="section-head">
+            <h2 data-i18n="ledger.title">最近任务账本</h2>
           </div>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>ID</th>
-                  <th>Modality</th>
-                  <th>Node</th>
-                  <th>Model / Workflow</th>
-                  <th>Status</th>
-                  <th>Latency / Speed</th>
-                  <th>Peak VRAM / Power</th>
+                  <th data-i18n="col.id">编号</th>
+                  <th data-i18n="col.modality">类型</th>
+                  <th data-i18n="col.node">节点</th>
+                  <th data-i18n="col.model">模型 / 任务</th>
+                  <th data-i18n="col.status">状态</th>
+                  <th data-i18n="col.speed">耗时 / 速率</th>
+                  <th data-i18n="col.vram">峰值显存 / 功耗</th>
                 </tr>
               </thead>
               <tbody id="ledger-tbody"></tbody>
             </table>
           </div>
-        </div>
+        </section>
       </section>
 
       <!-- 2. CHAT & VLM -->
-      <section class="view" id="view-chat">
-        <header class="editorial-header">
-          <div class="kicker" data-i18n="chat.kicker">CHAT &amp; VISION</div>
-          <h1 data-i18n="chat.title">流式对话、识图与测速调优</h1>
-          <p data-i18n="chat.desc">零热路径税直连本地 Splash 引擎，实时记录 TTFT、生成速率与双模型对比。</p>
+      <section class="view view-chat" id="view-chat">
+        <header class="page-head compact">
+          <div>
+            <div class="kicker" data-i18n="chat.kicker">CHAT &amp; VISION</div>
+            <h1 data-i18n="chat.title">对话与识图</h1>
+          </div>
+          <div class="inline-actions">
+            <select class="pill-select" id="chat-model-a"></select>
+            <select class="pill-select subtle" id="chat-model-b"><option value="">单模型</option></select>
+            <button class="btn-soft" id="btn-chat-clear" data-i18n="action.clear">清空</button>
+          </div>
         </header>
 
-        <div class="card chat-toolbar">
-          <div class="field">
-            <label>Model A</label>
-            <select id="chat-model-a"></select>
-          </div>
-          <div class="field">
-            <label>Compare Model B (Optional)</label>
-            <select id="chat-model-b"><option value="">Single Model</option></select>
-          </div>
-          <div class="field">
-            <label>Reasoning</label>
-            <select id="chat-reasoning">
-              <option value="none">Off (Fastest)</option>
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-            </select>
-          </div>
-          <div class="field-inline">
-            <label class="file-btn">
-              <span>+ Attach Image</span>
-              <input type="file" id="chat-image-file" accept="image/*" hidden />
-            </label>
-            <button class="btn-secondary btn-sm" id="btn-chat-clear">Clear</button>
+        <div class="chat-stage" id="chat-feed">
+          <div class="empty-canvas">
+            <div class="empty-title">本地 Splash 200+ tok/s 极速直连</div>
+            <div class="empty-sub">输入问题或附带图片开始对话，也可在右上角选择第二个模型进行同题测速对比。</div>
           </div>
         </div>
 
-        <details class="advanced-drawer">
-          <summary>Sampling Controls (Temperature / Max Tokens / System Prompt)</summary>
-          <div class="drawer-grid">
-            <div class="field">
-              <label>Temperature</label>
-              <input id="chat-temp" type="number" step="0.05" min="0" max="2" value="0.7" />
+        <div id="chat-image-preview" class="attach-bar hidden"></div>
+
+        <form class="composer-shell" id="chat-form">
+          <textarea id="chat-input" rows="2" placeholder="输入问题或拖入图片... (⌘+Enter 发送)"></textarea>
+          <div class="composer-bar">
+            <div class="composer-tools">
+              <label class="chip-btn">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+                <span>图片</span>
+                <input type="file" id="chat-image-file" accept="image/*" hidden />
+              </label>
+              <select class="chip-select" id="chat-reasoning" title="Reasoning effort">
+                <option value="none">快速直出</option>
+                <option value="low">轻度思考</option>
+                <option value="medium">深度思考</option>
+              </select>
+              <button type="button" class="chip-btn" id="btn-chat-opts" data-i18n="action.advanced">参数</button>
             </div>
-            <div class="field">
-              <label>Max Tokens</label>
-              <input id="chat-max-tokens" type="number" step="64" min="32" max="16384" value="1024" />
-            </div>
-            <div class="field full">
-              <label>System Prompt</label>
-              <input id="chat-system" type="text" placeholder="Optional system prompt..." />
-            </div>
+            <button class="btn-cta" type="submit" id="btn-chat-send" data-i18n="action.send">发送</button>
           </div>
-        </details>
-
-        <div id="chat-image-preview" class="image-chip hidden"></div>
-
-        <div class="chat-feed card" id="chat-feed">
-          <div class="empty-hint">Ready. Send a prompt or attach an image to benchmark local Splash models.</div>
-        </div>
-
-        <form class="chat-composer" id="chat-form">
-          <textarea id="chat-input" rows="2" placeholder="Ask anything or describe the attached image... (⌘+Enter to send)"></textarea>
-          <button class="btn-primary" type="submit" id="btn-chat-send" data-i18n="action.send">发送</button>
+          <div class="inline-drawer hidden" id="chat-opts-drawer">
+            <div class="mini-field"><label>Temperature</label><input id="chat-temp" type="number" step="0.05" min="0" max="2" value="0.7" /></div>
+            <div class="mini-field"><label>Max Tokens</label><input id="chat-max-tokens" type="number" step="64" min="32" max="16384" value="1024" /></div>
+            <div class="mini-field wide"><label>System Prompt</label><input id="chat-system" type="text" placeholder="可选系统提示词..." /></div>
+          </div>
         </form>
       </section>
 
       <!-- 3. IMAGE STUDIO -->
       <section class="view" id="view-image">
-        <header class="editorial-header">
-          <div class="kicker" data-i18n="image.kicker">IMAGE STUDIO</div>
-          <h1 data-i18n="image.title">按需 CUDA 生图工坊</h1>
-          <p data-i18n="image.desc">WSL 平时零常驻进程与零显存占用，按需拉起执行并实时回传显存曲线与成图。</p>
+        <header class="page-head">
+          <div>
+            <div class="kicker" data-i18n="image.kicker">IMAGE STUDIO</div>
+            <h1 data-i18n="image.title">生图工坊</h1>
+            <p data-i18n="image.desc">按需调度 WSL 4070 Ti Super 或 Mac 本地 MLX，任务结束自动清空显存。</p>
+          </div>
         </header>
 
-        <div class="grid-2">
-          <div class="card">
-            <div class="field">
-              <label>Prompt</label>
-              <textarea id="img-prompt" rows="4" placeholder="Describe the scene in English or Chinese..."></textarea>
-            </div>
-            <div class="grid-2 compact">
-              <div class="field">
-                <label>Model (HF / Mirror / Custom)</label>
-                <input id="img-model" type="text" value="Tongyi-MAI/Z-Image-Turbo" />
+        <div class="studio-composer surface">
+          <div class="preset-row" id="img-presets">
+            <button type="button" class="chip active" data-node="wsl_cuda" data-model="Tongyi-MAI/Z-Image-Turbo" data-steps="8" data-guidance="0.0">WSL · Z-Image-Turbo (快)</button>
+            <button type="button" class="chip" data-node="mac_local" data-model="nativ-community/MiniMax-H3-Image-8bit" data-steps="6" data-guidance="0.0">Mac · MiniMax-H3-Image 8-bit</button>
+            <button type="button" class="chip" data-node="mac_local" data-model="cguldogan/MiniMax-H3-Image-MLX-4bit" data-steps="6" data-guidance="0.0">Mac · MiniMax-H3-Image 4-bit</button>
+          </div>
+          <textarea id="img-prompt" rows="3" placeholder="描述你想生成的画面（中英文均可，例如：清晨阳光洒在木桌上的意式浓缩咖啡，胶片质感）..."></textarea>
+          <div class="composer-bar">
+            <div class="composer-tools">
+              <div class="seg-mini" id="img-ratio-group">
+                <button type="button" class="seg-btn active" data-size="1024x1024">1:1</button>
+                <button type="button" class="seg-btn" data-size="1280x720">16:9</button>
+                <button type="button" class="seg-btn" data-size="768x1024">3:4</button>
+                <button type="button" class="seg-btn" data-size="768x768">768px</button>
               </div>
-              <div class="field">
-                <label>Resolution</label>
-                <select id="img-size">
-                  <option value="1024x1024">1024 × 1024 (1:1)</option>
-                  <option value="1280x720">1280 × 720 (16:9)</option>
-                  <option value="768x1024">768 × 1024 (3:4)</option>
-                  <option value="768x768">768 × 768 (Fast)</option>
-                </select>
-              </div>
+              <button type="button" class="chip-btn" id="btn-img-opts" data-i18n="action.advanced">参数</button>
             </div>
-            <details class="advanced-drawer">
-              <summary>Advanced · Steps / Guidance / Seed / LoRA / Negative Prompt</summary>
-              <div class="drawer-grid">
-                <div class="field"><label>Steps</label><input id="img-steps" type="number" value="9" min="1" max="60" /></div>
-                <div class="field"><label>Guidance</label><input id="img-guidance" type="number" step="0.5" value="0.0" /></div>
-                <div class="field"><label>Seed (-1 random)</label><input id="img-seed" type="number" value="-1" /></div>
-                <div class="field"><label>LoRA Scale</label><input id="img-lora-scale" type="number" step="0.1" value="1.0" /></div>
-                <div class="field full"><label>LoRA Repo or Local Path</label><input id="img-lora" type="text" placeholder="Optional HF repo or .safetensors path" /></div>
-                <div class="field full"><label>Negative Prompt</label><input id="img-neg" type="text" placeholder="Optional negative prompt" /></div>
-              </div>
-            </details>
-            <div class="card-actions">
-              <button class="btn-primary" id="btn-img-gen" data-i18n="action.generate">开始生成</button>
-              <button class="btn-secondary hidden" id="btn-img-cancel" data-i18n="action.cancel">取消任务</button>
-            </div>
-            <div class="job-monitor hidden" id="img-monitor">
-              <div class="meta-row"><span id="img-step-text">Initializing...</span><span id="img-gpu-live">VRAM --</span></div>
-              <div class="progress-track"><div class="progress-fill amber" id="img-progress-bar" style="width:0%"></div></div>
-              <pre class="log-box" id="img-logs"></pre>
+            <div class="inline-actions">
+              <button class="btn-soft hidden" id="btn-img-cancel" data-i18n="action.cancel">取消</button>
+              <button class="btn-cta" id="btn-img-gen" data-i18n="action.generate">生成</button>
             </div>
           </div>
+          <div class="inline-drawer hidden" id="img-opts-drawer">
+            <div class="mini-field wide"><label>自定义模型（HF / ModelScope / 无审查权重）</label><input id="img-model" type="text" value="Tongyi-MAI/Z-Image-Turbo" /></div>
+            <div class="mini-field"><label>节点</label><select id="img-node"><option value="wsl_cuda">WSL 4070 Ti Super</option><option value="mac_local">Mac M5 Max MLX</option></select></div>
+            <div class="mini-field"><label>Steps</label><input id="img-steps" type="number" value="8" min="1" max="60" /></div>
+            <div class="mini-field"><label>Guidance</label><input id="img-guidance" type="number" step="0.5" value="0.0" /></div>
+            <div class="mini-field"><label>Seed (-1 随机)</label><input id="img-seed" type="number" value="-1" /></div>
+            <div class="mini-field wide"><label>加速 / 风格 LoRA</label><input id="img-lora" type="text" placeholder="可选 HF 仓库或本地 .safetensors" /></div>
+            <div class="mini-field"><label>LoRA 权重</label><input id="img-lora-scale" type="number" step="0.1" value="1.0" /></div>
+            <div class="mini-field wide"><label>负向提示词</label><input id="img-neg" type="text" placeholder="可选" /></div>
+          </div>
+          <div class="job-strip hidden" id="img-monitor">
+            <div class="node-foot-row"><span id="img-step-text">准备中...</span><span id="img-gpu-live"></span></div>
+            <div class="meter"><div class="meter-bar amber" id="img-progress-bar" style="width:0%"></div></div>
+            <details class="log-toggle"><summary>运行日志</summary><pre class="log-box" id="img-logs"></pre></details>
+          </div>
+        </div>
 
-          <div class="card">
-            <div class="card-head">
-              <span class="card-title">Output Preview &amp; Gallery</span>
-            </div>
-            <div id="img-preview" class="media-stage">
-              <div class="empty-hint">Generated images appear here and archive to ~/.local/share/mira/outputs/</div>
-            </div>
+        <div class="gallery-stage surface" id="img-preview">
+          <div class="empty-canvas">
+            <div class="empty-title">作品画廊</div>
+            <div class="empty-sub">生成的图片将在这里高分辨率展示，并自动归档到本地输出目录。</div>
           </div>
         </div>
       </section>
 
       <!-- 4. VIDEO STUDIO -->
       <section class="view" id="view-video">
-        <header class="editorial-header">
-          <div class="kicker" data-i18n="video.kicker">VIDEO STUDIO</div>
-          <h1 data-i18n="video.title">按需视频生成队列</h1>
-          <p data-i18n="video.desc">支持 Wan2.2 / 自定义与加速 LoRA，任务结束后自动强杀进程组确保显存归零。</p>
+        <header class="page-head">
+          <div>
+            <div class="kicker" data-i18n="video.kicker">VIDEO STUDIO</div>
+            <h1 data-i18n="video.title">生视频工坊</h1>
+            <p data-i18n="video.desc">支持 WSL Wan2.2、Mac MiniMax-H3 MLX 与自定义加速 LoRA。</p>
+          </div>
         </header>
 
-        <div class="grid-2">
-          <div class="card">
-            <div class="field">
-              <label>Video Prompt</label>
-              <textarea id="vid-prompt" rows="4" placeholder="Describe motion, camera angle, lighting..."></textarea>
-            </div>
-            <div class="grid-2 compact">
-              <div class="field">
-                <label>Model (HF / Mirror / Custom)</label>
-                <input id="vid-model" type="text" value="Wan-AI/Wan2.2-TI2V-5B-Diffusers" />
+        <div class="studio-composer surface">
+          <div class="preset-row" id="vid-presets">
+            <button type="button" class="chip active" data-node="wsl_cuda" data-model="Wan-AI/Wan2.2-TI2V-5B-Diffusers" data-steps="16">WSL · Wan2.2 5B (快)</button>
+            <button type="button" class="chip" data-node="mac_local" data-model="PipeNetwork/MiniMax-H3-MLX-8bit" data-steps="24">Mac · MiniMax-H3 8-bit (音画同步)</button>
+            <button type="button" class="chip" data-node="mac_local" data-model="PipeNetwork/MiniMax-H3-MLX-4bit" data-steps="24">Mac · MiniMax-H3 4-bit</button>
+          </div>
+          <textarea id="vid-prompt" rows="3" placeholder="描述镜头运动、光影与画面变化..."></textarea>
+          <div class="composer-bar">
+            <div class="composer-tools">
+              <div class="seg-mini" id="vid-ratio-group">
+                <button type="button" class="seg-btn active" data-size="640x384">16:9 速出</button>
+                <button type="button" class="seg-btn" data-size="832x480">16:9 高清</button>
+                <button type="button" class="seg-btn" data-size="480x832">9:16 竖屏</button>
               </div>
-              <div class="field">
-                <label>Resolution</label>
-                <select id="vid-size">
-                  <option value="832x480">832 × 480 (16:9)</option>
-                  <option value="640x384">640 × 384 (Fast)</option>
-                  <option value="480x832">480 × 832 (9:16)</option>
-                </select>
+              <button type="button" class="chip-btn" id="btn-vid-opts" data-i18n="action.advanced">参数</button>
+            </div>
+            <div class="inline-actions">
+              <button class="btn-soft hidden" id="btn-vid-cancel" data-i18n="action.cancel">取消</button>
+              <button class="btn-cta" id="btn-vid-gen" data-i18n="action.generate">生成</button>
+            </div>
+          </div>
+          <div class="inline-drawer hidden" id="vid-opts-drawer">
+            <div class="mini-field wide"><label>模型（HF / ModelScope / 自定义）</label><input id="vid-model" type="text" value="Wan-AI/Wan2.2-TI2V-5B-Diffusers" /></div>
+            <div class="mini-field"><label>节点</label><select id="vid-node"><option value="wsl_cuda">WSL 4070 Ti Super</option><option value="mac_local">Mac M5 Max MLX</option></select></div>
+            <div class="mini-field"><label>帧数</label><input id="vid-frames" type="number" value="25" min="9" max="121" step="4" /></div>
+            <div class="mini-field"><label>FPS</label><input id="vid-fps" type="number" value="16" min="8" max="30" /></div>
+            <div class="mini-field"><label>Steps</label><input id="vid-steps" type="number" value="16" min="4" max="50" /></div>
+            <div class="mini-field"><label>Guidance</label><input id="vid-guidance" type="number" step="0.5" value="5.0" /></div>
+            <div class="mini-field wide"><label>加速 / 风格 LoRA</label><input id="vid-lora" type="text" placeholder="可选 4 步加速 LoRA" /></div>
+          </div>
+          <div class="job-strip hidden" id="vid-monitor">
+            <div class="node-foot-row"><span id="vid-step-text">准备中...</span><span id="vid-gpu-live"></span></div>
+            <div class="meter"><div class="meter-bar amber" id="vid-progress-bar" style="width:0%"></div></div>
+            <details class="log-toggle"><summary>运行日志</summary><pre class="log-box" id="vid-logs"></pre></details>
+          </div>
+        </div>
+
+        <div class="gallery-stage surface" id="vid-preview">
+          <div class="empty-canvas">
+            <div class="empty-title">视频放映台</div>
+            <div class="empty-sub">生成的视频将自动回传并在此处直接播放。重型 Sulphur-3 可前往总览唤醒 Colab Ultra 20x 加速。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. MUSIC STUDIO (NEW!) -->
+      <section class="view" id="view-music">
+        <header class="page-head">
+          <div>
+            <div class="kicker" data-i18n="music.kicker">MUSIC STUDIO</div>
+            <h1 data-i18n="music.title">音乐工坊</h1>
+            <p data-i18n="music.desc">Apple Silicon 原生运行 MiniMax-Music3 8-bit，支持人声歌曲与结构化歌词。</p>
+          </div>
+        </header>
+
+        <div class="split-2">
+          <div class="surface stack">
+            <div class="preset-row" id="music-presets">
+              <button type="button" class="chip active" data-model="mlx-community/MiniMax-Music3-8bit">MiniMax-Music3 8-bit (推荐)</button>
+              <button type="button" class="chip" data-model="mlx-community/MiniMax-Music3-mxfp8">MXFP8</button>
+              <button type="button" class="chip" data-model="mlx-community/MiniMax-Music3-4bit">4-bit (轻量)</button>
+            </div>
+            <div class="mini-field">
+              <label>曲风与氛围描述</label>
+              <textarea id="music-prompt" rows="2" placeholder="描述曲风、节奏 BPM、乐器与人声情绪...">Warm acoustic indie folk, 94 BPM, gentle acoustic guitar, soft piano, intimate Mandarin female vocal</textarea>
+            </div>
+            <div class="mini-field">
+              <div class="node-foot-row">
+                <label>结构化歌词</label>
+                <label class="check-pill"><input type="checkbox" id="music-instrumental" /><span>纯音乐</span></label>
+              </div>
+              <div class="tag-row" id="music-tags">
+                <button type="button" class="tag-chip">[Intro]</button>
+                <button type="button" class="tag-chip">[Verse]</button>
+                <button type="button" class="tag-chip">[Chorus]</button>
+                <button type="button" class="tag-chip">[Bridge]</button>
+                <button type="button" class="tag-chip">[Outro]</button>
+              </div>
+              <textarea id="music-lyrics" rows="6">[Verse]
+清晨的微风吹过窗台
+咖啡的香气慢慢散开
+[Chorus]
+把时光写成温柔的节拍
+这一刻只属于此刻的自在</textarea>
+            </div>
+            <div class="composer-bar">
+              <div class="seg-mini" id="music-dur-group">
+                <button type="button" class="seg-btn" data-dur="15">15s</button>
+                <button type="button" class="seg-btn active" data-dur="30">30s</button>
+                <button type="button" class="seg-btn" data-dur="60">60s</button>
+                <button type="button" class="seg-btn" data-dur="120">120s</button>
+              </div>
+              <div class="inline-actions">
+                <button class="btn-soft hidden" id="btn-music-cancel" data-i18n="action.cancel">取消</button>
+                <button class="btn-cta" id="btn-music-gen" data-i18n="action.compose">创作音乐</button>
               </div>
             </div>
-            <details class="advanced-drawer">
-              <summary>Advanced · Frames / FPS / Steps / Guidance / Acceleration LoRA</summary>
-              <div class="drawer-grid">
-                <div class="field"><label>Frames</label><input id="vid-frames" type="number" value="33" min="9" max="121" step="4" /></div>
-                <div class="field"><label>FPS</label><input id="vid-fps" type="number" value="16" min="8" max="30" /></div>
-                <div class="field"><label>Steps</label><input id="vid-steps" type="number" value="20" min="4" max="50" /></div>
-                <div class="field"><label>Guidance</label><input id="vid-guidance" type="number" step="0.5" value="5.0" /></div>
-                <div class="field full"><label>Speed / Style LoRA</label><input id="vid-lora" type="text" placeholder="Optional 4-step LightX2V / custom LoRA" /></div>
-              </div>
-            </details>
-            <div class="card-actions">
-              <button class="btn-primary" id="btn-vid-gen" data-i18n="action.generate">开始生成</button>
-              <button class="btn-secondary hidden" id="btn-vid-cancel" data-i18n="action.cancel">取消任务</button>
-            </div>
-            <div class="job-monitor hidden" id="vid-monitor">
-              <div class="meta-row"><span id="vid-step-text">Initializing...</span><span id="vid-gpu-live">VRAM --</span></div>
-              <div class="progress-track"><div class="progress-fill amber" id="vid-progress-bar" style="width:0%"></div></div>
-              <pre class="log-box" id="vid-logs"></pre>
+            <div class="job-strip hidden" id="music-monitor">
+              <div class="node-foot-row"><span id="music-step-text">准备中...</span></div>
+              <div class="meter"><div class="meter-bar amber" id="music-progress-bar" style="width:0%"></div></div>
+              <details class="log-toggle"><summary>运行日志</summary><pre class="log-box" id="music-logs"></pre></details>
             </div>
           </div>
 
-          <div class="card">
-            <div class="card-head">
-              <span class="card-title">Video Playback</span>
-            </div>
-            <div id="vid-preview" class="media-stage">
-              <div class="empty-hint">Generated videos play inline here once retrieved from WSL.</div>
+          <div class="surface music-stage" id="music-preview">
+            <div class="empty-canvas">
+              <div class="vinyl-icon">♪</div>
+              <div class="empty-title">MiniMax-Music3 44.1kHz 立体声试听</div>
+              <div class="empty-sub">首次运行会自动从 ModelScope 国内直连缓存 13.2 GB 8-bit 权重（零代理流量）。</div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- 5. VOICE STUDIO -->
+      <!-- 6. VOICE STUDIO -->
       <section class="view" id="view-voice">
-        <header class="editorial-header">
-          <div class="kicker" data-i18n="voice.kicker">VOICE STUDIO</div>
-          <h1 data-i18n="voice.title">声音克隆、自动复听核字与 ASR 转写</h1>
-          <p data-i18n="voice.desc">独立 MLX-Audio 语音 Worker，支持克隆音色配音、响度归一化与 ASR 逐字差异高亮。</p>
+        <header class="page-head">
+          <div>
+            <div class="kicker" data-i18n="voice.kicker">VOICE STUDIO</div>
+            <h1 data-i18n="voice.title">语音与克隆</h1>
+            <p data-i18n="voice.desc">Qwen3-TTS 个人音色克隆、ASR 自动复听逐字核对及本地音视频转写。</p>
+          </div>
+          <div class="inline-actions">
+            <div class="seg-tabs" id="voice-tabs">
+              <button class="seg-tab active" data-vtab="tts" data-i18n="tab.tts">声音克隆与配音</button>
+              <button class="seg-tab" data-vtab="asr" data-i18n="tab.asr">音视频转写</button>
+            </div>
+            <button class="btn-soft" id="btn-voice-unload" data-i18n="action.unload_voice">释放语音内存</button>
+          </div>
         </header>
 
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-head">
-              <span class="card-title">TTS &amp; Voice Cloning (Qwen3-TTS)</span>
-              <button class="btn-secondary btn-sm" id="btn-voice-unload" data-i18n="action.unload_voice">释放语音显存</button>
-            </div>
-            <div class="grid-2 compact">
-              <div class="field">
-                <label>Voice Profile</label>
+        <div class="voice-pane active" id="vtab-tts">
+          <div class="surface stack">
+            <div class="inline-row">
+              <div class="mini-field flex-1">
+                <label>音色</label>
                 <select id="tts-voice"></select>
               </div>
-              <div class="field">
-                <label>Language</label>
-                <select id="tts-lang">
-                  <option value="chinese">Chinese</option>
-                  <option value="english">English</option>
-                </select>
+              <div class="mini-field">
+                <label>语言</label>
+                <select id="tts-lang"><option value="chinese">中文</option><option value="english">English</option></select>
               </div>
             </div>
-            <div class="field">
-              <label>Narration Text</label>
-              <textarea id="tts-text" rows="4" placeholder="Enter narration text to synthesize..."></textarea>
-            </div>
-            <div class="toggle-row">
-              <label class="checkbox"><input type="checkbox" id="tts-verify-asr" checked /><span>ASR Auto-Verify (复听核字)</span></label>
-              <label class="checkbox"><input type="checkbox" id="tts-loudnorm" checked /><span>Loudnorm (-18 LUFS)</span></label>
-            </div>
-            <details class="advanced-drawer">
-              <summary>Advanced · Temperature / Seed / Max Retries</summary>
-              <div class="drawer-grid">
-                <div class="field"><label>Temperature</label><input id="tts-temp" type="number" step="0.05" value="0.55" /></div>
-                <div class="field"><label>Seed</label><input id="tts-seed" type="number" value="102515" /></div>
-                <div class="field"><label>Max ASR Retries</label><input id="tts-retries" type="number" value="1" min="0" max="3" /></div>
+            <textarea id="tts-text" rows="4" placeholder="输入需要配音的旁白或台词..."></textarea>
+            <div class="composer-bar">
+              <div class="composer-tools">
+                <label class="check-pill"><input type="checkbox" id="tts-verify-asr" checked /><span>ASR 复听核字</span></label>
+                <label class="check-pill"><input type="checkbox" id="tts-loudnorm" checked /><span>响度归一化</span></label>
+                <button type="button" class="chip-btn" id="btn-tts-opts" data-i18n="action.advanced">参数</button>
               </div>
-            </details>
-            <div class="card-actions">
-              <button class="btn-primary" id="btn-tts-run" data-i18n="action.synthesize">合成配音</button>
-              <span class="meta-inline" id="tts-status"></span>
+              <div class="inline-actions">
+                <span class="node-foot" id="tts-status"></span>
+                <button class="btn-cta" id="btn-tts-run" data-i18n="action.synthesize">合成配音</button>
+              </div>
             </div>
-            <div id="tts-result" class="well hidden">
+            <div class="inline-drawer hidden" id="tts-opts-drawer">
+              <div class="mini-field"><label>Temperature</label><input id="tts-temp" type="number" step="0.05" value="0.55" /></div>
+              <div class="mini-field"><label>Seed</label><input id="tts-seed" type="number" value="102515" /></div>
+              <div class="mini-field"><label>最大重试次数</label><input id="tts-retries" type="number" value="1" min="0" max="3" /></div>
+            </div>
+            <div id="tts-result" class="result-well hidden">
               <audio id="tts-audio" controls style="width:100%"></audio>
-              <div class="meta-row" id="tts-meta"></div>
+              <div class="node-foot-row" id="tts-meta"></div>
               <div id="tts-diff-box" class="diff-box hidden"></div>
             </div>
           </div>
+        </div>
 
-          <div class="card">
-            <div class="card-head">
-              <span class="card-title">Local ASR Transcription (Qwen3-ASR)</span>
-            </div>
-            <div class="grid-2 compact">
-              <div class="field">
-                <label>Audio / Video File</label>
+        <div class="voice-pane" id="vtab-asr">
+          <div class="surface stack">
+            <div class="inline-row">
+              <div class="mini-field flex-1">
+                <label>音视频文件（支持 wav / mp3 / m4a / mp4 / mov）</label>
                 <input type="file" id="asr-file" accept="audio/*,video/*" />
               </div>
-              <div class="field">
-                <label>Language</label>
-                <select id="asr-lang">
-                  <option value="Chinese">Chinese</option>
-                  <option value="English">English</option>
-                  <option value="auto">Auto</option>
-                </select>
+              <div class="mini-field">
+                <label>语言</label>
+                <select id="asr-lang"><option value="Chinese">中文</option><option value="English">English</option><option value="auto">自动识别</option></select>
               </div>
             </div>
-            <div class="card-actions">
-              <button class="btn-primary" id="btn-asr-run" data-i18n="action.transcribe">开始转写</button>
-              <span class="meta-inline" id="asr-status"></span>
+            <div class="composer-bar">
+              <span class="node-foot" id="asr-status"></span>
+              <button class="btn-cta" id="btn-asr-run" data-i18n="action.transcribe">开始转写</button>
             </div>
-            <div class="field">
-              <label>Transcript</label>
-              <textarea id="asr-output" rows="7" readonly placeholder="Transcribed text appears here..."></textarea>
-            </div>
-            <div class="card-actions">
-              <button class="btn-secondary btn-sm" id="btn-asr-copy">Copy TXT</button>
-              <button class="btn-secondary btn-sm" id="btn-asr-srt">Download SRT</button>
+            <textarea id="asr-output" rows="7" readonly placeholder="转写文本将显示在此处..."></textarea>
+            <div class="inline-actions">
+              <button class="btn-soft" id="btn-asr-copy" data-i18n="action.copy">复制文本</button>
+              <button class="btn-soft" id="btn-asr-srt" data-i18n="action.download_srt">导出 SRT</button>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- 6. MODELS & WORKFLOWS -->
+      <!-- 7. NODES & WORKFLOWS -->
       <section class="view" id="view-models">
-        <header class="editorial-header">
-          <div class="kicker" data-i18n="models.kicker">MODELS &amp; WORKFLOWS</div>
-          <h1 data-i18n="models.title">模型仲裁、LRU 缓存与 Agent 工作流</h1>
-          <p data-i18n="models.desc">管理本机 max_hot 显存驻留、WSL 模型磁盘缓存，以及直接提交/重跑 PEP 723 Python 工作流。</p>
+        <header class="page-head">
+          <div>
+            <div class="kicker" data-i18n="models.kicker">NODES &amp; WORKFLOWS</div>
+            <h1 data-i18n="models.title">算力与工作流</h1>
+            <p data-i18n="models.desc">管理本地模型热驻、WSL 磁盘缓存与 Agent PEP 723 脚本任务。</p>
+          </div>
+          <div class="seg-tabs" id="models-tabs">
+            <button class="seg-tab active" data-mtab="local" data-i18n="tab.local_models">本地模型</button>
+            <button class="seg-tab" data-mtab="cache" data-i18n="tab.wsl_cache">WSL 缓存</button>
+            <button class="seg-tab" data-mtab="flows" data-i18n="tab.workflows">Agent 工作流</button>
+          </div>
         </header>
 
-        <div class="card">
-          <div class="card-head">
-            <span class="card-title">Local Splash Models (Adaptive Arbiter)</span>
-            <button class="btn-secondary btn-sm" id="btn-refresh-models" data-i18n="action.refresh">刷新</button>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Model ID</th>
-                  <th>Family</th>
-                  <th>Port</th>
-                  <th>State</th>
-                  <th>In-Flight</th>
-                  <th>Controls</th>
-                </tr>
-              </thead>
-              <tbody id="models-tbody"></tbody>
-            </table>
-          </div>
+        <div class="models-pane active" id="mtab-local">
+          <section class="surface">
+            <div class="section-head">
+              <h2>Splash 自适应模型池</h2>
+              <button class="btn-soft" id="btn-refresh-models" data-i18n="action.refresh">刷新</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>模型 ID</th>
+                    <th>架构族</th>
+                    <th>端口</th>
+                    <th>状态</th>
+                    <th>在途</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="models-tbody"></tbody>
+              </table>
+            </div>
+          </section>
         </div>
 
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-head">
-              <span class="card-title">WSL LRU Model Cache</span>
-              <div class="btn-group">
-                <button class="btn-secondary btn-sm" id="btn-cache-refresh" data-i18n="action.refresh">刷新</button>
-                <button class="btn-secondary btn-sm" id="btn-cache-prune" data-i18n="action.prune_cache">按 LRU 清理缓存</button>
+        <div class="models-pane" id="mtab-cache">
+          <section class="surface stack">
+            <div class="section-head">
+              <h2>WSL 远端 LRU 权重缓存</h2>
+              <div class="inline-actions">
+                <button class="btn-soft" id="btn-cache-refresh" data-i18n="action.refresh">刷新</button>
+                <button class="btn-soft" id="btn-cache-prune" data-i18n="action.prune_cache">LRU 清理</button>
               </div>
             </div>
-            <div class="meta-row" id="wsl-cache-summary">Click Refresh to inspect remote ~/.cache/mira/models</div>
-            <div class="progress-track hidden" id="wsl-cache-track"><div class="progress-fill amber" id="wsl-cache-bar" style="width:0%"></div></div>
+            <div class="node-foot" id="wsl-cache-summary">点击刷新查看远端 ~/.cache/mira/models 占用情况</div>
+            <div class="meter hidden" id="wsl-cache-track"><div class="meter-bar amber" id="wsl-cache-bar" style="width:0%"></div></div>
             <div id="wsl-cache-list" class="cache-list"></div>
-          </div>
+          </section>
+        </div>
 
-          <div class="card">
-            <div class="card-head">
-              <span class="card-title">Agent PEP 723 Workflow Sandbox (WSL)</span>
-            </div>
-            <div class="field">
-              <label>Workflow Name</label>
+        <div class="models-pane" id="mtab-flows">
+          <div class="split-2">
+            <section class="surface stack">
+              <div class="section-head"><h2>PEP 723 脚本沙箱 (WSL)</h2></div>
               <input id="wf-name" type="text" value="gpu-probe.py" />
-            </div>
-            <div class="field">
-              <label>Python Script (PEP 723 supported)</label>
               <textarea id="wf-script" rows="13" class="mono-input"># /// script
 # requires-python = ">=3.11"
 # dependencies = []
@@ -493,33 +552,24 @@ gpu = subprocess.check_output(["/usr/lib/wsl/lib/nvidia-smi", "--query-gpu=name,
 print("MIRA_PROGRESS " + json.dumps({"step": 1, "total": 1, "pct": 100, "phase": "done"}))
 print("GPU:", gpu)
 </textarea>
-            </div>
-            <div class="card-actions">
-              <button class="btn-primary" id="btn-wf-run" data-i18n="action.run_workflow">提交到 WSL 运行</button>
-              <span class="meta-inline" id="wf-status"></span>
-            </div>
-            <pre class="log-box hidden" id="wf-logs"></pre>
-          </div>
-        </div>
+              <div class="composer-bar">
+                <span class="node-foot" id="wf-status"></span>
+                <button class="btn-cta" id="btn-wf-run" data-i18n="action.run_workflow">运行脚本</button>
+              </div>
+              <pre class="log-box hidden" id="wf-logs"></pre>
+            </section>
 
-        <div class="card">
-          <div class="card-head">
-            <span class="card-title">Workflow History (Replayable)</span>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Job ID</th>
-                  <th>Name</th>
-                  <th>Node</th>
-                  <th>Status</th>
-                  <th>Duration</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody id="workflows-tbody"></tbody>
-            </table>
+            <section class="surface">
+              <div class="section-head"><h2>历史工作流（可回放）</h2></div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr><th>编号</th><th>脚本</th><th>状态</th><th>耗时</th><th></th></tr>
+                  </thead>
+                  <tbody id="workflows-tbody"></tbody>
+                </table>
+              </div>
+            </section>
           </div>
         </div>
       </section>

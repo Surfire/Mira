@@ -1,10 +1,12 @@
 pub mod arbiter;
+pub mod colab;
 pub mod config;
 pub mod diagnose;
 pub mod discovery;
 pub mod gateway;
 pub mod jobs;
 pub mod ledger;
+pub mod mac_mlx;
 pub mod telemetry;
 pub mod voice;
 pub mod web;

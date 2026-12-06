@@ -621,6 +621,32 @@ impl Arbiter {
         guard.core.set_state(model, ResidencyState::Stopped);
     }
 
+    pub async fn release_idle_models(&self) -> Vec<String> {
+        let _switch = self.switch_lock.lock().await;
+        let (specs, _) = self.current_specs();
+        let candidates: Vec<(String, u16)> = {
+            let guard = self.inner.lock().unwrap();
+            specs
+                .iter()
+                .filter(|(m, _)| {
+                    guard.core.states.get(*m) == Some(&ResidencyState::Loaded)
+                        && guard.core.inflight_count(m) == 0
+                        && !guard.core.is_pinned(m)
+                })
+                .map(|(m, s)| (m.clone(), s.port))
+                .collect()
+        };
+        let mut released = Vec::new();
+        for (model, port) in candidates {
+            if self.release_weights_http(&model, port).await {
+                let mut guard = self.inner.lock().unwrap();
+                guard.core.mark_evicted(&model);
+                released.push(model);
+            }
+        }
+        released
+    }
+
     pub async fn manual_release(&self, model: &str) -> Result<bool> {
         let _switch = self.switch_lock.lock().await;
         let spec = self

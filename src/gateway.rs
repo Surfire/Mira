@@ -22,9 +22,11 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::arbiter::Arbiter;
+use crate::colab::ColabClient;
 use crate::config::{MiraConfig, expand_tilde};
 use crate::jobs::JobRegistry;
 use crate::ledger::{JobRecord, Ledger};
+use crate::mac_mlx::{MacMlxRunner, MusicGenRequest};
 use crate::telemetry::TelemetryHub;
 use crate::voice::{SpeechRequest, VoiceManager};
 use crate::web;
@@ -39,6 +41,8 @@ pub struct AppState {
     pub jobs: Arc<JobRegistry>,
     pub voice: Arc<VoiceManager>,
     pub wsl: Arc<WslRunner>,
+    pub mac_mlx: Arc<MacMlxRunner>,
+    pub colab: Arc<ColabClient>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +77,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/workflows", get(api_list_workflows).post(api_run_workflow))
         .route("/images/generate", post(api_generate_image))
         .route("/videos/generate", post(api_generate_video))
+        .route("/music/generate", post(api_generate_music))
+        .route("/colab/status", get(api_colab_status))
+        .route("/colab/wake", post(api_colab_wake))
+        .route("/colab/stop", post(api_colab_stop))
         .route("/wsl/probe", get(api_wsl_probe))
         .route("/wsl/cache", get(api_wsl_cache).post(api_wsl_cache_prune))
         .route("/telemetry/stream", get(api_telemetry_stream))
@@ -94,6 +102,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/v1/audio/transcriptions",
             post(v1_audio_transcriptions).options(cors_preflight),
+        )
+        .route(
+            "/v1/audio/music",
+            post(v1_audio_music).options(cors_preflight),
         )
         .route(
             "/v1/images/generations",
@@ -139,14 +151,27 @@ pub async fn run_server(cfg: MiraConfig) -> anyhow::Result<()> {
         Arc::clone(&ledger),
         Arc::clone(&telemetry),
     );
+    let mac_mlx = MacMlxRunner::new(
+        &cfg,
+        Arc::clone(&arbiter),
+        Arc::clone(&jobs),
+        Arc::clone(&ledger),
+    );
+    let colab = ColabClient::new(&cfg, Arc::clone(&telemetry));
 
     telemetry.spawn_background();
 
-    // Non-blocking initial WSL idle GPU probe if enabled
+    // Non-blocking initial WSL & Colab idle probes if enabled
     if wsl.is_enabled() {
         let wsl_init = Arc::clone(&wsl);
         tokio::spawn(async move {
             let _ = wsl_init.probe_gpu(None).await;
+        });
+    }
+    if colab.is_enabled() {
+        let colab_init = Arc::clone(&colab);
+        tokio::spawn(async move {
+            let _ = colab_init.probe().await;
         });
     }
 
@@ -159,6 +184,8 @@ pub async fn run_server(cfg: MiraConfig) -> anyhow::Result<()> {
         jobs,
         voice: Arc::clone(&voice),
         wsl,
+        mac_mlx,
+        colab,
     });
 
     let app = build_router(state);
@@ -751,6 +778,54 @@ async fn v1_audio_transcriptions(
     handle_transcription_multipart(state, headers, multipart).await
 }
 
+fn dispatch_image_job(state: &AppState, req: ImageGenRequest) -> anyhow::Result<String> {
+    if matches!(req.node.as_deref(), Some("mac" | "mac_local" | "mac_mlx")) {
+        state.mac_mlx.spawn_image_job(
+            req.prompt, req.model, req.width, req.height, req.steps, req.seed,
+        )
+    } else {
+        state.wsl.spawn_image_job(req)
+    }
+}
+
+fn dispatch_video_job(state: &AppState, req: VideoGenRequest) -> anyhow::Result<String> {
+    if matches!(req.node.as_deref(), Some("mac" | "mac_local" | "mac_mlx")) {
+        state.mac_mlx.spawn_video_job(
+            req.prompt,
+            req.model,
+            req.width,
+            req.height,
+            req.num_frames,
+            req.steps,
+            req.seed,
+        )
+    } else {
+        state.wsl.spawn_video_job(req)
+    }
+}
+
+async fn v1_audio_music(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<MusicGenRequest>,
+) -> Response {
+    if !check_bearer(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
+    }
+    match state.mac_mlx.spawn_music_job(req) {
+        Ok(job_id) => json_with_cors(
+            &headers,
+            StatusCode::ACCEPTED,
+            serde_json::json!({
+                "job_id": job_id,
+                "status": "running",
+                "events_url": format!("/api/jobs/{job_id}/events"),
+            }),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
 async fn v1_images_generations(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -759,7 +834,7 @@ async fn v1_images_generations(
     if !check_bearer(&headers, &state.cfg.server.api_key) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
     }
-    match state.wsl.spawn_image_job(req) {
+    match dispatch_image_job(&state, req) {
         Ok(job_id) => json_with_cors(
             &headers,
             StatusCode::ACCEPTED,
@@ -781,7 +856,7 @@ async fn v1_videos_generations(
     if !check_bearer(&headers, &state.cfg.server.api_key) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
     }
-    match state.wsl.spawn_video_job(req) {
+    match dispatch_video_job(&state, req) {
         Ok(job_id) => json_with_cors(
             &headers,
             StatusCode::ACCEPTED,
@@ -1166,7 +1241,7 @@ async fn api_generate_image(
     if !check_api_access(&headers, &state.cfg.server.api_key) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match state.wsl.spawn_image_job(req) {
+    match dispatch_image_job(&state, req) {
         Ok(job_id) => json_with_cors(
             &headers,
             StatusCode::ACCEPTED,
@@ -1188,7 +1263,7 @@ async fn api_generate_video(
     if !check_api_access(&headers, &state.cfg.server.api_key) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match state.wsl.spawn_video_job(req) {
+    match dispatch_video_job(&state, req) {
         Ok(job_id) => json_with_cors(
             &headers,
             StatusCode::ACCEPTED,
@@ -1199,6 +1274,72 @@ async fn api_generate_video(
             }),
         ),
         Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+async fn api_generate_music(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<MusicGenRequest>,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match state.mac_mlx.spawn_music_job(req) {
+        Ok(job_id) => json_with_cors(
+            &headers,
+            StatusCode::ACCEPTED,
+            serde_json::json!({
+                "job_id": job_id,
+                "status": "running",
+                "events_url": format!("/api/jobs/{job_id}/events"),
+            }),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ColabWakeBody {
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+async fn api_colab_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let detail = state.colab.probe().await;
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::to_value(detail).unwrap_or_default(),
+    )
+}
+
+async fn api_colab_wake(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let parsed: ColabWakeBody =
+        serde_json::from_slice(&body).unwrap_or(ColabWakeBody { profile: None });
+    match state.colab.wake(parsed.profile).await {
+        Ok(res) => json_with_cors(&headers, StatusCode::OK, res),
+        Err(err) => json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
+    }
+}
+
+async fn api_colab_stop(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match state.colab.stop().await {
+        Ok(res) => json_with_cors(&headers, StatusCode::OK, res),
+        Err(err) => json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
     }
 }
 
