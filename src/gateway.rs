@@ -1,7 +1,7 @@
 use std::convert::Infallible;
-use std::path::PathBuf;
+use std::path::{Path as StdPath, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -10,23 +10,28 @@ use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use bytes::Bytes;
 use chrono::Utc;
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
+use tokio::process::Command;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::arbiter::Arbiter;
+use crate::arbiter::{Arbiter, ResidencyState};
 use crate::colab::ColabClient;
-use crate::config::{MiraConfig, expand_tilde};
+use crate::config::{MiraConfig, NodeConfig, expand_tilde};
 use crate::jobs::JobRegistry;
 use crate::ledger::{JobRecord, Ledger};
 use crate::mac_mlx::{MacMlxRunner, MusicGenRequest};
+use crate::nodes::{
+    self, KIND_COLAB_GATE, KIND_LOCAL_MAC, KIND_REMOTE_SSH, MAC_LOCAL_ID, NodeProbeRequest,
+    NodeUpsertRequest,
+};
 use crate::telemetry::TelemetryHub;
 use crate::voice::{SpeechRequest, VoiceManager};
 use crate::web;
@@ -34,6 +39,8 @@ use crate::wsl::{ImageGenRequest, VideoGenRequest, WorkflowRunRequest, WslRunner
 
 pub struct AppState {
     pub cfg: MiraConfig,
+    pub config_path: PathBuf,
+    pub config: Arc<RwLock<MiraConfig>>,
     pub outputs_dir: PathBuf,
     pub arbiter: Arc<Arbiter>,
     pub ledger: Arc<Ledger>,
@@ -61,9 +68,37 @@ struct CacheQuery {
     prune: Option<bool>,
 }
 
+#[derive(Deserialize)]
+struct ArtifactQuery {
+    format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromptEnhanceRequest {
+    prompt: String,
+    #[serde(default = "default_enhance_modality")]
+    modality: String,
+    #[serde(default)]
+    target_model: Option<String>,
+    #[serde(default)]
+    chat_model: Option<String>,
+    #[serde(default)]
+    has_reference_image: bool,
+    #[serde(default)]
+    language: Option<String>,
+}
+
+fn default_enhance_modality() -> String {
+    "image".to_string()
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     let api_router = Router::new()
         .route("/overview", get(api_overview))
+        .route("/nodes", get(api_list_nodes).post(api_create_node))
+        .route("/nodes/probe", post(api_probe_draft_node))
+        .route("/nodes/{id}", put(api_update_node).delete(api_delete_node))
+        .route("/nodes/{id}/probe", post(api_probe_saved_node))
         .route("/models", get(api_list_models))
         .route("/models/{*id_action}", post(api_model_action))
         .route("/voices", get(api_list_voices))
@@ -79,7 +114,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/images/generate", post(api_generate_image))
         .route("/videos/generate", post(api_generate_video))
         .route("/music/generate", post(api_generate_music))
+        .route("/prompts/enhance", post(api_enhance_prompt))
         .route("/colab/status", get(api_colab_status))
+        .route("/colab/workflows", get(api_colab_workflows))
+        .route(
+            "/colab/vlm/{action}",
+            post(api_colab_vlm_action).get(api_colab_vlm_get),
+        )
         .route("/colab/wake", post(api_colab_wake))
         .route("/colab/stop", post(api_colab_stop))
         .route("/wsl/probe", get(api_wsl_probe))
@@ -132,13 +173,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-pub async fn run_server(cfg: MiraConfig) -> anyhow::Result<()> {
+pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result<()> {
     cfg.ensure_storage_dirs()?;
     let outputs_dir = expand_tilde(&cfg.storage.outputs_dir);
     let ledger = Ledger::open(expand_tilde(&cfg.storage.ledger_db))?;
     let arbiter = Arbiter::new(cfg.llm.clone());
-    let wsl_enabled = cfg.nodes.get("wsl_cuda").is_some_and(|n| n.enabled);
-    let colab_enabled = cfg.nodes.get("colab").is_some_and(|n| n.enabled);
+    let wsl_enabled = nodes::has_enabled_remote_ssh(&cfg);
+    let colab_enabled = nodes::has_enabled_colab_gate(&cfg);
+    let live_config = Arc::new(RwLock::new(cfg.clone()));
     let telemetry = TelemetryHub::new(
         Arc::clone(&arbiter),
         Arc::clone(&ledger),
@@ -148,7 +190,7 @@ pub async fn run_server(cfg: MiraConfig) -> anyhow::Result<()> {
     let jobs = JobRegistry::new();
     let voice = VoiceManager::new(cfg.clone(), Arc::clone(&ledger));
     let wsl = WslRunner::new(
-        &cfg,
+        Arc::clone(&live_config),
         Arc::clone(&jobs),
         Arc::clone(&ledger),
         Arc::clone(&telemetry),
@@ -159,7 +201,7 @@ pub async fn run_server(cfg: MiraConfig) -> anyhow::Result<()> {
         Arc::clone(&jobs),
         Arc::clone(&ledger),
     );
-    let colab = ColabClient::new(&cfg, Arc::clone(&telemetry));
+    let colab = ColabClient::new(Arc::clone(&live_config), Arc::clone(&telemetry));
 
     telemetry.spawn_background();
 
@@ -176,9 +218,25 @@ pub async fn run_server(cfg: MiraConfig) -> anyhow::Result<()> {
             let _ = colab_init.probe(true).await;
         });
     }
+    // Lightweight periodic background Colab status sync (never on /v1/models hot path)
+    {
+        let colab_bg = Arc::clone(&colab);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if colab_bg.is_enabled() {
+                    let _ = colab_bg.probe(false).await;
+                }
+            }
+        });
+    }
 
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
+        config_path,
+        config: live_config,
         outputs_dir,
         arbiter: Arc::clone(&arbiter),
         ledger,
@@ -225,7 +283,7 @@ fn cors_headers(req_headers: &HeaderMap, resp_headers: &mut HeaderMap) {
     }
     resp_headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+        HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
     );
     let allow_headers = req_headers
         .get("access-control-request-headers")
@@ -303,7 +361,7 @@ async fn v1_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     }
     let (_, ordered_ids) = state.arbiter.refresh_models_sync(true);
     let created = Utc::now().timestamp();
-    let data: Vec<serde_json::Value> = ordered_ids
+    let mut data: Vec<serde_json::Value> = ordered_ids
         .into_iter()
         .map(|id| {
             serde_json::json!({
@@ -314,6 +372,21 @@ async fn v1_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
             })
         })
         .collect();
+    // Zero-I/O cache lookup: include Colab VLM models when cached as ready
+    for (colab_id, max_len) in state.colab.cached_ready_vlm_models() {
+        let mut entry = serde_json::json!({
+            "id": colab_id,
+            "object": "model",
+            "created": created,
+            "owned_by": "colab-vlm",
+        });
+        if let Some(ctx) = max_len
+            && let Some(obj) = entry.as_object_mut()
+        {
+            obj.insert("max_model_len".to_string(), serde_json::json!(ctx));
+        }
+        data.push(entry);
+    }
     json_with_cors(
         &headers,
         StatusCode::OK,
@@ -352,8 +425,9 @@ async fn v1_proxy_handler(
 }
 
 struct InflightGuard {
-    arbiter: Arc<Arbiter>,
+    arbiter: Option<Arc<Arbiter>>,
     ledger: Arc<Ledger>,
+    node: String,
     model: String,
     modality: String,
     started: Instant,
@@ -372,7 +446,9 @@ impl InflightGuard {
             return;
         }
         self.released = true;
-        self.arbiter.release_inflight(&self.model);
+        if let Some(ref arbiter) = self.arbiter {
+            arbiter.release_inflight(&self.model);
+        }
         let dur_ms = self.started.elapsed().as_millis() as i64;
         let dur_sec = self.started.elapsed().as_secs_f64();
         let computed_tps = self.tok_per_sec.or_else(|| {
@@ -393,7 +469,7 @@ impl InflightGuard {
         self.ledger.record_job_async(JobRecord {
             id: format!("llm-{}", &Uuid::new_v4().to_string()[..8]),
             modality: self.modality.clone(),
-            node: "mac_local".to_string(),
+            node: self.node.clone(),
             model: self.model.clone(),
             status: if self.status_ok {
                 "succeeded".to_string()
@@ -541,6 +617,9 @@ async fn proxy_to_splash(
     if method == Method::POST && !body.is_empty() {
         match serde_json::from_slice::<serde_json::Value>(&body) {
             Ok(mut payload) => {
+                if payload_has_vision(&payload) {
+                    modality = "vision".to_string();
+                }
                 if let Some(obj) = payload.as_object_mut() {
                     if let Some(req_model) = obj.get("model") {
                         if !req_model.is_null() && !req_model.is_string() {
@@ -556,6 +635,31 @@ async fn proxy_to_splash(
                             model = Some(s.to_string());
                         }
                     }
+
+                    // Transparent Colab VLM branch BEFORE touching local Splash arbiter (zero hot-path tax)
+                    if let Some(ref requested) = model
+                        && let Some(upstream_model) = requested.strip_prefix("colab/")
+                    {
+                        let upstream_model = upstream_model.trim().to_string();
+                        if upstream_model.is_empty() {
+                            return json_error(
+                                &req_headers,
+                                StatusCode::BAD_REQUEST,
+                                "missing model name after 'colab/' prefix",
+                            );
+                        }
+                        return proxy_to_colab_vlm(
+                            state,
+                            method,
+                            upstream_path,
+                            req_headers,
+                            payload,
+                            upstream_model,
+                            modality,
+                        )
+                        .await;
+                    }
+
                     let Some(resolved_model) = model.clone() else {
                         return json_error(
                             &req_headers,
@@ -564,6 +668,18 @@ async fn proxy_to_splash(
                         );
                     };
                     if state.arbiter.resolve_spec(&resolved_model).is_none() {
+                        if state.colab.matches_unprefixed_vlm_model(&resolved_model) {
+                            return proxy_to_colab_vlm(
+                                state,
+                                method,
+                                upstream_path,
+                                req_headers,
+                                payload,
+                                resolved_model,
+                                modality,
+                            )
+                            .await;
+                        }
                         let (_, available) = state.arbiter.current_specs();
                         return json_error(
                             &req_headers,
@@ -588,9 +704,6 @@ async fn proxy_to_splash(
                                 serde_json::json!({ "include_usage": true }),
                             );
                         }
-                    }
-                    if payload_has_vision(&payload) {
-                        modality = "vision".to_string();
                     }
                     if let Ok(encoded) = serde_json::to_vec(&payload) {
                         body = Bytes::from(encoded);
@@ -694,9 +807,148 @@ async fn proxy_to_splash(
     let resp_headers = resp.headers().clone();
 
     let guard = InflightGuard {
-        arbiter: Arc::clone(&state.arbiter),
+        arbiter: Some(Arc::clone(&state.arbiter)),
         ledger: Arc::clone(&state.ledger),
+        node: MAC_LOCAL_ID.to_string(),
         model: model_id,
+        modality,
+        started,
+        created_at,
+        ttft_ms: None,
+        prompt_tokens: None,
+        completion_tokens: None,
+        tok_per_sec: None,
+        status_ok: status.is_success(),
+        released: false,
+    };
+
+    let stream = InstrumentedStream {
+        inner: Box::pin(resp.bytes_stream()),
+        guard,
+        tail_buf: String::new(),
+        chunk_count: 0,
+    };
+
+    let mut builder = Response::builder().status(status);
+    for (name, val) in &resp_headers {
+        let lname = name.as_str().to_ascii_lowercase();
+        if matches!(
+            lname.as_str(),
+            "connection"
+                | "keep-alive"
+                | "transfer-encoding"
+                | "upgrade"
+                | "access-control-allow-origin"
+                | "content-length"
+        ) {
+            continue;
+        }
+        if let Ok(hn) = HeaderName::from_bytes(name.as_str().as_bytes()) {
+            builder = builder.header(hn, val);
+        }
+    }
+
+    let mut final_resp = builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    cors_headers(&req_headers, final_resp.headers_mut());
+    final_resp
+}
+
+async fn proxy_to_colab_vlm(
+    state: Arc<AppState>,
+    method: Method,
+    upstream_path: String,
+    req_headers: HeaderMap,
+    mut payload: serde_json::Value,
+    upstream_model: String,
+    modality: String,
+) -> Response {
+    let base = match state.colab.base_url() {
+        Ok(b) => b,
+        Err(err) => {
+            return json_error(
+                &req_headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                err.to_string(),
+            );
+        }
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "model".to_string(),
+            serde_json::Value::String(upstream_model.clone()),
+        );
+        if obj.get("stream").and_then(|v| v.as_bool()) == Some(true)
+            && !obj.contains_key("stream_options")
+        {
+            obj.insert(
+                "stream_options".to_string(),
+                serde_json::json!({ "include_usage": true }),
+            );
+        }
+    }
+    let body = match serde_json::to_vec(&payload) {
+        Ok(b) => Bytes::from(b),
+        Err(err) => {
+            return json_error(
+                &req_headers,
+                StatusCode::BAD_REQUEST,
+                format!("failed to encode Colab VLM request: {err}"),
+            );
+        }
+    };
+
+    let started = Instant::now();
+    let created_at = Utc::now().to_rfc3339();
+    let url = format!("{base}{upstream_path}");
+    let mut req_builder = state
+        .colab
+        .http_client()
+        .request(method, &url)
+        .timeout(Duration::from_secs(900));
+
+    for (name, val) in &req_headers {
+        let lname = name.as_str().to_ascii_lowercase();
+        if matches!(
+            lname.as_str(),
+            "host"
+                | "origin"
+                | "referer"
+                | "authorization"
+                | "content-length"
+                | "connection"
+                | "keep-alive"
+                | "transfer-encoding"
+                | "upgrade"
+        ) {
+            continue;
+        }
+        req_builder = req_builder.header(name, val);
+    }
+    req_builder = req_builder
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body);
+
+    let resp = match req_builder.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            return json_error(
+                &req_headers,
+                StatusCode::BAD_GATEWAY,
+                format!("Colab VLM upstream error: {err}"),
+            );
+        }
+    };
+
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+
+    let guard = InflightGuard {
+        arbiter: None,
+        ledger: Arc::clone(&state.ledger),
+        node: "colab".to_string(),
+        model: format!("colab/{upstream_model}"),
         modality,
         started,
         created_at,
@@ -1248,27 +1500,15 @@ async fn api_gallery(
         if !dir.is_dir() {
             continue;
         }
-        let media_file = std::fs::read_dir(&dir)
+        let entries: Vec<String> = std::fs::read_dir(&dir)
             .ok()
             .into_iter()
             .flatten()
             .filter_map(|e| e.ok())
             .filter(|e| e.path().is_file())
             .filter_map(|e| e.file_name().to_str().map(ToString::to_string))
-            .find(|name| {
-                let low = name.to_ascii_lowercase();
-                if low == "ref.png" || low.starts_with("ref.") {
-                    return false;
-                }
-                low.ends_with(".png")
-                    || low.ends_with(".jpg")
-                    || low.ends_with(".webp")
-                    || low.ends_with(".mp4")
-                    || low.ends_with(".webm")
-                    || low.ends_with(".wav")
-                    || low.ends_with(".mp3")
-            });
-        let Some(fname) = media_file else {
+            .collect();
+        let Some(fname) = pick_primary_media_file(&entries) else {
             continue;
         };
         let meta: serde_json::Value = std::fs::read_to_string(dir.join("metadata.json"))
@@ -1468,6 +1708,475 @@ async fn api_colab_status(State(state): State<Arc<AppState>>, headers: HeaderMap
     )
 }
 
+async fn api_colab_workflows(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let data = state.colab.workflows_overview().await;
+    json_with_cors(&headers, StatusCode::OK, data)
+}
+
+async fn api_colab_vlm_action(
+    State(state): State<Arc<AppState>>,
+    Path(action): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !matches!(
+        action.as_str(),
+        "load" | "unload" | "sleep" | "wake" | "status"
+    ) {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            format!(
+                "invalid Colab VLM action '{action}'; expected load, unload, sleep, wake, or status"
+            ),
+        );
+    }
+    match state.colab.vlm_action(&action).await {
+        Ok(res) => json_with_cors(&headers, StatusCode::OK, res),
+        Err(err) => json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
+    }
+}
+
+async fn api_colab_vlm_get(
+    State(state): State<Arc<AppState>>,
+    Path(action): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if action != "status" {
+        return json_error(
+            &headers,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "use POST for Colab VLM lifecycle mutations",
+        );
+    }
+    match state.colab.vlm_action("status").await {
+        Ok(res) => json_with_cors(&headers, StatusCode::OK, res),
+        Err(err) => json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
+    }
+}
+
+// --- Compute Nodes CRUD & Probe Endpoints (/api/nodes*) ---
+
+async fn api_list_nodes(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let cfg_snap = state.config.read().unwrap().clone();
+    let views = nodes::build_node_views(&cfg_snap, &state.arbiter, &state.telemetry);
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({ "nodes": views }),
+    )
+}
+
+async fn api_create_node(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<NodeUpsertRequest>,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    upsert_node_inner(state, headers, None, req).await
+}
+
+async fn api_update_node(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<NodeUpsertRequest>,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    upsert_node_inner(state, headers, Some(id), req).await
+}
+
+async fn upsert_node_inner(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    path_id: Option<String>,
+    req: NodeUpsertRequest,
+) -> Response {
+    let mut next_cfg = state.config.read().unwrap().clone();
+    let lookup_id = path_id
+        .as_deref()
+        .or(req.id.as_deref())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let existing = lookup_id.as_deref().and_then(|k| next_cfg.nodes.get(k));
+
+    let (id, node) = match nodes::normalize_upsert(path_id.as_deref(), req, existing) {
+        Ok(pair) => pair,
+        Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    };
+
+    next_cfg.nodes.insert(id.clone(), node);
+    if let Err(err) = next_cfg.persist_nodes(&state.config_path) {
+        return json_error(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to persist mira.toml: {err}"),
+        );
+    }
+
+    let wsl_enabled = nodes::has_enabled_remote_ssh(&next_cfg);
+    let colab_enabled = nodes::has_enabled_colab_gate(&next_cfg);
+    *state.config.write().unwrap() = next_cfg.clone();
+    state.telemetry.set_wsl_enabled(wsl_enabled);
+    state.telemetry.set_colab_enabled(colab_enabled);
+
+    let views = nodes::build_node_views(&next_cfg, &state.arbiter, &state.telemetry);
+    let saved = views.iter().find(|v| v.id == id).cloned();
+    info!(node_id = %id, "saved compute node configuration");
+
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "node": saved,
+            "nodes": views,
+        }),
+    )
+}
+
+async fn api_delete_node(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let normalized_id = id.trim().to_ascii_lowercase();
+    if normalized_id == MAC_LOCAL_ID {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "cannot delete built-in node 'mac_local'",
+        );
+    }
+    let mut next_cfg = state.config.read().unwrap().clone();
+    if next_cfg.nodes.remove(&normalized_id).is_none() && next_cfg.nodes.remove(&id).is_none() {
+        return json_error(
+            &headers,
+            StatusCode::NOT_FOUND,
+            format!("node '{id}' not found"),
+        );
+    }
+    if let Err(err) = next_cfg.persist_nodes(&state.config_path) {
+        return json_error(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to persist mira.toml: {err}"),
+        );
+    }
+
+    let wsl_enabled = nodes::has_enabled_remote_ssh(&next_cfg);
+    let colab_enabled = nodes::has_enabled_colab_gate(&next_cfg);
+    *state.config.write().unwrap() = next_cfg.clone();
+    state.telemetry.set_wsl_enabled(wsl_enabled);
+    state.telemetry.set_colab_enabled(colab_enabled);
+
+    let views = nodes::build_node_views(&next_cfg, &state.arbiter, &state.telemetry);
+    info!(node_id = %id, "deleted compute node configuration");
+
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "id": id,
+            "nodes": views,
+        }),
+    )
+}
+
+async fn api_probe_draft_node(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<NodeProbeRequest>,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let kind_raw = req
+        .kind
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if req
+                .ssh_host
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                Some(KIND_REMOTE_SSH)
+            } else if req
+                .base_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                Some(KIND_COLAB_GATE)
+            } else {
+                None
+            }
+        });
+    let Some(kind_raw) = kind_raw else {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "kind is required (local_mac, remote_ssh, or colab_gate)",
+        );
+    };
+    let draft = NodeConfig {
+        enabled: true,
+        kind: kind_raw.to_string(),
+        label: req.label,
+        ssh_host: req.ssh_host,
+        base_url: req.base_url,
+        uv_bin: req.uv_bin,
+        nvidia_smi_bin: req.nvidia_smi_bin,
+        ..Default::default()
+    };
+    match nodes::probe_node(kind_raw, &draft, &state.arbiter, state.colab.http_client()).await {
+        Ok((result, _)) => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::to_value(result).unwrap_or_default(),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+async fn api_probe_saved_node(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let (kind, node_cfg, is_active_ssh, is_active_colab) = {
+        let guard = state.config.read().unwrap();
+        if id == MAC_LOCAL_ID {
+            let n = guard
+                .nodes
+                .get(MAC_LOCAL_ID)
+                .cloned()
+                .unwrap_or_else(|| NodeConfig {
+                    enabled: true,
+                    kind: KIND_LOCAL_MAC.to_string(),
+                    ..Default::default()
+                });
+            (KIND_LOCAL_MAC.to_string(), n, false, false)
+        } else {
+            let Some(n) = guard.nodes.get(&id).cloned() else {
+                return json_error(
+                    &headers,
+                    StatusCode::NOT_FOUND,
+                    format!("node '{id}' not found"),
+                );
+            };
+            let active_ssh =
+                nodes::active_remote_ssh_node(&guard).is_some_and(|(aid, _)| aid == id);
+            let active_colab =
+                nodes::active_colab_gate_node(&guard).is_some_and(|(aid, _)| aid == id);
+            (n.kind.clone(), n, active_ssh, active_colab)
+        }
+    };
+
+    match nodes::probe_node(&kind, &node_cfg, &state.arbiter, state.colab.http_client()).await {
+        Ok((result, gpu_snap)) => {
+            if is_active_ssh && let Some(snap) = gpu_snap {
+                state.telemetry.update_wsl(snap);
+            }
+            if is_active_colab {
+                let _ = state.colab.probe(false).await;
+            }
+            json_with_cors(
+                &headers,
+                StatusCode::OK,
+                serde_json::to_value(result).unwrap_or_default(),
+            )
+        }
+        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+// --- AI Prompt Enhancer (/api/prompts/enhance) ---
+
+struct SplashInflightRelease {
+    arbiter: Arc<Arbiter>,
+    model: String,
+}
+
+impl Drop for SplashInflightRelease {
+    fn drop(&mut self) {
+        self.arbiter.release_inflight(&self.model);
+    }
+}
+
+async fn api_enhance_prompt(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PromptEnhanceRequest>,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let raw_prompt = req.prompt.trim();
+    if raw_prompt.is_empty() {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "prompt must not be empty",
+        );
+    }
+    let modality = req.modality.trim().to_ascii_lowercase();
+    if modality != "image" && modality != "video" {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "modality must be 'image' or 'video'",
+        );
+    }
+
+    let chosen_model = if let Some(explicit) = req
+        .chat_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    {
+        if state.arbiter.resolve_spec(explicit).is_none() {
+            return json_error(
+                &headers,
+                StatusCode::NOT_FOUND,
+                format!("unknown local Splash model '{explicit}'"),
+            );
+        }
+        explicit.to_string()
+    } else {
+        let snaps = state.arbiter.model_snapshots(false).await;
+        if let Some(hot) = snaps
+            .into_iter()
+            .find(|m| m.state == ResidencyState::Loaded)
+        {
+            hot.model_id
+        } else if let Some(def) = state.arbiter.default_model() {
+            def
+        } else {
+            return json_error(
+                &headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no local Splash models available for prompt enhancement",
+            );
+        }
+    };
+
+    let system_prompt = build_prompt_enhancer_system(
+        &modality,
+        req.target_model.as_deref(),
+        req.has_reference_image,
+        req.language.as_deref(),
+    );
+    let user_msg =
+        format!("Rewrite and enrich the following {modality} generation prompt:\n\n{raw_prompt}");
+
+    let started = Instant::now();
+    let spec = match state.arbiter.acquire(&chosen_model, false).await {
+        Ok(s) => s,
+        Err(err) => {
+            return json_error(
+                &headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("failed to load local Splash model '{chosen_model}': {err}"),
+            );
+        }
+    };
+    let _release_guard = SplashInflightRelease {
+        arbiter: Arc::clone(&state.arbiter),
+        model: chosen_model.clone(),
+    };
+
+    let url = format!("http://127.0.0.1:{}/v1/chat/completions", spec.port);
+    let payload = serde_json::json!({
+        "model": chosen_model,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_msg }
+        ],
+        "reasoning_effort": "none",
+        "temperature": 0.6,
+        "max_tokens": 512,
+        "stream": false,
+    });
+
+    let resp = match state
+        .arbiter
+        .http_client()
+        .post(&url)
+        .json(&payload)
+        .timeout(Duration::from_secs(120))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return json_error(
+                &headers,
+                StatusCode::BAD_GATEWAY,
+                format!("Splash prompt enhancement request failed: {err}"),
+            );
+        }
+    };
+
+    let status = resp.status();
+    let body_json: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(err) => {
+            return json_error(
+                &headers,
+                StatusCode::BAD_GATEWAY,
+                format!("invalid JSON from Splash: {err}"),
+            );
+        }
+    };
+    if !status.is_success() {
+        let msg = body_json
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Splash returned error");
+        return json_error(&headers, StatusCode::BAD_GATEWAY, msg);
+    }
+
+    let content = body_json
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let (enhanced_prompt, negative_prompt) = parse_enhanced_prompt_response(content, raw_prompt);
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "enhanced_prompt": enhanced_prompt,
+            "negative_prompt": negative_prompt,
+            "chat_model": chosen_model,
+            "duration_ms": duration_ms,
+        }),
+    )
+}
+
 async fn api_colab_wake(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1597,18 +2306,133 @@ async fn api_ledger_summary(State(state): State<Arc<AppState>>, headers: HeaderM
 async fn api_serve_artifact(
     State(state): State<Arc<AppState>>,
     Path((job_id, filename)): Path<(String, String)>,
+    Query(q): Query<ArtifactQuery>,
+    headers: HeaderMap,
 ) -> Response {
-    if job_id.contains("..")
+    if job_id.is_empty()
+        || filename.is_empty()
+        || job_id.contains("..")
         || job_id.contains('/')
+        || job_id.contains('\\')
         || filename.contains("..")
         || filename.contains('/')
+        || filename.contains('\\')
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let full = state.outputs_dir.join(&job_id).join(&filename);
-    match tokio::fs::read(&full).await {
+    let job_dir = state.outputs_dir.join(&job_id);
+    let src_path = job_dir.join(&filename);
+
+    if let Some(raw_fmt) = q.format.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(fmt) = AudioExportFormat::parse(raw_fmt) else {
+            return json_error(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                format!("unsupported format '{raw_fmt}'; allowed: flac, mp3, m4a, wav"),
+            );
+        };
+        if !src_path.is_file() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let src_ext = src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(
+            src_ext.as_str(),
+            "wav" | "flac" | "mp3" | "m4a" | "ogg" | "aac"
+        ) {
+            return json_error(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "audio format transcode is only supported for audio artifacts",
+            );
+        }
+
+        let target_path = if src_ext == fmt.ext() {
+            src_path.clone()
+        } else {
+            let stem = src_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("audio");
+            let cached = job_dir.join(format!("{stem}.{}", fmt.ext()));
+            if !cached.is_file() {
+                let tmp = job_dir.join(format!(
+                    ".transcode-{}.{}",
+                    &Uuid::new_v4().to_string()[..8],
+                    fmt.ext()
+                ));
+                let mut cmd = Command::new(resolve_ffmpeg_bin());
+                cmd.args(["-y", "-v", "error", "-i"])
+                    .arg(&src_path)
+                    .args(fmt.ffmpeg_codec_args())
+                    .arg(&tmp);
+                let out = match cmd.output().await {
+                    Ok(o) => o,
+                    Err(err) => {
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        return json_error(
+                            &headers,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("failed to spawn ffmpeg: {err}"),
+                        );
+                    }
+                };
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return json_error(
+                        &headers,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("ffmpeg transcode failed: {stderr}"),
+                    );
+                }
+                if let Err(err) = tokio::fs::rename(&tmp, &cached).await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    if !cached.is_file() {
+                        return json_error(
+                            &headers,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("failed to commit transcoded audio: {err}"),
+                        );
+                    }
+                }
+            }
+            cached
+        };
+
+        return match tokio::fs::read(&target_path).await {
+            Ok(bytes) => {
+                let safe_stem: String = job_id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                let dl_name = if safe_stem.is_empty() {
+                    format!("audio.{}", fmt.ext())
+                } else {
+                    format!("{safe_stem}.{}", fmt.ext())
+                };
+                let mut resp = (StatusCode::OK, bytes).into_response();
+                resp.headers_mut()
+                    .insert(header::CONTENT_TYPE, HeaderValue::from_static(fmt.mime()));
+                if let Ok(hv) =
+                    HeaderValue::from_str(&format!("attachment; filename=\"{dl_name}\""))
+                {
+                    resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+                }
+                cors_headers(&headers, resp.headers_mut());
+                resp
+            }
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+
+    match tokio::fs::read(&src_path).await {
         Ok(bytes) => {
-            let mime = mime_guess::from_path(&full).first_or_octet_stream();
+            let mime = mime_guess::from_path(&src_path).first_or_octet_stream();
             let mut resp = (StatusCode::OK, bytes).into_response();
             if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
                 resp.headers_mut().insert(header::CONTENT_TYPE, hv);
@@ -1616,5 +2440,586 @@ async fn api_serve_artifact(
             resp
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AudioExportFormat {
+    Wav,
+    Flac,
+    Mp3,
+    M4a,
+}
+
+impl AudioExportFormat {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "wav" => Some(Self::Wav),
+            "flac" => Some(Self::Flac),
+            "mp3" => Some(Self::Mp3),
+            "m4a" => Some(Self::M4a),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn ext(self) -> &'static str {
+        match self {
+            Self::Wav => "wav",
+            Self::Flac => "flac",
+            Self::Mp3 => "mp3",
+            Self::M4a => "m4a",
+        }
+    }
+
+    pub(crate) fn mime(self) -> &'static str {
+        match self {
+            Self::Wav => "audio/wav",
+            Self::Flac => "audio/flac",
+            Self::Mp3 => "audio/mpeg",
+            Self::M4a => "audio/mp4",
+        }
+    }
+
+    pub(crate) fn ffmpeg_codec_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Flac => &["-c:a", "flac", "-compression_level", "5"],
+            Self::Mp3 => &["-c:a", "libmp3lame", "-b:a", "320k"],
+            Self::M4a => &["-c:a", "aac", "-b:a", "256k"],
+            Self::Wav => &["-c:a", "pcm_s16le"],
+        }
+    }
+}
+
+fn resolve_ffmpeg_bin() -> &'static str {
+    for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+        if StdPath::new(candidate).is_file() {
+            return candidate;
+        }
+    }
+    "ffmpeg"
+}
+
+/// Deterministically select a single primary media artifact from a job output directory.
+/// Skips reference images (`ref.*`), hidden/temp files, and prefers primary `.wav` / `.flac`
+/// over lazily transcoded sibling files so gallery never shows duplicate or wrong variants.
+pub(crate) fn pick_primary_media_file(entries: &[String]) -> Option<String> {
+    let mut best: Option<(u8, &String)> = None;
+    for name in entries {
+        if name.starts_with('.') {
+            continue;
+        }
+        let low = name.to_ascii_lowercase();
+        if low == "ref.png" || low.starts_with("ref.") {
+            continue;
+        }
+        let rank = if low.ends_with(".mp4") || low.ends_with(".webm") {
+            0
+        } else if low.ends_with(".png")
+            || low.ends_with(".jpg")
+            || low.ends_with(".jpeg")
+            || low.ends_with(".webp")
+        {
+            1
+        } else if low.ends_with(".wav") {
+            2
+        } else if low.ends_with(".flac") {
+            3
+        } else if low.ends_with(".m4a") {
+            4
+        } else if low.ends_with(".mp3") {
+            5
+        } else {
+            continue;
+        };
+        match best {
+            None => best = Some((rank, name)),
+            Some((cur_rank, cur_name))
+                if rank < cur_rank || (rank == cur_rank && name < cur_name) =>
+            {
+                best = Some((rank, name));
+            }
+            _ => {}
+        }
+    }
+    best.map(|(_, n)| n.clone())
+}
+
+pub(crate) fn build_prompt_enhancer_system(
+    modality: &str,
+    target_model: Option<&str>,
+    has_reference_image: bool,
+    language: Option<&str>,
+) -> String {
+    let target_low = target_model.unwrap_or("").to_ascii_lowercase();
+    let is_minimax_or_s3 = target_low.contains("minimax")
+        || target_low.contains("sulphur")
+        || target_low.contains("h3")
+        || target_low.contains("s3");
+    let is_z_image_turbo = target_low.contains("z-image") || target_low.contains("turbo");
+
+    let model_guidance = if modality == "video" && is_minimax_or_s3 {
+        "Target model: MiniMax-H3 / Sulphur-3 (synchronized audio+visual cinematic video). \
+         Craft a cohesive audiovisual prompt detailing subject action, camera movement (dolly, tracking, pan, lens feel), \
+         lighting/color mood, AND synchronized ambient soundscape, Foley effects, or vocal/musical atmosphere. \
+         Provide a concise negative_prompt avoiding flicker, distorted anatomy, garbled audio, and text watermarks."
+    } else if modality == "video" {
+        "Target model: Wan2.2 720P 24fps cinematic video diffusion. \
+         Describe continuous subject motion, camera trajectory, lighting evolution, atmospheric dynamics, and depth of field \
+         in natural prose. Provide a concise negative_prompt preventing temporal flicker, morphing artifacts, extra limbs, \
+         blurriness, and watermarks."
+    } else if is_z_image_turbo {
+        "Target model: Z-Image-Turbo (fast photorealistic/editorial image diffusion). \
+         Write crisp, concrete visual prose covering subject details, composition/framing, lighting direction, material textures, \
+         color palette, and lens depth. Avoid cliché tag-spam ('masterpiece, 8k, trending on artstation'). \
+         Keep negative_prompt as an empty string \"\" unless explicit exclusion is needed."
+    } else {
+        "Target model: High-fidelity image diffusion. \
+         Write vivid, concrete visual prose covering subject, composition, lighting, textures, color grading, and atmosphere. \
+         Avoid cliché tag-spam. Include a brief negative_prompt for unwanted visual artifacts."
+    };
+
+    let ref_guidance = if has_reference_image {
+        if modality == "video" {
+            "A reference first-frame image is provided: focus on smooth motion, camera movement, lighting change, and sound/action \
+             evolving naturally from that reference frame without contradicting its identity or layout."
+        } else {
+            "A reference image is provided: preserve key subject identity/composition from the reference while clearly specifying \
+             the desired transformation, lighting, and styling."
+        }
+    } else {
+        ""
+    };
+
+    let lang_guidance = match language.map(|l| l.trim().to_ascii_lowercase()) {
+        Some(ref l) if l.starts_with("zh") => {
+            "Write enhanced_prompt in the same language as the user's input (Chinese if input is Chinese, English if input is English)."
+        }
+        Some(ref l) if l.starts_with("en") => "Write enhanced_prompt in natural, vivid English.",
+        _ => "Match the language of the user's input prompt.",
+    };
+
+    format!(
+        "You are an expert generative media prompt engineer.\n\
+         {model_guidance}\n\
+         {ref_guidance}\n\
+         {lang_guidance}\n\
+         Keep enhanced_prompt concise (60-140 words or equivalent Chinese characters) and faithful to the user's intent.\n\
+         Output STRICTLY a single JSON object with keys \"enhanced_prompt\" and \"negative_prompt\" (strings), with no markdown fences or extra commentary."
+    )
+}
+
+pub(crate) fn parse_enhanced_prompt_response(raw: &str, fallback_prompt: &str) -> (String, String) {
+    // Strip any accidental <think>...</think> reasoning block
+    let stripped = if let Some(end) = raw.find("</think>") {
+        &raw[end + "</think>".len()..]
+    } else {
+        raw
+    };
+    let mut cleaned = stripped.trim();
+
+    // Strip optional markdown code fences
+    if let Some(rest) = cleaned.strip_prefix("```") {
+        let rest = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest);
+        cleaned = rest.trim();
+        if let Some(inner) = cleaned.strip_suffix("```") {
+            cleaned = inner.trim();
+        }
+    }
+
+    let try_parse = |candidate: &str| -> Option<(String, String)> {
+        let val = serde_json::from_str::<serde_json::Value>(candidate).ok()?;
+        let enhanced = val
+            .get("enhanced_prompt")
+            .or_else(|| val.get("prompt"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let negative = val
+            .get("negative_prompt")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        Some((enhanced, negative))
+    };
+
+    if let Some(parsed) = try_parse(cleaned) {
+        return parsed;
+    }
+    if let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}'))
+        && start < end
+        && let Some(parsed) = try_parse(&cleaned[start..=end])
+    {
+        return parsed;
+    }
+
+    let plain = cleaned.trim_matches('"').trim();
+    if plain.is_empty() {
+        (fallback_prompt.to_string(), String::new())
+    } else {
+        (plain.to_string(), String::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_export_format_enforces_strict_allowlist() {
+        assert_eq!(
+            AudioExportFormat::parse("flac"),
+            Some(AudioExportFormat::Flac)
+        );
+        assert_eq!(
+            AudioExportFormat::parse("MP3"),
+            Some(AudioExportFormat::Mp3)
+        );
+        assert_eq!(
+            AudioExportFormat::parse("m4a"),
+            Some(AudioExportFormat::M4a)
+        );
+        assert_eq!(
+            AudioExportFormat::parse("wav"),
+            Some(AudioExportFormat::Wav)
+        );
+        assert_eq!(AudioExportFormat::parse("ogg"), None);
+        assert_eq!(AudioExportFormat::parse("flac; rm -rf /"), None);
+        assert_eq!(AudioExportFormat::parse("../wav"), None);
+        assert_eq!(AudioExportFormat::Flac.mime(), "audio/flac");
+        assert_eq!(AudioExportFormat::Mp3.mime(), "audio/mpeg");
+        assert_eq!(AudioExportFormat::M4a.mime(), "audio/mp4");
+    }
+
+    #[test]
+    fn gallery_picks_primary_audio_without_duplicating_transcodes() {
+        let files = vec![
+            "metadata.json".to_string(),
+            ".transcode-abc.flac".to_string(),
+            "music.mp3".to_string(),
+            "music.flac".to_string(),
+            "music.m4a".to_string(),
+            "music.wav".to_string(),
+        ];
+        assert_eq!(
+            pick_primary_media_file(&files).as_deref(),
+            Some("music.wav")
+        );
+
+        let flac_only = vec![
+            "music.mp3".to_string(),
+            "music.flac".to_string(),
+            "ref.png".to_string(),
+        ];
+        assert_eq!(
+            pick_primary_media_file(&flac_only).as_deref(),
+            Some("music.flac")
+        );
+    }
+
+    #[test]
+    fn parses_enhanced_prompt_from_json_fences_and_fallback() {
+        let direct = r#"{"enhanced_prompt":"Warm morning sunlight across tatami","negative_prompt":"blur, watermark"}"#;
+        assert_eq!(
+            parse_enhanced_prompt_response(direct, "sunlight"),
+            (
+                "Warm morning sunlight across tatami".to_string(),
+                "blur, watermark".to_string()
+            )
+        );
+
+        let fenced = "<think>drafting</think>\n```json\n{\"enhanced_prompt\":\"Tracking shot through misty pine forest with distant rain\",\"negative_prompt\":\"flicker\"}\n```";
+        assert_eq!(
+            parse_enhanced_prompt_response(fenced, "forest"),
+            (
+                "Tracking shot through misty pine forest with distant rain".to_string(),
+                "flicker".to_string()
+            )
+        );
+
+        let plain = "A golden hour street portrait shot on 50mm lens";
+        assert_eq!(
+            parse_enhanced_prompt_response(plain, "portrait"),
+            (plain.to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn enhancer_system_prompt_adapts_by_target_model() {
+        let z = build_prompt_enhancer_system(
+            "image",
+            Some("Tongyi-MAI/Z-Image-Turbo"),
+            false,
+            Some("zh-CN"),
+        );
+        assert!(z.contains("Z-Image-Turbo"));
+
+        let wan = build_prompt_enhancer_system(
+            "video",
+            Some("Wan-AI/Wan2.2-TI2V-5B-Diffusers"),
+            true,
+            Some("en-US"),
+        );
+        assert!(wan.contains("Wan2.2"));
+        assert!(wan.contains("reference first-frame"));
+
+        let s3 = build_prompt_enhancer_system("video", Some("MiniMax-H3 / Sulphur-3"), false, None);
+        assert!(s3.contains("audio+visual"));
+    }
+
+    fn write_tiny_wav(path: &StdPath) {
+        // Minimal valid 44-byte header + 1600 samples of 16-bit mono 16kHz PCM silence/tone
+        let num_samples: u32 = 1600;
+        let data_size = num_samples * 2;
+        let riff_size = 36 + data_size;
+        let mut buf = Vec::with_capacity(44 + data_size as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&riff_size.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+        buf.extend_from_slice(&16000u32.to_le_bytes());
+        buf.extend_from_slice(&32000u32.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_size.to_le_bytes());
+        for i in 0..num_samples {
+            let sample = (((i as f32 * 0.1).sin()) * 8000.0) as i16;
+            buf.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[tokio::test]
+    async fn nodes_crud_probe_and_flac_export_work_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("mira-gw-test-{}", Uuid::new_v4()));
+        let outputs_dir = dir.join("outputs");
+        std::fs::create_dir_all(&outputs_dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+        std::fs::write(&cfg_path, include_str!("../mira.example.toml")).unwrap();
+
+        let mut cfg = MiraConfig::load_or_default(&cfg_path).unwrap();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().into_owned();
+        cfg.storage.voices_dir = dir.join("voices").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let live_config = Arc::new(RwLock::new(cfg.clone()));
+        let telemetry = TelemetryHub::new(Arc::clone(&arbiter), Arc::clone(&ledger), false, false);
+        let jobs = JobRegistry::new();
+        let voice = VoiceManager::new(cfg.clone(), Arc::clone(&ledger));
+        let wsl = WslRunner::new(
+            Arc::clone(&live_config),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            Arc::clone(&telemetry),
+        );
+        let mac_mlx = MacMlxRunner::new(
+            &cfg,
+            Arc::clone(&arbiter),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+        );
+        let colab = ColabClient::new(Arc::clone(&live_config), Arc::clone(&telemetry));
+
+        let state = Arc::new(AppState {
+            cfg: cfg.clone(),
+            config_path: cfg_path.clone(),
+            config: live_config,
+            outputs_dir: outputs_dir.clone(),
+            arbiter,
+            ledger,
+            telemetry,
+            jobs,
+            voice,
+            wsl,
+            mac_mlx,
+            colab,
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. GET /api/nodes includes built-in mac_local + canonicalized legacy nodes
+        let list: serde_json::Value = client
+            .get(format!("{base}/api/nodes"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let arr = list["nodes"].as_array().unwrap();
+        assert_eq!(arr[0]["id"], "mac_local");
+        assert_eq!(arr[0]["builtin"], true);
+        assert!(
+            arr.iter()
+                .any(|n| n["id"] == "wsl_cuda" && n["kind"] == "remote_ssh")
+        );
+        assert!(
+            arr.iter()
+                .any(|n| n["id"] == "colab" && n["kind"] == "colab_gate")
+        );
+
+        // 2. POST /api/nodes creates new node & persists atomically (accepting numeric idle_ttl & float cache max)
+        let created_resp = client
+            .post(format!("{base}/api/nodes"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "id": "rtx_lab",
+                "kind": "remote_ssh",
+                "label": "Lab GPU",
+                "enabled": true,
+                "ssh_host": "lab-gpu-box",
+                "idle_ttl": 300,
+                "model_cache_max_gb": 120.0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created_resp.status(), StatusCode::OK);
+        let created_json: serde_json::Value = created_resp.json().await.unwrap();
+        assert_eq!(created_json["node"]["idle_ttl"], 300);
+        assert_eq!(created_json["node"]["model_cache_max_gb"], 120);
+        let on_disk = MiraConfig::load_or_default(&cfg_path).unwrap();
+        assert!(on_disk.nodes.contains_key("rtx_lab"));
+        assert_eq!(on_disk.server.api_key, cfg.server.api_key);
+
+        // 3. PUT /api/nodes/rtx_lab updates label
+        let upd_resp = client
+            .put(format!("{base}/api/nodes/rtx_lab"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "kind": "remote_ssh",
+                "label": "Lab GPU Updated",
+                "enabled": true,
+                "ssh_host": "lab-gpu-box"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upd_resp.status(), StatusCode::OK);
+        let upd_json: serde_json::Value = upd_resp.json().await.unwrap();
+        assert_eq!(upd_json["node"]["label"], "Lab GPU Updated");
+
+        // 4. DELETE /api/nodes/mac_local refused; DELETE /api/nodes/rtx_lab succeeds
+        let del_mac = client
+            .delete(format!("{base}/api/nodes/mac_local"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_mac.status(), StatusCode::BAD_REQUEST);
+
+        let del_lab = client
+            .delete(format!("{base}/api/nodes/rtx_lab"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_lab.status(), StatusCode::OK);
+
+        // 5. POST /api/nodes/probe validates ssh_host boundary & probes local_mac
+        let bad_probe = client
+            .post(format!("{base}/api/nodes/probe"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "kind": "remote_ssh",
+                "ssh_host": "-oProxyCommand=id"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_probe.status(), StatusCode::BAD_REQUEST);
+
+        let mac_probe: serde_json::Value = client
+            .post(format!("{base}/api/nodes/mac_local/probe"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mac_probe["ok"], true);
+        assert_eq!(mac_probe["reachable"], true);
+
+        // 6. POST /api/colab/vlm/bogus rejected with 400
+        let bad_vlm = client
+            .post(format!("{base}/api/colab/vlm/bogus"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_vlm.status(), StatusCode::BAD_REQUEST);
+
+        // 7. Music artifact format allowlist + real ffmpeg FLAC transcode
+        let mus_dir = outputs_dir.join("mus-test01");
+        std::fs::create_dir_all(&mus_dir).unwrap();
+        let wav_path = mus_dir.join("track.wav");
+        write_tiny_wav(&wav_path);
+
+        let bad_fmt = client
+            .get(format!(
+                "{base}/api/artifacts/mus-test01/track.wav?format=ogg"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_fmt.status(), StatusCode::BAD_REQUEST);
+
+        let flac_resp = client
+            .get(format!(
+                "{base}/api/artifacts/mus-test01/track.wav?format=flac"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(flac_resp.status(), StatusCode::OK);
+        assert_eq!(
+            flac_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("audio/flac")
+        );
+        assert_eq!(
+            flac_resp
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some("attachment; filename=\"mus-test01.flac\"")
+        );
+        let flac_bytes = flac_resp.bytes().await.unwrap();
+        assert!(
+            flac_bytes.starts_with(b"fLaC"),
+            "expected valid FLAC header"
+        );
+        assert!(
+            mus_dir.join("track.flac").is_file(),
+            "expected cached FLAC sibling"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

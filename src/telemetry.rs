@@ -149,8 +149,31 @@ impl TelemetryHub {
         self.wsl_state.read().unwrap().clone()
     }
 
+    pub fn set_wsl_enabled(&self, enabled: bool) {
+        let mut guard = self.wsl_state.write().unwrap();
+        guard.enabled = enabled;
+        if !enabled {
+            guard.reachable = false;
+            guard.active_job_id = None;
+        }
+    }
+
     pub fn update_colab(&self, snapshot: ColabTelemetry) {
         *self.colab_state.write().unwrap() = snapshot;
+    }
+
+    pub fn current_colab(&self) -> ColabTelemetry {
+        self.colab_state.read().unwrap().clone()
+    }
+
+    pub fn set_colab_enabled(&self, enabled: bool) {
+        let mut guard = self.colab_state.write().unwrap();
+        guard.enabled = enabled;
+        if !enabled {
+            guard.state = "disabled".to_string();
+        } else if guard.state == "disabled" {
+            guard.state = "sleeping".to_string();
+        }
     }
 
     pub fn latest_snapshot(&self) -> Option<TelemetrySnapshot> {

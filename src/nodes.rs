@@ -1,0 +1,1040 @@
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+use uuid::Uuid;
+
+use crate::arbiter::{Arbiter, ResidencyState};
+use crate::config::{MiraConfig, NodeConfig, parse_duration_secs};
+use crate::telemetry::{TelemetryHub, WslGpuTelemetry, sample_mac_memory};
+use crate::wsl::{WslRunner, parse_nvidia_smi_csv};
+
+pub const MAC_LOCAL_ID: &str = "mac_local";
+pub const KIND_LOCAL_MAC: &str = "local_mac";
+pub const KIND_REMOTE_SSH: &str = "remote_ssh";
+pub const KIND_COLAB_GATE: &str = "colab_gate";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeView {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub enabled: bool,
+    pub ssh_host: Option<String>,
+    pub base_url: Option<String>,
+    pub idle_ttl: Option<u64>,
+    pub model_cache_dir: Option<String>,
+    pub model_cache_max_gb: Option<u64>,
+    pub default_image_model: Option<String>,
+    pub default_video_model: Option<String>,
+    pub hf_endpoint: Option<String>,
+    pub capabilities: Vec<String>,
+    pub status: String,
+    pub detail: Option<String>,
+    pub builtin: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NodeUpsertRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub kind: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub ssh_host: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_duration_string")]
+    pub idle_ttl: Option<String>,
+    #[serde(default)]
+    pub model_cache_dir: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_flexible")]
+    pub model_cache_max_gb: Option<u64>,
+    #[serde(default)]
+    pub default_image_model: Option<String>,
+    #[serde(default)]
+    pub default_video_model: Option<String>,
+    #[serde(default)]
+    pub hf_endpoint: Option<String>,
+    #[serde(default)]
+    pub fallback_node: Option<String>,
+    #[serde(default)]
+    pub uv_bin: Option<String>,
+    #[serde(default)]
+    pub nvidia_smi_bin: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NodeProbeRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub ssh_host: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub uv_bin: Option<String>,
+    #[serde(default)]
+    pub nvidia_smi_bin: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeProbeResult {
+    pub ok: bool,
+    pub reachable: bool,
+    pub summary: String,
+    pub latency_ms: u64,
+    pub details: serde_json::Value,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn deserialize_opt_duration_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim().to_string();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(secs) = n.as_u64() {
+                Ok(Some(format!("{secs}s")))
+            } else if let Some(f) = n.as_f64()
+                && f >= 0.0
+            {
+                Ok(Some(format!("{}s", f.round() as u64)))
+            } else {
+                Err(serde::de::Error::custom(
+                    "idle_ttl must be a non-negative duration",
+                ))
+            }
+        }
+        Some(_) => Err(serde::de::Error::custom(
+            "idle_ttl must be a string or number",
+        )),
+    }
+}
+
+fn deserialize_opt_u64_flexible<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                Ok(Some(u))
+            } else if let Some(f) = n.as_f64()
+                && f >= 0.0
+            {
+                Ok(Some(f.round() as u64))
+            } else {
+                Err(serde::de::Error::custom("expected non-negative number"))
+            }
+        }
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else if let Ok(u) = trimmed.parse::<u64>() {
+                Ok(Some(u))
+            } else if let Ok(f) = trimmed.parse::<f64>()
+                && f >= 0.0
+            {
+                Ok(Some(f.round() as u64))
+            } else {
+                Err(serde::de::Error::custom("invalid numeric string"))
+            }
+        }
+        Some(_) => Err(serde::de::Error::custom(
+            "expected number or numeric string",
+        )),
+    }
+}
+
+fn parse_opt_ttl_secs(raw: Option<&str>) -> Option<u64> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| parse_duration_secs(s, 180))
+}
+
+fn clean_opt(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Normalize legacy and canonical node kinds into the 3 first-class kinds:
+/// `local_mac`, `remote_ssh`, or `colab_gate`.
+pub fn canonical_node_kind(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "local_mac" | "local-mac" | "mac_local" | "mac-local" | "apple_silicon" => {
+            Some(KIND_LOCAL_MAC)
+        }
+        "remote_ssh" | "remote-ssh" | "ssh-ephemeral-cuda" | "ssh_ephemeral_cuda" | "ssh-cuda"
+        | "wsl_cuda" | "wsl-cuda" => Some(KIND_REMOTE_SSH),
+        "colab_gate" | "colab-gate" | "colab" => Some(KIND_COLAB_GATE),
+        _ => None,
+    }
+}
+
+pub fn validate_node_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(anyhow!(
+            "node id must be 1..=64 ASCII characters ([a-z0-9_-])"
+        ));
+    }
+    if trimmed == "probe" {
+        return Err(anyhow!("node id 'probe' is reserved"));
+    }
+    let mut chars = trimmed.chars();
+    let first = chars.next().unwrap_or('_');
+    if !first.is_ascii_alphanumeric()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        return Err(anyhow!(
+            "node id '{trimmed}' must start with [a-z0-9] and contain only [a-z0-9_-]"
+        ));
+    }
+    Ok(trimmed)
+}
+
+pub fn slugify_node_id(label: &str, canonical_kind: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_sep = false;
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !slug.is_empty() && !prev_sep {
+            slug.push('_');
+            prev_sep = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches(|c| c == '_' || c == '-').to_string();
+    if !trimmed.is_empty() && trimmed != "probe" && trimmed != MAC_LOCAL_ID {
+        return trimmed;
+    }
+    let prefix = match canonical_kind {
+        KIND_REMOTE_SSH => "ssh",
+        KIND_COLAB_GATE => "colab",
+        _ => "node",
+    };
+    format!("{prefix}_{}", &Uuid::new_v4().to_string()[..6])
+}
+
+/// Strictly validate an SSH host / alias before passing it to `ssh`.
+/// Rejects leading `-` (SSH option injection) and any whitespace or shell metacharacters.
+pub fn validate_ssh_host(raw: &str) -> Result<String> {
+    let host = raw.trim();
+    if host.is_empty() || host.len() > 255 {
+        return Err(anyhow!("ssh_host must be non-empty (<= 255 chars)"));
+    }
+    if host.starts_with('-') {
+        return Err(anyhow!("ssh_host must not start with '-'"));
+    }
+    let valid = host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@' | ':' | '[' | ']'));
+    if !valid {
+        return Err(anyhow!(
+            "ssh_host contains forbidden characters; allowed: [A-Za-z0-9._-@:[]]"
+        ));
+    }
+    Ok(host.to_string())
+}
+
+/// Strictly validate an HTTP(S) gateway base URL.
+pub fn validate_base_url(raw: &str) -> Result<String> {
+    let url = raw.trim().trim_end_matches('/');
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .ok_or_else(|| anyhow!("base_url must start with http:// or https://"))?;
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err(anyhow!("base_url must include a valid host"));
+    }
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>'))
+    {
+        return Err(anyhow!("base_url contains forbidden characters"));
+    }
+    Ok(url.to_string())
+}
+
+pub fn active_remote_ssh_node(cfg: &MiraConfig) -> Option<(String, NodeConfig)> {
+    if let Some(n) = cfg.nodes.get("wsl_cuda")
+        && n.enabled
+        && canonical_node_kind(&n.kind) == Some(KIND_REMOTE_SSH)
+    {
+        return Some(("wsl_cuda".to_string(), n.clone()));
+    }
+    cfg.nodes
+        .iter()
+        .find(|(_, n)| n.enabled && canonical_node_kind(&n.kind) == Some(KIND_REMOTE_SSH))
+        .map(|(id, n)| (id.clone(), n.clone()))
+}
+
+pub fn active_colab_gate_node(cfg: &MiraConfig) -> Option<(String, NodeConfig)> {
+    if let Some(n) = cfg.nodes.get("colab")
+        && n.enabled
+        && canonical_node_kind(&n.kind) == Some(KIND_COLAB_GATE)
+    {
+        return Some(("colab".to_string(), n.clone()));
+    }
+    cfg.nodes
+        .iter()
+        .find(|(_, n)| n.enabled && canonical_node_kind(&n.kind) == Some(KIND_COLAB_GATE))
+        .map(|(id, n)| (id.clone(), n.clone()))
+}
+
+pub fn has_enabled_remote_ssh(cfg: &MiraConfig) -> bool {
+    active_remote_ssh_node(cfg).is_some()
+}
+
+pub fn has_enabled_colab_gate(cfg: &MiraConfig) -> bool {
+    active_colab_gate_node(cfg).is_some()
+}
+
+fn default_label_for(id: &str, kind: &str) -> String {
+    match kind {
+        KIND_LOCAL_MAC => "Apple Silicon (Local Mac)".to_string(),
+        KIND_REMOTE_SSH if id == "wsl_cuda" => "WSL CUDA GPU".to_string(),
+        KIND_REMOTE_SSH => format!("Remote SSH ({id})"),
+        KIND_COLAB_GATE if id == "colab" => "Elastic Colab Gate".to_string(),
+        KIND_COLAB_GATE => format!("Colab Gate ({id})"),
+        _ => id.to_string(),
+    }
+}
+
+fn capabilities_for(kind: &str, cfg: &MiraConfig) -> Vec<String> {
+    match kind {
+        KIND_LOCAL_MAC => {
+            let mut caps = vec![
+                "llm".to_string(),
+                "vlm".to_string(),
+                "mlx_image".to_string(),
+                "mlx_music".to_string(),
+            ];
+            if cfg.voice.tts.enabled {
+                caps.push("tts".to_string());
+            }
+            if cfg.voice.asr.enabled {
+                caps.push("asr".to_string());
+            }
+            caps
+        }
+        KIND_REMOTE_SSH => vec![
+            "cuda_image".to_string(),
+            "cuda_video".to_string(),
+            "pep723_workflow".to_string(),
+        ],
+        KIND_COLAB_GATE => vec![
+            "colab_image".to_string(),
+            "colab_video".to_string(),
+            "colab_vlm".to_string(),
+            "sulphur3".to_string(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+pub fn normalize_upsert(
+    path_id: Option<&str>,
+    req: NodeUpsertRequest,
+    existing: Option<&NodeConfig>,
+) -> Result<(String, NodeConfig)> {
+    let canonical_kind = canonical_node_kind(&req.kind).ok_or_else(|| {
+        anyhow!(
+            "unsupported node kind '{}'; expected local_mac, remote_ssh, or colab_gate",
+            req.kind
+        )
+    })?;
+
+    let id = if let Some(pid) = path_id {
+        validate_node_id(pid)?
+    } else if let Some(req_id) = clean_opt(req.id) {
+        validate_node_id(&req_id)?
+    } else {
+        let lbl = req.label.as_deref().unwrap_or("");
+        slugify_node_id(lbl, canonical_kind)
+    };
+
+    if id == MAC_LOCAL_ID && canonical_kind != KIND_LOCAL_MAC {
+        return Err(anyhow!(
+            "built-in node 'mac_local' must keep kind 'local_mac'"
+        ));
+    }
+
+    let ssh_host = match canonical_kind {
+        KIND_REMOTE_SSH => {
+            let raw = clean_opt(req.ssh_host)
+                .ok_or_else(|| anyhow!("remote_ssh node requires ssh_host"))?;
+            Some(validate_ssh_host(&raw)?)
+        }
+        _ => clean_opt(req.ssh_host),
+    };
+
+    let base_url = match canonical_kind {
+        KIND_COLAB_GATE => {
+            let raw =
+                clean_opt(req.base_url).unwrap_or_else(|| "http://127.0.0.1:18788".to_string());
+            Some(validate_base_url(&raw)?)
+        }
+        _ => match clean_opt(req.base_url) {
+            Some(u) => Some(validate_base_url(&u)?),
+            None => None,
+        },
+    };
+
+    let node = NodeConfig {
+        enabled: if id == MAC_LOCAL_ID {
+            true
+        } else {
+            req.enabled
+        },
+        kind: canonical_kind.to_string(),
+        label: clean_opt(req.label),
+        ssh_host,
+        base_url,
+        model_cache_dir: clean_opt(req.model_cache_dir).or_else(|| {
+            if canonical_kind == KIND_REMOTE_SSH && existing.is_none() {
+                Some("~/.cache/mira/models".to_string())
+            } else {
+                None
+            }
+        }),
+        model_cache_max_gb: req.model_cache_max_gb.or(
+            if canonical_kind == KIND_REMOTE_SSH && existing.is_none() {
+                Some(80)
+            } else {
+                None
+            },
+        ),
+        idle_ttl: clean_opt(req.idle_ttl).or_else(|| {
+            if canonical_kind == KIND_REMOTE_SSH && existing.is_none() {
+                Some("3m".to_string())
+            } else {
+                None
+            }
+        }),
+        hf_endpoint: clean_opt(req.hf_endpoint),
+        fallback_node: clean_opt(req.fallback_node)
+            .or_else(|| existing.and_then(|e| e.fallback_node.clone())),
+        uv_bin: clean_opt(req.uv_bin).or_else(|| existing.and_then(|e| e.uv_bin.clone())),
+        nvidia_smi_bin: clean_opt(req.nvidia_smi_bin)
+            .or_else(|| existing.and_then(|e| e.nvidia_smi_bin.clone())),
+        default_image_model: clean_opt(req.default_image_model),
+        default_video_model: clean_opt(req.default_video_model),
+    };
+
+    Ok((id, node))
+}
+
+pub fn build_node_views(
+    cfg: &MiraConfig,
+    arbiter: &Arbiter,
+    telemetry: &TelemetryHub,
+) -> Vec<NodeView> {
+    let latest = telemetry.latest_snapshot();
+    let wsl_snap = telemetry.current_wsl();
+    let colab_snap = telemetry.current_colab();
+    let active_ssh_id = active_remote_ssh_node(cfg).map(|(id, _)| id);
+    let active_colab_id = active_colab_gate_node(cfg).map(|(id, _)| id);
+
+    let (_, model_ids) = arbiter.current_specs();
+    let mac_detail = if let Some(snap) = latest.as_ref() {
+        let hot = snap
+            .models
+            .iter()
+            .filter(|m| m.state == ResidencyState::Loaded)
+            .count();
+        Some(format!(
+            "{:.1}/{:.1} GB · {} hot / {} models",
+            snap.mac.used_gb,
+            snap.mac.total_gb,
+            hot,
+            model_ids.len()
+        ))
+    } else {
+        Some(format!("{} local models discovered", model_ids.len()))
+    };
+
+    let mac_override = cfg.nodes.get(MAC_LOCAL_ID);
+    let mut views = vec![NodeView {
+        id: MAC_LOCAL_ID.to_string(),
+        kind: KIND_LOCAL_MAC.to_string(),
+        label: mac_override
+            .and_then(|n| n.label.clone())
+            .unwrap_or_else(|| default_label_for(MAC_LOCAL_ID, KIND_LOCAL_MAC)),
+        enabled: true,
+        ssh_host: None,
+        base_url: Some(format!("http://{}:{}", cfg.server.host, cfg.server.port)),
+        idle_ttl: parse_opt_ttl_secs(Some(&cfg.llm.idle_release)),
+        model_cache_dir: Some(cfg.llm.models_root.clone()),
+        model_cache_max_gb: None,
+        default_image_model: mac_override.and_then(|n| n.default_image_model.clone()),
+        default_video_model: mac_override.and_then(|n| n.default_video_model.clone()),
+        hf_endpoint: mac_override.and_then(|n| n.hf_endpoint.clone()),
+        capabilities: capabilities_for(KIND_LOCAL_MAC, cfg),
+        status: "online".to_string(),
+        detail: mac_detail,
+        builtin: true,
+    }];
+
+    let mut ssh_views = Vec::new();
+    let mut colab_views = Vec::new();
+    let mut other_views = Vec::new();
+
+    for (id, node) in &cfg.nodes {
+        if id == MAC_LOCAL_ID {
+            continue;
+        }
+        let kind = canonical_node_kind(&node.kind)
+            .unwrap_or(node.kind.as_str())
+            .to_string();
+        let label = node
+            .label
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_label_for(id, &kind));
+
+        let (status, detail) = match kind.as_str() {
+            KIND_REMOTE_SSH => {
+                if !node.enabled {
+                    ("disabled".to_string(), node.ssh_host.clone())
+                } else if active_ssh_id.as_deref() == Some(id.as_str()) {
+                    if wsl_snap.reachable {
+                        let d = match &wsl_snap.gpu_name {
+                            Some(gpu) => format!(
+                                "{} · {:.0}/{:.0} MiB",
+                                gpu, wsl_snap.vram_used_mb, wsl_snap.vram_total_mb
+                            ),
+                            None => node.ssh_host.clone().unwrap_or_default(),
+                        };
+                        ("online".to_string(), Some(d))
+                    } else if wsl_snap.updated_at.is_some() {
+                        ("offline".to_string(), node.ssh_host.clone())
+                    } else {
+                        ("idle".to_string(), node.ssh_host.clone())
+                    }
+                } else {
+                    ("idle".to_string(), node.ssh_host.clone())
+                }
+            }
+            KIND_COLAB_GATE => {
+                if !node.enabled {
+                    ("disabled".to_string(), node.base_url.clone())
+                } else if active_colab_id.as_deref() == Some(id.as_str()) {
+                    let mut parts = Vec::new();
+                    if let Some(gpu) = &colab_snap.gpu_model {
+                        parts.push(gpu.clone());
+                    }
+                    if let Some(cu) = colab_snap.cu_balance {
+                        parts.push(format!("{cu:.1} CU"));
+                    }
+                    let d = if parts.is_empty() {
+                        node.base_url.clone()
+                    } else {
+                        Some(parts.join(" · "))
+                    };
+                    (colab_snap.state.clone(), d)
+                } else {
+                    ("idle".to_string(), node.base_url.clone())
+                }
+            }
+            _ => (
+                if node.enabled {
+                    "online".to_string()
+                } else {
+                    "disabled".to_string()
+                },
+                node.base_url.clone().or_else(|| node.ssh_host.clone()),
+            ),
+        };
+
+        let view = NodeView {
+            id: id.clone(),
+            kind: kind.clone(),
+            label,
+            enabled: node.enabled,
+            ssh_host: node.ssh_host.clone(),
+            base_url: node.base_url.clone(),
+            idle_ttl: parse_opt_ttl_secs(node.idle_ttl.as_deref()),
+            model_cache_dir: node.model_cache_dir.clone(),
+            model_cache_max_gb: node.model_cache_max_gb,
+            default_image_model: node.default_image_model.clone(),
+            default_video_model: node.default_video_model.clone(),
+            hf_endpoint: node.hf_endpoint.clone(),
+            capabilities: capabilities_for(&kind, cfg),
+            status,
+            detail,
+            builtin: false,
+        };
+
+        match kind.as_str() {
+            KIND_REMOTE_SSH => ssh_views.push(view),
+            KIND_COLAB_GATE => colab_views.push(view),
+            _ => other_views.push(view),
+        }
+    }
+
+    views.extend(ssh_views);
+    views.extend(colab_views);
+    views.extend(other_views);
+    views
+}
+
+/// Perform a real connectivity probe for a saved or draft node configuration.
+pub async fn probe_node(
+    kind_raw: &str,
+    node: &NodeConfig,
+    arbiter: &Arbiter,
+    http: &reqwest::Client,
+) -> Result<(NodeProbeResult, Option<WslGpuTelemetry>)> {
+    let kind = canonical_node_kind(kind_raw).ok_or_else(|| {
+        anyhow!("unsupported node kind '{kind_raw}'; expected local_mac, remote_ssh, or colab_gate")
+    })?;
+    let started = Instant::now();
+
+    match kind {
+        KIND_LOCAL_MAC => {
+            let mem = sample_mac_memory();
+            let snapshots = arbiter.model_snapshots(false).await;
+            let hot = snapshots
+                .iter()
+                .filter(|m| m.state == ResidencyState::Loaded)
+                .count();
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let summary = format!(
+                "Apple Silicon · {:.1}/{:.1} GB · {} hot / {} Splash models",
+                mem.used_gb,
+                mem.total_gb,
+                hot,
+                snapshots.len()
+            );
+            Ok((
+                NodeProbeResult {
+                    ok: true,
+                    reachable: true,
+                    summary,
+                    latency_ms,
+                    details: serde_json::json!({
+                        "kind": KIND_LOCAL_MAC,
+                        "memory": mem,
+                        "models_discovered": snapshots.len(),
+                        "models_hot": hot,
+                    }),
+                },
+                None,
+            ))
+        }
+        KIND_REMOTE_SSH => {
+            let raw_host = node
+                .ssh_host
+                .as_deref()
+                .ok_or_else(|| anyhow!("ssh_host is required for remote_ssh probe"))?;
+            let host = validate_ssh_host(raw_host)?;
+            let nvsmi = WslRunner::nvidia_smi_expr(node);
+            let uv = WslRunner::uv_bin_expr(node);
+            let remote_cmd = format!(
+                "NVSMI=$({nvsmi}); \
+                 if [ -n \"$NVSMI\" ]; then GPU=$(\"$NVSMI\" --query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw --format=csv,noheader,nounits | head -n 1); else GPU=''; fi; \
+                 UVBIN=$({uv}); \
+                 if [ -n \"$UVBIN\" ]; then UVVER=$(\"$UVBIN\" --version 2>/dev/null | head -n 1); else UVVER=''; fi; \
+                 printf 'GPU=%s\\nUV=%s\\n' \"$GPU\" \"$UVVER\""
+            );
+
+            let out = tokio::time::timeout(
+                Duration::from_secs(10),
+                Command::new("ssh")
+                    .args([
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        "ConnectTimeout=5",
+                        "--",
+                        &host,
+                        &remote_cmd,
+                    ])
+                    .output(),
+            )
+            .await;
+
+            let latency_ms = started.elapsed().as_millis() as u64;
+            match out {
+                Ok(Ok(o)) if o.status.success() => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    let mut gpu_csv = String::new();
+                    let mut uv_ver = String::new();
+                    for line in stdout.lines() {
+                        if let Some(rest) = line.strip_prefix("GPU=") {
+                            gpu_csv = rest.trim().to_string();
+                        } else if let Some(rest) = line.strip_prefix("UV=") {
+                            uv_ver = rest.trim().to_string();
+                        }
+                    }
+                    let gpu_snap = if !gpu_csv.is_empty() {
+                        Some(parse_nvidia_smi_csv(&gpu_csv, None))
+                    } else {
+                        None
+                    };
+                    let mut parts = Vec::new();
+                    if let Some(ref g) = gpu_snap
+                        && g.reachable
+                        && let Some(ref name) = g.gpu_name
+                    {
+                        parts.push(format!(
+                            "{name} ({:.0}/{:.0} MiB)",
+                            g.vram_used_mb, g.vram_total_mb
+                        ));
+                    } else {
+                        parts.push("SSH connected (nvidia-smi unavailable)".to_string());
+                    }
+                    if !uv_ver.is_empty() {
+                        parts.push(uv_ver.clone());
+                    } else {
+                        parts.push("uv not found".to_string());
+                    }
+                    let summary = parts.join(" · ");
+                    Ok((
+                        NodeProbeResult {
+                            ok: true,
+                            reachable: true,
+                            summary,
+                            latency_ms,
+                            details: serde_json::json!({
+                                "kind": KIND_REMOTE_SSH,
+                                "ssh_host": host,
+                                "gpu": gpu_snap,
+                                "uv_version": if uv_ver.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(uv_ver) },
+                            }),
+                        },
+                        gpu_snap,
+                    ))
+                }
+                Ok(Ok(o)) => {
+                    let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    let summary = if stderr.is_empty() {
+                        format!("SSH exited with status {}", o.status)
+                    } else {
+                        format!("SSH failed: {}", stderr.lines().next().unwrap_or(&stderr))
+                    };
+                    Ok((
+                        NodeProbeResult {
+                            ok: true,
+                            reachable: false,
+                            summary,
+                            latency_ms,
+                            details: serde_json::json!({
+                                "kind": KIND_REMOTE_SSH,
+                                "ssh_host": host,
+                                "stderr": stderr,
+                            }),
+                        },
+                        None,
+                    ))
+                }
+                Ok(Err(err)) => Ok((
+                    NodeProbeResult {
+                        ok: true,
+                        reachable: false,
+                        summary: format!("failed to spawn ssh: {err}"),
+                        latency_ms,
+                        details: serde_json::json!({
+                            "kind": KIND_REMOTE_SSH,
+                            "ssh_host": host,
+                            "error": err.to_string(),
+                        }),
+                    },
+                    None,
+                )),
+                Err(_) => Ok((
+                    NodeProbeResult {
+                        ok: true,
+                        reachable: false,
+                        summary: format!("SSH probe timed out after 10s ({host})"),
+                        latency_ms,
+                        details: serde_json::json!({
+                            "kind": KIND_REMOTE_SSH,
+                            "ssh_host": host,
+                            "timeout": true,
+                        }),
+                    },
+                    None,
+                )),
+            }
+        }
+        KIND_COLAB_GATE => {
+            let raw_url = node.base_url.as_deref().unwrap_or("http://127.0.0.1:18788");
+            let base = validate_base_url(raw_url)?;
+            let status_fut = http
+                .get(format!("{base}/_gate/status"))
+                .timeout(Duration::from_secs(4))
+                .send();
+            let profiles_fut = http
+                .get(format!("{base}/_gate/profiles"))
+                .timeout(Duration::from_secs(4))
+                .send();
+            let (status_res, profiles_res) = tokio::join!(status_fut, profiles_fut);
+            let latency_ms = started.elapsed().as_millis() as u64;
+
+            let Ok(sr) = status_res else {
+                return Ok((
+                    NodeProbeResult {
+                        ok: true,
+                        reachable: false,
+                        summary: format!("Colab gate unreachable at {base}"),
+                        latency_ms,
+                        details: serde_json::json!({
+                            "kind": KIND_COLAB_GATE,
+                            "base_url": base,
+                        }),
+                    },
+                    None,
+                ));
+            };
+            if !sr.status().is_success() {
+                return Ok((
+                    NodeProbeResult {
+                        ok: true,
+                        reachable: false,
+                        summary: format!("Colab gate returned HTTP {}", sr.status()),
+                        latency_ms,
+                        details: serde_json::json!({
+                            "kind": KIND_COLAB_GATE,
+                            "base_url": base,
+                            "http_status": sr.status().as_u16(),
+                        }),
+                    },
+                    None,
+                ));
+            }
+            let status_json = sr.json::<serde_json::Value>().await.unwrap_or_default();
+            let profiles_json = match profiles_res {
+                Ok(pr) if pr.status().is_success() => {
+                    pr.json::<serde_json::Value>().await.unwrap_or_default()
+                }
+                _ => serde_json::Value::Null,
+            };
+
+            let state_str = status_json
+                .get("state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let accel = status_json
+                .get("accelerator")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let candidates: Vec<String> = status_json
+                .get("accelerator_candidates")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let workflows_count: usize = profiles_json
+                .get("profiles")
+                .and_then(|v| v.as_array())
+                .map(|profs| {
+                    profs
+                        .iter()
+                        .map(|p| {
+                            p.get("workflows")
+                                .and_then(|w| w.as_array())
+                                .map_or(0, Vec::len)
+                        })
+                        .sum()
+                })
+                .unwrap_or(0);
+            let vlm_model = status_json
+                .pointer("/vlm/model")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+
+            let mut parts = vec![format!("state={state_str}")];
+            if !candidates.is_empty() {
+                parts.push(candidates.join(" → "));
+            } else if !accel.is_empty() {
+                parts.push(accel.to_string());
+            }
+            if workflows_count > 0 {
+                parts.push(format!("{workflows_count} workflows"));
+            }
+            if let Some(ref vm) = vlm_model {
+                parts.push(format!("VLM {vm}"));
+            }
+
+            Ok((
+                NodeProbeResult {
+                    ok: true,
+                    reachable: true,
+                    summary: parts.join(" · "),
+                    latency_ms,
+                    details: serde_json::json!({
+                        "kind": KIND_COLAB_GATE,
+                        "base_url": base,
+                        "state": state_str,
+                        "accelerator": status_json.get("accelerator"),
+                        "accelerator_candidates": candidates,
+                        "workflows_count": workflows_count,
+                        "vlm": status_json.get("vlm"),
+                        "cu": status_json.get("cu"),
+                    }),
+                },
+                None,
+            ))
+        }
+        _ => Err(anyhow!("unsupported node kind '{kind}'")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn canonicalizes_legacy_and_new_node_kinds() {
+        assert_eq!(
+            canonical_node_kind("ssh-ephemeral-cuda"),
+            Some(KIND_REMOTE_SSH)
+        );
+        assert_eq!(canonical_node_kind("remote_ssh"), Some(KIND_REMOTE_SSH));
+        assert_eq!(canonical_node_kind("colab-gate"), Some(KIND_COLAB_GATE));
+        assert_eq!(canonical_node_kind("colab_gate"), Some(KIND_COLAB_GATE));
+        assert_eq!(canonical_node_kind("local_mac"), Some(KIND_LOCAL_MAC));
+        assert_eq!(canonical_node_kind("invalid"), None);
+    }
+
+    #[test]
+    fn validates_node_ids_and_hosts_strictly() {
+        assert_eq!(validate_node_id("wsl_cuda").unwrap(), "wsl_cuda");
+        assert_eq!(validate_node_id("gpu-box-01").unwrap(), "gpu-box-01");
+        assert!(validate_node_id("probe").is_err());
+        assert!(validate_node_id("../etc").is_err());
+        assert!(validate_node_id("").is_err());
+
+        assert_eq!(validate_ssh_host("my-wsl-gpu").unwrap(), "my-wsl-gpu");
+        assert_eq!(validate_ssh_host("user@10.0.0.5").unwrap(), "user@10.0.0.5");
+        assert!(validate_ssh_host("-oProxyCommand=id").is_err());
+        assert!(validate_ssh_host("host; rm -rf /").is_err());
+        assert!(validate_ssh_host("host $(whoami)").is_err());
+
+        assert_eq!(
+            validate_base_url("http://127.0.0.1:18788/").unwrap(),
+            "http://127.0.0.1:18788"
+        );
+        assert!(validate_base_url("file:///etc/passwd").is_err());
+        assert!(validate_base_url("http://").is_err());
+    }
+
+    #[test]
+    fn normalizes_upsert_and_persists_preserving_other_sections() {
+        let dir = std::env::temp_dir().join(format!("mira-nodes-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+        fs::write(&cfg_path, include_str!("../mira.example.toml")).unwrap();
+
+        let mut cfg = MiraConfig::load_or_default(&cfg_path).unwrap();
+        let (id, node) = normalize_upsert(
+            None,
+            NodeUpsertRequest {
+                id: Some("gpu_studio".to_string()),
+                kind: "remote_ssh".to_string(),
+                label: Some("RTX Studio".to_string()),
+                enabled: true,
+                ssh_host: Some("my-gpu-box".to_string()),
+                base_url: None,
+                idle_ttl: Some("5m".to_string()),
+                model_cache_dir: Some("~/.cache/mira/models".to_string()),
+                model_cache_max_gb: Some(120),
+                default_image_model: Some("Tongyi-MAI/Z-Image-Turbo".to_string()),
+                default_video_model: None,
+                hf_endpoint: Some("https://hf-mirror.com".to_string()),
+                fallback_node: None,
+                uv_bin: None,
+                nvidia_smi_bin: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(id, "gpu_studio");
+        assert_eq!(node.kind, KIND_REMOTE_SSH);
+        cfg.nodes.insert(id, node);
+        cfg.persist_nodes(&cfg_path).unwrap();
+
+        let reloaded = MiraConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(reloaded.server.port, 8003);
+        assert_eq!(reloaded.server.api_key, "change-me-local-token");
+        assert_eq!(reloaded.llm.max_hot, 2);
+        assert!(reloaded.voice.tts.enabled);
+        assert!(reloaded.nodes.contains_key("gpu_studio"));
+        assert_eq!(
+            reloaded.nodes["gpu_studio"].ssh_host.as_deref(),
+            Some("my-gpu-box")
+        );
+        assert_eq!(
+            reloaded.nodes["gpu_studio"].label.as_deref(),
+            Some("RTX Studio")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuses_changing_mac_local_kind() {
+        let err = normalize_upsert(
+            Some("mac_local"),
+            NodeUpsertRequest {
+                id: None,
+                kind: "remote_ssh".to_string(),
+                label: None,
+                enabled: true,
+                ssh_host: Some("example-host".to_string()),
+                base_url: None,
+                idle_ttl: None,
+                model_cache_dir: None,
+                model_cache_max_gb: None,
+                default_image_model: None,
+                default_video_model: None,
+                hf_endpoint: None,
+                fallback_node: None,
+                uv_bin: None,
+                nvidia_smi_bin: None,
+            },
+            None,
+        );
+        assert!(err.is_err());
+    }
+}

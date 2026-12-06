@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -162,8 +162,7 @@ pub struct WslCacheReport {
 }
 
 pub struct WslRunner {
-    node_name: String,
-    node_cfg: Option<NodeConfig>,
+    config: Arc<RwLock<MiraConfig>>,
     workers_dir: PathBuf,
     outputs_dir: PathBuf,
     jobs: Arc<JobRegistry>,
@@ -174,17 +173,22 @@ pub struct WslRunner {
 
 impl WslRunner {
     pub fn new(
-        cfg: &MiraConfig,
+        config: Arc<RwLock<MiraConfig>>,
         jobs: Arc<JobRegistry>,
         ledger: Arc<Ledger>,
         telemetry: Arc<TelemetryHub>,
     ) -> Arc<Self> {
-        let node_cfg = cfg.nodes.get("wsl_cuda").cloned();
+        let (workers_dir, outputs_dir) = {
+            let guard = config.read().unwrap();
+            (
+                guard.resolve_workers_dir(),
+                expand_tilde(&guard.storage.outputs_dir),
+            )
+        };
         Arc::new(Self {
-            node_name: "wsl_cuda".to_string(),
-            node_cfg,
-            workers_dir: cfg.resolve_workers_dir(),
-            outputs_dir: expand_tilde(&cfg.storage.outputs_dir),
+            config,
+            workers_dir,
+            outputs_dir,
             jobs,
             ledger,
             telemetry,
@@ -192,35 +196,38 @@ impl WslRunner {
         })
     }
 
-    pub fn is_enabled(&self) -> bool {
-        self.node_cfg
-            .as_ref()
-            .map(|c| c.enabled && c.ssh_host.as_deref().is_some_and(|h| !h.is_empty()))
-            .unwrap_or(false)
+    fn active_node(&self) -> Option<(String, NodeConfig)> {
+        let guard = self.config.read().unwrap();
+        crate::nodes::active_remote_ssh_node(&guard)
     }
 
-    fn require_cfg(&self) -> Result<(&NodeConfig, &str)> {
-        let cfg = self
-            .node_cfg
-            .as_ref()
-            .filter(|c| c.enabled)
+    pub fn is_enabled(&self) -> bool {
+        self.active_node()
+            .is_some_and(|(_, c)| c.enabled && c.ssh_host.as_deref().is_some_and(|h| !h.is_empty()))
+    }
+
+    fn require_cfg(&self) -> Result<(String, NodeConfig, String)> {
+        let (id, cfg) = self
+            .active_node()
+            .filter(|(_, c)| c.enabled)
             .ok_or_else(|| anyhow!("WSL CUDA node is not enabled in mira.toml"))?;
         let host = cfg
             .ssh_host
             .as_deref()
             .filter(|h| !h.is_empty())
-            .ok_or_else(|| anyhow!("nodes.wsl_cuda.ssh_host is not configured"))?;
-        Ok((cfg, host))
+            .ok_or_else(|| anyhow!("nodes.{id}.ssh_host is not configured"))?
+            .to_string();
+        Ok((id, cfg, host))
     }
 
-    fn nvidia_smi_expr(cfg: &NodeConfig) -> String {
+    pub(crate) fn nvidia_smi_expr(cfg: &NodeConfig) -> String {
         if let Some(custom) = &cfg.nvidia_smi_bin {
             return custom.clone();
         }
         "if [ -x /usr/lib/wsl/lib/nvidia-smi ]; then echo /usr/lib/wsl/lib/nvidia-smi; else command -v nvidia-smi; fi".to_string()
     }
 
-    fn uv_bin_expr(cfg: &NodeConfig) -> String {
+    pub(crate) fn uv_bin_expr(cfg: &NodeConfig) -> String {
         if let Some(custom) = &cfg.uv_bin {
             return custom.clone();
         }
@@ -228,13 +235,13 @@ impl WslRunner {
     }
 
     pub async fn probe_gpu(&self, active_job_id: Option<String>) -> WslGpuTelemetry {
-        let Ok((cfg, host)) = self.require_cfg() else {
+        let Ok((_, cfg, host)) = self.require_cfg() else {
             return WslGpuTelemetry {
                 enabled: false,
                 ..Default::default()
             };
         };
-        let nvsmi_resolve = Self::nvidia_smi_expr(cfg);
+        let nvsmi_resolve = Self::nvidia_smi_expr(&cfg);
         let remote_cmd = format!(
             "NVSMI=$({nvsmi_resolve}); [ -n \"$NVSMI\" ] && \"$NVSMI\" --query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw --format=csv,noheader,nounits"
         );
@@ -244,7 +251,7 @@ impl WslRunner {
                 "BatchMode=yes",
                 "-o",
                 "ConnectTimeout=5",
-                host,
+                &host,
                 &remote_cmd,
             ])
             .output()
@@ -281,13 +288,13 @@ impl WslRunner {
 
     /// Immediately shut down any warm WSL worker and verify VRAM drops back to idle.
     pub async fn unload_warm_worker(&self) -> Result<WslGpuTelemetry> {
-        let (_, host) = self.require_cfg()?;
+        let (_, _, host) = self.require_cfg()?;
         let cmd = format!(
             "curl -fsS --max-time 3 -X POST http://127.0.0.1:{WSL_WARM_PORT}/shutdown >/dev/null 2>&1 || true; \
              if [ -f /tmp/mira-warm/pgid ]; then PGID=$(cat /tmp/mira-warm/pgid); kill -TERM -$PGID 2>/dev/null || true; sleep 0.5; kill -KILL -$PGID 2>/dev/null || true; rm -f /tmp/mira-warm/pgid; fi"
         );
         let _ = Command::new("ssh")
-            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, &cmd])
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", &host, &cmd])
             .output()
             .await;
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -295,7 +302,7 @@ impl WslRunner {
     }
 
     pub async fn inspect_cache(&self, prune: bool) -> Result<WslCacheReport> {
-        let (cfg, host) = self.require_cfg()?;
+        let (_, cfg, host) = self.require_cfg()?;
         let cache_dir = cfg
             .model_cache_dir
             .clone()
@@ -368,7 +375,7 @@ print(json.dumps(dict(
             prune_flag = if prune { "True" } else { "False" }
         );
         let out = Command::new("ssh")
-            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, &py])
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", &host, &py])
             .output()
             .await
             .context("ssh cache inspection failed")?;
@@ -385,7 +392,7 @@ print(json.dumps(dict(
 
     /// Spawn a standardized image job using the warm Idle-TTL CUDA worker on WSL.
     pub fn spawn_image_job(self: &Arc<Self>, req: ImageGenRequest) -> Result<String> {
-        let (cfg, _) = self.require_cfg()?;
+        let (_, cfg, _) = self.require_cfg()?;
         let model = req
             .model
             .clone()
@@ -426,7 +433,7 @@ print(json.dumps(dict(
 
     /// Spawn a standardized video job using the warm Idle-TTL CUDA worker on WSL.
     pub fn spawn_video_job(self: &Arc<Self>, req: VideoGenRequest) -> Result<String> {
-        let (cfg, _) = self.require_cfg()?;
+        let (_, cfg, _) = self.require_cfg()?;
         let model = req
             .model
             .clone()
@@ -466,15 +473,12 @@ print(json.dumps(dict(
         payload: serde_json::Value,
         timeout_secs: u64,
     ) -> Result<String> {
-        let _ = self.require_cfg()?;
+        let (node_id, _, _) = self.require_cfg()?;
         let prefix = if modality == "image" { "img" } else { "vid" };
         let job_id = format!("{prefix}-{}", &Uuid::new_v4().to_string()[..8]);
-        let cancel_rx = self.jobs.create_job(
-            job_id.clone(),
-            modality.to_string(),
-            self.node_name.clone(),
-            model.clone(),
-        );
+        let cancel_rx =
+            self.jobs
+                .create_job(job_id.clone(), modality.to_string(), node_id, model.clone());
         let runner = Arc::clone(self);
         let jid = job_id.clone();
         let modality_str = modality.to_string();
@@ -628,7 +632,7 @@ print(json.dumps(dict(
         timeout_secs: u64,
         mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     ) {
-        let Ok((cfg, host)) = self.require_cfg() else {
+        let Ok((node_name, cfg, host)) = self.require_cfg() else {
             self.jobs.finish_job(
                 &job_id,
                 "failed",
@@ -637,8 +641,6 @@ print(json.dumps(dict(
             );
             return;
         };
-        let cfg = cfg.clone();
-        let host = host.to_string();
 
         let _gpu_guard = self.gpu_lock.lock().await;
         let created_at = Utc::now().to_rfc3339();
@@ -654,7 +656,7 @@ print(json.dumps(dict(
             .record_job(JobRecord {
                 id: job_id.clone(),
                 modality: modality.clone(),
-                node: self.node_name.clone(),
+                node: node_name.clone(),
                 model: model_label.clone(),
                 status: "running".to_string(),
                 created_at: created_at.clone(),
@@ -917,7 +919,7 @@ print(json.dumps(dict(
             .record_job(JobRecord {
                 id: job_id,
                 modality,
-                node: self.node_name.clone(),
+                node: node_name,
                 model: model_label,
                 status: final_status.to_string(),
                 created_at,
@@ -941,15 +943,12 @@ print(json.dumps(dict(
 
     /// Spawn an arbitrary Agent-authored PEP 723 Python workflow on WSL with full isolation.
     pub fn spawn_workflow_job(self: &Arc<Self>, req: WorkflowRunRequest) -> Result<String> {
-        let _ = self.require_cfg()?;
+        let (node_id, _, _) = self.require_cfg()?;
         let job_id = format!("wf-{}", &Uuid::new_v4().to_string()[..8]);
         let model_label = req.model.clone().unwrap_or_else(|| req.name.clone());
-        let cancel_rx = self.jobs.create_job(
-            job_id.clone(),
-            req.modality.clone(),
-            self.node_name.clone(),
-            model_label,
-        );
+        let cancel_rx =
+            self.jobs
+                .create_job(job_id.clone(), req.modality.clone(), node_id, model_label);
 
         let runner = Arc::clone(self);
         let jid = job_id.clone();
@@ -965,7 +964,7 @@ print(json.dumps(dict(
         req: WorkflowRunRequest,
         mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     ) {
-        let Ok((cfg, host)) = self.require_cfg() else {
+        let Ok((node_name, cfg, host)) = self.require_cfg() else {
             self.jobs.finish_job(
                 &job_id,
                 "failed",
@@ -974,8 +973,6 @@ print(json.dumps(dict(
             );
             return;
         };
-        let cfg = cfg.clone();
-        let host = host.to_string();
 
         self.jobs
             .set_progress(&job_id, 1.0, "waiting for WSL GPU slot".to_string());
@@ -1001,7 +998,7 @@ print(json.dumps(dict(
             .record_job(JobRecord {
                 id: job_id.clone(),
                 modality: req.modality.clone(),
-                node: self.node_name.clone(),
+                node: node_name.clone(),
                 model: model_label.clone(),
                 status: "running".to_string(),
                 created_at: created_at.clone(),
@@ -1027,7 +1024,7 @@ print(json.dumps(dict(
                 id: wf_id.clone(),
                 job_id: job_id.clone(),
                 name: req.name.clone(),
-                node: self.node_name.clone(),
+                node: node_name.clone(),
                 script_source: req.script.clone(),
                 args_json: serde_json::to_string(&req.args).unwrap_or_else(|_| "[]".to_string()),
                 status: "running".to_string(),
@@ -1375,7 +1372,7 @@ print(json.dumps(dict(
             .record_job(JobRecord {
                 id: job_id.clone(),
                 modality: req.modality.clone(),
-                node: self.node_name.clone(),
+                node: node_name.clone(),
                 model: model_label,
                 status: final_status.to_string(),
                 created_at: created_at.clone(),
@@ -1400,7 +1397,7 @@ print(json.dumps(dict(
                 id: wf_id,
                 job_id,
                 name: req.name,
-                node: self.node_name.clone(),
+                node: node_name,
                 script_source: req.script,
                 args_json: serde_json::to_string(&req.args).unwrap_or_else(|_| "[]".to_string()),
                 status: final_status.to_string(),
@@ -1426,11 +1423,15 @@ print(json.dumps(dict(
         self.jobs
             .finish_job(job_id, "failed", Vec::new(), Some(error.clone()));
         let duration_ms = started.elapsed().as_millis() as i64;
+        let node_name = self
+            .active_node()
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| "wsl_cuda".to_string());
         self.ledger
             .record_job(JobRecord {
                 id: job_id.to_string(),
                 modality: req.modality.clone(),
-                node: self.node_name.clone(),
+                node: node_name.clone(),
                 model: model_label.to_string(),
                 status: "failed".to_string(),
                 created_at: created_at.to_string(),
@@ -1455,7 +1456,7 @@ print(json.dumps(dict(
                 id: wf_id.to_string(),
                 job_id: job_id.to_string(),
                 name: req.name.clone(),
-                node: self.node_name.clone(),
+                node: node_name,
                 script_source: req.script.clone(),
                 args_json: serde_json::to_string(&req.args).unwrap_or_else(|_| "[]".to_string()),
                 status: "failed".to_string(),

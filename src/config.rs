@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MiraConfig {
@@ -130,32 +132,34 @@ impl Default for AsrConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeConfig {
     #[serde(default)]
     pub enabled: bool,
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_host: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_cache_dir: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_cache_max_gb: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_ttl: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hf_endpoint: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_node: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uv_bin: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nvidia_smi_bin: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_image_model: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_video_model: Option<String>,
 }
 
@@ -368,6 +372,72 @@ impl MiraConfig {
             fs::create_dir_all(parent)?;
         }
         Ok(())
+    }
+
+    /// Atomically persist only the `[nodes]` table into `path`, preserving all other config sections.
+    pub fn persist_nodes(&self, path: &Path) -> Result<()> {
+        let mut root: toml::Table = if path.exists() {
+            let raw = fs::read_to_string(path)
+                .with_context(|| format!("failed to read config at {}", path.display()))?;
+            toml::from_str(&raw)
+                .with_context(|| format!("failed to parse existing TOML at {}", path.display()))?
+        } else {
+            match toml::Value::try_from(self).context("failed to encode default config")? {
+                toml::Value::Table(t) => t,
+                _ => toml::Table::new(),
+            }
+        };
+
+        let mut nodes_tbl = toml::Table::new();
+        for (id, node) in &self.nodes {
+            let val = toml::Value::try_from(node)
+                .with_context(|| format!("failed to encode node '{id}'"))?;
+            nodes_tbl.insert(id.clone(), val);
+        }
+        root.insert("nodes".to_string(), toml::Value::Table(nodes_tbl));
+
+        let serialized =
+            toml::to_string_pretty(&root).context("failed to serialize updated mira.toml")?;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create config dir {}", parent.display()))?;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("mira.toml");
+        let tmp_name = format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            &Uuid::new_v4().to_string()[..8]
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+
+        let write_result = (|| -> Result<()> {
+            let mut file = fs::File::create(&tmp_path).with_context(|| {
+                format!("failed to create temp config file {}", tmp_path.display())
+            })?;
+            file.write_all(serialized.as_bytes())
+                .context("failed to write temp config file")?;
+            file.sync_all().context("failed to sync temp config file")?;
+            drop(file);
+            fs::rename(&tmp_path, path).with_context(|| {
+                format!(
+                    "failed to rename {} to {}",
+                    tmp_path.display(),
+                    path.display()
+                )
+            })?;
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_result
     }
 }
 

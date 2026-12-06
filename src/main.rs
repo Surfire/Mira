@@ -96,7 +96,7 @@ async fn main() -> Result<()> {
             if let Some(p) = port {
                 cfg.server.port = p;
             }
-            gateway::run_server(cfg).await?;
+            gateway::run_server(cfg, cfg_path).await?;
         }
         Commands::Status { json } => {
             let cfg = MiraConfig::load_or_default(&cfg_path)?;

@@ -7,6 +7,7 @@ pub mod gateway;
 pub mod jobs;
 pub mod ledger;
 pub mod mac_mlx;
+pub mod nodes;
 pub mod telemetry;
 pub mod voice;
 pub mod web;
