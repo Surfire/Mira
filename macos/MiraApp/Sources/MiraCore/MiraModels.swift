@@ -19,6 +19,24 @@ public struct MacMemoryTelemetry: Codable, Sendable, Equatable {
         case memoryPressure = "memory_pressure"
     }
 
+    public init(
+        totalGb: Double,
+        usedGb: Double,
+        wiredGb: Double,
+        compressedGb: Double,
+        freeGb: Double,
+        thermalState: String,
+        memoryPressure: String
+    ) {
+        self.totalGb = totalGb
+        self.usedGb = usedGb
+        self.wiredGb = wiredGb
+        self.compressedGb = compressedGb
+        self.freeGb = freeGb
+        self.thermalState = thermalState
+        self.memoryPressure = memoryPressure
+    }
+
     public var usedRatio: Double {
         guard totalGb > 0 else { return 0 }
         return min(max(usedGb / totalGb, 0), 1)
@@ -54,6 +72,30 @@ public struct WslGpuTelemetry: Codable, Sendable, Equatable {
         case updatedAt = "updated_at"
     }
 
+    public init(
+        enabled: Bool,
+        reachable: Bool,
+        activeJobId: String?,
+        gpuName: String?,
+        vramUsedMb: Double,
+        vramTotalMb: Double,
+        gpuUtilPct: Double,
+        tempC: Double,
+        powerW: Double,
+        updatedAt: String?
+    ) {
+        self.enabled = enabled
+        self.reachable = reachable
+        self.activeJobId = activeJobId
+        self.gpuName = gpuName
+        self.vramUsedMb = vramUsedMb
+        self.vramTotalMb = vramTotalMb
+        self.gpuUtilPct = gpuUtilPct
+        self.tempC = tempC
+        self.powerW = powerW
+        self.updatedAt = updatedAt
+    }
+
     public var vramRatio: Double {
         guard vramTotalMb > 0 else { return 0 }
         return min(max(vramUsedMb / vramTotalMb, 0), 1)
@@ -86,6 +128,24 @@ public struct ColabTelemetry: Codable, Sendable, Equatable {
         case cuToday = "cu_today"
         case profile
         case detail
+    }
+
+    public init(
+        enabled: Bool,
+        state: String,
+        gpuModel: String?,
+        cuBalance: Double?,
+        cuToday: Double?,
+        profile: String?,
+        detail: String?
+    ) {
+        self.enabled = enabled
+        self.state = state
+        self.gpuModel = gpuModel
+        self.cuBalance = cuBalance
+        self.cuToday = cuToday
+        self.profile = profile
+        self.detail = detail
     }
 
     public var isAwakeOrWaking: Bool {
@@ -186,6 +246,64 @@ public struct ActiveJob: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public struct OverviewModalityStats: Codable, Sendable, Equatable {
+    public let modality: String
+    public let totalJobs: Int
+    public let succeededJobs: Int
+    public let totalCompletionTokens: Int?
+    public let totalDurationMs: Int?
+    public let totalGpuSeconds: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case modality
+        case totalJobs = "total_jobs"
+        case succeededJobs = "succeeded_jobs"
+        case totalCompletionTokens = "total_completion_tokens"
+        case totalDurationMs = "total_duration_ms"
+        case totalGpuSeconds = "total_gpu_seconds"
+    }
+}
+
+public struct OverviewSummary: Codable, Sendable, Equatable {
+    public let totalJobs: Int?
+    public let last24hJobs: Int?
+    public let totalCompletionTokens: Int?
+    public let totalGpuSeconds: Double?
+    public let avgTokPerSec: Double?
+    public let avgTtftMs: Double?
+    public let byModality: [OverviewModalityStats]?
+
+    enum CodingKeys: String, CodingKey {
+        case totalJobs = "total_jobs"
+        case last24hJobs = "last_24h_jobs"
+        case totalCompletionTokens = "total_completion_tokens"
+        case totalGpuSeconds = "total_gpu_seconds"
+        case avgTokPerSec = "avg_tok_per_sec"
+        case avgTtftMs = "avg_ttft_ms"
+        case byModality = "by_modality"
+    }
+}
+
+public struct OverviewRecentJob: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let modality: String
+    public let node: String
+    public let model: String
+    public let status: String
+    public let createdAt: String
+    public let durationMs: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case modality
+        case node
+        case model
+        case status
+        case createdAt = "created_at"
+        case durationMs = "duration_ms"
+    }
+}
+
 public struct OverviewResponse: Codable, Sendable, Equatable {
     public let version: String?
     public let defaultLocale: String?
@@ -193,6 +311,8 @@ public struct OverviewResponse: Codable, Sendable, Equatable {
     public let maxHot: Int
     public let telemetry: TelemetrySnapshot
     public let activeJobs: [ActiveJob]
+    public let recentJobs: [OverviewRecentJob]?
+    public let summary: OverviewSummary?
 
     enum CodingKeys: String, CodingKey {
         case version
@@ -201,6 +321,8 @@ public struct OverviewResponse: Codable, Sendable, Equatable {
         case maxHot = "max_hot"
         case telemetry
         case activeJobs = "active_jobs"
+        case recentJobs = "recent_jobs"
+        case summary
     }
 }
 

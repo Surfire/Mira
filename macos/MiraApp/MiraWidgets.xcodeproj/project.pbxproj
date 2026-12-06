@@ -1,0 +1,389 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		3563C746256DEA1597F6EDD9 /* MiraWidgetIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9B3332D7E3ED48E23F553B6 /* MiraWidgetIntents.swift */; };
+		6B05876C64BD9ED8F13F46B7 /* AppIntents.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8D2296462CD938CF027B7DC1 /* AppIntents.framework */; };
+		6CFADF6845BCB62B0E4D2A5B /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0CD13B6EB4D3C6173B12A4AF /* SwiftUI.framework */; };
+		78140DAEB3BDCB031B1A9EAA /* WidgetSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8000C4EFB0355B2DD937119 /* WidgetSnapshot.swift */; };
+		8B3FD3738D11BDA7E567BD3C /* MiraWidgetViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F063484FD585C8638535830 /* MiraWidgetViews.swift */; };
+		B06954B944CD91821476E91B /* MiraWidgetBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99C3476A9B8DEE01B71B442A /* MiraWidgetBundle.swift */; };
+		B40E0474F45AA7443E00D337 /* MiraConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD4F9709A4E207E211C6FAA5 /* MiraConfig.swift */; };
+		CF7FB5CD4F53E2FABBF58555 /* MiraWidgetProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2834250CC1CBA3143B087B2E /* MiraWidgetProvider.swift */; };
+		D01AEC9AF1177B090CDF8620 /* MiraModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39610E89ED550D15BBE47A4C /* MiraModels.swift */; };
+		D5664D7099284B8C78A8E37A /* WidgetKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AE23E42AD7F75025423912DE /* WidgetKit.framework */; };
+		DDAB86AB14C4F51FD9F47FC8 /* WidgetTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49B377F053636FE437376A8E /* WidgetTheme.swift */; };
+		F93F8C81B706B98B8610CC68 /* MiraAPIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A6A1A7347DF6026F43206D5 /* MiraAPIClient.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		0CD13B6EB4D3C6173B12A4AF /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
+		1EC2463F2A0B3359AC6024A5 /* MiraWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = MiraWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		2834250CC1CBA3143B087B2E /* MiraWidgetProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiraWidgetProvider.swift; sourceTree = "<group>"; };
+		39610E89ED550D15BBE47A4C /* MiraModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiraModels.swift; sourceTree = "<group>"; };
+		3A6A1A7347DF6026F43206D5 /* MiraAPIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiraAPIClient.swift; sourceTree = "<group>"; };
+		49B377F053636FE437376A8E /* WidgetTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetTheme.swift; sourceTree = "<group>"; };
+		5F063484FD585C8638535830 /* MiraWidgetViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiraWidgetViews.swift; sourceTree = "<group>"; };
+		8D2296462CD938CF027B7DC1 /* AppIntents.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppIntents.framework; path = System/Library/Frameworks/AppIntents.framework; sourceTree = SDKROOT; };
+		99C3476A9B8DEE01B71B442A /* MiraWidgetBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiraWidgetBundle.swift; sourceTree = "<group>"; };
+		AE23E42AD7F75025423912DE /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
+		C8000C4EFB0355B2DD937119 /* WidgetSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetSnapshot.swift; sourceTree = "<group>"; };
+		C9B3332D7E3ED48E23F553B6 /* MiraWidgetIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiraWidgetIntents.swift; sourceTree = "<group>"; };
+		DD4F9709A4E207E211C6FAA5 /* MiraConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiraConfig.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		048DD449552A22F189676A29 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D5664D7099284B8C78A8E37A /* WidgetKit.framework in Frameworks */,
+				6CFADF6845BCB62B0E4D2A5B /* SwiftUI.framework in Frameworks */,
+				6B05876C64BD9ED8F13F46B7 /* AppIntents.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		2BBD57BFD80C169142A8626A = {
+			isa = PBXGroup;
+			children = (
+				44105395F1FE63B84FE2932E /* Sources */,
+				5D72660DC215BB6733653A09 /* Frameworks */,
+				E0DC223FE229C571732F86E6 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		3566DEFC82866ABF9BFCCB6D /* MiraWidgets */ = {
+			isa = PBXGroup;
+			children = (
+				99C3476A9B8DEE01B71B442A /* MiraWidgetBundle.swift */,
+				C9B3332D7E3ED48E23F553B6 /* MiraWidgetIntents.swift */,
+				2834250CC1CBA3143B087B2E /* MiraWidgetProvider.swift */,
+				5F063484FD585C8638535830 /* MiraWidgetViews.swift */,
+				49B377F053636FE437376A8E /* WidgetTheme.swift */,
+			);
+			path = MiraWidgets;
+			sourceTree = "<group>";
+		};
+		44105395F1FE63B84FE2932E /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				C5675960A2CF2953E977C8BB /* MiraCore */,
+				3566DEFC82866ABF9BFCCB6D /* MiraWidgets */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		5D72660DC215BB6733653A09 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				8D2296462CD938CF027B7DC1 /* AppIntents.framework */,
+				0CD13B6EB4D3C6173B12A4AF /* SwiftUI.framework */,
+				AE23E42AD7F75025423912DE /* WidgetKit.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		C5675960A2CF2953E977C8BB /* MiraCore */ = {
+			isa = PBXGroup;
+			children = (
+				3A6A1A7347DF6026F43206D5 /* MiraAPIClient.swift */,
+				DD4F9709A4E207E211C6FAA5 /* MiraConfig.swift */,
+				39610E89ED550D15BBE47A4C /* MiraModels.swift */,
+				C8000C4EFB0355B2DD937119 /* WidgetSnapshot.swift */,
+			);
+			path = MiraCore;
+			sourceTree = "<group>";
+		};
+		E0DC223FE229C571732F86E6 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				1EC2463F2A0B3359AC6024A5 /* MiraWidgets.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		7F5BB44C514AE8FB8D685B63 /* MiraWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 597B00F2ACE0C50532659BA9 /* Build configuration list for PBXNativeTarget "MiraWidgets" */;
+			buildPhases = (
+				B1B6743A30B6513C00254FB7 /* Sources */,
+				048DD449552A22F189676A29 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = MiraWidgets;
+			packageProductDependencies = (
+			);
+			productName = MiraWidgets;
+			productReference = 1EC2463F2A0B3359AC6024A5 /* MiraWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		3F8FE402E0BD7B932634184C /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1430;
+				TargetAttributes = {
+					7F5BB44C514AE8FB8D685B63 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Manual;
+					};
+				};
+			};
+			buildConfigurationList = D16B0DFACEA1FB4D6180E9CC /* Build configuration list for PBXProject "MiraWidgets" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 2BBD57BFD80C169142A8626A;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = E0DC223FE229C571732F86E6 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				7F5BB44C514AE8FB8D685B63 /* MiraWidgets */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		B1B6743A30B6513C00254FB7 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F93F8C81B706B98B8610CC68 /* MiraAPIClient.swift in Sources */,
+				B40E0474F45AA7443E00D337 /* MiraConfig.swift in Sources */,
+				D01AEC9AF1177B090CDF8620 /* MiraModels.swift in Sources */,
+				B06954B944CD91821476E91B /* MiraWidgetBundle.swift in Sources */,
+				3563C746256DEA1597F6EDD9 /* MiraWidgetIntents.swift in Sources */,
+				CF7FB5CD4F53E2FABBF58555 /* MiraWidgetProvider.swift in Sources */,
+				8B3FD3738D11BDA7E567BD3C /* MiraWidgetViews.swift in Sources */,
+				78140DAEB3BDCB031B1A9EAA /* WidgetSnapshot.swift in Sources */,
+				DDAB86AB14C4F51FD9F47FC8 /* WidgetTheme.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		1BC425806C20121790138F56 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		247A93EECD40A7FE76F7058E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Sources/MiraWidgets/MiraWidgets.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Sources/MiraWidgets/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = "0.1.0-alpha.2";
+				PRODUCT_BUNDLE_IDENTIFIER = io.mira.studio.widgets;
+				PRODUCT_NAME = MiraWidgets;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		25FF409E76C483CEBE120627 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = "";
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		8F85B1E3C76BB04B7E8AA626 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Sources/MiraWidgets/MiraWidgets.entitlements;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Sources/MiraWidgets/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = "0.1.0-alpha.2";
+				PRODUCT_BUNDLE_IDENTIFIER = io.mira.studio.widgets;
+				PRODUCT_NAME = MiraWidgets;
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		597B00F2ACE0C50532659BA9 /* Build configuration list for PBXNativeTarget "MiraWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				247A93EECD40A7FE76F7058E /* Debug */,
+				8F85B1E3C76BB04B7E8AA626 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		D16B0DFACEA1FB4D6180E9CC /* Build configuration list for PBXProject "MiraWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1BC425806C20121790138F56 /* Debug */,
+				25FF409E76C483CEBE120627 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 3F8FE402E0BD7B932634184C /* Project object */;
+}

@@ -17,6 +17,7 @@ final class AppWindowManager: NSObject {
     private let store: MiraStore
     private var studioWindow: NSWindow?
     private var webView: WKWebView?
+    private var dragStrip: WindowDragStripView?
     private var aboutWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var pendingViewTab: String?
@@ -57,6 +58,7 @@ final class AppWindowManager: NSObject {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.toolbarStyle = .unifiedCompact
+        window.isMovableByWindowBackground = false
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 960, height: 640)
         window.backgroundColor = MiraPalette.dynamicWindowNSColor()
@@ -71,10 +73,28 @@ final class AppWindowManager: NSObject {
         toolbar.showsBaselineSeparator = false
         window.toolbar = toolbar
 
-        window.contentView = wv
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 1280, height: 840))
+        wv.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(wv)
+        NSLayoutConstraint.activate([
+            wv.topAnchor.constraint(equalTo: container.topAnchor),
+            wv.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            wv.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            wv.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+        ])
+
+        let strip = WindowDragStripView.install(
+            in: container,
+            leadingInset: WindowDragStripView.defaultLeadingInset,
+            trailingInset: WindowDragStripView.defaultTrailingInset,
+            height: WindowDragStripView.defaultHeight
+        )
+
+        window.contentView = container
         window.delegate = self
 
         self.webView = wv
+        self.dragStrip = strip
         self.studioWindow = window
 
         let request = URLRequest(
@@ -177,18 +197,27 @@ final class AppWindowManager: NSObject {
         config.preferences.isElementFullscreenEnabled = true
 
         let controller = WKUserContentController()
+        controller.addUserScript(
+            WKUserScript(
+                source: WindowDragStripView.macOSClassInjectionScript,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+
         let tokenJSON = Self.jsStringLiteral(store.config.apiKey)
         let shellScript = """
         (function() {
           try {
-            if (!document.getElementById('mira-macos-chrome-style')) {
+            document.documentElement.classList.add('mira-macos-app');
+            if (!document.getElementById('mira-macos-chrome-fallback') && document.head) {
               const style = document.createElement('style');
-              style.id = 'mira-macos-chrome-style';
+              style.id = 'mira-macos-chrome-fallback';
               style.textContent = `
-                .sidebar { padding-top: 42px !important; }
-                .canvas { padding-top: 12px; }
+                html.mira-macos-app .sidebar { padding-top: 38px; }
+                html.mira-macos-app .canvas { padding-top: 40px; }
               `;
-              document.head.appendChild(style);
+              document.head.insertBefore(style, document.head.firstChild);
             }
             const input = document.getElementById('api-key-input');
             const cfgToken = \(tokenJSON);
@@ -214,6 +243,8 @@ final class AppWindowManager: NSObject {
     /// Destroys the Studio `WKWebView` cleanly so WebKit terminates the `WebContent` helper process
     /// and resident RAM drops back down to pure menu-bar levels (`<35 MB`).
     private func destroyStudioWebView() {
+        dragStrip?.removeFromSuperview()
+        dragStrip = nil
         guard let wv = webView else { return }
         wv.stopLoading()
         wv.pauseAllMediaPlayback(completionHandler: nil)

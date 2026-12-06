@@ -1,0 +1,49 @@
+name: MiraWidgets
+options:
+  bundleIdPrefix: io.mira.studio
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    ENABLE_APP_SANDBOX: YES
+    ENABLE_OUTGOING_NETWORK_CONNECTIONS: YES
+    ENABLE_HARDENED_RUNTIME: NO
+targets:
+  MiraWidgets:
+    type: app-extension
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Sources/MiraWidgets
+        excludes:
+          - Info.plist
+          - MiraWidgets.entitlements
+      - path: Sources/MiraCore/MiraConfig.swift
+      - path: Sources/MiraCore/MiraModels.swift
+      - path: Sources/MiraCore/MiraAPIClient.swift
+      - path: Sources/MiraCore/WidgetSnapshot.swift
+    settings:
+      base:
+        PRODUCT_NAME: MiraWidgets
+        PRODUCT_BUNDLE_IDENTIFIER: io.mira.studio.widgets
+        INFOPLIST_FILE: Sources/MiraWidgets/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Sources/MiraWidgets/MiraWidgets.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        MARKETING_VERSION: "0.1.0-alpha.2"
+        CURRENT_PROJECT_VERSION: "1"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+          - "@executable_path/../../../../Frameworks"
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: AppIntents.framework

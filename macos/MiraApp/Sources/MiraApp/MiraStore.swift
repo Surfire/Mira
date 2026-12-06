@@ -1,6 +1,7 @@
 import Foundation
 import MiraCore
 import Observation
+import WidgetKit
 
 struct StatusBanner: Equatable {
     enum Tone {
@@ -174,6 +175,7 @@ final class MiraStore {
         do {
             try await client.unloadWSL()
             await refreshOverview(quiet: true)
+            WidgetCenter.shared.reloadAllTimelines()
             showBanner("已释放 WSL 显存", tone: .success)
         } catch {
             showBanner("释放显存失败: \(error.localizedDescription)", tone: .error)
@@ -196,6 +198,7 @@ final class MiraStore {
                 showBanner("已触发 Colab 唤醒", tone: .success)
             }
             await refreshOverview(quiet: true)
+            WidgetCenter.shared.reloadAllTimelines()
         } catch {
             let verb = stopping ? "休眠" : "唤醒"
             showBanner("Colab \(verb)失败: \(error.localizedDescription)", tone: .error)
@@ -217,6 +220,7 @@ final class MiraStore {
                 showBanner("已加载 \(model.displayName)", tone: .success)
             }
             await refreshOverview(quiet: true)
+            WidgetCenter.shared.reloadAllTimelines()
         } catch {
             let verb = model.isLoaded ? "释放" : "加载"
             showBanner("\(verb)失败: \(error.localizedDescription)", tone: .error)

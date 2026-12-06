@@ -33,7 +33,9 @@ final class MiraAppDelegate: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls where url.scheme?.lowercased() == "mira" {
-            let tab = url.host?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let pathTab = url.pathComponents.first(where: { $0 != "/" && !$0.isEmpty })
+            let tab: String? = (host == "studio" || host == "open" || host.isEmpty) ? pathTab : host
             windowManager.openStudio(viewTab: tab)
         }
     }

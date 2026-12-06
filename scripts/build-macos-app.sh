@@ -4,6 +4,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_DIR="$ROOT/macos/MiraApp"
 SCRATCH_DIR="$ROOT/target/swift-macos"
+WIDGET_BUILD_DIR="$ROOT/target/xcode-widgets"
+WIDGET_PROJECT="$PKG_DIR/MiraWidgets.xcodeproj"
+WIDGET_ENTITLEMENTS="$PKG_DIR/Sources/MiraWidgets/MiraWidgets.entitlements"
 DIST_DIR="$ROOT/dist"
 APP_NAME="Mira.app"
 APP_DIR="$DIST_DIR/$APP_NAME"
@@ -47,13 +50,44 @@ if [[ ! -x "$BIN_PATH" ]]; then
   exit 1
 fi
 
+echo "==> Building MiraWidgets.appex v${VERSION} (Release)..."
+WIDGET_APPEX=""
+if command -v xcodebuild >/dev/null 2>&1 && [[ -d "$WIDGET_PROJECT" ]]; then
+  mkdir -p "$WIDGET_BUILD_DIR"
+  xcodebuild \
+    -project "$WIDGET_PROJECT" \
+    -target MiraWidgets \
+    -configuration Release \
+    -quiet \
+    SYMROOT="$WIDGET_BUILD_DIR" \
+    OBJROOT="$WIDGET_BUILD_DIR/Intermediates" \
+    MARKETING_VERSION="$VERSION" \
+    CURRENT_PROJECT_VERSION=1 \
+    CODE_SIGN_IDENTITY="-" \
+    CODE_SIGNING_ALLOWED=YES \
+    CODE_SIGNING_REQUIRED=NO \
+    ARCHS="$(uname -m)" \
+    ONLY_ACTIVE_ARCH=YES \
+    build
+  WIDGET_APPEX="$WIDGET_BUILD_DIR/Release/MiraWidgets.appex"
+  if [[ ! -d "$WIDGET_APPEX" ]]; then
+    echo "error: built widget extension not found at $WIDGET_APPEX" >&2
+    exit 1
+  fi
+else
+  echo "error: xcodebuild or $WIDGET_PROJECT not found; cannot build MiraWidgets.appex" >&2
+  exit 1
+fi
+
 echo "==> Assembling $APP_DIR..."
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/PlugIns"
 
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/Mira"
 chmod +x "$APP_DIR/Contents/MacOS/Mira"
 printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
+
+ditto "$WIDGET_APPEX" "$APP_DIR/Contents/PlugIns/MiraWidgets.appex"
 
 if [[ ! -f "$BRAND_DIR/Mira.icns" ]]; then
   echo "error: missing app icon at $BRAND_DIR/Mira.icns" >&2
@@ -142,12 +176,13 @@ PLIST
 
 plutil -lint "$APP_DIR/Contents/Info.plist" >/dev/null
 
-echo "==> Ad-hoc codesigning $APP_DIR..."
-codesign --force --deep --sign - "$APP_DIR"
+echo "==> Ad-hoc codesigning $APP_DIR (inside-out with MiraWidgets.appex)..."
+codesign --force --sign - --entitlements "$WIDGET_ENTITLEMENTS" "$APP_DIR/Contents/PlugIns/MiraWidgets.appex"
+codesign --force --sign - "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
 echo "==> Built: $APP_DIR"
-du -sh "$APP_DIR"
+du -sh "$APP_DIR" "$APP_DIR/Contents/PlugIns/MiraWidgets.appex"
 
 if [[ "$INSTALL" -eq 1 ]]; then
   TARGET_APP="/Applications/$APP_NAME"
@@ -155,5 +190,13 @@ if [[ "$INSTALL" -eq 1 ]]; then
   rm -rf "$TARGET_APP"
   ditto "$APP_DIR" "$TARGET_APP"
   codesign --verify --deep --strict "$TARGET_APP"
+  LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  if [[ -x "$LSREGISTER" ]]; then
+    "$LSREGISTER" -f "$TARGET_APP" >/dev/null 2>&1 || true
+    sleep 0.5
+  fi
+  if command -v pluginkit >/dev/null 2>&1; then
+    pluginkit -a "$TARGET_APP/Contents/PlugIns/MiraWidgets.appex" >/dev/null 2>&1 || true
+  fi
   echo "==> Installed: $TARGET_APP"
 fi

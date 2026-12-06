@@ -43,8 +43,19 @@ public struct MiraConfig: Sendable, Equatable {
         return URL(string: "http://\(host):\(port)\(normalized)") ?? baseURL
     }
 
+    /// Resolves the real user home directory even when invoked inside a sandboxed WidgetKit extension.
+    public static func realHomeDirectoryURL() -> URL {
+        if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
+            let path = String(cString: dir)
+            if !path.isEmpty {
+                return URL(fileURLWithPath: path, isDirectory: true)
+            }
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+    }
+
     public static func defaultConfigURL() -> URL {
-        FileManager.default.homeDirectoryForCurrentUser
+        realHomeDirectoryURL()
             .appendingPathComponent(".config", isDirectory: true)
             .appendingPathComponent("mira", isDirectory: true)
             .appendingPathComponent("mira.toml", isDirectory: false)
