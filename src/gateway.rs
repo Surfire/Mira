@@ -1221,7 +1221,12 @@ fn dispatch_image_job(state: &AppState, req: ImageGenRequest) -> anyhow::Result<
         state.colab.spawn_image_job(req)
     } else if matches!(req.node.as_deref(), Some("mac" | "mac_local" | "mac_mlx")) {
         state.mac_mlx.spawn_image_job(
-            req.prompt, req.model, req.width, req.height, req.steps, req.seed,
+            req.prompt,
+            req.model,
+            req.width,
+            req.height,
+            req.steps.unwrap_or(8),
+            req.seed,
         )
     } else {
         state.wsl.spawn_image_job(req)
@@ -1235,10 +1240,10 @@ fn dispatch_video_job(state: &AppState, req: VideoGenRequest) -> anyhow::Result<
         state.mac_mlx.spawn_video_job(
             req.prompt,
             req.model,
-            req.width,
-            req.height,
-            req.num_frames,
-            req.steps,
+            req.width.unwrap_or(1280),
+            req.height.unwrap_or(704),
+            req.num_frames.unwrap_or(49),
+            req.steps.unwrap_or(24),
             req.seed,
         )
     } else {
@@ -3777,6 +3782,20 @@ mod tests {
 
         let s3 = build_prompt_enhancer_system("video", Some("MiniMax-H3 / Sulphur-3"), false, None);
         assert!(s3.contains("audio+visual"));
+    }
+
+    #[test]
+    fn colab_dispatch_requires_explicit_node_or_prefix() {
+        assert!(!is_colab_dispatch(None, None));
+        assert!(!is_colab_dispatch(None, Some("wsl/minimax-h3-image")));
+        assert!(!is_colab_dispatch(None, Some("wsl/minimax-h3-video")));
+        assert!(!is_colab_dispatch(
+            Some("wsl_cuda"),
+            Some("colab/minimax-h3-image")
+        ));
+        assert!(is_colab_dispatch(Some("colab"), None));
+        assert!(is_colab_dispatch(Some("colab_gate"), None));
+        assert!(is_colab_dispatch(None, Some("colab/minimax-h3-video")));
     }
 
     fn write_tiny_wav(path: &StdPath) {

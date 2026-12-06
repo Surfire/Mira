@@ -1026,14 +1026,6 @@ pub async fn build_unified_catalog(
                 8,
                 "WSL RTX GGUF · 8步 Turbo 音画同步",
             ),
-            (
-                "wsl/sulphur-3",
-                "Sulphur-3 Q4_K_M (WSL)",
-                "video",
-                10.77,
-                8,
-                "WSL RTX GGUF · 无审查音画同步",
-            ),
         ] {
             if !models.iter().any(|m| m.node == "wsl_cuda" && m.id == id) {
                 models.push(CatalogModel {

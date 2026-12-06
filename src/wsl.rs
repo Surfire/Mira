@@ -43,8 +43,8 @@ pub struct ImageGenRequest {
     pub width: u32,
     #[serde(default = "default_img_height")]
     pub height: u32,
-    #[serde(default = "default_img_steps")]
-    pub steps: u32,
+    #[serde(default)]
+    pub steps: Option<u32>,
     #[serde(default)]
     pub guidance: Option<f32>,
     #[serde(default)]
@@ -65,9 +65,6 @@ fn default_img_width() -> u32 {
 fn default_img_height() -> u32 {
     1024
 }
-fn default_img_steps() -> u32 {
-    8
-}
 fn default_lora_scale() -> f32 {
     1.0
 }
@@ -81,16 +78,16 @@ pub struct VideoGenRequest {
     pub negative_prompt: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
-    #[serde(default = "default_vid_width")]
-    pub width: u32,
-    #[serde(default = "default_vid_height")]
-    pub height: u32,
-    #[serde(default = "default_vid_frames")]
-    pub num_frames: u32,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub num_frames: Option<u32>,
     #[serde(default = "default_vid_fps")]
     pub fps: u32,
-    #[serde(default = "default_vid_steps")]
-    pub steps: u32,
+    #[serde(default)]
+    pub steps: Option<u32>,
     #[serde(default = "default_vid_guidance")]
     pub guidance: f32,
     #[serde(default)]
@@ -103,23 +100,41 @@ pub struct VideoGenRequest {
     pub input_image_base64: Option<String>,
 }
 
-fn default_vid_width() -> u32 {
-    1280
-}
-fn default_vid_height() -> u32 {
-    704
-}
-fn default_vid_frames() -> u32 {
-    49
-}
 fn default_vid_fps() -> u32 {
     24
 }
-fn default_vid_steps() -> u32 {
-    40
-}
 fn default_vid_guidance() -> f32 {
     5.0
+}
+
+pub(crate) fn resolve_wsl_image_defaults(model: &str, steps: Option<u32>) -> u32 {
+    if let Some(s) = steps
+        && s > 0
+    {
+        return s;
+    }
+    if is_wsl_h3_model(model) { 6 } else { 8 }
+}
+
+pub(crate) fn resolve_wsl_video_defaults(
+    model: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+    num_frames: Option<u32>,
+    steps: Option<u32>,
+) -> (u32, u32, u32, u32) {
+    let h3 = is_wsl_h3_model(model);
+    let w = width
+        .filter(|&v| v > 0)
+        .unwrap_or(if h3 { 832 } else { 1280 });
+    let h = height
+        .filter(|&v| v > 0)
+        .unwrap_or(if h3 { 480 } else { 704 });
+    let frames = num_frames
+        .filter(|&v| v > 0)
+        .unwrap_or(if h3 { 73 } else { 49 });
+    let st = steps.filter(|&v| v > 0).unwrap_or(if h3 { 8 } else { 40 });
+    (w, h, frames, st)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -744,8 +759,11 @@ if not used_ms:
             .filter(|m| !m.trim().is_empty())
             .or_else(|| cfg.default_image_model.clone())
             .unwrap_or_else(|| "Tongyi-MAI/Z-Image-Turbo".to_string());
+        let steps = resolve_wsl_image_defaults(&model, req.steps);
         let guidance = req.guidance.unwrap_or_else(|| {
-            if model.to_ascii_lowercase().contains("turbo") {
+            if is_wsl_h3_model(&model) {
+                1.0
+            } else if model.to_ascii_lowercase().contains("turbo") {
                 0.0
             } else {
                 3.5
@@ -763,7 +781,7 @@ if not used_ms:
             "negative_prompt": req.negative_prompt.unwrap_or_default(),
             "width": req.width,
             "height": req.height,
-            "steps": req.steps,
+            "steps": steps,
             "guidance": guidance,
             "seed": req.seed.unwrap_or(-1),
             "lora": req.lora.unwrap_or_default(),
@@ -793,16 +811,18 @@ if not used_ms:
         {
             return Err(anyhow!("reference image exceeds 16 MB limit"));
         }
+        let (width, height, num_frames, steps) =
+            resolve_wsl_video_defaults(&model, req.width, req.height, req.num_frames, req.steps);
         let payload = serde_json::json!({
             "task": "video",
             "model": model,
             "prompt": req.prompt,
             "negative_prompt": req.negative_prompt.unwrap_or_default(),
-            "width": req.width,
-            "height": req.height,
-            "num_frames": req.num_frames,
+            "width": width,
+            "height": height,
+            "num_frames": num_frames,
             "fps": req.fps,
-            "steps": req.steps,
+            "steps": steps,
             "guidance": req.guidance,
             "seed": req.seed.unwrap_or(-1),
             "lora": req.lora.unwrap_or_default(),
@@ -1973,5 +1993,36 @@ mod tests {
         assert!(is_wsl_h3_model("wsl/sulphur-3"));
         assert!(!is_wsl_h3_model("Tongyi-MAI/Z-Image-Turbo"));
         assert!(!is_wsl_h3_model("Wan-AI/Wan2.2-TI2V-5B-Diffusers"));
+    }
+
+    #[test]
+    fn resolves_model_specific_wsl_defaults_without_overriding_explicit_args() {
+        assert_eq!(resolve_wsl_image_defaults("wsl/minimax-h3-image", None), 6);
+        assert_eq!(
+            resolve_wsl_image_defaults("wsl/minimax-h3-image", Some(10)),
+            10
+        );
+        assert_eq!(
+            resolve_wsl_image_defaults("Tongyi-MAI/Z-Image-Turbo", None),
+            8
+        );
+        assert_eq!(
+            resolve_wsl_video_defaults("wsl/minimax-h3-video", None, None, None, None),
+            (832, 480, 73, 8)
+        );
+        assert_eq!(
+            resolve_wsl_video_defaults(
+                "wsl/minimax-h3-video",
+                Some(960),
+                Some(544),
+                Some(90),
+                Some(12)
+            ),
+            (960, 544, 90, 12)
+        );
+        assert_eq!(
+            resolve_wsl_video_defaults("Wan-AI/Wan2.2-TI2V-5B-Diffusers", None, None, None, None),
+            (1280, 704, 49, 40)
+        );
     }
 }

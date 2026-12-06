@@ -113,7 +113,7 @@ enum Commands {
         /// Target modality (image or video)
         #[arg(long, default_value = "image")]
         modality: String,
-        /// Target generation model (e.g. colab/minimax-h3-video, Tongyi-MAI/Z-Image-Turbo)
+        /// Target generation model (e.g. wsl/minimax-h3-image, wsl/minimax-h3-video, Tongyi-MAI/Z-Image-Turbo)
         #[arg(long)]
         target_model: Option<String>,
         /// Optional local Splash chat model override
@@ -126,15 +126,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Generate an image on WSL CUDA or Colab (waits for completion by default)
+    /// Generate or edit an image (defaults to local WSL CUDA MiniMax-H3; pass --node colab only to wake Colab)
     Image {
-        /// Prompt describing the image to generate
+        /// Prompt describing the image to generate or edit
         #[arg(required = true)]
         prompt: Vec<String>,
-        /// Target compute node (wsl_cuda or colab)
+        /// Target compute node (default: wsl_cuda; pass colab only when explicitly requesting Colab)
         #[arg(long)]
         node: Option<String>,
-        /// Model ID (e.g. Tongyi-MAI/Z-Image-Turbo, colab/minimax-h3-image)
+        /// Model ID (default: wsl/minimax-h3-image; also Tongyi-MAI/Z-Image-Turbo or colab/minimax-h3-image)
         #[arg(long)]
         model: Option<String>,
         /// Image width in pixels
@@ -177,15 +177,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Generate a video on WSL CUDA or Colab (waits for completion by default)
+    /// Generate a video with native stereo audio (defaults to local WSL CUDA MiniMax-H3; pass --node colab only to wake Colab)
     Video {
-        /// Prompt describing the video to generate
+        /// Prompt describing the video and ambient audio to generate
         #[arg(required = true)]
         prompt: Vec<String>,
-        /// Target compute node (wsl_cuda or colab)
+        /// Target compute node (default: wsl_cuda; pass colab only when explicitly requesting Colab)
         #[arg(long)]
         node: Option<String>,
-        /// Model ID (e.g. colab/minimax-h3-video, colab/sulphur-3, Wan-AI/Wan2.2-TI2V-5B-Diffusers)
+        /// Model ID (default: wsl/minimax-h3-video; also Wan-AI/Wan2.2-TI2V-5B-Diffusers or colab/minimax-h3-video)
         #[arg(long)]
         model: Option<String>,
         /// Video width in pixels

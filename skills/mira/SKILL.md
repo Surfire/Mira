@@ -11,6 +11,14 @@ Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Musi
 
 **Always prefer the `mira` CLI first** (progress prints to `stderr`, final artifact path or `--json` prints to `stdout`). Fall back to direct HTTP calls on `http://127.0.0.1:8003` only when you need streaming SSE or fine-grained control.
 
+## Default Node & Routing Policy (Important!)
+
+- **Image generation, reference portrait editing, and video generation default to local WSL CUDA (`wsl_cuda`)**:
+  - Default image/edit model: **`wsl/minimax-h3-image`** (6 steps, 1024×1024, high-fidelity face/identity preservation on `--ref`, ~53–67s on RTX 4070 Ti SUPER; auto-releases VRAM after idle TTL).
+  - Default video model: **`wsl/minimax-h3-video`** (8-step Turbo, 832×480 @ 24fps, 73 frames ~3.0s, **native 32 kHz stereo audio**, T2V & I2V `--ref`, ~114s; auto-releases VRAM after idle TTL).
+- **NEVER wake or route to Colab (`--node colab`, `--model colab/...`, or `mira colab wake`) unless the user explicitly asks for Colab.** Colab GPU capacity is often contended; always use WSL by default.
+- **LLM/VLM chat, Music, TTS, and ASR default to local Apple Silicon Mac** (`Splash` / `MLX`).
+
 ## One-Line Multimodal CLI (Preferred for Agents)
 
 ```sh
@@ -20,20 +28,19 @@ mira nodes list
 mira models list
 mira tts --list-voices
 
-# 2. Text / Vision Chat (Local Splash or auto-waking Colab 27B)
+# 2. Text / Vision Chat (Local Apple Silicon Splash by default; Colab only if explicitly requested)
 mira chat "用三句话总结量子纠缠"
 mira chat --image ./screenshot.png "描述这张截图里的布局问题"
-mira chat --model colab/qwen3.8-27b-heretic "深度分析这段故事大纲"
 
-# 3. Image Generation & Editing (WSL MiniMax-H3-Image, Z-Image-Turbo, or Colab MiniMax-H3)
-mira image "warm editorial ceramic vase in morning sunlight" --node wsl_cuda --model wsl/minimax-h3-image --out ./vase.png
-mira image "turn the vase cobalt blue, preserve exact shape and lighting" --node wsl_cuda --model wsl/minimax-h3-image --ref ./vase.png --out ./vase_blue.png
-mira image "portrait on film" --node colab --model colab/minimax-h3-image --out ./h3.png
+# 3. Image Generation & High-Fidelity Reference Editing (Defaults to WSL wsl/minimax-h3-image, 6 steps)
+mira image "warm editorial ceramic vase in morning sunlight" --out ./vase.png
+mira image "change outfit to black leather jacket on a rainy Tokyo neon street, keep face identical" --ref ./portrait.jpg --out ./edited.png
+# Fast non-editing alternative on WSL:
+mira image "minimalist poster" --model Tongyi-MAI/Z-Image-Turbo --out ./poster.png
 
-# 4. Video Generation (WSL MiniMax-H3 / Sulphur-3 with native 32kHz stereo audio, Wan2.2 720P, or Colab)
-mira video "rain on neon window with soft thunder" --node wsl_cuda --model wsl/minimax-h3-video --out ./rain.mp4
-mira video "camera slowly pans across harbour" --node wsl_cuda --model wsl/minimax-h3-video --ref ./frame.png --out ./harbour.mp4
-mira video "cinematic street scene" --node wsl_cuda --model wsl/sulphur-3 --out ./s3.mp4
+# 4. Video Generation with Native 32 kHz Stereo Audio (Defaults to WSL wsl/minimax-h3-video, 8-step Turbo)
+mira video "rain on neon window with soft thunder and distant traffic" --out ./rain.mp4
+mira video "gentle smile and hair swaying in evening breeze, soft harbour ambience" --ref ./portrait.jpg --out ./portrait_vid.mp4
 
 # 5. Local Apple Silicon Music Generation (ACE-Step MLX + lossless FLAC/MP3/M4A export)
 mira music "warm lo-fi acoustic guitar, gentle rain, cozy evening" --instrumental --duration 30 --out ./lofi.flac
@@ -44,13 +51,14 @@ mira tts "欢迎使用 Mira 本地多模态算力中枢" --voice Vivian --verify
 mira asr ./meeting.mp3 --language Chinese --out ./transcript.txt
 mira asr ./clip.mp4 --srt --out ./clip.srt
 
-# 7. Prompt Enhancement, Colab Lifecycle, PEP 723 CUDA Workflows & Skill Sync
-mira enhance "雨夜东京街头" --modality video --target-model colab/minimax-h3-video
-mira colab status
-mira colab wake --accelerator-order A100,H100,G4
-mira colab stop                                          # Always stop Colab when finished!
+# 7. Prompt Enhancement, PEP 723 CUDA Workflows, Skill Sync & Explicit-Only Colab Control
+mira enhance "雨夜东京街头" --modality video --target-model wsl/minimax-h3-video
 mira run --node wsl ./my_cuda_script.py                  # Custom PEP 723 CUDA pipeline
 mira skill install --target auto                         # Install this SKILL.md into Pi/Agents/Claude/Codex
+# Only when the user explicitly requests Colab:
+# mira image "..." --node colab --model colab/minimax-h3-image --out ./h3.png
+# mira video "..." --node colab --model colab/minimax-h3-video --out ./rain.mp4
+# mira colab stop                                        # Always stop Colab when finished!
 ```
 
 Every generation command supports `--json` (machine-readable metadata + `local_path`) and `--no-wait` (return `job_id` immediately).
@@ -109,7 +117,7 @@ Control-plane `/api/*` routes accept either Bearer token or loopback same-origin
 - **Ephemeral Remote SSH/WSL CUDA Image & Video Generation (Zero Resident VRAM)**:
   - `POST /v1/images/generations` — async job (`prompt`, `model`, `width`, `height`, `steps`, `guidance`, `seed`, `lora`, `lora_scale`, `negative_prompt`).
   - `POST /v1/videos/generations` — async job (`prompt`, `model`, `width`, `height`, `num_frames`, `fps`, `steps`, `guidance`, `lora`, `lora_scale`).
-  - Supports official checkpoints (`wsl/minimax-h3-image`, `wsl/minimax-h3-video`, `wsl/sulphur-3` via ephemeral Idle-TTL ComfyUI-GGUF on 16 GB+ GPUs with native 32 kHz stereo audio & reference portrait editing; `Tongyi-MAI/Z-Image-Turbo`, `Wan-AI/Wan2.2-TI2V-5B-Diffusers` via warm diffusers worker) as well as custom HuggingFace/ModelScope checkpoints and acceleration LoRAs.
+  - Supports official checkpoints (`wsl/minimax-h3-image`, `wsl/minimax-h3-video` via ephemeral Idle-TTL ComfyUI-GGUF on 16 GB+ GPUs with native 32 kHz stereo audio & reference portrait editing; `Tongyi-MAI/Z-Image-Turbo`, `Wan-AI/Wan2.2-TI2V-5B-Diffusers` via warm diffusers worker) as well as custom HuggingFace/ModelScope checkpoints and acceleration LoRAs.
 - **Agent-Authored PEP 723 Python Workflow Sandbox**:
   - CLI: `mira run --node wsl [--input FILE ...] script.py [-- args...]`
   - HTTP: `POST /v1/workflows/run` with `{ "name", "script", "args" }`

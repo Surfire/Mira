@@ -1556,12 +1556,12 @@ impl ColabClient {
 
             let width = align_32(req.width, 512, 4096);
             let height = align_32(req.height, 512, 4096);
-            // Official MiniMax-H3-Image uses 6 steps; default_img_steps() is 8 for Z-Image-Turbo
-            let steps = if req.steps == 0 {
-                6
-            } else {
-                req.steps.clamp(1, 50)
-            };
+            // Official MiniMax-H3-Image uses 6 steps
+            let steps = req
+                .steps
+                .filter(|&s| s > 0)
+                .map(|s| s.clamp(1, 50))
+                .unwrap_or(6);
             let seed = resolve_seed(req.seed);
 
             let params = ComfyImageGraphParams {
@@ -1725,8 +1725,8 @@ impl ColabClient {
                 None
             };
 
-            let width = align_32(req.width, 320, 1280);
-            let height = align_32(req.height, 320, 1280);
+            let width = align_32(req.width.unwrap_or(1280), 320, 1280);
+            let height = align_32(req.height.unwrap_or(704), 320, 1280);
             let fps = if req.fps == 0 { 24 } else { req.fps };
             let seed = resolve_seed(req.seed);
 
@@ -1735,9 +1735,9 @@ impl ColabClient {
                 model: model.clone(),
                 width,
                 height,
-                num_frames: req.num_frames,
+                num_frames: req.num_frames.unwrap_or(121),
                 fps,
-                steps: req.steps,
+                steps: req.steps.unwrap_or(8),
                 seed,
                 clip_name: clip_name.clone(),
                 remote_first_frame,
