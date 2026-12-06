@@ -35,7 +35,7 @@ done
 
 VERSION="${MIRA_VERSION:-$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' "$ROOT/Cargo.toml" 2>/dev/null || true)}"
 if [[ -z "$VERSION" ]]; then
-  VERSION="0.1.0-alpha.2"
+  VERSION="0.1.0-rc.1"
 fi
 
 echo "==> Building Mira.app v${VERSION} (release)..."

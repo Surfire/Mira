@@ -6,9 +6,11 @@ use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
-use mira::config::{MiraConfig, default_config_path};
+use mira::config::{MiraConfig, default_config_path, expand_tilde};
 use mira::diagnose::run_diagnose;
 use mira::gateway;
+
+const EMBEDDED_SKILL_MD: &str = include_str!("../skills/mira/SKILL.md");
 
 #[derive(Parser)]
 #[command(
@@ -123,6 +125,234 @@ enum Commands {
         /// Output raw JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Generate an image on WSL CUDA or Colab (waits for completion by default)
+    Image {
+        /// Prompt describing the image to generate
+        #[arg(required = true)]
+        prompt: Vec<String>,
+        /// Target compute node (wsl_cuda or colab)
+        #[arg(long)]
+        node: Option<String>,
+        /// Model ID (e.g. Tongyi-MAI/Z-Image-Turbo, colab/minimax-h3-image)
+        #[arg(long)]
+        model: Option<String>,
+        /// Image width in pixels
+        #[arg(long)]
+        width: Option<u32>,
+        /// Image height in pixels
+        #[arg(long)]
+        height: Option<u32>,
+        /// Diffusion steps
+        #[arg(long)]
+        steps: Option<u32>,
+        /// Guidance scale
+        #[arg(long)]
+        guidance: Option<f32>,
+        /// Deterministic random seed
+        #[arg(long)]
+        seed: Option<i64>,
+        /// Optional negative prompt
+        #[arg(long)]
+        negative: Option<String>,
+        /// Optional reference image file for image-to-image / editing
+        #[arg(long = "ref")]
+        reference: Option<PathBuf>,
+        /// Image-to-image denoise strength (0.0-1.0)
+        #[arg(long)]
+        strength: Option<f32>,
+        /// Optional LoRA name or path
+        #[arg(long)]
+        lora: Option<String>,
+        /// LoRA weight scale
+        #[arg(long)]
+        lora_scale: Option<f32>,
+        /// Save generated image to this local path
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
+        /// Return immediately after submitting job without waiting
+        #[arg(long)]
+        no_wait: bool,
+        /// Output raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate a video on WSL CUDA or Colab (waits for completion by default)
+    Video {
+        /// Prompt describing the video to generate
+        #[arg(required = true)]
+        prompt: Vec<String>,
+        /// Target compute node (wsl_cuda or colab)
+        #[arg(long)]
+        node: Option<String>,
+        /// Model ID (e.g. colab/minimax-h3-video, colab/sulphur-3, Wan-AI/Wan2.2-TI2V-5B-Diffusers)
+        #[arg(long)]
+        model: Option<String>,
+        /// Video width in pixels
+        #[arg(long)]
+        width: Option<u32>,
+        /// Video height in pixels
+        #[arg(long)]
+        height: Option<u32>,
+        /// Number of frames
+        #[arg(long)]
+        frames: Option<u32>,
+        /// Frames per second
+        #[arg(long)]
+        fps: Option<u32>,
+        /// Diffusion steps
+        #[arg(long)]
+        steps: Option<u32>,
+        /// Guidance scale
+        #[arg(long)]
+        guidance: Option<f32>,
+        /// Deterministic random seed
+        #[arg(long)]
+        seed: Option<i64>,
+        /// Optional negative prompt
+        #[arg(long)]
+        negative: Option<String>,
+        /// Optional opening frame image for image-to-video (I2V)
+        #[arg(long = "ref")]
+        reference: Option<PathBuf>,
+        /// Optional LoRA name or path
+        #[arg(long)]
+        lora: Option<String>,
+        /// LoRA weight scale
+        #[arg(long)]
+        lora_scale: Option<f32>,
+        /// Save generated video to this local path
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
+        /// Return immediately after submitting job without waiting
+        #[arg(long)]
+        no_wait: bool,
+        /// Output raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate music locally on Apple Silicon MLX (ACE-Step)
+    Music {
+        /// Style, mood, and instrumentation description
+        #[arg(required = true)]
+        prompt: Vec<String>,
+        /// Optional structured lyrics ([Intro]/[Verse]/[Chorus]...)
+        #[arg(long)]
+        lyrics: Option<String>,
+        /// Read structured lyrics from a UTF-8 file
+        #[arg(long)]
+        lyrics_file: Option<PathBuf>,
+        /// Generate instrumental track without vocals
+        #[arg(long)]
+        instrumental: bool,
+        /// Track duration in seconds (default: 30)
+        #[arg(long, default_value_t = 30)]
+        duration: u32,
+        /// Inference steps (default: 30)
+        #[arg(long, default_value_t = 30)]
+        steps: u32,
+        /// Deterministic random seed
+        #[arg(long)]
+        seed: Option<i64>,
+        /// Export format when saving with --out (flac, mp3, m4a, wav)
+        #[arg(long)]
+        format: Option<String>,
+        /// Save generated audio to this local path
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
+        /// Return immediately after submitting job without waiting
+        #[arg(long)]
+        no_wait: bool,
+        /// Output raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Synthesize speech locally via Qwen3-TTS (supports cloned voices and ASR verification)
+    Tts {
+        /// Text to synthesize (omit when using --list-voices)
+        text: Vec<String>,
+        /// Voice name (cloned voice or CustomVoice preset, default: Vivian)
+        #[arg(long, default_value = "Vivian")]
+        voice: String,
+        /// Spoken language (default: chinese)
+        #[arg(long, default_value = "chinese")]
+        language: String,
+        /// Optional style/emotion instruction for CustomVoice presets
+        #[arg(long)]
+        instruct: Option<String>,
+        /// Automatically verify synthesized speech with Qwen3-ASR
+        #[arg(long)]
+        verify_asr: bool,
+        /// Disable EBU R128 loudness normalization
+        #[arg(long)]
+        no_loudnorm: bool,
+        /// List available cloned and preset voices instead of synthesizing
+        #[arg(long)]
+        list_voices: bool,
+        /// Copy generated WAV to this local path
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
+        /// Output raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Transcribe an audio or video file locally via Qwen3-ASR
+    Asr {
+        /// Path to audio or video file
+        file: PathBuf,
+        /// Spoken language hint (default: Chinese)
+        #[arg(long, default_value = "Chinese")]
+        language: String,
+        /// Output SRT subtitles instead of plain text
+        #[arg(long)]
+        srt: bool,
+        /// Save transcription or SRT to this local file
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
+        /// Output raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a prompt (and optional image) to Mira's local Splash or Colab 27B LLM/VLM
+    Chat {
+        /// User prompt text
+        #[arg(required = true)]
+        prompt: Vec<String>,
+        /// Model ID (defaults to configured local Splash model; supports colab/qwen3.8-27b-heretic)
+        #[arg(long, short = 'm')]
+        model: Option<String>,
+        /// Optional system instruction
+        #[arg(long)]
+        system: Option<String>,
+        /// Optional local image path for multimodal vision input
+        #[arg(long)]
+        image: Option<PathBuf>,
+        /// Sampling temperature
+        #[arg(long)]
+        temperature: Option<f32>,
+        /// Maximum output tokens
+        #[arg(long)]
+        max_tokens: Option<u32>,
+        /// Output raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or install the Mira Agent Skill for Pi, Claude, Codex, and Agents
+    Skill {
+        #[command(subcommand)]
+        action: Option<SkillAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillAction {
+    /// Print the embedded Mira SKILL.md to stdout
+    Show,
+    /// Install Mira SKILL.md into agent skill directories (Pi, Agents, Claude, Codex)
+    Install {
+        /// Target agent directory: auto, pi, agents, claude, codex, or all
+        #[arg(long, default_value = "auto")]
+        target: String,
     },
 }
 
@@ -836,6 +1066,466 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Image {
+            prompt,
+            node,
+            model,
+            width,
+            height,
+            steps,
+            guidance,
+            seed,
+            negative,
+            reference,
+            strength,
+            lora,
+            lora_scale,
+            out,
+            no_wait,
+            json,
+        } => {
+            let (base, api_key, client) = daemon_client(&cfg_path)?;
+            let mut body = serde_json::json!({
+                "prompt": prompt.join(" "),
+            });
+            let obj = body.as_object_mut().unwrap();
+            if let Some(v) = node {
+                obj.insert("node".into(), serde_json::json!(v));
+            }
+            if let Some(v) = model {
+                obj.insert("model".into(), serde_json::json!(v));
+            }
+            if let Some(v) = width {
+                obj.insert("width".into(), serde_json::json!(v));
+            }
+            if let Some(v) = height {
+                obj.insert("height".into(), serde_json::json!(v));
+            }
+            if let Some(v) = steps {
+                obj.insert("steps".into(), serde_json::json!(v));
+            }
+            if let Some(v) = guidance {
+                obj.insert("guidance".into(), serde_json::json!(v));
+            }
+            if let Some(v) = seed {
+                obj.insert("seed".into(), serde_json::json!(v));
+            }
+            if let Some(v) = negative {
+                obj.insert("negative_prompt".into(), serde_json::json!(v));
+            }
+            if let Some(ref ref_path) = reference {
+                let b64 = read_file_as_base64(ref_path)?;
+                obj.insert("input_image_base64".into(), serde_json::json!(b64));
+            }
+            if let Some(v) = strength {
+                obj.insert("strength".into(), serde_json::json!(v));
+            }
+            if let Some(v) = lora {
+                obj.insert("lora".into(), serde_json::json!(v));
+            }
+            if let Some(v) = lora_scale {
+                obj.insert("lora_scale".into(), serde_json::json!(v));
+            }
+
+            let submitted = send_json(
+                client
+                    .post(format!("{base}/api/images/generate"))
+                    .bearer_auth(&api_key)
+                    .json(&body)
+                    .timeout(Duration::from_secs(30)),
+                &base,
+            )
+            .await?;
+
+            handle_async_media_job(
+                &cfg_path,
+                &base,
+                &api_key,
+                &client,
+                submitted,
+                out.as_deref(),
+                None,
+                no_wait,
+                json,
+            )
+            .await?;
+        }
+        Commands::Video {
+            prompt,
+            node,
+            model,
+            width,
+            height,
+            frames,
+            fps,
+            steps,
+            guidance,
+            seed,
+            negative,
+            reference,
+            lora,
+            lora_scale,
+            out,
+            no_wait,
+            json,
+        } => {
+            let (base, api_key, client) = daemon_client(&cfg_path)?;
+            let mut body = serde_json::json!({
+                "prompt": prompt.join(" "),
+            });
+            let obj = body.as_object_mut().unwrap();
+            if let Some(v) = node {
+                obj.insert("node".into(), serde_json::json!(v));
+            }
+            if let Some(v) = model {
+                obj.insert("model".into(), serde_json::json!(v));
+            }
+            if let Some(v) = width {
+                obj.insert("width".into(), serde_json::json!(v));
+            }
+            if let Some(v) = height {
+                obj.insert("height".into(), serde_json::json!(v));
+            }
+            if let Some(v) = frames {
+                obj.insert("num_frames".into(), serde_json::json!(v));
+            }
+            if let Some(v) = fps {
+                obj.insert("fps".into(), serde_json::json!(v));
+            }
+            if let Some(v) = steps {
+                obj.insert("steps".into(), serde_json::json!(v));
+            }
+            if let Some(v) = guidance {
+                obj.insert("guidance".into(), serde_json::json!(v));
+            }
+            if let Some(v) = seed {
+                obj.insert("seed".into(), serde_json::json!(v));
+            }
+            if let Some(v) = negative {
+                obj.insert("negative_prompt".into(), serde_json::json!(v));
+            }
+            if let Some(ref ref_path) = reference {
+                let b64 = read_file_as_base64(ref_path)?;
+                obj.insert("input_image_base64".into(), serde_json::json!(b64));
+            }
+            if let Some(v) = lora {
+                obj.insert("lora".into(), serde_json::json!(v));
+            }
+            if let Some(v) = lora_scale {
+                obj.insert("lora_scale".into(), serde_json::json!(v));
+            }
+
+            let submitted = send_json(
+                client
+                    .post(format!("{base}/api/videos/generate"))
+                    .bearer_auth(&api_key)
+                    .json(&body)
+                    .timeout(Duration::from_secs(30)),
+                &base,
+            )
+            .await?;
+
+            handle_async_media_job(
+                &cfg_path,
+                &base,
+                &api_key,
+                &client,
+                submitted,
+                out.as_deref(),
+                None,
+                no_wait,
+                json,
+            )
+            .await?;
+        }
+        Commands::Music {
+            prompt,
+            lyrics,
+            lyrics_file,
+            instrumental,
+            duration,
+            steps,
+            seed,
+            format,
+            out,
+            no_wait,
+            json,
+        } => {
+            let (base, api_key, client) = daemon_client(&cfg_path)?;
+            let resolved_lyrics =
+                match (lyrics, lyrics_file) {
+                    (Some(l), _) => Some(l),
+                    (None, Some(path)) => Some(fs::read_to_string(&path).with_context(|| {
+                        format!("failed to read lyrics file {}", path.display())
+                    })?),
+                    (None, None) => None,
+                };
+            let mut body = serde_json::json!({
+                "prompt": prompt.join(" "),
+                "instrumental": instrumental,
+                "duration_sec": duration,
+                "steps": steps,
+            });
+            let obj = body.as_object_mut().unwrap();
+            if let Some(l) = resolved_lyrics {
+                obj.insert("lyrics".into(), serde_json::json!(l));
+            }
+            if let Some(s) = seed {
+                obj.insert("seed".into(), serde_json::json!(s));
+            }
+
+            let export_fmt = format.or_else(|| {
+                out.as_ref()
+                    .and_then(|p| p.extension())
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .filter(|e| matches!(e.as_str(), "flac" | "mp3" | "m4a" | "wav"))
+            });
+
+            let submitted = send_json(
+                client
+                    .post(format!("{base}/api/music/generate"))
+                    .bearer_auth(&api_key)
+                    .json(&body)
+                    .timeout(Duration::from_secs(30)),
+                &base,
+            )
+            .await?;
+
+            handle_async_media_job(
+                &cfg_path,
+                &base,
+                &api_key,
+                &client,
+                submitted,
+                out.as_deref(),
+                export_fmt.as_deref(),
+                no_wait,
+                json,
+            )
+            .await?;
+        }
+        Commands::Tts {
+            text,
+            voice,
+            language,
+            instruct,
+            verify_asr,
+            no_loudnorm,
+            list_voices,
+            out,
+            json,
+        } => {
+            let (base, api_key, client) = daemon_client(&cfg_path)?;
+            if list_voices {
+                let data = send_json(
+                    client
+                        .get(format!("{base}/api/voices"))
+                        .bearer_auth(&api_key)
+                        .timeout(Duration::from_secs(15)),
+                    &base,
+                )
+                .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&data)?);
+                } else if let Some(voices) = data.get("voices").and_then(|v| v.as_array()) {
+                    for v in voices {
+                        println!(
+                            "{:<20} {:<10} {:<10} {}",
+                            v.get("id").and_then(|x| x.as_str()).unwrap_or("-"),
+                            v.get("mode").and_then(|x| x.as_str()).unwrap_or("-"),
+                            v.get("language").and_then(|x| x.as_str()).unwrap_or(""),
+                            v.get("name").and_then(|x| x.as_str()).unwrap_or("")
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            if text.is_empty() {
+                return Err(anyhow!(
+                    "text is required unless --list-voices is specified"
+                ));
+            }
+            let mut body = serde_json::json!({
+                "input": text.join(" "),
+                "voice": voice,
+                "language": language,
+                "verify_asr": verify_asr,
+                "loudnorm": !no_loudnorm,
+            });
+            if let Some(inst) = instruct {
+                body["instruct"] = serde_json::json!(inst);
+            }
+            let mut data = send_json(
+                client
+                    .post(format!("{base}/api/voice/synthesize"))
+                    .bearer_auth(&api_key)
+                    .json(&body)
+                    .timeout(Duration::from_secs(600)),
+                &base,
+            )
+            .await?;
+
+            let mut final_path = data
+                .get("artifact_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(dest) = out {
+                if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                if !final_path.is_empty() && Path::new(&final_path).is_file() {
+                    fs::copy(&final_path, &dest)?;
+                } else if let Some(url) = data.get("artifact_url").and_then(|v| v.as_str()) {
+                    download_artifact_url(&client, &base, &api_key, url, None, &dest).await?;
+                }
+                final_path = dest.display().to_string();
+                data["saved_to"] = serde_json::json!(&final_path);
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                if let Some(v) = data.get("verification") {
+                    eprintln!(
+                        "ASR verify: passed={} similarity={:.1}%",
+                        v.get("passed").and_then(|x| x.as_bool()).unwrap_or(false),
+                        v.get("similarity").and_then(|x| x.as_f64()).unwrap_or(0.0) * 100.0
+                    );
+                }
+                println!("{final_path}");
+            }
+        }
+        Commands::Asr {
+            file,
+            language,
+            srt,
+            out,
+            json,
+        } => {
+            let (base, api_key, client) = daemon_client(&cfg_path)?;
+            let bytes = fs::read(&file)
+                .with_context(|| format!("failed to read audio file {}", file.display()))?;
+            let filename = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("audio.wav");
+            let (content_type, body) = build_transcription_multipart(filename, &bytes, &language);
+            let data = send_json(
+                client
+                    .post(format!("{base}/api/voice/transcribe"))
+                    .bearer_auth(&api_key)
+                    .header(reqwest::header::CONTENT_TYPE, content_type)
+                    .body(body)
+                    .timeout(Duration::from_secs(600)),
+                &base,
+            )
+            .await?;
+
+            let rendered = if srt {
+                data.get("srt").and_then(|v| v.as_str()).unwrap_or("")
+            } else {
+                data.get("text").and_then(|v| v.as_str()).unwrap_or("")
+            };
+            if let Some(dest) = out {
+                if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&dest, rendered)?;
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                println!("{rendered}");
+            }
+        }
+        Commands::Chat {
+            prompt,
+            model,
+            system,
+            image,
+            temperature,
+            max_tokens,
+            json,
+        } => {
+            let (base, api_key, client) = daemon_client(&cfg_path)?;
+            let cfg = MiraConfig::load_or_default(&cfg_path)?;
+            let chosen_model = model.or(cfg.llm.default_model).unwrap_or_default();
+            let mut messages = Vec::new();
+            if let Some(sys) = system {
+                messages.push(serde_json::json!({ "role": "system", "content": sys }));
+            }
+            let text_prompt = prompt.join(" ");
+            if let Some(img_path) = image {
+                let b64 = read_file_as_base64(&img_path)?;
+                let mime = mime_guess::from_path(&img_path)
+                    .first_or_octet_stream()
+                    .essence_str()
+                    .to_string();
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": text_prompt },
+                        { "type": "image_url", "image_url": { "url": format!("data:{mime};base64,{b64}") } }
+                    ]
+                }));
+            } else {
+                messages.push(serde_json::json!({ "role": "user", "content": text_prompt }));
+            }
+            let mut body = serde_json::json!({
+                "model": chosen_model,
+                "messages": messages,
+                "stream": false,
+            });
+            if let Some(t) = temperature {
+                body["temperature"] = serde_json::json!(t);
+            }
+            if let Some(mt) = max_tokens {
+                body["max_tokens"] = serde_json::json!(mt);
+            }
+            let timeout_secs = if chosen_model.starts_with("colab/") {
+                1200
+            } else {
+                300
+            };
+            let data = send_json(
+                client
+                    .post(format!("{base}/v1/chat/completions"))
+                    .bearer_auth(&api_key)
+                    .json(&body)
+                    .timeout(Duration::from_secs(timeout_secs)),
+                &base,
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                let content = data
+                    .pointer("/choices/0/message/content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                println!("{content}");
+            }
+        }
+        Commands::Skill { action } => match action.unwrap_or(SkillAction::Show) {
+            SkillAction::Show => {
+                print!("{EMBEDDED_SKILL_MD}");
+            }
+            SkillAction::Install { target } => {
+                let targets = resolve_skill_targets(&target)?;
+                if targets.is_empty() {
+                    return Err(anyhow!(
+                        "no agent skill directories detected; pass --target pi|agents|claude|codex|all"
+                    ));
+                }
+                for dir in targets {
+                    fs::create_dir_all(&dir)?;
+                    let skill_file = dir.join("SKILL.md");
+                    fs::write(&skill_file, EMBEDDED_SKILL_MD)?;
+                    println!("Installed Mira skill -> {}", skill_file.display());
+                }
+            }
+        },
     }
 
     Ok(())
@@ -859,4 +1549,303 @@ async fn send_json(req: reqwest::RequestBuilder, base: &str) -> Result<serde_jso
         return Err(anyhow!("Mira API error ({status}): {text}"));
     }
     serde_json::from_str(&text).with_context(|| format!("invalid JSON from Mira daemon: {text}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_async_media_job(
+    cfg_path: &Path,
+    base: &str,
+    api_key: &str,
+    client: &reqwest::Client,
+    submitted: serde_json::Value,
+    out: Option<&Path>,
+    export_format: Option<&str>,
+    no_wait: bool,
+    json: bool,
+) -> Result<()> {
+    let job_id = submitted
+        .get("job_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("missing job_id in response: {submitted}"))?
+        .to_string();
+
+    if no_wait {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&submitted)?);
+        } else {
+            println!("{job_id}");
+        }
+        return Ok(());
+    }
+
+    let mut final_job = wait_for_job(base, api_key, client, &job_id).await?;
+    let status = final_job
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    if status != "succeeded" {
+        let err_msg = final_job
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("job failed");
+        if json {
+            println!("{}", serde_json::to_string_pretty(&final_job)?);
+        }
+        return Err(anyhow!("job {job_id} {status}: {err_msg}"));
+    }
+
+    let cfg = MiraConfig::load_or_default(cfg_path)?;
+    let outputs_root = expand_tilde(&cfg.storage.outputs_dir);
+    let primary_artifact = pick_primary_artifact(&final_job);
+    let mut local_path: Option<PathBuf> = primary_artifact.as_deref().map(|art| {
+        if let Some(rel) = art.strip_prefix("/api/artifacts/") {
+            outputs_root.join(rel)
+        } else {
+            outputs_root.join(&job_id).join(art)
+        }
+    });
+
+    if let Some(dest) = out {
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        if let Some(art_url) = primary_artifact.as_deref() {
+            let api_url = if art_url.starts_with("/api/artifacts/") {
+                art_url.to_string()
+            } else {
+                format!("/api/artifacts/{job_id}/{art_url}")
+            };
+            download_artifact_url(client, base, api_key, &api_url, export_format, dest).await?;
+            local_path = Some(dest.to_path_buf());
+        }
+    }
+
+    if let Some(ref p) = local_path {
+        final_job["local_path"] = serde_json::json!(p.display().to_string());
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&final_job)?);
+    } else if let Some(p) = local_path {
+        println!("{}", p.display());
+    } else {
+        println!("{job_id}");
+    }
+    Ok(())
+}
+
+async fn wait_for_job(
+    base: &str,
+    api_key: &str,
+    client: &reqwest::Client,
+    job_id: &str,
+) -> Result<serde_json::Value> {
+    let mut last_step = String::new();
+    loop {
+        let data = send_json(
+            client
+                .get(format!("{base}/api/jobs/{job_id}"))
+                .bearer_auth(api_key)
+                .timeout(Duration::from_secs(15)),
+            base,
+        )
+        .await?;
+        let status = data
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let step = data
+            .get("step_info")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let pct = data
+            .get("progress_pct")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let label = format!("{status}:{pct:.0}%:{step}");
+        if label != last_step {
+            eprintln!("[mira:{job_id}] {status} ({pct:.0}%) {step}");
+            last_step = label;
+        }
+        if matches!(status, "succeeded" | "failed" | "cancelled") {
+            return Ok(data);
+        }
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+    }
+}
+
+fn pick_primary_artifact(job: &serde_json::Value) -> Option<String> {
+    let arts = job.get("artifacts").and_then(|v| v.as_array())?;
+    for preferred in [".mp4", ".png", ".jpg", ".webp", ".wav", ".flac", ".mp3"] {
+        if let Some(found) = arts
+            .iter()
+            .filter_map(|v| v.as_str())
+            .find(|a| a.to_ascii_lowercase().ends_with(preferred))
+        {
+            return Some(found.to_string());
+        }
+    }
+    arts.first()
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+}
+
+async fn download_artifact_url(
+    client: &reqwest::Client,
+    base: &str,
+    api_key: &str,
+    artifact_url: &str,
+    export_format: Option<&str>,
+    dest: &Path,
+) -> Result<()> {
+    let mut full = if artifact_url.starts_with("http://") || artifact_url.starts_with("https://") {
+        artifact_url.to_string()
+    } else {
+        format!("{base}{artifact_url}")
+    };
+    if let Some(fmt) = export_format {
+        let sep = if full.contains('?') { '&' } else { '?' };
+        full.push_str(&format!("{sep}format={fmt}"));
+    }
+    let resp = client
+        .get(&full)
+        .bearer_auth(api_key)
+        .timeout(Duration::from_secs(180))
+        .send()
+        .await
+        .with_context(|| format!("failed to download artifact from {full}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(anyhow!("artifact download failed ({status}): {body}"));
+    }
+    let bytes = resp.bytes().await?;
+    fs::write(dest, &bytes).with_context(|| format!("failed to write {}", dest.display()))?;
+    Ok(())
+}
+
+fn read_file_as_base64(path: &Path) -> Result<String> {
+    let bytes = fs::read(path)
+        .with_context(|| format!("failed to read reference file {}", path.display()))?;
+    Ok(encode_base64(&bytes))
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn build_transcription_multipart(
+    filename: &str,
+    audio_bytes: &[u8],
+    language: &str,
+) -> (String, Vec<u8>) {
+    let boundary = format!("----MiraBoundary{}", uuid::Uuid::new_v4().simple());
+    let safe_name = filename.replace(['"', '\r', '\n'], "_");
+    let mime = mime_guess::from_path(filename)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string();
+    let mut body = Vec::with_capacity(audio_bytes.len() + 512);
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(b"Content-Disposition: form-data; name=\"language\"\r\n\r\n");
+    body.extend_from_slice(language.as_bytes());
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(audio_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+fn resolve_skill_targets(target: &str) -> Result<Vec<PathBuf>> {
+    let all_pairs = [
+        ("pi", "~/.pi/agent", "~/.pi/agent/skills/mira"),
+        ("agents", "~/.agents", "~/.agents/skills/mira"),
+        ("claude", "~/.claude", "~/.claude/skills/mira"),
+        ("codex", "~/.codex", "~/.codex/skills/mira"),
+    ];
+    match target.trim().to_ascii_lowercase().as_str() {
+        "auto" => {
+            let mut dirs = Vec::new();
+            for (_, root, dest) in all_pairs {
+                if expand_tilde(root).exists() {
+                    dirs.push(expand_tilde(dest));
+                }
+            }
+            if dirs.is_empty() {
+                dirs.push(expand_tilde("~/.agents/skills/mira"));
+            }
+            Ok(dirs)
+        }
+        "all" => Ok(all_pairs
+            .iter()
+            .map(|(_, _, dest)| expand_tilde(dest))
+            .collect()),
+        other => all_pairs
+            .iter()
+            .find(|(name, _, _)| *name == other)
+            .map(|(_, _, dest)| vec![expand_tilde(dest)])
+            .ok_or_else(|| {
+                anyhow!(
+                    "unsupported skill target '{other}'; expected auto, pi, agents, claude, codex, or all"
+                )
+            }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_base64_rfc4648_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"Hello Mira"), "SGVsbG8gTWlyYQ==");
+    }
+
+    #[test]
+    fn builds_valid_multipart_transcription_body() {
+        let (ct, body) = build_transcription_multipart("clip.wav", b"RIFFDATA", "Chinese");
+        assert!(ct.starts_with("multipart/form-data; boundary=----MiraBoundary"));
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("name=\"language\"\r\n\r\nChinese"));
+        assert!(text.contains("name=\"file\"; filename=\"clip.wav\""));
+        assert!(text.contains("RIFFDATA"));
+    }
+
+    #[test]
+    fn picks_primary_media_artifact_over_metadata_json() {
+        let job = serde_json::json!({
+            "artifacts": ["metadata.json", "output.png"]
+        });
+        assert_eq!(pick_primary_artifact(&job).as_deref(), Some("output.png"));
+    }
 }

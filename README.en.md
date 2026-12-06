@@ -1,8 +1,12 @@
+<p align="left">
+  <img src="docs/brand/mira-favicon.svg" alt="Mira" width="56" height="56" />
+</p>
+
 # Mira
 
 > **Personal Multi-Node, Multimodal Local AI Hub (MIT Open Source)** — A lightweight Rust control plane orchestrating Apple Silicon (LLM / VLM / voice-clone TTS / ASR), ephemeral on-demand CUDA runners (WSL / Linux GPU), and elastic cloud GPUs (Colab), with a built-in workbench and compute ledger.
 
-[简体中文](README.md) · [Architecture Design](docs/design.md) · [Engineering Guidelines](AGENTS.md) · [Security](SECURITY.md)
+[简体中文](README.md) · [Architecture Design](docs/design.md) · [Releasing & RC Guide](docs/RELEASING.md) · [Engineering Guidelines](AGENTS.md) · [Security](SECURITY.md)
 
 ---
 
@@ -25,8 +29,10 @@ mkdir -p ~/.config/mira
 ./target/release/mira diagnose
 ./target/release/mira serve              # Open http://127.0.0.1:8003/ for the built-in Workbench
 ./target/release/mira status             # Live three-node telemetry & model residency
+./target/release/mira image "warm ceramic vase in sunlight" -o ./vase.png
+./target/release/mira tts "Hello Mira" --verify-asr -o ./hello.wav
+./target/release/mira skill install      # Install Mira SKILL.md for Pi / Agents / Claude / Codex
 ./target/release/mira run --node wsl workflow.py   # Run ephemeral PEP 723 CUDA workflow on WSL
-./target/release/mira cache              # Inspect / prune remote WSL LRU model cache
 ```
 
 ## Roadmap
@@ -34,7 +40,7 @@ mkdir -p ~/.config/mira
 - [x] **Phase 0**: MIT repository scaffold, Rust crate, CI & sanitization gates
 - [x] **Phase 1**: Rust daemon (`axum + tokio + rusqlite`), adaptive Splash gateway + Arbiter property tests, isolated Qwen3-TTS / Qwen3-ASR workers (`verify_asr`), embedded Lumen Editorial Web Workbench
 - [x] **Phase 2**: Ephemeral WSL CUDA runner (`uv run --script`, ModelScope/HF mirror resolution, LRU cache, Agent workflow sandbox), live `nvidia-smi` telemetry, Image & Video Studio
-- [ ] **Phase 3**: Elastic Colab gate & CU ledger, `mira mcp`, optional native SwiftUI menu-bar shell (`Mira.app`)
+- [x] **Phase 3**: Elastic Colab ComfyUI/VLM gate & CU ledger, Unified Model Center, native SwiftUI `Mira.app` + `WidgetKit` desktop widgets, multimodal CLI & Agent Skill (`mira image/video/music/tts/asr/chat/skill`), GitHub Actions CI/Release/RC pipeline
 
 ## License
 

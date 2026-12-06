@@ -36,7 +36,7 @@ const state = {
   lastOverviewSummary: null,
   versionInfo: {
     name: "Mira",
-    version: "0.1.0-alpha.2",
+    version: "0.1.0-rc.1",
     slogan_zh: "用爱与 Gemini 打造",
     slogan_en: "Crafted with ♥ and Gemini",
     repo: "https://github.com/Surfire/Mira",
@@ -2541,7 +2541,7 @@ function applyRandomMusicInspiration() {
 /* --- Version Pill, Auto-Update Check & About Mira Modal --- */
 function formatVersionTag(ver) {
   const s = String(ver || "").trim();
-  if (!s) return "v0.1.0-alpha.2";
+  if (!s) return "v0.1.0-rc.1";
   return s.startsWith("v") ? s : `v${s}`;
 }
 

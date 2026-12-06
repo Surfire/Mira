@@ -9,7 +9,53 @@ description: >-
 
 Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Music inference, ephemeral remote SSH/WSL CUDA image/video/Python workflows, and elastic Colab GPU & VLM routing.
 
-## Endpoints (Default: `http://127.0.0.1:8003`)
+**Always prefer the `mira` CLI first** (progress prints to `stderr`, final artifact path or `--json` prints to `stdout`). Fall back to direct HTTP calls on `http://127.0.0.1:8003` only when you need streaming SSE or fine-grained control.
+
+## One-Line Multimodal CLI (Preferred for Agents)
+
+```sh
+# 1. Inspect live nodes, models, and voices
+mira status --json
+mira nodes list
+mira models list
+mira tts --list-voices
+
+# 2. Text / Vision Chat (Local Splash or auto-waking Colab 27B)
+mira chat "用三句话总结量子纠缠"
+mira chat --image ./screenshot.png "描述这张截图里的布局问题"
+mira chat --model colab/qwen3.8-27b-heretic "深度分析这段故事大纲"
+
+# 3. Image Generation & Editing (WSL Z-Image-Turbo or Colab MiniMax-H3)
+mira image "warm editorial ceramic vase in morning sunlight" --out ./vase.png
+mira image "turn the vase cobalt blue" --ref ./vase.png --strength 0.65 --out ./vase_blue.png
+mira image "portrait on film" --node colab --model colab/minimax-h3-image --out ./h3.png
+
+# 4. Video Generation (WSL Wan2.2 720P or Colab MiniMax-H3 / Sulphur-3)
+mira video "rain on neon window with soft thunder" --node colab --model colab/minimax-h3-video --out ./rain.mp4
+mira video "camera slowly pans across harbour" --ref ./frame.png --out ./harbour.mp4
+mira video "cinematic street scene" --node colab --model colab/sulphur-3 --out ./s3.mp4
+
+# 5. Local Apple Silicon Music Generation (ACE-Step MLX + lossless FLAC/MP3/M4A export)
+mira music "warm lo-fi acoustic guitar, gentle rain, cozy evening" --instrumental --duration 30 --out ./lofi.flac
+mira music "粤语民谣，温柔女声，夜晚开车回家" --lyrics-file ./lyrics.txt --duration 60 --out ./song.flac
+
+# 6. Local Voice Cloning TTS (with optional Qwen3-ASR verification) & Audio/Video ASR
+mira tts "欢迎使用 Mira 本地多模态算力中枢" --voice Vivian --verify-asr --out ./hello.wav
+mira asr ./meeting.mp3 --language Chinese --out ./transcript.txt
+mira asr ./clip.mp4 --srt --out ./clip.srt
+
+# 7. Prompt Enhancement, Colab Lifecycle, PEP 723 CUDA Workflows & Skill Sync
+mira enhance "雨夜东京街头" --modality video --target-model colab/minimax-h3-video
+mira colab status
+mira colab wake --accelerator-order A100,H100,G4
+mira colab stop                                          # Always stop Colab when finished!
+mira run --node wsl ./my_cuda_script.py                  # Custom PEP 723 CUDA pipeline
+mira skill install --target auto                         # Install this SKILL.md into Pi/Agents/Claude/Codex
+```
+
+Every generation command supports `--json` (machine-readable metadata + `local_path`) and `--no-wait` (return `job_id` immediately).
+
+## HTTP Endpoints Reference (Default: `http://127.0.0.1:8003`)
 
 All `/v1/*` routes require `Authorization: Bearer <api_key>` (configured in `~/.config/mira/mira.toml`).
 Control-plane `/api/*` routes accept either Bearer token or loopback same-origin requests.
@@ -74,13 +120,20 @@ Control-plane `/api/*` routes accept either Bearer token or loopback same-origin
 ## CLI Quick Reference
 
 ```sh
-mira status                                              # Live multi-node telemetry + model residency
+mira status [--json]                                     # Live multi-node telemetry + model residency
 mira diagnose                                            # Toolchain & config readiness check
+mira chat "<prompt>" [--model ...] [--image FILE]        # Local Splash or Colab 27B LLM/VLM chat
+mira image "<prompt>" [--node ...] [--ref FILE] [-o OUT] # Generate or edit an image (waits for output)
+mira video "<prompt>" [--node ...] [--ref FILE] [-o OUT] # Generate T2V or I2V video (waits for output)
+mira music "<style>" [--lyrics ...] [-o OUT.flac]        # Local MLX music + FLAC/MP3/M4A/WAV export
+mira tts "<text>" [--voice ...] [--verify-asr] [-o OUT]  # Local voice-clone TTS + ASR verification
+mira asr <file> [--srt] [-o OUT]                         # Local Qwen3-ASR audio/video transcription
 mira nodes [list|probe <id>]                             # List or probe compute nodes
 mira models [list|add|delete]                            # Unified model catalog CRUD & background pulls
 mira colab [status|wake|stop|vlm <action>|prepare]       # Elastic Colab GPU, VLM & 0-CU cache sync
 mira enhance "<prompt>" [--modality image|video]         # Enrich image/video prompts via warm local LLM
 mira run --node wsl my_pipeline.py                       # Run PEP 723 CUDA workflow & pull outputs
 mira cache [--prune]                                     # Inspect or prune remote SSH/WSL LRU cache
+mira skill [show|install --target auto|pi|agents|all]    # Print or install Mira SKILL.md for agents
 mira update                                              # Check GitHub Releases for a newer Mira version
 ```
