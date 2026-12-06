@@ -3,6 +3,11 @@ const state = {
   theme: localStorage.getItem("mira.theme") || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"),
   dict: {},
   models: [],
+  nodes: [],
+  colabWorkbench: null,
+  nodeProbes: {},
+  nodeModal: { mode: "create", kind: "remote_ssh", editingId: null, builtin: false, idTouched: false },
+  enhanceUndo: { image: null, video: null },
   voices: [],
   chatHistory: [],
   attachedImageDataUrl: null,
@@ -58,6 +63,13 @@ async function loadLocale(loc) {
       const k = el.dataset.i18n;
       if (state.dict[k]) el.textContent = state.dict[k];
     });
+    populateModelSelects();
+    if (state.models.length) renderModelsTable();
+    if (state.nodes.length) renderComputeNodes();
+    const activeView = document.querySelector(".view.active")?.id?.replace("view-", "");
+    if (activeView === "image" || activeView === "video" || activeView === "music") {
+      refreshGallery(activeView);
+    }
   } catch (e) {
     console.warn("i18n load failed", e);
   }
@@ -72,6 +84,7 @@ function switchView(name) {
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
   if (name === "models") {
+    refreshNodes();
     refreshModels();
     refreshWorkflows();
   } else if (name === "voice" && state.voices.length === 0) {
@@ -160,6 +173,21 @@ function populateModelSelects() {
   }
   if (curA && state.models.some((m) => m.model_id === curA)) selA.value = curA;
   if (curB && state.models.some((m) => m.model_id === curB)) selB.value = curB;
+
+  for (const id of ["img-enhance-model", "vid-enhance-model"]) {
+    const sel = $(id);
+    if (!sel) continue;
+    const prev = sel.value;
+    sel.innerHTML = `<option value="">${escapeHtml(t("enhance.auto_model", "自动选择本地对话模型"))}</option>`;
+    for (const m of state.models) {
+      const shortName = m.model_id.split("/").pop();
+      const opt = document.createElement("option");
+      opt.value = m.model_id;
+      opt.textContent = shortName;
+      sel.appendChild(opt);
+    }
+    if (prev && state.models.some((m) => m.model_id === prev)) sel.value = prev;
+  }
 }
 
 function renderModelsTable() {
@@ -243,6 +271,12 @@ async function refreshOverview() {
   }
 }
 
+function buildAudioDownloadUrl(baseUrl, fmt = "flac") {
+  if (!baseUrl) return "#";
+  const sep = baseUrl.includes("?") ? "&" : "?";
+  return `${baseUrl}${sep}format=${encodeURIComponent(fmt)}`;
+}
+
 async function refreshGallery(modality) {
   const stageId = modality === "image" ? "img-preview" : modality === "video" ? "vid-preview" : "music-preview";
   const stage = $(stageId);
@@ -265,9 +299,17 @@ async function refreshGallery(modality) {
             <div class="asset-foot">
               <span class="mono-input">${escapeHtml(it.job_id)}</span>
               <div class="inline-actions">
-                <button class="link-btn" data-meta-job="${escapeAttr(it.job_id)}">${t("action.details", "详情")}</button>
-                <a class="link-btn" href="${it.media_url}" download>${t("action.download", "下载")}</a>
-                <button class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="music">${t("action.delete", "删除")}</button>
+                <button class="link-btn" data-meta-job="${escapeAttr(it.job_id)}">${escapeHtml(t("action.details", "详情"))}</button>
+                <div class="format-download-group" data-music-dl-group>
+                  <select class="format-select" data-music-fmt-select data-base-url="${escapeAttr(it.media_url)}" aria-label="Audio format">
+                    <option value="flac" selected>${escapeHtml(t("format.flac", "FLAC 无损"))}</option>
+                    <option value="m4a">${escapeHtml(t("format.m4a", "M4A 音频"))}</option>
+                    <option value="mp3">${escapeHtml(t("format.mp3", "MP3 320k"))}</option>
+                    <option value="wav">${escapeHtml(t("format.wav", "WAV 原档"))}</option>
+                  </select>
+                  <a class="link-btn" data-music-dl-link href="${escapeAttr(buildAudioDownloadUrl(it.media_url, "flac"))}" download>${escapeHtml(t("action.download", "下载"))}</a>
+                </div>
+                <button class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="music">${escapeHtml(t("action.delete", "删除"))}</button>
               </div>
             </div>
           </div>`
@@ -277,34 +319,79 @@ async function refreshGallery(modality) {
     }
     stage.innerHTML = `<div class="gallery-grid">${items
       .map((it) => {
+        const isVideo = modality === "video";
+        const isPortrait = isVideo && it.width && it.height && Number(it.height) > Number(it.width);
+        const mediaClass = isVideo ? `asset-media is-video ${isPortrait ? "is-portrait" : "is-landscape"}` : "asset-media";
         const media =
           modality === "image"
             ? `<a href="${it.media_url}" target="_blank" rel="noopener"><img src="${it.media_url}" loading="lazy" alt="asset" /></a>`
-            : `<video src="${it.media_url}" controls preload="metadata"></video>`;
+            : `<video src="${it.media_url}" controls preload="metadata" playsinline></video>`;
         const shortModel = (it.model || "").split("/").pop();
         const dim = it.width && it.height ? `${it.width}×${it.height}` : "";
         const perf = [dim, it.steps ? `${it.steps}步` : "", it.gen_sec ? `${it.gen_sec}s` : ""].filter(Boolean).join(" · ");
         const refTag = it.has_input_image ? `<span class="pill pill-amber">${modality === "image" ? "I2I" : "I2V"}</span>` : "";
+        const theaterBtn = isVideo
+          ? `<button class="link-btn" data-video-lightbox="${escapeAttr(it.job_id)}">${escapeHtml(t("action.theater_play", "放大播放"))}</button>`
+          : "";
         return `<article class="asset-card">
-          <div class="asset-media">${media}</div>
+          <div class="${mediaClass}">${media}</div>
           <div class="asset-body">
             <div class="asset-tags"><span class="pill">${escapeHtml(shortModel)}</span>${refTag}</div>
             <div class="asset-prompt" title="${escapeAttr(it.prompt)}">${escapeHtml(it.prompt || it.job_id)}</div>
             <div class="asset-foot">
               <span>${escapeHtml(perf || it.job_id)}</span>
               <div class="inline-actions">
-                <button class="link-btn" data-meta-job="${escapeAttr(it.job_id)}">${t("action.details", "详情")}</button>
-                <a class="link-btn" href="${it.media_url}" download>${t("action.download", "下载")}</a>
-                <button class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="${modality}">${t("action.delete", "删除")}</button>
+                ${theaterBtn}
+                <button class="link-btn" data-meta-job="${escapeAttr(it.job_id)}">${escapeHtml(t("action.details", "详情"))}</button>
+                <a class="link-btn" href="${it.media_url}" download>${escapeHtml(t("action.download", "下载"))}</a>
+                <button class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="${modality}">${escapeHtml(t("action.delete", "删除"))}</button>
               </div>
             </div>
           </div>
         </article>`;
       })
       .join("")}</div>`;
+
+    if (modality === "video") {
+      stage.querySelectorAll(".asset-media.is-video video").forEach((vid) => {
+        vid.addEventListener("loadedmetadata", () => {
+          if (vid.videoWidth && vid.videoHeight) {
+            const box = vid.closest(".asset-media");
+            if (!box) return;
+            const portrait = vid.videoHeight > vid.videoWidth;
+            box.classList.toggle("is-portrait", portrait);
+            box.classList.toggle("is-landscape", !portrait);
+          }
+        });
+      });
+    }
   } catch (e) {
     console.error("gallery load failed", e);
   }
+}
+
+function openVideoLightbox(jobId) {
+  const it = state.galleryById[jobId];
+  if (!it) return;
+  const video = $("lightbox-video");
+  const shortModel = (it.model || "").split("/").pop();
+  const dim = it.width && it.height ? `${it.width}×${it.height}` : "";
+  $("lightbox-meta-pill").textContent = [shortModel, dim].filter(Boolean).join(" · ");
+  $("lightbox-caption").textContent = it.prompt || "";
+  $("btn-lightbox-download").href = it.media_url;
+  video.src = it.media_url;
+  $("video-lightbox").classList.remove("hidden");
+  video.play().catch(() => {});
+}
+
+function closeVideoLightbox() {
+  const modal = $("video-lightbox");
+  if (!modal || modal.classList.contains("hidden")) return;
+  const video = $("lightbox-video");
+  video.pause();
+  video.removeAttribute("src");
+  video.load();
+  modal.classList.add("hidden");
 }
 
 function openMetaModal(jobId) {
@@ -343,7 +430,17 @@ function openMetaModal(jobId) {
     ? `<div><div class="meta-k" style="margin-bottom:4px">负向提示词</div><div class="meta-text-block">${escapeHtml(it.negative_prompt)}</div></div>`
     : "";
   $("meta-body").innerHTML = gridHtml + refHtml + promptHtml + negHtml;
-  $("btn-meta-download").href = it.media_url;
+  const isMusic = it.modality === "music";
+  $("meta-music-format-wrap").classList.toggle("hidden", !isMusic);
+  $("btn-meta-download").classList.toggle("hidden", isMusic);
+  if (isMusic) {
+    const sel = $("meta-music-format");
+    sel.value = "flac";
+    sel.dataset.baseUrl = it.media_url;
+    $("btn-meta-music-download").href = buildAudioDownloadUrl(it.media_url, "flac");
+  } else {
+    $("btn-meta-download").href = it.media_url;
+  }
   $("btn-meta-reuse").classList.toggle("hidden", !["image", "video", "music"].includes(it.modality));
   $("meta-modal").classList.remove("hidden");
 }
@@ -355,7 +452,7 @@ function reuseMetaParams() {
     switchView("image");
     $("img-prompt").value = it.prompt || "";
     $("img-model").value = it.model || "Tongyi-MAI/Z-Image-Turbo";
-    if (it.node === "mac_local" || it.node === "wsl_cuda") $("img-node").value = it.node;
+    if (it.node && Array.from($("img-node").options).some((o) => o.value === it.node)) $("img-node").value = it.node;
     if (it.steps) $("img-steps").value = it.steps;
     if (it.guidance != null) $("img-guidance").value = it.guidance;
     if (it.seed != null) $("img-seed").value = it.seed;
@@ -370,7 +467,7 @@ function reuseMetaParams() {
     switchView("video");
     $("vid-prompt").value = it.prompt || "";
     $("vid-model").value = it.model || "Wan-AI/Wan2.2-TI2V-5B-Diffusers";
-    if (it.node === "mac_local" || it.node === "wsl_cuda") $("vid-node").value = it.node;
+    if (it.node && Array.from($("vid-node").options).some((o) => o.value === it.node)) $("vid-node").value = it.node;
     if (it.steps) $("vid-steps").value = it.steps;
     if (it.guidance != null) $("vid-guidance").value = it.guidance;
     if (it.seed != null) $("vid-seed").value = it.seed;
@@ -405,6 +502,536 @@ async function refreshModels() {
   } catch (e) {
     console.error(e);
   }
+}
+
+/* --- Compute Nodes Manager & Guided Onboarding --- */
+function canonicalNodeKind(raw) {
+  const k = String(raw || "").toLowerCase();
+  if (k === "local_mac" || k === "mac_local" || k === "local") return "local_mac";
+  if (k === "colab_gate" || k === "colab-gate" || k === "colab") return "colab_gate";
+  return "remote_ssh";
+}
+
+function slugifyNodeId(label, kind) {
+  const cleaned = String(label || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 28);
+  if (cleaned) return cleaned;
+  return kind === "colab_gate" ? "colab_cloud" : "remote_gpu";
+}
+
+function extractColabWorkflows(cw) {
+  if (!cw) return [];
+  if (Array.isArray(cw.workflows) && cw.workflows.length) return cw.workflows;
+  if (Array.isArray(cw.profiles)) {
+    const out = [];
+    for (const p of cw.profiles) {
+      if (Array.isArray(p.workflows)) out.push(...p.workflows);
+    }
+    return out;
+  }
+  return [];
+}
+
+async function refreshColabWorkbench() {
+  try {
+    state.colabWorkbench = await apiJson("/api/colab/workflows");
+  } catch {
+    state.colabWorkbench = null;
+  }
+}
+
+async function refreshNodes() {
+  const grid = $("compute-nodes-grid");
+  if (!grid) return;
+  try {
+    const data = await apiJson("/api/nodes");
+    state.nodes = data.nodes || [];
+    const hasColab = state.nodes.some((n) => canonicalNodeKind(n.kind) === "colab_gate");
+    if (hasColab) await refreshColabWorkbench();
+    renderComputeNodes();
+    syncStudioNodeSelects();
+  } catch (e) {
+    grid.innerHTML = `<div class="surface empty-canvas"><div class="empty-title">${escapeHtml(t("nodes.empty", "暂未配置算力节点"))}</div><div class="empty-sub">${escapeHtml(e.message)}</div></div>`;
+  }
+}
+
+function syncStudioNodeSelects() {
+  const selectable = state.nodes.filter((n) => n.enabled !== false && canonicalNodeKind(n.kind) !== "colab_gate");
+  if (!selectable.length) return;
+  for (const id of ["img-node", "vid-node"]) {
+    const sel = $(id);
+    if (!sel) continue;
+    const prev = sel.value;
+    const existingVals = new Set(Array.from(sel.options).map((o) => o.value));
+    for (const n of selectable) {
+      if (!existingVals.has(n.id)) {
+        const opt = document.createElement("option");
+        opt.value = n.id;
+        opt.textContent = n.label || n.id;
+        sel.appendChild(opt);
+      }
+    }
+    if (prev && Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
+  }
+}
+
+function renderColabWorkbenchHtml(node) {
+  const cw = state.colabWorkbench || {};
+  const cState = cw.state || node.status || (node.enabled ? "sleeping" : "disabled");
+  const candidates = Array.isArray(cw.accelerator_candidates) && cw.accelerator_candidates.length
+    ? cw.accelerator_candidates
+    : ["G4", "H100", "A100"];
+  const activeAcc = (cw.accelerator || "").toUpperCase();
+  const chainHtml = candidates
+    .map((acc) => {
+      const isAct = activeAcc && activeAcc.includes(String(acc).toUpperCase());
+      return `<span class="colab-gpu-chip${isAct ? " active" : ""}">${escapeHtml(acc)}</span>`;
+    })
+    .join(`<span class="colab-chain-arrow">→</span>`);
+
+  const isSleeping = !node.enabled || ["sleeping", "asleep", "offline", "stopped", "disabled"].includes(cState);
+  const canWake = node.enabled && !["ready", "waking"].includes(cState);
+
+  const vlm = cw.vlm || {};
+  const vlmState = vlm.state || vlm.status || (vlm.loaded ? "loaded" : vlm.sleeping ? "sleeping" : "stopped");
+  const vlmModel = vlm.model || "qwen3.8-27b-heretic";
+  const workflows = extractColabWorkflows(cw);
+  const workbenchUrl = node.base_url || "http://127.0.0.1:18788";
+
+  const wfListHtml = workflows.length
+    ? workflows
+        .map((w) => {
+          const name = typeof w === "string" ? w : (w.label || w.name || w.id || "workflow");
+          const wfId = typeof w === "string" ? "" : (w.id && w.id !== name ? w.id : "");
+          const desc = typeof w === "string" ? "" : (w.kind || w.task || w.description || "");
+          return `<div class="colab-wf-row">
+            <span class="colab-wf-name">${escapeHtml(name)}</span>
+            <span class="colab-wf-meta">${escapeHtml([wfId, desc].filter(Boolean).join(" · "))}</span>
+          </div>`;
+        })
+        .join("")
+    : `<div class="node-foot" style="padding:6px 2px">${escapeHtml(t("colab.no_workflows", "暂无可用工作流（请先探测或唤醒网关）"))}</div>`;
+
+  return `<div class="colab-workbench" data-colab-panel>
+    <div class="colab-control-row">
+      <div class="colab-chain">
+        <span class="node-meta-k" style="margin-right:4px">${escapeHtml(t("colab.fallback_chain", "GPU 回退链"))}</span>
+        ${chainHtml}
+      </div>
+      <div class="inline-actions">
+        <button type="button" class="btn-soft" data-colab-act="wake" ${canWake ? "" : "disabled"}>${escapeHtml(t("action.wake", "唤醒"))}</button>
+        <button type="button" class="btn-soft" data-colab-act="stop" ${isSleeping ? "disabled" : ""}>${escapeHtml(t("action.stop", "休眠"))}</button>
+      </div>
+    </div>
+    <div class="colab-vlm-bar">
+      <div class="inline-actions">
+        <strong style="font-size:12px">${escapeHtml(t("colab.vlm_title", "27B Heretic VLM"))}</strong>
+        <span class="mono-pill">${escapeHtml(vlmModel)}</span>
+        ${pill(vlmState)}
+      </div>
+      <div class="inline-actions">
+        <button type="button" class="btn-soft" data-colab-vlm="load">${escapeHtml(t("colab.vlm_load", "加载 VLM"))}</button>
+        <button type="button" class="btn-soft" data-colab-vlm="sleep">${escapeHtml(t("colab.vlm_sleep", "休眠 VLM"))}</button>
+      </div>
+    </div>
+    <div class="node-foot hidden" data-colab-status></div>
+    <details class="colab-wf-details">
+      <summary>
+        <span>${escapeHtml(t("colab.workflows", "可用 Colab 工作流"))} (${workflows.length})</span>
+      </summary>
+      <div class="colab-wf-list">${wfListHtml}</div>
+    </details>
+    <div class="node-foot-row" style="padding-top:2px">
+      <span class="node-foot">${escapeHtml(workbenchUrl)}</span>
+      <a class="link-btn" href="${escapeAttr(workbenchUrl)}" target="_blank" rel="noopener">${escapeHtml(t("colab.open_workbench", "打开工作台 ↗"))}</a>
+    </div>
+  </div>`;
+}
+
+function renderComputeNodes() {
+  const grid = $("compute-nodes-grid");
+  if (!grid) return;
+  if (!state.nodes.length) {
+    grid.innerHTML = `<div class="surface empty-canvas"><div class="empty-title">${escapeHtml(t("nodes.empty", "暂未配置算力节点"))}</div></div>`;
+    return;
+  }
+  const order = { local_mac: 0, remote_ssh: 1, colab_gate: 2 };
+  const sorted = [...state.nodes].sort((a, b) => {
+    const ka = order[canonicalNodeKind(a.kind)] ?? 9;
+    const kb = order[canonicalNodeKind(b.kind)] ?? 9;
+    if (ka !== kb) return ka - kb;
+    if (Boolean(b.builtin) !== Boolean(a.builtin)) return b.builtin ? 1 : -1;
+    return String(a.id).localeCompare(String(b.id));
+  });
+
+  grid.innerHTML = sorted
+    .map((n) => {
+      const kind = canonicalNodeKind(n.kind);
+      const isBuiltin = Boolean(n.builtin) || n.id === "mac_local";
+      const kindBadgeClass = kind === "local_mac" ? "pill-green" : kind === "remote_ssh" ? "pill-amber" : "pill";
+      const kindLabel = t(`nodes.kind.${kind}`, kind);
+      const kicker = kind === "local_mac" ? "LOCAL · APPLE SILICON" : kind === "remote_ssh" ? "REMOTE SSH · CUDA" : "ELASTIC CLOUD · COLAB GATE";
+      const statusStr = n.enabled === false ? "disabled" : (n.status || "online");
+      const endpoint = n.ssh_host || n.base_url || (kind === "local_mac" ? "127.0.0.1 (Local)" : "-");
+      const caps = Array.isArray(n.capabilities) ? n.capabilities : [];
+      const cacheParts = [];
+      if (n.model_cache_dir) cacheParts.push(n.model_cache_dir);
+      if (n.model_cache_max_gb) cacheParts.push(`${n.model_cache_max_gb} GB`);
+      if (n.idle_ttl != null) cacheParts.push(`TTL ${n.idle_ttl}s`);
+      const defaultModels = [n.default_image_model, n.default_video_model].filter(Boolean).map((m) => m.split("/").pop()).join(" · ");
+      const probe = state.nodeProbes[n.id];
+      const probeHtml = probe
+        ? `<div class="probe-banner ${probe.reachable ? "ok" : "fail"}">
+            <div class="probe-banner-head">
+              <span>${probe.reachable ? escapeHtml(t("nodes.probe.reachable", "连通成功")) : escapeHtml(t("nodes.probe.unreachable", "不可达"))}</span>
+              <span>${probe.latency_ms != null ? `${probe.latency_ms} ms` : ""}</span>
+            </div>
+            <div>${escapeHtml(probe.summary || "")}</div>
+          </div>`
+        : "";
+
+      return `<article class="surface compute-node-card${n.enabled === false ? " is-disabled" : ""}" data-node-card="${escapeAttr(n.id)}">
+        <div class="compute-node-head">
+          <div>
+            <div class="node-kicker">${kicker}</div>
+            <div class="compute-node-title-row">
+              <span class="compute-node-title">${escapeHtml(n.label || n.id)}</span>
+              <span class="mono-pill">${escapeHtml(n.id)}</span>
+              <span class="pill ${kindBadgeClass}">${escapeHtml(kindLabel)}</span>
+            </div>
+          </div>
+          ${pill(statusStr)}
+        </div>
+
+        <div class="node-meta-well">
+          <div class="node-meta-item">
+            <span class="node-meta-k">${escapeHtml(t("nodes.field.endpoint", "连接地址"))}</span>
+            <span class="node-meta-v mono-input">${escapeHtml(endpoint)}</span>
+          </div>
+          <div class="node-meta-item">
+            <span class="node-meta-k">${escapeHtml(t("nodes.field.cache", "缓存与策略"))}</span>
+            <span class="node-meta-v">${escapeHtml(cacheParts.join(" · ") || "-")}</span>
+          </div>
+          ${defaultModels ? `<div class="node-meta-item wide"><span class="node-meta-k">${escapeHtml(t("nodes.field.defaults", "默认模型"))}</span><span class="node-meta-v">${escapeHtml(defaultModels)}</span></div>` : ""}
+          ${n.detail ? `<div class="node-meta-item wide"><span class="node-meta-v" style="color:var(--text-secondary);font-weight:400">${escapeHtml(n.detail)}</span></div>` : ""}
+        </div>
+
+        ${caps.length ? `<div class="cap-row">${caps.map((c) => `<span class="cap-tag">${escapeHtml(c)}</span>`).join("")}</div>` : ""}
+
+        ${kind === "colab_gate" ? renderColabWorkbenchHtml(n) : ""}
+        ${probeHtml}
+
+        <div class="node-actions-bar">
+          <div class="inline-actions">
+            <button type="button" class="btn-soft" data-node-probe="${escapeAttr(n.id)}">${escapeHtml(t("nodes.action.probe", "连通性探测"))}</button>
+            <button type="button" class="btn-soft" data-node-edit="${escapeAttr(n.id)}">${escapeHtml(t("nodes.action.configure", "配置"))}</button>
+          </div>
+          ${isBuiltin ? "" : `<button type="button" class="danger-link" data-node-delete="${escapeAttr(n.id)}">${escapeHtml(t("nodes.action.delete", "删除"))}</button>`}
+        </div>
+      </article>`;
+    })
+    .join("");
+}
+
+async function probeNodeById(nodeId, btn) {
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = t("nodes.action.testing", "探测中...");
+  try {
+    const res = await apiJson(`/api/nodes/${encodeURIComponent(nodeId)}/probe`, { method: "POST", body: "{}" });
+    state.nodeProbes[nodeId] = res;
+    const node = state.nodes.find((x) => x.id === nodeId);
+    if (node && canonicalNodeKind(node.kind) === "colab_gate") {
+      await refreshColabWorkbench();
+    }
+    renderComputeNodes();
+  } catch (err) {
+    state.nodeProbes[nodeId] = { ok: false, reachable: false, summary: err.message };
+    renderComputeNodes();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+async function deleteNodeById(nodeId) {
+  if (!confirm(t("nodes.delete_confirm", "确定要删除算力节点吗？此操作将从配置中移除该节点。"))) return;
+  await apiJson(`/api/nodes/${encodeURIComponent(nodeId)}`, { method: "DELETE" });
+  delete state.nodeProbes[nodeId];
+  await refreshNodes();
+  refreshOverview();
+}
+
+function setNodeModalKind(kind) {
+  state.nodeModal.kind = kind;
+  $("node-type-grid").querySelectorAll(".node-type-card").forEach((c) => {
+    c.classList.toggle("active", c.dataset.nodeKind === kind);
+  });
+  const isRemote = kind === "remote_ssh";
+  const isColab = kind === "colab_gate";
+  $("node-field-ssh").classList.toggle("hidden", !isRemote);
+  $("node-field-url").classList.toggle("hidden", isRemote);
+  $("node-field-cache-dir").classList.toggle("hidden", isColab);
+  $("node-field-cache-max").classList.toggle("hidden", isColab);
+  if (state.nodeModal.mode === "create") {
+    if (isColab && !$("node-base-url").value.trim()) {
+      $("node-base-url").value = "http://127.0.0.1:18788";
+    }
+    if (isRemote && !$("node-cache-dir").value.trim()) {
+      $("node-cache-dir").value = "~/.cache/mira/models";
+    }
+    if (isRemote && !$("node-cache-max-gb").value.trim()) {
+      $("node-cache-max-gb").value = "80";
+    }
+    syncDerivedNodeId();
+  }
+}
+
+function setNodeWizardStep(step) {
+  $("node-step-1").classList.toggle("hidden", step !== 1);
+  $("node-step-2").classList.toggle("hidden", step !== 2);
+  $("node-step-ind-1").classList.toggle("active", step === 1);
+  $("node-step-ind-2").classList.toggle("active", step === 2);
+  if (step === 2) $("node-label").focus();
+}
+
+function syncDerivedNodeId() {
+  if (state.nodeModal.mode !== "create" || state.nodeModal.idTouched) return;
+  const slug = slugifyNodeId($("node-label").value, state.nodeModal.kind);
+  $("node-id").value = slug;
+  $("node-id-preview").textContent = `id: ${slug}`;
+}
+
+function openNodeModal(existingNode = null) {
+  const banner = $("node-probe-banner");
+  banner.classList.add("hidden");
+  banner.className = "probe-banner hidden";
+  banner.innerHTML = "";
+  $("node-adv-details").open = false;
+
+  if (existingNode) {
+    const kind = canonicalNodeKind(existingNode.kind);
+    const isBuiltin = Boolean(existingNode.builtin) || existingNode.id === "mac_local";
+    state.nodeModal = { mode: "edit", kind, editingId: existingNode.id, builtin: isBuiltin, idTouched: true };
+    $("node-modal-title").textContent = t("nodes.wizard.edit_title", "配置算力节点");
+    $("node-wizard-steps").classList.add("hidden");
+    $("btn-node-back").classList.add("hidden");
+    $("node-id").value = existingNode.id || "";
+    $("node-id").readOnly = true;
+    $("node-id-preview").textContent = `id: ${existingNode.id}`;
+    $("node-label").value = existingNode.label || existingNode.id || "";
+    $("node-ssh-host").value = existingNode.ssh_host || "";
+    $("node-base-url").value = existingNode.base_url || "";
+    $("node-enabled").checked = existingNode.enabled !== false;
+    $("node-idle-ttl").value = existingNode.idle_ttl != null ? String(existingNode.idle_ttl) : "";
+    $("node-cache-dir").value = existingNode.model_cache_dir || "";
+    $("node-cache-max-gb").value = existingNode.model_cache_max_gb != null ? String(existingNode.model_cache_max_gb) : "";
+    $("node-hf-endpoint").value = existingNode.hf_endpoint || "";
+    $("node-default-img").value = existingNode.default_image_model || "";
+    $("node-default-vid").value = existingNode.default_video_model || "";
+    setNodeModalKind(kind);
+    setNodeWizardStep(2);
+  } else {
+    state.nodeModal = { mode: "create", kind: "remote_ssh", editingId: null, builtin: false, idTouched: false };
+    $("node-modal-title").textContent = t("nodes.wizard.add_title", "添加算力节点");
+    $("node-wizard-steps").classList.remove("hidden");
+    $("btn-node-back").classList.remove("hidden");
+    $("node-id").readOnly = false;
+    $("node-id").value = "remote_gpu";
+    $("node-id-preview").textContent = "id: remote_gpu";
+    $("node-label").value = "";
+    $("node-ssh-host").value = "";
+    $("node-base-url").value = "http://127.0.0.1:18788";
+    $("node-enabled").checked = true;
+    $("node-idle-ttl").value = "300";
+    $("node-cache-dir").value = "~/.cache/mira/models";
+    $("node-cache-max-gb").value = "80";
+    $("node-hf-endpoint").value = "";
+    $("node-default-img").value = "Tongyi-MAI/Z-Image-Turbo";
+    $("node-default-vid").value = "Wan-AI/Wan2.2-TI2V-5B-Diffusers";
+    setNodeModalKind("remote_ssh");
+    setNodeWizardStep(1);
+  }
+  $("node-modal").classList.remove("hidden");
+}
+
+function collectNodeDraft() {
+  const kind = state.nodeModal.kind;
+  const label = $("node-label").value.trim();
+  const id = ($("node-id").value.trim() || slugifyNodeId(label, kind));
+  const idleRaw = $("node-idle-ttl").value.trim();
+  const cacheMaxRaw = $("node-cache-max-gb").value.trim();
+  const payload = {
+    id,
+    kind,
+    label: label || id,
+    enabled: $("node-enabled").checked,
+    ssh_host: kind === "remote_ssh" ? ($("node-ssh-host").value.trim() || null) : null,
+    base_url: kind !== "remote_ssh" ? ($("node-base-url").value.trim() || null) : null,
+    idle_ttl: idleRaw !== "" ? parseInt(idleRaw, 10) : null,
+    model_cache_dir: kind !== "colab_gate" ? ($("node-cache-dir").value.trim() || null) : null,
+    model_cache_max_gb: kind !== "colab_gate" && cacheMaxRaw !== "" ? parseFloat(cacheMaxRaw) : null,
+    hf_endpoint: $("node-hf-endpoint").value.trim() || null,
+    default_image_model: $("node-default-img").value.trim() || null,
+    default_video_model: $("node-default-vid").value.trim() || null,
+  };
+  return payload;
+}
+
+function renderModalProbeBanner(res) {
+  const banner = $("node-probe-banner");
+  const ok = Boolean(res?.reachable);
+  banner.className = `probe-banner ${ok ? "ok" : "fail"}`;
+  const details = res?.details && typeof res.details === "object"
+    ? Object.entries(res.details)
+        .filter(([, v]) => v != null && v !== "")
+        .slice(0, 4)
+        .map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`)
+        .join(" · ")
+    : "";
+  banner.innerHTML = `<div class="probe-banner-head">
+      <span>${ok ? escapeHtml(t("nodes.probe.reachable", "连通成功")) : escapeHtml(t("nodes.probe.unreachable", "不可达"))}</span>
+      <span>${res?.latency_ms != null ? `${res.latency_ms} ms` : ""}</span>
+    </div>
+    <div>${escapeHtml(res?.summary || "")}</div>
+    ${details ? `<div class="node-foot">${escapeHtml(details)}</div>` : ""}`;
+}
+
+async function testNodeDraft() {
+  const btn = $("btn-node-test");
+  btn.disabled = true;
+  btn.textContent = t("nodes.action.testing", "探测中...");
+  try {
+    const draft = collectNodeDraft();
+    const res = await apiJson("/api/nodes/probe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(draft),
+    });
+    renderModalProbeBanner(res);
+  } catch (err) {
+    renderModalProbeBanner({ reachable: false, summary: err.message });
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t("nodes.wizard.test", "测试连通性");
+  }
+}
+
+async function saveNodeDraft(e) {
+  e.preventDefault();
+  const draft = collectNodeDraft();
+  if (!draft.id) return;
+  if (draft.kind === "remote_ssh" && !draft.ssh_host) {
+    renderModalProbeBanner({ reachable: false, summary: `${t("nodes.wizard.ssh_host", "SSH 主机别名")} required` });
+    $("node-ssh-host").focus();
+    return;
+  }
+  if (draft.kind === "colab_gate" && !draft.base_url) {
+    renderModalProbeBanner({ reachable: false, summary: `${t("nodes.wizard.base_url", "网关 Base URL")} required` });
+    $("node-base-url").focus();
+    return;
+  }
+  const btn = $("btn-node-save");
+  btn.disabled = true;
+  btn.textContent = t("nodes.action.saving", "保存中...");
+  try {
+    const isEdit = state.nodeModal.mode === "edit" && state.nodeModal.editingId;
+    const url = isEdit ? `/api/nodes/${encodeURIComponent(state.nodeModal.editingId)}` : "/api/nodes";
+    await apiJson(url, {
+      method: isEdit ? "PUT" : "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(draft),
+    });
+    $("node-modal").classList.add("hidden");
+    await refreshNodes();
+    refreshOverview();
+  } catch (err) {
+    renderModalProbeBanner({ reachable: false, summary: err.message });
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t("nodes.wizard.save", "保存节点");
+  }
+}
+
+/* --- AI Prompt Optimizer (Image & Video Studios) --- */
+async function enhancePrompt(modality) {
+  const prefix = modality === "image" ? "img" : "vid";
+  const promptEl = $(`${prefix}-prompt`);
+  const negEl = $(`${prefix}-neg`);
+  const modelEl = $(`${prefix}-model`);
+  const chatSel = $(`${prefix}-enhance-model`);
+  const btn = $(`btn-${prefix}-enhance`);
+  const undoBtn = $(`btn-${prefix}-undo-enhance`);
+  const metaEl = $(`${prefix}-enhance-meta`);
+
+  const rawPrompt = promptEl.value.trim();
+  if (!rawPrompt) {
+    metaEl.textContent = t("enhance.need_prompt", "请先输入基础提示词再优化");
+    metaEl.classList.remove("hidden");
+    metaEl.classList.add("is-error");
+    promptEl.focus();
+    return;
+  }
+
+  btn.disabled = true;
+  btn.textContent = t("enhance.working", "优化中...");
+  metaEl.classList.add("hidden");
+  metaEl.classList.remove("is-error");
+
+  try {
+    const res = await apiJson("/api/prompts/enhance", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompt: rawPrompt,
+        modality,
+        target_model: modelEl.value.trim(),
+        chat_model: chatSel.value || null,
+        has_reference_image: Boolean(modality === "image" ? state.imgRefDataUrl : state.vidRefDataUrl),
+        language: state.locale,
+      }),
+    });
+
+    const prevNeg = negEl.value;
+    const negWasEmpty = !prevNeg.trim();
+    state.enhanceUndo[modality] = {
+      prompt: promptEl.value,
+      neg: prevNeg,
+      negFilled: Boolean(negWasEmpty && res.negative_prompt),
+    };
+
+    if (res.enhanced_prompt) promptEl.value = res.enhanced_prompt;
+    if (negWasEmpty && res.negative_prompt) negEl.value = res.negative_prompt;
+
+    undoBtn.classList.remove("hidden");
+    const shortChat = (res.chat_model || "").split("/").pop();
+    const sec = res.duration_ms != null ? `${(res.duration_ms / 1000).toFixed(1)}s` : "";
+    metaEl.textContent = [shortChat, sec].filter(Boolean).join(" · ");
+    metaEl.classList.toggle("hidden", !metaEl.textContent);
+  } catch (err) {
+    metaEl.textContent = err.message;
+    metaEl.classList.remove("hidden");
+    metaEl.classList.add("is-error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t("enhance.btn", "✨ 优化提示词");
+  }
+}
+
+function undoEnhancePrompt(modality) {
+  const prefix = modality === "image" ? "img" : "vid";
+  const saved = state.enhanceUndo[modality];
+  if (!saved) return;
+  $(`${prefix}-prompt`).value = saved.prompt;
+  if (saved.negFilled) $(`${prefix}-neg`).value = saved.neg;
+  state.enhanceUndo[modality] = null;
+  $(`btn-${prefix}-undo-enhance`).classList.add("hidden");
+  const metaEl = $(`${prefix}-enhance-meta`);
+  metaEl.textContent = "";
+  metaEl.classList.add("hidden");
 }
 
 async function refreshVoices() {
@@ -876,6 +1503,12 @@ function bindEvents() {
     if (btn) switchView(btn.dataset.view);
   });
   window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeVideoLightbox();
+      $("meta-modal").classList.add("hidden");
+      $("node-modal").classList.add("hidden");
+      return;
+    }
     if ((e.metaKey || e.altKey) && e.key >= "1" && e.key <= "7") {
       e.preventDefault();
       switchView(views[Number(e.key) - 1]);
@@ -897,8 +1530,13 @@ function bindEvents() {
     try { await apiJson("/api/colab/stop", { method: "POST", body: "{}" }); refreshOverview(); } catch (e) { alert(e.message); }
   });
 
-  // Global delegated one-click delete & metadata inspector
+  // Global delegated one-click delete, metadata inspector, video lightbox, and music format selector
   document.addEventListener("click", async (e) => {
+    const lbBtn = e.target.closest("button[data-video-lightbox]");
+    if (lbBtn) {
+      openVideoLightbox(lbBtn.dataset.videoLightbox);
+      return;
+    }
     const metaBtn = e.target.closest("button[data-meta-job]");
     if (metaBtn) {
       openMetaModal(metaBtn.dataset.metaJob);
@@ -916,10 +1554,120 @@ function bindEvents() {
       btn.disabled = false;
     }
   });
+
+  document.addEventListener("change", (e) => {
+    const fmtSel = e.target.closest("select[data-music-fmt-select]");
+    if (fmtSel) {
+      const group = fmtSel.closest("[data-music-dl-group]");
+      const link = group?.querySelector("a[data-music-dl-link]");
+      if (link) link.href = buildAudioDownloadUrl(fmtSel.dataset.baseUrl, fmtSel.value);
+    }
+  });
+
+  $("meta-music-format").addEventListener("change", (e) => {
+    const sel = e.target;
+    $("btn-meta-music-download").href = buildAudioDownloadUrl(sel.dataset.baseUrl, sel.value);
+  });
   $("btn-meta-close").addEventListener("click", () => $("meta-modal").classList.add("hidden"));
   $("btn-meta-reuse").addEventListener("click", reuseMetaParams);
   $("meta-modal").addEventListener("click", (e) => {
     if (e.target.id === "meta-modal") $("meta-modal").classList.add("hidden");
+  });
+
+  $("btn-lightbox-close").addEventListener("click", closeVideoLightbox);
+  $("video-lightbox").addEventListener("click", (e) => {
+    if (e.target.id === "video-lightbox") closeVideoLightbox();
+  });
+
+  // Compute Nodes Manager & Guided Onboarding Modal
+  $("btn-refresh-nodes").addEventListener("click", refreshNodes);
+  $("btn-add-node").addEventListener("click", () => openNodeModal(null));
+  $("btn-node-close").addEventListener("click", () => $("node-modal").classList.add("hidden"));
+  $("node-modal").addEventListener("click", (e) => {
+    if (e.target.id === "node-modal") $("node-modal").classList.add("hidden");
+  });
+  $("node-type-grid").addEventListener("click", (e) => {
+    const card = e.target.closest(".node-type-card");
+    if (!card) return;
+    setNodeModalKind(card.dataset.nodeKind);
+  });
+  $("btn-node-next").addEventListener("click", () => setNodeWizardStep(2));
+  $("btn-node-back").addEventListener("click", () => setNodeWizardStep(1));
+  $("node-label").addEventListener("input", syncDerivedNodeId);
+  $("node-id").addEventListener("input", () => {
+    state.nodeModal.idTouched = true;
+    $("node-id-preview").textContent = `id: ${$("node-id").value.trim() || "..."}`;
+  });
+  $("btn-node-test").addEventListener("click", testNodeDraft);
+  $("node-step-2").addEventListener("submit", saveNodeDraft);
+
+  $("compute-nodes-grid").addEventListener("click", async (e) => {
+    const probeBtn = e.target.closest("button[data-node-probe]");
+    if (probeBtn) {
+      await probeNodeById(probeBtn.dataset.nodeProbe, probeBtn);
+      return;
+    }
+    const editBtn = e.target.closest("button[data-node-edit]");
+    if (editBtn) {
+      const node = state.nodes.find((x) => x.id === editBtn.dataset.nodeEdit);
+      if (node) openNodeModal(node);
+      return;
+    }
+    const delBtn = e.target.closest("button[data-node-delete]");
+    if (delBtn) {
+      delBtn.disabled = true;
+      try {
+        await deleteNodeById(delBtn.dataset.nodeDelete);
+      } catch (err) {
+        alert(err.message);
+        delBtn.disabled = false;
+      }
+      return;
+    }
+    const colabAct = e.target.closest("button[data-colab-act]");
+    if (colabAct) {
+      const act = colabAct.dataset.colabAct;
+      const panel = colabAct.closest("[data-colab-panel]");
+      const statusEl = panel?.querySelector("[data-colab-status]");
+      colabAct.disabled = true;
+      if (statusEl) { statusEl.textContent = `${act}...`; statusEl.classList.remove("hidden"); }
+      try {
+        await apiJson(`/api/colab/${act}`, { method: "POST", body: "{}" });
+        await refreshNodes();
+        refreshOverview();
+      } catch (err) {
+        if (statusEl) { statusEl.textContent = err.message; statusEl.classList.remove("hidden"); }
+        else alert(err.message);
+      } finally {
+        colabAct.disabled = false;
+      }
+      return;
+    }
+    const colabVlm = e.target.closest("button[data-colab-vlm]");
+    if (colabVlm) {
+      const act = colabVlm.dataset.colabVlm;
+      const panel = colabVlm.closest("[data-colab-panel]");
+      const nodeCardId = colabVlm.closest("[data-node-card]")?.dataset.nodeCard;
+      const statusEl = panel?.querySelector("[data-colab-status]");
+      colabVlm.disabled = true;
+      if (statusEl) { statusEl.textContent = `VLM ${act}...`; statusEl.classList.remove("hidden"); }
+      try {
+        const res = await apiJson(`/api/colab/vlm/${act}`, { method: "POST", body: "{}" });
+        await refreshColabWorkbench();
+        renderComputeNodes();
+        const freshCard = nodeCardId ? document.querySelector(`[data-node-card="${CSS.escape(nodeCardId)}"]`) : null;
+        const freshStatus = freshCard?.querySelector("[data-colab-status]");
+        if (freshStatus && (res?.message || res?.state || res?.status)) {
+          freshStatus.textContent = res.message || `VLM: ${res.state || res.status}`;
+          freshStatus.classList.remove("hidden");
+        }
+      } catch (err) {
+        if (statusEl) { statusEl.textContent = err.message; statusEl.classList.remove("hidden"); }
+        else alert(err.message);
+      } finally {
+        colabVlm.disabled = false;
+      }
+    }
   });
 
   // Drawers
@@ -1006,7 +1754,10 @@ function bindEvents() {
     $("models-tabs").querySelectorAll(".seg-tab").forEach((x) => x.classList.remove("active"));
     b.classList.add("active");
     document.querySelectorAll(".models-pane").forEach((p) => p.classList.toggle("active", p.id === `mtab-${b.dataset.mtab}`));
+    if (b.dataset.mtab === "nodes") refreshNodes();
+    if (b.dataset.mtab === "local") refreshModels();
     if (b.dataset.mtab === "cache") refreshWslCache(false);
+    if (b.dataset.mtab === "flows") refreshWorkflows();
   });
 
   // Chat
@@ -1067,6 +1818,10 @@ function bindEvents() {
   });
 
   // Studio actions
+  $("btn-img-enhance").addEventListener("click", () => enhancePrompt("image"));
+  $("btn-img-undo-enhance").addEventListener("click", () => undoEnhancePrompt("image"));
+  $("btn-vid-enhance").addEventListener("click", () => enhancePrompt("video"));
+  $("btn-vid-undo-enhance").addEventListener("click", () => undoEnhancePrompt("video"));
   $("btn-img-gen").addEventListener("click", runImageGen);
   $("btn-img-cancel").addEventListener("click", () => state.activeJobs.image && apiJson(`/api/jobs/${state.activeJobs.image}/cancel`, { method: "POST" }));
   $("btn-vid-gen").addEventListener("click", runVideoGen);
@@ -1116,6 +1871,6 @@ function bindEvents() {
   setTheme(state.theme);
   bindEvents();
   await loadLocale(state.locale);
-  await Promise.all([refreshOverview(), refreshVoices()]);
+  await Promise.all([refreshOverview(), refreshVoices(), refreshNodes()]);
   connectTelemetrySse();
 })();
