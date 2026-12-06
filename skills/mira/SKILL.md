@@ -26,11 +26,22 @@ Control-plane `/api/*` routes accept either Bearer token or loopback same-origin
   - `DELETE /api/nodes/{id}` — remove a non-builtin node (refuses deleting `mac_local`).
   - `POST /api/nodes/probe` — test connectivity of a draft node JSON payload before saving (`nvidia-smi` + `uv --version` for `remote_ssh`; `/_gate/status` + workflows count for `colab_gate`; Splash + unified memory for `local_mac`).
   - `POST /api/nodes/{id}/probe` — probe a saved node and refresh live telemetry.
-- **Elastic Colab Gate & VLM Lifecycle**:
+- **Elastic Colab Gate, ComfyUI Media Dispatch & VLM Lifecycle**:
   - `GET /api/colab/status` — live Colab gate state, GPU fallback chain, and CU balance.
   - `GET /api/colab/workflows` — discover active profile workflows (MiniMax-H3, Sulphur-3, etc.), accelerator candidates, and VLM state from Colab gate.
   - `POST /api/colab/wake` / `POST /api/colab/stop` — wake (accepts optional `profile`, `accelerator_order`, `fallback_timeout_secs`, `idle_timeout_min`, defaulting to `[nodes.colab]` settings) or stop the Colab GPU VM (always stop when done; idle VMs also auto-release after `idle_timeout_min`).
   - `POST /api/colab/vlm/{action}` — manage the remote Colab VLM (`load`, `unload`, `sleep`, `wake`, or `status`).
+  - `POST /api/colab/prepare` — spawn a tracked 0-CU background job (`prep-xxxxxxxx`) running `minimax_colab.py prepare` with live SSE logs via `/api/jobs/{id}/events`.
+  - **Colab Image & Video Dispatch (`node: "colab"` or `colab/` model prefix)**:
+    - `POST /api/images/generate` & `POST /v1/images/generations` — `model: "colab/minimax-h3-image"` (6-step T2I or I2I image-edit when `input_image_base64` is provided via `/upload/image`).
+    - `POST /api/videos/generate` & `POST /v1/videos/generations` — `model: "colab/minimax-h3-video"` (8-step Turbo LoRA synchronized stereo audio+video) and `model: "colab/sulphur-3"` (`s3.safetensors` uncensored + optional Turbo LoRA); supports `input_image_base64` for I2V.
+    - Automatically wakes a sleeping Colab VM, best-effort sleeps the 27B VLM if occupying VRAM, fetches on-demand workflow weights (`/_gate/fetch`), auto-detects the VM's H3 CLIP encoder via `/object_info/CLIPLoader` (supporting both G4 `nvfp4` and A100/H100 `int8_convrot`), polls `/history/{prompt_id}`, downloads `output.{png,mp4}` + `metadata.json` into `~/.local/share/mira/outputs/<job_id>/`, records in SQLite `mira.db` (`node: "colab"`), and forwards `POST /api/jobs/{id}/cancel` to ComfyUI `POST /interrupt`.
+- **Unified Native Model Catalog & Custom Model Management**:
+  - `GET /api/catalog` (optional `?refresh_wsl=true`) — single-source-of-truth inventory merging Mac Splash (`arbiter`), Mac MLX cache (`~/.cache/mira/mac-mlx`), WSL CUDA cached models (zero-SSH cached default; refreshes on `?refresh_wsl=true`), Colab Drive SHA256-verified checkpoints (`cache-ready.json` + `/_gate/profiles`), and user-registered custom models (`~/.config/mira/models.json`).
+  - `POST /api/catalog/add` — body `{ "node": "mac_local"|"wsl_cuda"|"colab", "modality": "chat"|"image"|"video"|"music"|"voice", "repo_or_url", "name", "default_steps", "default_guidance", "download_now" }`. Strictly validates repo/URL (no path traversal or shell metacharacters), persists atomically to `~/.config/mira/models.json`, and when `download_now: true` spawns a tracked ModelScope-first background download job (`dl-xxxxxxxx`) or 0-CU Colab cache sync.
+  - `DELETE /api/catalog/item` (query `?node=...&id=...&delete_files=bool` or JSON body) — removes a custom entry from `~/.config/mira/models.json` and, when `delete_files=true` on `mac_local` or `wsl_cuda`, safely removes ONLY the validated model directory strictly anchored inside the node's cache root.
+- **macOS WidgetKit Snapshot Feed**:
+  - Background telemetry loop atomically writes `~/.local/share/mira/widget-snapshot.json` every 5 seconds (zero hot-path tax) with `{ updated_at, mac, wsl, colab, loaded_models, today_jobs, today_tokens, media_counts, recent_jobs }` for zero-latency desktop widgets.
 - **AI Prompt Enhancer & Music AI Songwriter**:
   - `POST /api/prompts/enhance` — body `{ "prompt", "modality": "image"|"video", "target_model", "chat_model", "has_reference_image", "language" }`.
   - Uses a loaded local Splash model (`reasoning_effort: "none"`) with tailored system prompts for `Z-Image-Turbo`, `Wan2.2` (720P 24fps motion + negative prompt), and `MiniMax-H3 / Sulphur-3` (synchronized audio+visual cinematic prompt).
@@ -63,10 +74,13 @@ Control-plane `/api/*` routes accept either Bearer token or loopback same-origin
 ## CLI Quick Reference
 
 ```sh
-mira status                         # Live multi-node telemetry + model residency
-mira diagnose                       # Toolchain & config readiness check
-mira run --node wsl my_pipeline.py  # Run PEP 723 CUDA workflow & pull outputs
-mira cache                          # Inspect remote SSH/WSL LRU model cache
-mira cache --prune                  # Enforce configured cache size limit
-mira update                         # Check GitHub Releases for a newer Mira version
+mira status                                              # Live multi-node telemetry + model residency
+mira diagnose                                            # Toolchain & config readiness check
+mira nodes [list|probe <id>]                             # List or probe compute nodes
+mira models [list|add|delete]                            # Unified model catalog CRUD & background pulls
+mira colab [status|wake|stop|vlm <action>|prepare]       # Elastic Colab GPU, VLM & 0-CU cache sync
+mira enhance "<prompt>" [--modality image|video]         # Enrich image/video prompts via warm local LLM
+mira run --node wsl my_pipeline.py                       # Run PEP 723 CUDA workflow & pull outputs
+mira cache [--prune]                                     # Inspect or prune remote SSH/WSL LRU cache
+mira update                                              # Check GitHub Releases for a newer Mira version
 ```

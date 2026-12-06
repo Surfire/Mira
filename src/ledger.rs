@@ -111,6 +111,33 @@ pub struct OverviewCharts {
     pub modality_counts: Vec<ModalityCount>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WidgetMediaCounts {
+    pub image: i64,
+    pub video: i64,
+    pub music: i64,
+    pub voice: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WidgetRecentJob {
+    pub id: String,
+    pub modality: String,
+    pub node: String,
+    pub model: String,
+    pub status: String,
+    pub created_at: String,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WidgetLedgerStats {
+    pub today_jobs: i64,
+    pub today_tokens: i64,
+    pub media_counts: WidgetMediaCounts,
+    pub recent_jobs: Vec<WidgetRecentJob>,
+}
+
 enum LedgerCmd {
     UpsertJob(Box<JobRecord>),
     UpsertWorkflow(Box<WorkflowRecord>),
@@ -403,6 +430,66 @@ impl Ledger {
             memory_series,
             llm_series,
             modality_counts,
+        })
+    }
+
+    pub fn widget_stats(&self) -> Result<WidgetLedgerStats> {
+        let conn = self.read_conn.lock().unwrap();
+        let today_start_utc = chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .and_then(|dt| dt.and_local_timezone(chrono::Local).earliest())
+            .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+            .unwrap_or_else(|| (Utc::now() - chrono::Duration::hours(24)).to_rfc3339());
+
+        let (today_jobs, today_tokens): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(completion_tokens), 0) FROM jobs WHERE created_at >= ?1",
+            params![today_start_utc],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        let mut media_counts = WidgetMediaCounts::default();
+        let mut media_stmt = conn.prepare(
+            "SELECT modality, COUNT(*) FROM jobs
+             WHERE status = 'succeeded' AND modality IN ('image', 'video', 'music', 'tts', 'asr', 'voice')
+             GROUP BY modality",
+        )?;
+        let mut media_rows = media_stmt.query([])?;
+        while let Some(row) = media_rows.next()? {
+            let modality: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            match modality.as_str() {
+                "image" => media_counts.image += count,
+                "video" => media_counts.video += count,
+                "music" => media_counts.music += count,
+                "tts" | "asr" | "voice" => media_counts.voice += count,
+                _ => {}
+            }
+        }
+
+        let mut recent_stmt = conn.prepare(
+            "SELECT id, modality, node, model, status, created_at, duration_ms
+             FROM jobs ORDER BY created_at DESC LIMIT 4",
+        )?;
+        let mut recent_rows = recent_stmt.query([])?;
+        let mut recent_jobs = Vec::new();
+        while let Some(row) = recent_rows.next()? {
+            recent_jobs.push(WidgetRecentJob {
+                id: row.get(0)?,
+                modality: row.get(1)?,
+                node: row.get(2)?,
+                model: row.get(3)?,
+                status: row.get(4)?,
+                created_at: row.get(5)?,
+                duration_ms: row.get(6)?,
+            });
+        }
+
+        Ok(WidgetLedgerStats {
+            today_jobs,
+            today_tokens,
+            media_counts,
+            recent_jobs,
         })
     }
 }
