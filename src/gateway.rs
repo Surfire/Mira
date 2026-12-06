@@ -639,7 +639,7 @@ where
 }
 
 fn extract_usage_from_tail(tail: &str, guard: &mut InflightGuard) {
-    // Check SSE `data: {...}` lines from last to first, or plain JSON body
+    // 1. Check SSE `data: {...}` lines from last to first, or complete JSON body.
     for line in tail.lines().rev() {
         let trimmed = line.trim();
         let candidate = trimmed
@@ -649,23 +649,87 @@ fn extract_usage_from_tail(tail: &str, guard: &mut InflightGuard) {
         if candidate.is_empty() || candidate == "[DONE]" || !candidate.starts_with('{') {
             continue;
         }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate)
-            && let Some(usage) = val.get("usage")
-            && usage.is_object()
-        {
-            guard.prompt_tokens = usage.get("prompt_tokens").and_then(|v| v.as_i64());
-            guard.completion_tokens = usage.get("completion_tokens").and_then(|v| v.as_i64());
-            if let Some(timings) = val.get("timings")
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate) {
+            if guard.prompt_tokens.is_none()
+                && let Some(usage) = val.get("usage")
+                && usage.is_object()
+            {
+                guard.prompt_tokens = usage.get("prompt_tokens").and_then(|v| v.as_i64());
+                guard.completion_tokens = usage.get("completion_tokens").and_then(|v| v.as_i64());
+            }
+            if guard.tok_per_sec.is_none()
+                && let Some(timings) = val.get("timings")
                 && let Some(tps) = timings
                     .get("predicted_per_second")
                     .or_else(|| timings.get("tokens_per_second"))
                     .and_then(|v| v.as_f64())
+                && tps.is_finite()
+                && tps > 0.0
             {
                 guard.tok_per_sec = Some((tps * 10.0).round() / 10.0);
             }
-            return;
+            if guard.prompt_tokens.is_some() && guard.tok_per_sec.is_some() {
+                return;
+            }
         }
     }
+
+    // 2. Fallback for large (>4KB) non-streaming JSON bodies where tail_buf starts mid-object:
+    // extract trailing `"usage":{...}` and `"timings":{...}` sub-objects directly.
+    if guard.prompt_tokens.is_none()
+        && let Some(usage) = extract_trailing_json_object(tail, "\"usage\"")
+    {
+        guard.prompt_tokens = usage.get("prompt_tokens").and_then(|v| v.as_i64());
+        guard.completion_tokens = usage.get("completion_tokens").and_then(|v| v.as_i64());
+    }
+    if guard.tok_per_sec.is_none()
+        && let Some(timings) = extract_trailing_json_object(tail, "\"timings\"")
+        && let Some(tps) = timings
+            .get("predicted_per_second")
+            .or_else(|| timings.get("tokens_per_second"))
+            .and_then(|v| v.as_f64())
+        && tps.is_finite()
+        && tps > 0.0
+    {
+        guard.tok_per_sec = Some((tps * 10.0).round() / 10.0);
+    }
+}
+
+fn extract_trailing_json_object(haystack: &str, key_literal: &str) -> Option<serde_json::Value> {
+    let idx = haystack.rfind(key_literal)?;
+    let after = &haystack[idx + key_literal.len()..];
+    let colon = after.find(':')?;
+    let rest = after[colon + 1..].trim_start();
+    if !rest.starts_with('{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escape = false;
+    for (offset, ch) in rest.char_indices() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return serde_json::from_str(&rest[..=offset]).ok();
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn payload_has_vision(payload: &serde_json::Value) -> bool {

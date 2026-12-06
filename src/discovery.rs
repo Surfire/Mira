@@ -73,22 +73,29 @@ fn family_spec(family: &str) -> Option<FamilySpec> {
         "Qwen4-35B-A3B" => Some(FamilySpec {
             draft_repo_dir: "models--RadixArk--Qwen4-35B-A3B-Dflash2",
             max_memory: "52G",
-            extra_args: &["--ple-memory", "off"],
+            extra_args: &[
+                "--ple-memory",
+                "off",
+                "--activations",
+                "auto",
+                "--weights",
+                "auto",
+            ],
         }),
         "Qwen3.8-27B" => Some(FamilySpec {
             draft_repo_dir: "models--incoai--Qwen3.8-27B-DFlash2",
             max_memory: "44G",
-            extra_args: &[],
+            extra_args: &["--activations", "auto", "--weights", "auto"],
         }),
         "Qwen3.6-35B-A3B" => Some(FamilySpec {
             draft_repo_dir: "models--incoai--Qwen3.6-35B-A3B-DFlash2",
             max_memory: "44G",
-            extra_args: &[],
+            extra_args: &["--activations", "auto", "--weights", "auto"],
         }),
         "Qwen3.5-122B-A10B" => Some(FamilySpec {
             draft_repo_dir: "models--incoai--Ornith-1.5-122B-DFlash2",
             max_memory: "96G",
-            extra_args: &[],
+            extra_args: &["--activations", "auto", "--weights", "auto"],
         }),
         "Flint" => Some(FamilySpec {
             draft_repo_dir: "models--incoai--Flint-DFlash2",
