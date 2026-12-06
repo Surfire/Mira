@@ -631,9 +631,10 @@ async fn proxy_to_splash(
                             );
                         }
                         if let Some(s) = req_model.as_str()
-                            && !s.is_empty()
+                            && !s.trim().is_empty()
+                            && !matches!(s.trim().to_ascii_lowercase().as_str(), "default" | "auto")
                         {
-                            model = Some(s.to_string());
+                            model = Some(s.trim().to_string());
                         }
                     }
 
@@ -668,19 +669,22 @@ async fn proxy_to_splash(
                             "no valid Splash models found on disk",
                         );
                     };
-                    if state.arbiter.resolve_spec(&resolved_model).is_none() {
-                        if state.colab.matches_unprefixed_vlm_model(&resolved_model) {
-                            return proxy_to_colab_vlm(
-                                state,
-                                method,
-                                upstream_path,
-                                req_headers,
-                                payload,
-                                resolved_model,
-                                modality,
-                            )
-                            .await;
-                        }
+                    let resolved_spec = if let Some(spec) =
+                        state.arbiter.resolve_spec(&resolved_model)
+                    {
+                        spec
+                    } else if state.colab.matches_unprefixed_vlm_model(&resolved_model) {
+                        return proxy_to_colab_vlm(
+                            state,
+                            method,
+                            upstream_path,
+                            req_headers,
+                            payload,
+                            resolved_model,
+                            modality,
+                        )
+                        .await;
+                    } else {
                         let (_, available) = state.arbiter.current_specs();
                         return json_error(
                             &req_headers,
@@ -690,9 +694,13 @@ async fn proxy_to_splash(
                                 available.join(", ")
                             ),
                         );
-                    }
-                    obj.entry("model".to_string())
-                        .or_insert_with(|| serde_json::Value::String(resolved_model));
+                    };
+                    let canonical_model = resolved_spec.model_id.clone();
+                    model = Some(canonical_model.clone());
+                    obj.insert(
+                        "model".to_string(),
+                        serde_json::Value::String(canonical_model),
+                    );
                     if path_only == "/v1/chat/completions" {
                         obj.entry("reasoning_effort".to_string())
                             .or_insert_with(|| serde_json::Value::String("none".to_string()));

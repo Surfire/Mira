@@ -317,14 +317,28 @@ impl Arbiter {
     }
 
     pub fn resolve_spec(&self, model: &str) -> Option<ModelSpec> {
+        let lookup = |specs: &BTreeMap<String, ModelSpec>| -> Option<ModelSpec> {
+            if let Some(spec) = specs.get(model) {
+                return Some(spec.clone());
+            }
+            // Allow unambiguous short model name (e.g. "Qwen4-35B-A3B-Splash" -> "incoai/Qwen4-35B-A3B-Splash")
+            let mut matches = specs
+                .values()
+                .filter(|s| s.model_id.rsplit('/').next() == Some(model));
+            let first = matches.next()?;
+            if matches.next().is_none() {
+                return Some(first.clone());
+            }
+            None
+        };
         {
             let guard = self.inner.lock().unwrap();
-            if let Some(spec) = guard.specs.get(model) {
-                return Some(spec.clone());
+            if let Some(spec) = lookup(&guard.specs) {
+                return Some(spec);
             }
         }
         let (specs, _) = self.refresh_models_sync(true);
-        specs.get(model).cloned()
+        lookup(&specs)
     }
 
     pub fn set_pinned(&self, model: &str, pinned: bool) -> bool {
