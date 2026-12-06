@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use chrono::Utc;
 use futures_util::{Stream, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
@@ -23,7 +23,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::arbiter::{Arbiter, ResidencyState};
-use crate::colab::ColabClient;
+use crate::colab::{ColabClient, ColabWakeOptions};
 use crate::config::{MiraConfig, NodeConfig, expand_tilde};
 use crate::jobs::JobRegistry;
 use crate::ledger::{JobRecord, Ledger};
@@ -36,6 +36,24 @@ use crate::telemetry::TelemetryHub;
 use crate::voice::{SpeechRequest, VoiceManager};
 use crate::web;
 use crate::wsl::{ImageGenRequest, VideoGenRequest, WorkflowRunRequest, WslRunner};
+
+pub const MIRA_REPO_URL: &str = "https://github.com/Surfire/Mira";
+pub const MIRA_RELEASES_API_URL: &str = "https://api.github.com/repos/Surfire/Mira/releases/latest";
+pub const MIRA_RELEASES_PAGE_URL: &str = "https://github.com/Surfire/Mira/releases";
+pub const MIRA_SLOGAN_ZH: &str = "用爱与 Gemini 打造";
+pub const MIRA_SLOGAN_EN: &str = "Crafted with ♥ and Gemini";
+const UPDATE_CHECK_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateCheckResult {
+    pub current: String,
+    pub latest: Option<String>,
+    pub update_available: bool,
+    pub up_to_date: bool,
+    pub release_url: String,
+    pub release_notes: Option<String>,
+    pub status: String,
+}
 
 pub struct AppState {
     pub cfg: MiraConfig,
@@ -50,6 +68,7 @@ pub struct AppState {
     pub wsl: Arc<WslRunner>,
     pub mac_mlx: Arc<MacMlxRunner>,
     pub colab: Arc<ColabClient>,
+    pub update_cache: Arc<tokio::sync::RwLock<Option<(Instant, UpdateCheckResult)>>>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +92,12 @@ struct ArtifactQuery {
     format: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct UpdateCheckQuery {
+    #[serde(default)]
+    force: Option<bool>,
+}
+
 #[derive(Debug, Deserialize)]
 struct PromptEnhanceRequest {
     prompt: String,
@@ -88,6 +113,24 @@ struct PromptEnhanceRequest {
     language: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct MusicPromptRequest {
+    #[serde(default)]
+    idea: String,
+    #[serde(default)]
+    genre: Option<String>,
+    #[serde(default)]
+    mood: Option<String>,
+    #[serde(default)]
+    vocal: Option<String>,
+    #[serde(default)]
+    tempo: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    chat_model: Option<String>,
+}
+
 fn default_enhance_modality() -> String {
     "image".to_string()
 }
@@ -95,6 +138,9 @@ fn default_enhance_modality() -> String {
 pub fn build_router(state: Arc<AppState>) -> Router {
     let api_router = Router::new()
         .route("/overview", get(api_overview))
+        .route("/overview/charts", get(api_overview_charts))
+        .route("/version", get(api_version))
+        .route("/update/check", get(api_update_check))
         .route("/nodes", get(api_list_nodes).post(api_create_node))
         .route("/nodes/probe", post(api_probe_draft_node))
         .route("/nodes/{id}", put(api_update_node).delete(api_delete_node))
@@ -115,6 +161,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/videos/generate", post(api_generate_video))
         .route("/music/generate", post(api_generate_music))
         .route("/prompts/enhance", post(api_enhance_prompt))
+        .route("/prompts/music", post(api_music_prompt))
         .route("/colab/status", get(api_colab_status))
         .route("/colab/workflows", get(api_colab_workflows))
         .route(
@@ -246,6 +293,7 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         wsl,
         mac_mlx,
         colab,
+        update_cache: Arc::new(tokio::sync::RwLock::new(None)),
     });
 
     let app = build_router(state);
@@ -372,15 +420,16 @@ async fn v1_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
             })
         })
         .collect();
-    // Zero-I/O cache lookup: include Colab VLM models when cached as ready
-    for (colab_id, max_len) in state.colab.cached_ready_vlm_models() {
+    // Zero-I/O cache lookup: always expose Colab VLM models whenever the Colab node is enabled
+    for colab_model in state.colab.exposed_vlm_models() {
         let mut entry = serde_json::json!({
-            "id": colab_id,
+            "id": colab_model.id,
             "object": "model",
             "created": created,
             "owned_by": "colab-vlm",
+            "on_demand": colab_model.on_demand,
         });
-        if let Some(ctx) = max_len
+        if let Some(ctx) = colab_model.max_model_len
             && let Some(obj) = entry.as_object_mut()
         {
             obj.insert("max_model_len".to_string(), serde_json::json!(ctx));
@@ -913,6 +962,15 @@ async fn proxy_to_colab_vlm(
         }
     };
 
+    // Transparently wake Colab VM & load VLM if sleeping/allocating/unloaded (serialized by wake_lock)
+    if let Err(err) = state.colab.ensure_vlm_ready().await {
+        return json_error(
+            &req_headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("Colab VLM auto-wake/load failed: {err}"),
+        );
+    }
+
     let started = Instant::now();
     let created_at = Utc::now().to_rfc3339();
     let url = format!("{base}{upstream_path}");
@@ -1193,6 +1251,70 @@ async fn api_overview(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
             "recent_jobs": recent_jobs,
             "voices_count": voices.len(),
         }),
+    )
+}
+
+async fn api_overview_charts(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match state.ledger.overview_charts() {
+        Ok(charts) => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::to_value(charts).unwrap_or_default(),
+        ),
+        Err(err) => json_error(&headers, StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn api_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "name": "Mira",
+            "version": env!("CARGO_PKG_VERSION"),
+            "slogan_zh": MIRA_SLOGAN_ZH,
+            "slogan_en": MIRA_SLOGAN_EN,
+            "repo": MIRA_REPO_URL,
+            "license": "MIT",
+        }),
+    )
+}
+
+async fn api_update_check(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<UpdateCheckQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let force = q.force.unwrap_or(false);
+    if !force {
+        let guard = state.update_cache.read().await;
+        if let Some((fetched_at, cached)) = guard.as_ref()
+            && fetched_at.elapsed() < UPDATE_CHECK_CACHE_TTL
+        {
+            return json_with_cors(
+                &headers,
+                StatusCode::OK,
+                serde_json::to_value(cached).unwrap_or_default(),
+            );
+        }
+    }
+    let result = check_github_release(None).await;
+    if result.status != "check_failed" {
+        *state.update_cache.write().await = Some((Instant::now(), result.clone()));
+    }
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::to_value(result).unwrap_or_default(),
     )
 }
 
@@ -1710,12 +1832,6 @@ async fn api_generate_music(
     }
 }
 
-#[derive(Deserialize)]
-struct ColabWakeBody {
-    #[serde(default)]
-    profile: Option<String>,
-}
-
 async fn api_colab_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if !check_api_access(&headers, &state.cfg.server.api_key) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
@@ -2045,6 +2161,39 @@ impl Drop for SplashInflightRelease {
     }
 }
 
+async fn select_local_splash_model(
+    state: &AppState,
+    explicit_model: Option<&str>,
+    purpose: &str,
+) -> Result<String, (StatusCode, String)> {
+    if let Some(explicit) = explicit_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    {
+        if state.arbiter.resolve_spec(explicit).is_none() {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("unknown local Splash model '{explicit}'"),
+            ));
+        }
+        return Ok(explicit.to_string());
+    }
+    let snaps = state.arbiter.model_snapshots(false).await;
+    if let Some(hot) = snaps
+        .into_iter()
+        .find(|m| m.state == ResidencyState::Loaded)
+    {
+        Ok(hot.model_id)
+    } else if let Some(def) = state.arbiter.default_model() {
+        Ok(def)
+    } else {
+        Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("no local Splash models available for {purpose}"),
+        ))
+    }
+}
+
 async fn api_enhance_prompt(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2070,37 +2219,13 @@ async fn api_enhance_prompt(
         );
     }
 
-    let chosen_model = if let Some(explicit) = req
-        .chat_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-    {
-        if state.arbiter.resolve_spec(explicit).is_none() {
-            return json_error(
-                &headers,
-                StatusCode::NOT_FOUND,
-                format!("unknown local Splash model '{explicit}'"),
-            );
-        }
-        explicit.to_string()
-    } else {
-        let snaps = state.arbiter.model_snapshots(false).await;
-        if let Some(hot) = snaps
-            .into_iter()
-            .find(|m| m.state == ResidencyState::Loaded)
+    let chosen_model =
+        match select_local_splash_model(&state, req.chat_model.as_deref(), "prompt enhancement")
+            .await
         {
-            hot.model_id
-        } else if let Some(def) = state.arbiter.default_model() {
-            def
-        } else {
-            return json_error(
-                &headers,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "no local Splash models available for prompt enhancement",
-            );
-        }
-    };
+            Ok(m) => m,
+            Err((code, msg)) => return json_error(&headers, code, msg),
+        };
 
     let system_prompt = build_prompt_enhancer_system(
         &modality,
@@ -2197,6 +2322,169 @@ async fn api_enhance_prompt(
     )
 }
 
+async fn api_music_prompt(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<MusicPromptRequest>,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let idea = req.idea.trim();
+    let genre = req
+        .genre
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mood = req.mood.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let vocal = req
+        .vocal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tempo = req
+        .tempo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let language = req
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if idea.is_empty() && genre.is_none() && mood.is_none() && vocal.is_none() && tempo.is_none() {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "idea or at least one style attribute (genre/mood/vocal/tempo) must be provided",
+        );
+    }
+
+    let instrumental_hint = is_instrumental_hint(vocal, idea);
+    let chosen_model =
+        match select_local_splash_model(&state, req.chat_model.as_deref(), "music songwriting")
+            .await
+        {
+            Ok(m) => m,
+            Err((code, msg)) => return json_error(&headers, code, msg),
+        };
+
+    let system_prompt = build_music_songwriter_system(language, instrumental_hint);
+    let mut brief_parts = Vec::new();
+    if !idea.is_empty() {
+        brief_parts.push(format!("Idea / Theme: {idea}"));
+    }
+    if let Some(g) = genre {
+        brief_parts.push(format!("Genre: {g}"));
+    }
+    if let Some(m) = mood {
+        brief_parts.push(format!("Mood: {m}"));
+    }
+    if let Some(v) = vocal {
+        brief_parts.push(format!("Vocal style: {v}"));
+    }
+    if let Some(t) = tempo {
+        brief_parts.push(format!("Tempo: {t}"));
+    }
+    if let Some(l) = language {
+        brief_parts.push(format!("Preferred language: {l}"));
+    }
+    let user_msg = format!(
+        "Compose a cohesive music production prompt and song structure from this brief:\n{}",
+        brief_parts.join("\n")
+    );
+    let fallback_style = brief_parts.join(", ");
+
+    let started = Instant::now();
+    let spec = match state.arbiter.acquire(&chosen_model, false).await {
+        Ok(s) => s,
+        Err(err) => {
+            return json_error(
+                &headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("failed to load local Splash model '{chosen_model}': {err}"),
+            );
+        }
+    };
+    let _release_guard = SplashInflightRelease {
+        arbiter: Arc::clone(&state.arbiter),
+        model: chosen_model.clone(),
+    };
+
+    let url = format!("http://127.0.0.1:{}/v1/chat/completions", spec.port);
+    let payload = serde_json::json!({
+        "model": chosen_model,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_msg }
+        ],
+        "reasoning_effort": "none",
+        "temperature": 0.75,
+        "max_tokens": 768,
+        "stream": false,
+    });
+
+    let resp = match state
+        .arbiter
+        .http_client()
+        .post(&url)
+        .json(&payload)
+        .timeout(Duration::from_secs(120))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return json_error(
+                &headers,
+                StatusCode::BAD_GATEWAY,
+                format!("Splash music songwriting request failed: {err}"),
+            );
+        }
+    };
+
+    let status = resp.status();
+    let body_json: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(err) => {
+            return json_error(
+                &headers,
+                StatusCode::BAD_GATEWAY,
+                format!("invalid JSON from Splash: {err}"),
+            );
+        }
+    };
+    if !status.is_success() {
+        let msg = body_json
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Splash returned error");
+        return json_error(&headers, StatusCode::BAD_GATEWAY, msg);
+    }
+
+    let content = body_json
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let (prompt, lyrics, duration_sec, instrumental) =
+        parse_music_prompt_response(content, &fallback_style, instrumental_hint);
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "prompt": prompt,
+            "lyrics": lyrics,
+            "duration_sec": duration_sec,
+            "instrumental": instrumental,
+            "chat_model": chosen_model,
+            "duration_ms": duration_ms,
+        }),
+    )
+}
+
 async fn api_colab_wake(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2205,9 +2493,21 @@ async fn api_colab_wake(
     if !check_api_access(&headers, &state.cfg.server.api_key) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let parsed: ColabWakeBody =
-        serde_json::from_slice(&body).unwrap_or(ColabWakeBody { profile: None });
-    match state.colab.wake(parsed.profile).await {
+    let opts: ColabWakeOptions = if body.is_empty() {
+        ColabWakeOptions::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(err) => {
+                return json_error(
+                    &headers,
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid Colab wake request: {err}"),
+                );
+            }
+        }
+    };
+    match state.colab.wake(opts).await {
         Ok(res) => json_with_cors(&headers, StatusCode::OK, res),
         Err(err) => json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
     }
@@ -2685,6 +2985,353 @@ pub(crate) fn parse_enhanced_prompt_response(raw: &str, fallback_prompt: &str) -
     }
 }
 
+pub(crate) fn is_instrumental_hint(vocal: Option<&str>, idea: &str) -> bool {
+    let matches_kw = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        low.contains("instrumental")
+            || low.contains("no vocal")
+            || low.contains("no vocals")
+            || s.contains("纯音乐")
+            || s.contains("无人声")
+            || s.contains("器乐")
+    };
+    if let Some(v) = vocal {
+        return matches_kw(v);
+    }
+    matches_kw(idea)
+}
+
+pub(crate) fn build_music_songwriter_system(
+    language: Option<&str>,
+    instrumental_hint: bool,
+) -> String {
+    let lang_rule = match language.map(|l| l.trim().to_ascii_lowercase()) {
+        Some(ref l) if l.starts_with("zh") => {
+            "Write `prompt` as a cohesive, vivid music-production style description (English or concise bilingual studio tags covering genre, instruments, rhythm/BPM feel, vocal timbre, and mix atmosphere). Write `lyrics` in natural, singable Mandarin Chinese (or Cantonese if requested in vocal/idea)."
+        }
+        Some(ref l) if l.starts_with("en") => {
+            "Write `prompt` as a cohesive English music-production style description covering genre, instrumentation, tempo/BPM feel, vocal tone, and production texture. Write `lyrics` in natural, singable English."
+        }
+        _ => {
+            "Write `prompt` as a cohesive music-production style description covering genre, instrumentation, tempo/BPM feel, vocal tone, and mix texture. Match `lyrics` language to the user's idea (Chinese if Chinese, English if English)."
+        }
+    };
+    let structure_rule = if instrumental_hint {
+        "This track is INSTRUMENTAL: set \"instrumental\": true and \"lyrics\": \"\", focusing `prompt` on rich instrumental arrangement, melody lead, rhythm, dynamics, and sonic space."
+    } else {
+        "Set \"instrumental\": false and craft complete, singable structured `lyrics` using section markers `[Intro]`, `[Verse]`, `[Chorus]`, `[Bridge]`, and `[Outro]` with natural phrasing and rhythm."
+    };
+
+    format!(
+        "You are an expert AI music producer and songwriter crafting inputs for neural music generation.\n\
+         {lang_rule}\n\
+         {structure_rule}\n\
+         Choose \"duration_sec\" as either 30 or 60 (prefer 60 for full multi-section songs with lyrics, 30 for short instrumental loops).\n\
+         Output STRICTLY a single JSON object with keys \"prompt\" (string), \"lyrics\" (string), \"duration_sec\" (30 or 60), and \"instrumental\" (boolean), with no markdown fences or extra commentary."
+    )
+}
+
+pub(crate) fn parse_music_prompt_response(
+    raw: &str,
+    fallback_style: &str,
+    instrumental_hint: bool,
+) -> (String, String, u32, bool) {
+    let stripped = if let Some(end) = raw.find("</think>") {
+        &raw[end + "</think>".len()..]
+    } else {
+        raw
+    };
+    let mut cleaned = stripped.trim();
+
+    if let Some(rest) = cleaned.strip_prefix("```") {
+        let rest = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest);
+        cleaned = rest.trim();
+        if let Some(inner) = cleaned.strip_suffix("```") {
+            cleaned = inner.trim();
+        }
+    }
+
+    let normalize_duration = |raw_dur: Option<u64>, instrumental: bool, has_lyrics: bool| -> u32 {
+        match raw_dur {
+            Some(d) if d <= 45 => 30,
+            Some(_) => 60,
+            None => {
+                if !instrumental && has_lyrics {
+                    60
+                } else {
+                    30
+                }
+            }
+        }
+    };
+
+    let try_parse = |candidate: &str| -> Option<(String, String, u32, bool)> {
+        let val = serde_json::from_str::<serde_json::Value>(candidate).ok()?;
+        let prompt = val
+            .get("prompt")
+            .or_else(|| val.get("style"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let raw_lyrics = val
+            .get("lyrics")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let instrumental = val
+            .get("instrumental")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(instrumental_hint || raw_lyrics.is_empty());
+        let lyrics = if instrumental {
+            String::new()
+        } else {
+            raw_lyrics
+        };
+        let raw_dur = val
+            .get("duration_sec")
+            .or_else(|| val.get("duration"))
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)));
+        let duration_sec = normalize_duration(raw_dur, instrumental, !lyrics.is_empty());
+        Some((prompt, lyrics, duration_sec, instrumental))
+    };
+
+    if let Some(parsed) = try_parse(cleaned) {
+        return parsed;
+    }
+    if let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}'))
+        && start < end
+        && let Some(parsed) = try_parse(&cleaned[start..=end])
+    {
+        return parsed;
+    }
+
+    let plain = cleaned.trim_matches('"').trim();
+    if instrumental_hint {
+        let style = if plain.is_empty() {
+            fallback_style.to_string()
+        } else {
+            plain.to_string()
+        };
+        (style, String::new(), 30, true)
+    } else if plain.contains("[Verse") || plain.contains("[Chorus") {
+        (fallback_style.to_string(), plain.to_string(), 60, false)
+    } else {
+        let style = if plain.is_empty() {
+            fallback_style.to_string()
+        } else {
+            plain.to_string()
+        };
+        (style, String::new(), 30, true)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Option<Vec<String>>,
+}
+
+fn parse_semver(raw: &str) -> Option<ParsedSemver> {
+    let trimmed = raw.trim().trim_start_matches('v').trim_start_matches('V');
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, pre_str) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    let mut nums = core.split('.');
+    let major = nums.next()?.parse::<u64>().ok()?;
+    let minor = nums.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = nums.next().unwrap_or("0").parse::<u64>().ok()?;
+    let pre = pre_str
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split('.').map(|id| id.to_string()).collect());
+    Some(ParsedSemver {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+fn cmp_prerelease(a: &[String], b: &[String]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    for (ia, ib) in a.iter().zip(b.iter()) {
+        let ord = match (ia.parse::<u64>(), ib.parse::<u64>()) {
+            (Ok(na), Ok(nb)) => na.cmp(&nb),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => ia.cmp(ib),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    use std::cmp::Ordering;
+    let (Some(cur), Some(lat)) = (parse_semver(current), parse_semver(latest)) else {
+        let c = current.trim().trim_start_matches(['v', 'V']);
+        let l = latest.trim().trim_start_matches(['v', 'V']);
+        return !l.is_empty() && l != c;
+    };
+    match (cur.major, cur.minor, cur.patch).cmp(&(lat.major, lat.minor, lat.patch)) {
+        Ordering::Less => true,
+        Ordering::Greater => false,
+        Ordering::Equal => match (&cur.pre, &lat.pre) {
+            (None, None) => false,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (Some(a), Some(b)) => cmp_prerelease(a, b) == Ordering::Less,
+        },
+    }
+}
+
+pub async fn check_github_release(api_url_override: Option<&str>) -> UpdateCheckResult {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let url = api_url_override.unwrap_or(MIRA_RELEASES_API_URL);
+    let client_builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .user_agent(format!("mira/{current}"));
+    let client_builder = if api_url_override.is_some() {
+        client_builder.no_proxy()
+    } else {
+        client_builder
+    };
+    let Ok(client) = client_builder.build() else {
+        return UpdateCheckResult {
+            current,
+            latest: None,
+            update_available: false,
+            up_to_date: true,
+            release_url: MIRA_RELEASES_PAGE_URL.to_string(),
+            release_notes: Some("failed to initialize HTTP client".to_string()),
+            status: "check_failed".to_string(),
+        };
+    };
+
+    let resp = match client
+        .get(url)
+        .header(header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return UpdateCheckResult {
+                current,
+                latest: None,
+                update_available: false,
+                up_to_date: false,
+                release_url: MIRA_RELEASES_PAGE_URL.to_string(),
+                release_notes: Some(format!("network error: {err}")),
+                status: "check_failed".to_string(),
+            };
+        }
+    };
+
+    let status_code = resp.status();
+    if status_code == StatusCode::NOT_FOUND {
+        return UpdateCheckResult {
+            current,
+            latest: None,
+            update_available: false,
+            up_to_date: true,
+            release_url: MIRA_RELEASES_PAGE_URL.to_string(),
+            release_notes: None,
+            status: "no_releases".to_string(),
+        };
+    }
+    if !status_code.is_success() {
+        return UpdateCheckResult {
+            current,
+            latest: None,
+            update_available: false,
+            up_to_date: false,
+            release_url: MIRA_RELEASES_PAGE_URL.to_string(),
+            release_notes: Some(format!("GitHub API returned HTTP {}", status_code.as_u16())),
+            status: "check_failed".to_string(),
+        };
+    }
+
+    let body: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(err) => {
+            return UpdateCheckResult {
+                current,
+                latest: None,
+                update_available: false,
+                up_to_date: false,
+                release_url: MIRA_RELEASES_PAGE_URL.to_string(),
+                release_notes: Some(format!("invalid release JSON: {err}")),
+                status: "check_failed".to_string(),
+            };
+        }
+    };
+
+    let raw_tag = body
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let latest_clean = raw_tag.trim_start_matches(['v', 'V']).to_string();
+    if latest_clean.is_empty() {
+        return UpdateCheckResult {
+            current,
+            latest: None,
+            update_available: false,
+            up_to_date: true,
+            release_url: MIRA_RELEASES_PAGE_URL.to_string(),
+            release_notes: None,
+            status: "no_releases".to_string(),
+        };
+    }
+
+    let release_url = body
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(MIRA_RELEASES_PAGE_URL)
+        .to_string();
+    let release_notes = body
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.chars().count() > 2000 {
+                let truncated: String = s.chars().take(2000).collect();
+                format!("{truncated}…")
+            } else {
+                s.to_string()
+            }
+        });
+
+    let update_available = is_newer_version(&current, &latest_clean);
+    UpdateCheckResult {
+        current,
+        latest: Some(latest_clean),
+        update_available,
+        up_to_date: !update_available,
+        release_url,
+        release_notes,
+        status: if update_available {
+            "update_available".to_string()
+        } else {
+            "up_to_date".to_string()
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2866,6 +3513,7 @@ mod tests {
             wsl,
             mac_mlx,
             colab,
+            update_cache: Arc::new(tokio::sync::RwLock::new(None)),
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3040,6 +3688,437 @@ mod tests {
         );
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semver_comparison_handles_prerelease_and_tags() {
+        assert!(is_newer_version("0.1.0-alpha.2", "0.1.0-alpha.3"));
+        assert!(is_newer_version("0.1.0-alpha.2", "v0.1.0-alpha.10"));
+        assert!(is_newer_version("0.1.0-alpha.2", "0.1.0-beta.1"));
+        assert!(is_newer_version("0.1.0-alpha.2", "0.1.0"));
+        assert!(is_newer_version("0.1.0", "0.2.0"));
+        assert!(!is_newer_version("0.1.0-alpha.2", "0.1.0-alpha.2"));
+        assert!(!is_newer_version("0.1.0", "0.1.0-alpha.9"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+    }
+
+    #[test]
+    fn parses_music_songwriter_response_cleanly() {
+        let fenced = "<think>drafting</think>\n```json\n{\"prompt\":\"Dreamy city pop, warm Rhodes piano, crisp snare, airy female vocal, 108 BPM\",\"lyrics\":\"[Intro]\\nNeon rain\\n[Verse]\\nWalking through Tokyo nights\\n[Chorus]\\nHold the starlight\",\"duration_sec\":58,\"instrumental\":false}\n```";
+        let (prompt, lyrics, dur, inst) = parse_music_prompt_response(fenced, "fallback", false);
+        assert!(prompt.contains("Dreamy city pop"));
+        assert!(lyrics.contains("[Chorus]"));
+        assert_eq!(dur, 60);
+        assert!(!inst);
+
+        assert!(is_instrumental_hint(Some("纯音乐"), ""));
+        let (_, inst_lyrics, inst_dur, is_inst) = parse_music_prompt_response(
+            r#"{"prompt":"Ambient synth pad and cello","lyrics":"ignored","duration_sec":32,"instrumental":true}"#,
+            "fallback",
+            true,
+        );
+        assert!(is_inst);
+        assert!(inst_lyrics.is_empty());
+        assert_eq!(inst_dur, 30);
+    }
+
+    #[tokio::test]
+    async fn github_release_check_handles_404_and_newer_semver() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_clone = Arc::clone(&mode);
+        let mock_app = Router::new().route(
+            "/releases/latest",
+            get(move || {
+                let m = mode_clone.load(Ordering::SeqCst);
+                async move {
+                    match m {
+                        0 => (
+                            StatusCode::NOT_FOUND,
+                            Json(serde_json::json!({ "message": "Not Found" })),
+                        ),
+                        1 => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "tag_name": "v9.9.9",
+                                "html_url": "https://github.com/Surfire/Mira/releases/tag/v9.9.9",
+                                "body": "New release"
+                            })),
+                        ),
+                        _ => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "tag_name": format!("v{}", env!("CARGO_PKG_VERSION")),
+                                "html_url": "https://github.com/Surfire/Mira/releases/tag/current",
+                                "body": "Same release"
+                            })),
+                        ),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+        let url = format!("http://{addr}/releases/latest");
+
+        let r404 = check_github_release(Some(&url)).await;
+        assert_eq!(r404.status, "no_releases");
+        assert!(r404.up_to_date);
+        assert!(!r404.update_available);
+
+        mode.store(1, Ordering::SeqCst);
+        let r_new = check_github_release(Some(&url)).await;
+        assert_eq!(r_new.status, "update_available");
+        assert!(r_new.update_available);
+        assert!(!r_new.up_to_date);
+        assert_eq!(r_new.latest.as_deref(), Some("9.9.9"));
+
+        mode.store(2, Ordering::SeqCst);
+        let r_same = check_github_release(Some(&url)).await;
+        assert_eq!(r_same.status, "up_to_date");
+        assert!(r_same.up_to_date);
+        assert!(!r_same.update_available);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn colab_vlm_always_visible_and_transparently_auto_wakes_and_proxies() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockGateState {
+            stage: std::sync::Mutex<String>,
+            vlm_state: std::sync::Mutex<String>,
+            status_calls: AtomicUsize,
+            wake_calls: AtomicUsize,
+            vlm_load_calls: AtomicUsize,
+            chat_calls: AtomicUsize,
+            last_wake_body: std::sync::Mutex<Option<serde_json::Value>>,
+        }
+        let gate_state = Arc::new(MockGateState {
+            stage: std::sync::Mutex::new("sleeping".to_string()),
+            vlm_state: std::sync::Mutex::new("unloaded".to_string()),
+            status_calls: AtomicUsize::new(0),
+            wake_calls: AtomicUsize::new(0),
+            vlm_load_calls: AtomicUsize::new(0),
+            chat_calls: AtomicUsize::new(0),
+            last_wake_body: std::sync::Mutex::new(None),
+        });
+
+        let gs_status = Arc::clone(&gate_state);
+        let gs_wake = Arc::clone(&gate_state);
+        let gs_load = Arc::clone(&gate_state);
+        let gs_chat = Arc::clone(&gate_state);
+
+        let mock_gate = Router::new()
+            .route(
+                "/_gate/status",
+                get(move || {
+                    let gs = Arc::clone(&gs_status);
+                    async move {
+                        gs.status_calls.fetch_add(1, Ordering::SeqCst);
+                        let mut st = gs.stage.lock().unwrap();
+                        let cur = st.clone();
+                        // Advance allocating -> ready on next status poll
+                        if *st == "allocating" {
+                            *st = "ready".to_string();
+                        }
+                        let vs = gs.vlm_state.lock().unwrap().clone();
+                        Json(serde_json::json!({
+                            "state": cur,
+                            "profile": "minimax-h3-studio",
+                            "vlm": {
+                                "model": "qwen3.8-27b-heretic",
+                                "context": 131072,
+                                "state": vs
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/_gate/wake",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let gs = Arc::clone(&gs_wake);
+                    async move {
+                        gs.wake_calls.fetch_add(1, Ordering::SeqCst);
+                        *gs.last_wake_body.lock().unwrap() = Some(body);
+                        *gs.stage.lock().unwrap() = "allocating".to_string();
+                        (
+                            StatusCode::ACCEPTED,
+                            Json(serde_json::json!({ "joined": false, "state": "allocating" })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/_gate/vlm/load",
+                post(move || {
+                    let gs = Arc::clone(&gs_load);
+                    async move {
+                        gs.vlm_load_calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        *gs.vlm_state.lock().unwrap() = "ready".to_string();
+                        Json(serde_json::json!({
+                            "model": "qwen3.8-27b-heretic",
+                            "context": 131072,
+                            "state": "ready"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let gs = Arc::clone(&gs_chat);
+                    async move {
+                        gs.chat_calls.fetch_add(1, Ordering::SeqCst);
+                        let model = body["model"].as_str().unwrap_or("").to_string();
+                        Json(serde_json::json!({
+                            "id": "chatcmpl-mock",
+                            "object": "chat.completion",
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "hello from colab 27b" },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12 }
+                        }))
+                    }
+                }),
+            );
+
+        let gate_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gate_addr = gate_listener.local_addr().unwrap();
+        let gate_server = tokio::spawn(async move {
+            let _ = axum::serve(gate_listener, mock_gate).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mira-colab-e2e-{}", Uuid::new_v4()));
+        let outputs_dir = dir.join("outputs");
+        std::fs::create_dir_all(&outputs_dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+        std::fs::write(&cfg_path, include_str!("../mira.example.toml")).unwrap();
+
+        let mut cfg = MiraConfig::load_or_default(&cfg_path).unwrap();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().into_owned();
+        cfg.storage.voices_dir = dir.join("voices").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+        cfg.nodes.insert(
+            "colab".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: "colab_gate".to_string(),
+                base_url: Some(format!("http://{gate_addr}")),
+                accelerator_order: Some(vec!["G4".to_string(), "A100".to_string()]),
+                fallback_timeout_secs: Some(45),
+                idle_timeout_min: Some(10),
+                ..Default::default()
+            },
+        );
+
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let live_config = Arc::new(RwLock::new(cfg.clone()));
+        let telemetry = TelemetryHub::new(Arc::clone(&arbiter), Arc::clone(&ledger), false, true);
+        let jobs = JobRegistry::new();
+        let voice = VoiceManager::new(cfg.clone(), Arc::clone(&ledger));
+        let wsl = WslRunner::new(
+            Arc::clone(&live_config),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            Arc::clone(&telemetry),
+        );
+        let mac_mlx = MacMlxRunner::new(
+            &cfg,
+            Arc::clone(&arbiter),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+        );
+        let colab = ColabClient::new_with_poll_interval(
+            Arc::clone(&live_config),
+            Arc::clone(&telemetry),
+            Duration::from_millis(15),
+        );
+
+        let state = Arc::new(AppState {
+            cfg: cfg.clone(),
+            config_path: cfg_path.clone(),
+            config: live_config,
+            outputs_dir,
+            arbiter,
+            ledger,
+            telemetry,
+            jobs,
+            voice,
+            wsl,
+            mac_mlx,
+            colab,
+            update_cache: Arc::new(tokio::sync::RwLock::new(None)),
+        });
+
+        let mira_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mira_addr = mira_listener.local_addr().unwrap();
+        let app = build_router(state);
+        let mira_server = tokio::spawn(async move {
+            let _ = axum::serve(mira_listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{mira_addr}");
+
+        // 1. GET /v1/models lists colab/qwen3.8-27b-heretic with on_demand: true and ZERO gate I/O
+        let models_resp: serde_json::Value = client
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(gate_state.status_calls.load(Ordering::SeqCst), 0);
+        let heretic = models_resp["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "colab/qwen3.8-27b-heretic")
+            .expect("colab/qwen3.8-27b-heretic must always be listed when colab node is enabled");
+        assert_eq!(heretic["owned_by"], "colab-vlm");
+        assert_eq!(heretic["on_demand"], true);
+
+        // 2. GET /api/version & GET /api/overview/charts respond cleanly
+        let ver: serde_json::Value = client
+            .get(format!("{base}/api/version"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ver["name"], "Mira");
+        assert_eq!(ver["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(ver["slogan_zh"], MIRA_SLOGAN_ZH);
+        assert_eq!(ver["slogan_en"], MIRA_SLOGAN_EN);
+        assert_eq!(ver["license"], "MIT");
+
+        let charts: serde_json::Value = client
+            .get(format!("{base}/api/overview/charts"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(charts["memory_series"].is_array());
+        assert!(charts["llm_series"].is_array());
+        assert!(charts["modality_counts"].is_array());
+
+        // 2b. GET /api/nodes exposes Colab priority, fallback timeout & idle timeout
+        let nodes_json: serde_json::Value = client
+            .get(format!("{base}/api/nodes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let colab_view = nodes_json["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "colab")
+            .unwrap();
+        assert_eq!(
+            colab_view["accelerator_order"],
+            serde_json::json!(["G4", "A100"])
+        );
+        assert_eq!(colab_view["fallback_timeout_secs"], 45);
+        assert_eq!(colab_view["idle_timeout_min"], 10);
+
+        // 2c. POST /api/prompts/music rejects empty brief with 400
+        let empty_music = client
+            .post(format!("{base}/api/prompts/music"))
+            .json(&serde_json::json!({ "idea": "   " }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(empty_music.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Fire two concurrent /v1/chat/completions requests while Colab is sleeping:
+        //    wake_lock must serialize so wake and vlm/load each fire ONCE and both requests succeed!
+        let req_body = serde_json::json!({
+            "model": "colab/qwen3.8-27b-heretic",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": false
+        });
+        let (r1, r2) = tokio::join!(
+            client
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth(&cfg.server.api_key)
+                .json(&req_body)
+                .send(),
+            client
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth(&cfg.server.api_key)
+                .json(&req_body)
+                .send(),
+        );
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r2.status(), StatusCode::OK);
+        let j1: serde_json::Value = r1.json().await.unwrap();
+        let j2: serde_json::Value = r2.json().await.unwrap();
+        assert_eq!(j1["model"], "qwen3.8-27b-heretic");
+        assert_eq!(
+            j1["choices"][0]["message"]["content"],
+            "hello from colab 27b"
+        );
+        assert_eq!(
+            j2["choices"][0]["message"]["content"],
+            "hello from colab 27b"
+        );
+
+        assert_eq!(gate_state.wake_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(gate_state.vlm_load_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(gate_state.chat_calls.load(Ordering::SeqCst), 2);
+        let wake_body = gate_state.last_wake_body.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            wake_body["accelerator_order"],
+            serde_json::json!(["G4", "A100"])
+        );
+        assert_eq!(wake_body["fallback_timeout_secs"], 45);
+        assert_eq!(wake_body["idle_timeout_min"], 10);
+
+        // 4. After auto-wake + VLM load, GET /v1/models reflects on_demand: false
+        let models_after: serde_json::Value = client
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let heretic_after = models_after["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "colab/qwen3.8-27b-heretic")
+            .unwrap();
+        assert_eq!(heretic_after["on_demand"], false);
+
+        mira_server.abort();
+        gate_server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

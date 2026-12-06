@@ -161,6 +161,12 @@ pub struct NodeConfig {
     pub default_image_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_video_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accelerator_order: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_min: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
