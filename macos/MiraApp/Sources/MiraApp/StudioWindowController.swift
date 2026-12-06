@@ -112,7 +112,7 @@ final class AppWindowManager: NSObject {
         if webView.url == nil || webView.url?.absoluteString == "about:blank" {
             webView.load(URLRequest(url: store.config.baseURL, cachePolicy: .reloadIgnoringLocalCacheData))
         } else {
-            webView.reload()
+            webView.reloadFromOrigin()
         }
     }
 
@@ -193,6 +193,8 @@ final class AppWindowManager: NSObject {
     private func createStudioWebView() -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
+        let cacheTypes: Set<String> = [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache]
+        config.websiteDataStore.removeData(ofTypes: cacheTypes, modifiedSince: .distantPast) {}
         config.mediaTypesRequiringUserActionForPlayback = []
         config.preferences.isElementFullscreenEnabled = true
 

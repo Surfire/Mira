@@ -32,10 +32,16 @@ pub async fn serve_locale(Path(locale): Path<String>) -> Response {
     match LocaleAssets::get(file) {
         Some(content) => (
             StatusCode::OK,
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json; charset=utf-8"),
-            )],
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json; charset=utf-8"),
+                ),
+                (
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+                ),
+            ],
             content.data.into_owned(),
         )
             .into_response(),
@@ -51,8 +57,10 @@ fn serve_web_file(path: &str) -> Response {
             if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
                 resp.headers_mut().insert(header::CONTENT_TYPE, hv);
             }
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+            );
             resp
         }
         None => StatusCode::NOT_FOUND.into_response(),
