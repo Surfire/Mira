@@ -507,6 +507,7 @@ struct InstrumentedStream<S> {
     guard: InflightGuard,
     tail_buf: String,
     chunk_count: usize,
+    is_sse: bool,
 }
 
 impl<S> Stream for InstrumentedStream<S>
@@ -519,7 +520,7 @@ where
         match self.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
                 if !chunk.is_empty() {
-                    if self.guard.ttft_ms.is_none() {
+                    if self.is_sse && self.guard.ttft_ms.is_none() {
                         self.guard.ttft_ms = Some(self.guard.started.elapsed().as_millis() as i64);
                     }
                     self.chunk_count += 1;
@@ -822,11 +823,16 @@ async fn proxy_to_splash(
         released: false,
     };
 
+    let is_sse = resp_headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("text/event-stream"));
     let stream = InstrumentedStream {
         inner: Box::pin(resp.bytes_stream()),
         guard,
         tail_buf: String::new(),
         chunk_count: 0,
+        is_sse,
     };
 
     let mut builder = Response::builder().status(status);
@@ -916,6 +922,7 @@ async fn proxy_to_colab_vlm(
                 | "origin"
                 | "referer"
                 | "authorization"
+                | "content-type"
                 | "content-length"
                 | "connection"
                 | "keep-alive"
@@ -960,11 +967,16 @@ async fn proxy_to_colab_vlm(
         released: false,
     };
 
+    let is_sse = resp_headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("text/event-stream"));
     let stream = InstrumentedStream {
         inner: Box::pin(resp.bytes_stream()),
         guard,
         tail_buf: String::new(),
         chunk_count: 0,
+        is_sse,
     };
 
     let mut builder = Response::builder().status(status);

@@ -428,6 +428,8 @@ class WarmCudaEngine:
             try:
                 if not torch.cuda.is_available():
                     raise RuntimeError("CUDA GPU is not available")
+                gc.collect()
+                torch.cuda.empty_cache()
                 torch.cuda.reset_peak_memory_stats()
                 base_pipe, load_sec, downloaded_new = self._ensure_pipeline_locked(
                     task, model_id, lora, lora_scale, quant_mode, offload, input_image, emit
