@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
@@ -317,6 +317,60 @@ impl ColabClient {
         guard.as_ref().and_then(|c| c.balance)
     }
 
+    fn session_log_len(&self) -> u64 {
+        fs::metadata(self.state_dir().join("session.log"))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    fn read_session_log_since(&self, offset: &mut u64) -> Vec<String> {
+        let path = self.state_dir().join("session.log");
+        let Ok(mut file) = fs::File::open(&path) else {
+            return Vec::new();
+        };
+        let Ok(meta) = file.metadata() else {
+            return Vec::new();
+        };
+        let len = meta.len();
+        if len < *offset {
+            // Gate truncated session.log at the start of a fresh boot.
+            *offset = 0;
+        }
+        if len == *offset {
+            return Vec::new();
+        }
+        if file.seek(SeekFrom::Start(*offset)).is_err() {
+            return Vec::new();
+        }
+        let to_read = (len - *offset).min(64 * 1024) as usize;
+        let mut buf = vec![0u8; to_read];
+        let Ok(n) = file.read(&mut buf) else {
+            return Vec::new();
+        };
+        *offset += n as u64;
+        String::from_utf8_lossy(&buf[..n])
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    fn read_session_log_tail(&self, max_lines: usize) -> Vec<String> {
+        let path = self.state_dir().join("session.log");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        let lines: Vec<String> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let start = lines.len().saturating_sub(max_lines);
+        lines[start..].to_vec()
+    }
+
     fn read_local_session_meta(&self) -> (Option<String>, Option<String>) {
         let path = self.state_dir().join("session.json");
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -419,10 +473,18 @@ impl ColabClient {
                             .join(" → ")
                     })
                     .filter(|s| !s.is_empty());
-                let gpu = if st == "ready" || st == "waking" || st == "allocating" {
-                    accel.or(cands)
+                let configured_order = self
+                    .active_node()
+                    .and_then(|n| n.accelerator_order)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.join(" → "));
+                let gpu = if matches!(
+                    st.as_str(),
+                    "ready" | "waking" | "allocating" | "installing" | "downloading" | "booting"
+                ) {
+                    accel.or(cands).or(configured_order)
                 } else {
-                    cands.or(accel)
+                    configured_order.or(cands).or(accel)
                 };
                 (true, st, gpu, Some(data))
             }
@@ -788,9 +850,8 @@ impl ColabClient {
                     .get("reason")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
-                return Err(anyhow!(
-                    "Colab VM failed to become ready (state={st}, reason={reason})"
-                ));
+                let tail = self.read_session_log_tail(12);
+                return Err(anyhow!("{}", format_colab_boot_failure(st, reason, &tail)));
             }
             if Instant::now() >= vm_deadline {
                 return Err(anyhow!(
@@ -910,6 +971,15 @@ impl ColabClient {
             Ok(serde_json::from_str(&text)
                 .unwrap_or_else(|_| serde_json::json!({ "ok": true, "raw": text })))
         } else {
+            if let Ok(st) = self.fetch_gate_status(&base).await
+                && st.get("state").and_then(|v| v.as_str()) == Some("sleeping")
+            {
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "state": "sleeping",
+                    "already_sleeping": true,
+                }));
+            }
             Err(anyhow!("Colab gate stop failed ({status}): {text}"))
         }
     }
@@ -983,6 +1053,8 @@ impl ColabClient {
                 status = self.fetch_gate_status(base).await?;
             }
 
+            let mut log_offset = self.session_log_len();
+            let mut recent_boot_lines: Vec<String> = Vec::new();
             let initial_state = status
                 .get("state")
                 .and_then(|v| v.as_str())
@@ -1003,10 +1075,17 @@ impl ColabClient {
             }
 
             let vm_deadline = Instant::now() + Duration::from_secs(1200);
-            let mut last_logged_state = String::new();
+            let mut last_logged_label = String::new();
             loop {
                 if *cancel_rx.borrow() {
                     return Err(anyhow!("cancelled by user"));
+                }
+                for line in self.read_session_log_since(&mut log_offset) {
+                    self.jobs.push_log(job_id, format!("[colab] {line}"));
+                    recent_boot_lines.push(line);
+                    if recent_boot_lines.len() > 16 {
+                        recent_boot_lines.remove(0);
+                    }
                 }
                 let st = status
                     .get("state")
@@ -1037,9 +1116,12 @@ impl ColabClient {
                         .get("reason")
                         .and_then(|v| v.as_str())
                         .unwrap_or("unknown");
-                    return Err(anyhow!(
-                        "Colab VM failed to become ready (state={st}, reason={reason})"
-                    ));
+                    let tail = if recent_boot_lines.is_empty() {
+                        self.read_session_log_tail(12)
+                    } else {
+                        recent_boot_lines.clone()
+                    };
+                    return Err(anyhow!("{}", format_colab_boot_failure(&st, reason, &tail)));
                 }
                 if Instant::now() >= vm_deadline {
                     return Err(anyhow!(
@@ -1053,17 +1135,20 @@ impl ColabClient {
                     "booting" => 28.0,
                     _ => 12.0,
                 };
-                if st != last_logged_state {
-                    self.jobs
-                        .set_progress(job_id, pct, format!("Colab VM: {st}"));
+                let label = match accelerator.as_deref().filter(|a| !a.is_empty()) {
+                    Some(acc) => format!("Colab VM: {st} ({acc})"),
+                    None => format!("Colab VM: {st}"),
+                };
+                if label != last_logged_label {
+                    self.jobs.set_progress(job_id, pct, label.clone());
                     self.jobs.push_log(
                         job_id,
                         format!(
                             "MIRA_PROGRESS {}",
-                            serde_json::json!({ "step": pct as u32, "total": 100, "pct": pct, "phase": format!("colab:{st}") })
+                            serde_json::json!({ "step": pct as u32, "total": 100, "pct": pct, "phase": label })
                         ),
                     );
-                    last_logged_state = st;
+                    last_logged_label = label;
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(self.poll_interval) => {}
@@ -2732,6 +2817,53 @@ pub fn parse_colab_usage_balance(text: &str) -> Option<f64> {
     None
 }
 
+fn format_colab_boot_failure(state: &str, reason: &str, log_lines: &[String]) -> String {
+    let mut detail: Option<String> = None;
+    for line in log_lines.iter().rev() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("http 503")
+            || lower.contains("backend returned")
+            || lower.contains("kit_failed")
+            || lower.contains("boot error:")
+            || lower.contains("timed out")
+            || lower.contains("unavailable")
+            || lower.contains("error")
+        {
+            detail = Some(line.clone());
+            break;
+        }
+    }
+    let primary = match detail {
+        Some(ref d)
+            if reason.is_empty() || reason.contains("see setup log") || reason == "unknown" =>
+        {
+            d.as_str()
+        }
+        Some(ref d) if !reason.contains(d.as_str()) => {
+            return format!(
+                "Colab VM failed to become ready (state={state}, reason={reason}; {d}){}",
+                colab_boot_hint(reason, Some(d.as_str()))
+            );
+        }
+        _ => reason,
+    };
+    format!(
+        "Colab VM failed to become ready (state={state}, reason={primary}){}",
+        colab_boot_hint(reason, detail.as_deref())
+    )
+}
+
+fn colab_boot_hint(reason: &str, detail: Option<&str>) -> &'static str {
+    let combined_503 = reason.contains("503")
+        || detail
+            .is_some_and(|d| d.contains("503") || d.to_ascii_lowercase().contains("unavailable"));
+    if combined_503 {
+        " — Google Colab 当前该规格 GPU 暂无可用实例 (HTTP 503)，建议配置多卡回退（如 A100 → H100 → G4）或稍后重试"
+    } else {
+        ""
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2971,5 +3103,21 @@ mod tests {
         let data_url = decode_base64_image("data:image/png;base64,iVBORw0KGgo=").unwrap();
         assert_eq!(&data_url[..4], b"\x89PNG");
         assert!(decode_base64_image("!!!invalid!!!").is_err());
+    }
+
+    #[test]
+    fn formats_colab_boot_failure_with_concrete_log_detail() {
+        let lines = vec![
+            "allocating Colab A100 VM (1/1, timeout=600s) …".to_string(),
+            "boot error: colab new failed (1): [colab] Creating session 'vpipe'...".to_string(),
+            "[colab] Backend returned HTTP 503 while allocating A100. capacity temporarily unavailable".to_string(),
+        ];
+        let msg = format_colab_boot_failure("sleeping", "boot failed; see setup log", &lines);
+        assert!(msg.contains("HTTP 503"), "got: {msg}");
+        assert!(msg.contains("A100"), "got: {msg}");
+        assert!(msg.contains("多卡回退"), "got: {msg}");
+
+        let fallback = format_colab_boot_failure("failed", "kernel timeout", &[]);
+        assert!(fallback.contains("kernel timeout"), "got: {fallback}");
     }
 }

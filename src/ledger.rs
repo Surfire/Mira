@@ -161,6 +161,13 @@ impl Ledger {
         let write_conn = Connection::open(&db_path)
             .with_context(|| format!("failed to open SQLite ledger at {}", db_path.display()))?;
         init_schema(&write_conn)?;
+        let reconciled = reconcile_interrupted_jobs(&write_conn)?;
+        if reconciled > 0 {
+            tracing::info!(
+                reconciled,
+                "reconciled stale running/queued jobs after daemon restart"
+            );
+        }
 
         let read_conn = Connection::open(&db_path)
             .with_context(|| format!("failed to open SQLite reader at {}", db_path.display()))?;
@@ -552,6 +559,19 @@ fn init_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn reconcile_interrupted_jobs(conn: &Connection) -> Result<usize> {
+    let now = Utc::now().to_rfc3339();
+    let updated = conn.execute(
+        "UPDATE jobs
+         SET status = 'cancelled',
+             finished_at = COALESCE(finished_at, ?1),
+             error = COALESCE(NULLIF(error, ''), 'interrupted by daemon restart')
+         WHERE status IN ('running', 'queued')",
+        params![now],
+    )?;
+    Ok(updated)
+}
+
 fn upsert_job(conn: &Connection, job: &JobRecord) -> Result<()> {
     conn.execute(
         "INSERT INTO jobs (
@@ -873,6 +893,82 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stale_remaining, 0);
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+    }
+
+    #[tokio::test]
+    async fn reconciles_stale_running_jobs_on_reopen() {
+        let tmp = std::env::temp_dir().join(format!("mira-reconcile-{}.db", uuid::Uuid::new_v4()));
+        {
+            let ledger = Ledger::open(&tmp).unwrap();
+            ledger
+                .record_job(JobRecord {
+                    id: "stale-running".into(),
+                    modality: "music".into(),
+                    node: "mac_local".into(),
+                    model: "ace-step".into(),
+                    status: "running".into(),
+                    created_at: Utc::now().to_rfc3339(),
+                    finished_at: None,
+                    duration_ms: None,
+                    ttft_ms: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    tok_per_sec: None,
+                    rtf: None,
+                    peak_vram_mb: None,
+                    avg_power_w: None,
+                    gpu_seconds: None,
+                    estimated_cu: None,
+                    artifact_path: None,
+                    summary: None,
+                    error: None,
+                })
+                .await;
+            ledger
+                .record_job(JobRecord {
+                    id: "done-ok".into(),
+                    modality: "image".into(),
+                    node: "colab".into(),
+                    model: "colab/minimax-h3-image".into(),
+                    status: "succeeded".into(),
+                    created_at: Utc::now().to_rfc3339(),
+                    finished_at: Some(Utc::now().to_rfc3339()),
+                    duration_ms: Some(1200),
+                    ttft_ms: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    tok_per_sec: None,
+                    rtf: None,
+                    peak_vram_mb: None,
+                    avg_power_w: None,
+                    gpu_seconds: Some(1.2),
+                    estimated_cu: None,
+                    artifact_path: None,
+                    summary: None,
+                    error: None,
+                })
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        }
+
+        // Reopen ledger (simulates daemon restart)
+        let reopened = Ledger::open(&tmp).unwrap();
+        let jobs = reopened.list_jobs(10, None).unwrap();
+        let stale = jobs.iter().find(|j| j.id == "stale-running").unwrap();
+        assert_eq!(stale.status, "cancelled");
+        assert!(stale.finished_at.is_some());
+        assert_eq!(
+            stale.error.as_deref(),
+            Some("interrupted by daemon restart")
+        );
+
+        let ok = jobs.iter().find(|j| j.id == "done-ok").unwrap();
+        assert_eq!(ok.status, "succeeded");
+        assert!(ok.error.is_none());
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
