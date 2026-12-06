@@ -3,6 +3,14 @@ const state = {
   theme: localStorage.getItem("mira.theme") || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"),
   dict: {},
   models: [],
+  v1Models: [],
+  colabEnabled: false,
+  catalog: [],
+  catalogSummary: null,
+  catalogFilter: "all",
+  catalogLoaded: false,
+  activeCatalogJobId: null,
+  activeCatalogEs: null,
   nodes: [],
   colabWorkbench: null,
   nodeProbes: {},
@@ -63,7 +71,7 @@ function setTheme(theme) {
 
 function modalityLabel(m) {
   if (state.locale !== "zh-CN") return m;
-  const map = { chat: "对话", vision: "识图", image: "生图", video: "生视频", music: "音乐", tts: "配音", asr: "转写", workflow: "工作流" };
+  const map = { chat: "对话", vision: "识图", image: "生图", video: "生视频", music: "音乐", voice: "语音", tts: "配音", asr: "转写", workflow: "工作流" };
   return map[m] || m;
 }
 
@@ -87,8 +95,10 @@ async function loadLocale(loc) {
     renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
     renderAboutModal();
     if (state.updateInfo) renderUpdateStatus(state.updateInfo);
-    if (state.models.length) renderModelsTable();
+    if (state.models.length || state.catalog.length) renderModelsTable();
+    if (state.catalog.length) renderCustomStudioChips();
     if (state.nodes.length) renderComputeNodes();
+    renderAddModelExamples();
     const activeView = document.querySelector(".view.active")?.id?.replace("view-", "");
     if (activeView === "image" || activeView === "video" || activeView === "music") {
       refreshGallery(activeView);
@@ -109,6 +119,7 @@ function switchView(name) {
   if (name === "models") {
     refreshNodes();
     refreshModels();
+    refreshCatalog(false);
     refreshWorkflows();
   } else if (name === "voice" && state.voices.length === 0) {
     refreshVoices();
@@ -119,8 +130,8 @@ function switchView(name) {
 
 function pill(st) {
   const label = t(`status.${st}`, st);
-  if (["loaded", "succeeded", "online", "ready"].includes(st)) return `<span class="pill pill-green">${escapeHtml(label)}</span>`;
-  if (["released", "running", "waking", "sleeping", "asleep"].includes(st)) return `<span class="pill pill-amber">${escapeHtml(label)}</span>`;
+  if (["loaded", "succeeded", "online", "ready", "drive_verified", "cached"].includes(st)) return `<span class="pill pill-green">${escapeHtml(label)}</span>`;
+  if (["released", "running", "waking", "sleeping", "asleep", "remote"].includes(st)) return `<span class="pill pill-amber">${escapeHtml(label)}</span>`;
   if (["failed", "offline"].includes(st)) return `<span class="pill pill-red">${escapeHtml(label)}</span>`;
   return `<span class="pill">${escapeHtml(label)}</span>`;
 }
@@ -159,6 +170,8 @@ function renderTelemetry(snap) {
   }
 
   const colab = snap.colab || {};
+  const prevColabEnabled = state.colabEnabled;
+  state.colabEnabled = Boolean(colab.enabled);
   const cBadge = $("colab-badge");
   cBadge.className = colab.state === "ready" ? "pill pill-green" : colab.enabled ? "pill pill-amber" : "pill";
   cBadge.textContent = t(`status.${colab.state || "disabled"}`, colab.state || "disabled");
@@ -173,29 +186,85 @@ function renderTelemetry(snap) {
     state.models = snap.models;
     populateModelSelects();
     renderModelsTable();
+  } else if (prevColabEnabled !== state.colabEnabled) {
+    populateModelSelects();
   }
+}
+
+function isColabNodeEnabled() {
+  if (state.colabEnabled) return true;
+  if (state.v1Models.some((m) => m.owned_by === "colab-vlm" || String(m.id || "").startsWith("colab/"))) return true;
+  return state.nodes.some((n) => canonicalNodeKind(n.kind) === "colab_gate" && n.enabled !== false);
 }
 
 function populateModelSelects() {
   const selA = $("chat-model-a");
   const selB = $("chat-model-b");
+  if (!selA || !selB) return;
   const curA = selA.value;
   const curB = selB.value;
+  const zh = state.locale === "zh-CN";
   selA.innerHTML = "";
-  selB.innerHTML = `<option value="">${state.locale === "zh-CN" ? "单模型" : "Single"}</option>`;
+  selB.innerHTML = `<option value="">${zh ? "单模型" : "Single"}</option>`;
+
+  const chatEntries = [];
+  const seen = new Set();
+
   for (const m of state.models) {
-    const shortName = m.model_id.split("/").pop();
+    if (!m.model_id || seen.has(m.model_id)) continue;
+    seen.add(m.model_id);
+    chatEntries.push({ id: m.model_id, label: m.model_id.split("/").pop() });
+  }
+
+  let hasColabEntry = false;
+  for (const m of state.v1Models) {
+    const id = String(m?.id || "");
+    if (!id || seen.has(id)) continue;
+    if (m.owned_by === "colab-vlm" || id.startsWith("colab/")) {
+      seen.add(id);
+      hasColabEntry = true;
+      const shortName = id.replace(/^colab\//, "");
+      const suffix = m.on_demand === false
+        ? (zh ? "已就绪" : "Ready")
+        : (zh ? "按需唤醒" : "On-Demand");
+      chatEntries.push({ id, label: `⚡ Colab · ${shortName} (${suffix})` });
+    }
+  }
+
+  if (!hasColabEntry && isColabNodeEnabled()) {
+    const id = "colab/qwen3.8-27b-heretic";
+    if (!seen.has(id)) {
+      seen.add(id);
+      chatEntries.push({
+        id,
+        label: zh ? "⚡ Colab · qwen3.8-27b-heretic (按需唤醒)" : "⚡ Colab · qwen3.8-27b-heretic (On-Demand)",
+      });
+    }
+  }
+
+  for (const m of state.catalog) {
+    if (m.source !== "custom" || m.modality !== "chat") continue;
+    const id = String(m.repo_or_url || m.id || "");
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const shortName = m.name || id.split("/").pop();
+    chatEntries.push({ id, label: `★ ${shortName}` });
+  }
+
+  for (const entry of chatEntries) {
     const optA = document.createElement("option");
-    optA.value = m.model_id;
-    optA.textContent = shortName;
+    optA.value = entry.id;
+    optA.textContent = entry.label;
     selA.appendChild(optA);
+
     const optB = document.createElement("option");
-    optB.value = m.model_id;
-    optB.textContent = `+ 对比 ${shortName}`;
+    optB.value = entry.id;
+    optB.textContent = zh ? `+ 对比 ${entry.label}` : `+ Compare ${entry.label}`;
     selB.appendChild(optB);
   }
-  if (curA && state.models.some((m) => m.model_id === curA)) selA.value = curA;
-  if (curB && state.models.some((m) => m.model_id === curB)) selB.value = curB;
+
+  if (curA && chatEntries.some((e) => e.id === curA)) selA.value = curA;
+  if (curB && chatEntries.some((e) => e.id === curB)) selB.value = curB;
 
   for (const id of ["img-enhance-model", "vid-enhance-model"]) {
     const sel = $(id);
@@ -213,23 +282,152 @@ function populateModelSelects() {
   }
 }
 
+function catalogNodeMeta(node) {
+  const k = String(node || "").toLowerCase();
+  if (k === "mac_local" || k === "local_mac") return { key: "mac_local", cls: "is-mac", label: t("catalog.node_mac", "本机 Mac"), short: "Mac" };
+  if (k === "colab" || k === "colab_gate") return { key: "colab", cls: "is-colab", label: t("catalog.node_colab", "云端 Colab"), short: "Colab" };
+  return { key: "wsl_cuda", cls: "is-wsl", label: t("catalog.node_wsl", "远端 WSL"), short: "WSL" };
+}
+
+function getEffectiveCatalogItems() {
+  if (state.catalogLoaded) return state.catalog;
+  return state.models.map((m) => ({
+    id: m.model_id,
+    name: m.model_id.split("/").pop(),
+    node: "mac_local",
+    modality: "chat",
+    source: "discovered",
+    repo_or_url: m.model_id,
+    size_gb: null,
+    status: m.state,
+    pinned: Boolean(m.pinned),
+    deletable: false,
+    detail: [m.family, m.port ? `:${m.port}` : "", m.inflight ? `inflight ${m.inflight}` : ""].filter(Boolean).join(" · "),
+  }));
+}
+
+function renderCatalogCounts(items) {
+  let mac = 0;
+  let wsl = 0;
+  let colab = 0;
+  for (const item of items) {
+    const k = catalogNodeMeta(item.node).key;
+    if (k === "mac_local") mac += 1;
+    else if (k === "wsl_cuda") wsl += 1;
+    else if (k === "colab") colab += 1;
+  }
+  if ($("catalog-count-all")) $("catalog-count-all").textContent = String(items.length);
+  if ($("catalog-count-mac")) $("catalog-count-mac").textContent = String(mac);
+  if ($("catalog-count-wsl")) $("catalog-count-wsl").textContent = String(wsl);
+  if ($("catalog-count-colab")) $("catalog-count-colab").textContent = String(colab);
+}
+
 function renderModelsTable() {
-  $("models-tbody").innerHTML = state.models
-    .map(
-      (m) => `<tr>
-        <td><strong>${escapeHtml(m.model_id)}</strong>${m.pinned ? ' <span class="pill pill-amber">PIN</span>' : ""}</td>
-        <td>${escapeHtml(m.family)}</td>
-        <td>${m.port}</td>
-        <td>${pill(m.state)}</td>
-        <td>${m.inflight}</td>
-        <td><div class="inline-actions">
-          <button class="btn-soft" data-mact="pin" data-mid="${escapeAttr(m.model_id)}" data-pinned="${!m.pinned}">${m.pinned ? t("action.unpin", "取消常驻") : t("action.pin", "常驻")}</button>
-          <button class="btn-soft" data-mact="load" data-mid="${escapeAttr(m.model_id)}">${t("action.load", "加载")}</button>
-          <button class="btn-soft" data-mact="release" data-mid="${escapeAttr(m.model_id)}">${t("action.release", "释放")}</button>
-        </div></td>
-      </tr>`
-    )
+  const tbody = $("models-tbody");
+  if (!tbody) return;
+  const splashById = new Map(state.models.map((m) => [m.model_id, m]));
+  const items = getEffectiveCatalogItems();
+  renderCatalogCounts(items);
+
+  const filter = state.catalogFilter || "all";
+  const visible = filter === "all"
+    ? items
+    : items.filter((m) => catalogNodeMeta(m.node).key === filter);
+
+  if (!visible.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-row">${escapeHtml(t("catalog.empty", "当前筛选下暂无模型"))}</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = visible
+    .map((m) => {
+      const nMeta = catalogNodeMeta(m.node);
+      const splash = nMeta.key === "mac_local" ? (splashById.get(m.id) || splashById.get(m.repo_or_url)) : null;
+      const isSplash = Boolean(splash) || (nMeta.key === "mac_local" && m.source === "discovered" && m.modality === "chat");
+      const status = splash ? splash.state : (m.status || "stopped");
+      const isPinned = splash ? Boolean(splash.pinned) : Boolean(m.pinned);
+      const displayName = m.name || m.id || m.repo_or_url || "--";
+      const repoLine = m.repo_or_url && m.repo_or_url !== displayName ? m.repo_or_url : "";
+      const splashDetail = splash ? [splash.family, splash.port ? `:${splash.port}` : "", splash.inflight ? `inflight ${splash.inflight}` : ""].filter(Boolean).join(" · ") : "";
+      const detailLine = m.detail || splashDetail;
+      const sizeTxt = m.size_gb != null && Number.isFinite(Number(m.size_gb)) ? `${Number(m.size_gb).toFixed(2)} GB` : "--";
+
+      const actions = [];
+      if (isSplash) {
+        const mid = splash?.model_id || m.id;
+        actions.push(
+          `<button class="btn-soft" data-mact="pin" data-mid="${escapeAttr(mid)}" data-pinned="${!isPinned}">${isPinned ? t("action.unpin", "取消常驻") : t("action.pin", "常驻")}</button>`,
+          `<button class="btn-soft" data-mact="load" data-mid="${escapeAttr(mid)}">${t("action.load", "加载")}</button>`,
+          `<button class="btn-soft" data-mact="release" data-mid="${escapeAttr(mid)}">${t("action.release", "释放")}</button>`
+        );
+      }
+      if (m.deletable) {
+        actions.push(
+          `<button class="btn-danger-soft" data-cat-del-id="${escapeAttr(m.id)}" data-cat-del-node="${escapeAttr(m.node)}" data-cat-del-source="${escapeAttr(m.source || "")}">${t("action.delete", "删除")}</button>`
+        );
+      }
+
+      return `<tr>
+        <td>
+          <div class="catalog-model-cell">
+            <div class="catalog-model-title">
+              <span>${escapeHtml(displayName)}</span>
+              ${isPinned ? '<span class="pill pill-amber">PIN</span>' : ""}
+              ${m.source === "custom" ? `<span class="pill pill-amber">${escapeHtml(t("catalog.badge_custom", "自定义"))}</span>` : ""}
+            </div>
+            ${repoLine ? `<div class="catalog-model-repo">${escapeHtml(repoLine)}</div>` : ""}
+            ${detailLine ? `<div class="catalog-model-detail">${escapeHtml(detailLine)}</div>` : ""}
+          </div>
+        </td>
+        <td><span class="catalog-node-badge ${nMeta.cls}">${escapeHtml(nMeta.label)}</span></td>
+        <td><span class="pill">${escapeHtml(modalityLabel(m.modality || "chat"))}</span></td>
+        <td class="catalog-size-cell">${escapeHtml(sizeTxt)}</td>
+        <td>${pill(status)}</td>
+        <td><div class="inline-actions">${actions.join("") || '<span class="node-foot">--</span>'}</div></td>
+      </tr>`;
+    })
     .join("");
+}
+
+function renderCustomStudioChips() {
+  const studioMap = [
+    { modality: "image", containerId: "img-presets" },
+    { modality: "video", containerId: "vid-presets" },
+    { modality: "music", containerId: "music-presets" },
+  ];
+  for (const cfg of studioMap) {
+    const row = $(cfg.containerId);
+    if (!row) continue;
+    const prevActiveModel = row.querySelector(".chip[data-custom-chip='true'].active")?.dataset.model || null;
+    row.querySelectorAll(".chip[data-custom-chip='true']").forEach((el) => el.remove());
+
+    const customs = state.catalog.filter((m) => m.source === "custom" && m.modality === cfg.modality);
+    for (const m of customs) {
+      const nMeta = catalogNodeMeta(m.node);
+      const modelRef = m.repo_or_url || m.id;
+      const baseName = m.name || String(modelRef).split("/").pop();
+      const label = baseName.toLowerCase().startsWith(nMeta.short.toLowerCase()) ? baseName : `${nMeta.short} · ${baseName}`;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chip chip-custom";
+      btn.dataset.customChip = "true";
+      btn.dataset.node = nMeta.key;
+      btn.dataset.model = modelRef;
+      if (cfg.modality === "image") {
+        btn.dataset.steps = String(m.default_steps ?? 8);
+        btn.dataset.guidance = String(m.default_guidance ?? 0.0);
+      } else if (cfg.modality === "video") {
+        btn.dataset.steps = String(m.default_steps ?? 24);
+        if (m.default_guidance != null) btn.dataset.guidance = String(m.default_guidance);
+        btn.dataset.frames = "49";
+        btn.dataset.fps = "24";
+        btn.dataset.size = "1280x704";
+      }
+      if (prevActiveModel && prevActiveModel === modelRef) btn.classList.add("active");
+      btn.textContent = label;
+      row.appendChild(btn);
+    }
+  }
 }
 
 function applyLedgerCollapseState() {
@@ -740,7 +938,8 @@ function reuseMetaParams() {
     switchView("image");
     $("img-prompt").value = it.prompt || "";
     $("img-model").value = it.model || "Tongyi-MAI/Z-Image-Turbo";
-    if (it.node && Array.from($("img-node").options).some((o) => o.value === it.node)) $("img-node").value = it.node;
+    const normNode = it.node === "colab_gate" ? "colab" : it.node;
+    if (normNode && Array.from($("img-node").options).some((o) => o.value === normNode)) $("img-node").value = normNode;
     if (it.steps) $("img-steps").value = it.steps;
     if (it.guidance != null) $("img-guidance").value = it.guidance;
     if (it.seed != null) $("img-seed").value = it.seed;
@@ -755,7 +954,8 @@ function reuseMetaParams() {
     switchView("video");
     $("vid-prompt").value = it.prompt || "";
     $("vid-model").value = it.model || "Wan-AI/Wan2.2-TI2V-5B-Diffusers";
-    if (it.node && Array.from($("vid-node").options).some((o) => o.value === it.node)) $("vid-node").value = it.node;
+    const normNode = it.node === "colab_gate" ? "colab" : it.node;
+    if (normNode && Array.from($("vid-node").options).some((o) => o.value === normNode)) $("vid-node").value = normNode;
     if (it.steps) $("vid-steps").value = it.steps;
     if (it.guidance != null) $("vid-guidance").value = it.guidance;
     if (it.seed != null) $("vid-seed").value = it.seed;
@@ -781,6 +981,16 @@ async function deleteJobAsset(jobId, modality) {
   if (modality) refreshGallery(modality);
 }
 
+async function refreshV1Models() {
+  try {
+    const data = await apiJson("/v1/models");
+    state.v1Models = Array.isArray(data?.data) ? data.data : [];
+    populateModelSelects();
+  } catch (e) {
+    console.warn("v1/models fetch failed", e);
+  }
+}
+
 async function refreshModels() {
   try {
     const data = await apiJson("/api/models");
@@ -789,6 +999,263 @@ async function refreshModels() {
     renderModelsTable();
   } catch (e) {
     console.error(e);
+  }
+}
+
+async function refreshCatalog(refreshWsl = false) {
+  const wslBtn = $("btn-catalog-refresh-wsl");
+  if (refreshWsl && wslBtn) wslBtn.disabled = true;
+  try {
+    const url = refreshWsl ? "/api/catalog?refresh_wsl=true" : "/api/catalog";
+    const data = await apiJson(url);
+    state.catalog = Array.isArray(data.models) ? data.models : [];
+    state.catalogSummary = data.summary || null;
+    state.catalogLoaded = true;
+    renderModelsTable();
+    renderCustomStudioChips();
+    populateModelSelects();
+  } catch (e) {
+    console.warn("catalog fetch failed", e);
+    renderModelsTable();
+  } finally {
+    if (refreshWsl && wslBtn) wslBtn.disabled = false;
+  }
+}
+
+function watchCatalogJob(jobId, opts = {}) {
+  const showInModal = Boolean(opts.showInModal);
+  if (state.activeCatalogEs) {
+    try { state.activeCatalogEs.close(); } catch { /* noop */ }
+    state.activeCatalogEs = null;
+  }
+  state.activeCatalogJobId = jobId;
+
+  const targets = [
+    {
+      monitor: $("catalog-job-monitor"),
+      step: $("catalog-job-step"),
+      bar: $("catalog-job-bar"),
+      logs: $("catalog-job-logs"),
+      cancelBtn: $("btn-catalog-job-cancel"),
+    },
+  ];
+  if (showInModal) {
+    targets.push({
+      monitor: $("add-model-job-monitor"),
+      step: $("add-model-job-step"),
+      bar: $("add-model-job-bar"),
+      logs: $("add-model-job-logs"),
+      cancelBtn: $("btn-add-model-job-cancel"),
+    });
+  }
+
+  for (const el of targets) {
+    el.monitor?.classList.remove("hidden");
+    if (el.logs) el.logs.textContent = "";
+    if (el.bar) el.bar.style.width = "4%";
+    if (el.step) el.step.textContent = `${jobId} ...`;
+    el.cancelBtn?.classList.remove("hidden");
+  }
+
+  const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/events`);
+  state.activeCatalogEs = es;
+
+  es.addEventListener("log", (ev) => {
+    const d = JSON.parse(ev.data);
+    for (const el of targets) {
+      if (!el.logs) continue;
+      el.logs.textContent += (d.message || "") + "\n";
+      el.logs.scrollTop = el.logs.scrollHeight;
+    }
+  });
+  es.addEventListener("status", (ev) => {
+    const d = JSON.parse(ev.data);
+    for (const el of targets) {
+      if (el.step && d.message) el.step.textContent = d.message;
+      if (el.bar && d.data?.progress_pct != null) {
+        el.bar.style.width = `${Math.min(100, d.data.progress_pct)}%`;
+      }
+    }
+  });
+  const finish = (ev) => {
+    es.close();
+    if (state.activeCatalogEs === es) state.activeCatalogEs = null;
+    state.activeCatalogJobId = null;
+    const d = JSON.parse(ev.data);
+    const st = d.data?.status || d.kind || "done";
+    for (const el of targets) {
+      el.cancelBtn?.classList.add("hidden");
+      if (el.step) el.step.textContent = `${t(`status.${st}`, st)} · ${d.message || ""}`;
+      if (el.bar && d.kind === "done") el.bar.style.width = "100%";
+    }
+    refreshCatalog(false);
+    refreshOverview();
+    if (typeof opts.onDone === "function") opts.onDone(d);
+  };
+  es.addEventListener("done", finish);
+  es.addEventListener("error", (ev) => {
+    if (ev.data) finish(ev);
+  });
+}
+
+async function runColabPrepare() {
+  const btn = $("btn-colab-prepare");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiJson("/api/colab/prepare", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const jobId = res?.job_id || res?.id;
+    if (jobId) {
+      watchCatalogJob(jobId, {
+        showInModal: false,
+        onDone: () => { if (btn) btn.disabled = false; },
+      });
+    } else {
+      if (btn) btn.disabled = false;
+      refreshCatalog(false);
+    }
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    alert(err.message);
+  }
+}
+
+async function deleteCatalogItem(node, id, source) {
+  const deleteFiles = source === "cached";
+  const msg = deleteFiles
+    ? t("catalog.delete_files_confirm", "确定要删除该缓存模型及其磁盘权重文件吗？")
+    : t("catalog.delete_confirm", "确定要从模型中心移除该自定义模型吗？");
+  if (!confirm(msg)) return;
+  const qs = `node=${encodeURIComponent(node)}&id=${encodeURIComponent(id)}&delete_files=${deleteFiles}`;
+  await apiJson(`/api/catalog/item?${qs}`, {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ node, id, delete_files: deleteFiles }),
+  });
+  await refreshCatalog(false);
+}
+
+const ADD_MODEL_EXAMPLES = {
+  mac_local: {
+    chat: ["Qwen/Qwen3-8B-MLX-4bit", "mlx-community/Qwen2.5-14B-Instruct-4bit"],
+    image: ["nativ-community/MiniMax-H3-Image-8bit", "cguldogan/MiniMax-H3-Image-MLX-4bit"],
+    video: ["PipeNetwork/MiniMax-H3-MLX-8bit"],
+    music: ["mlx-community/MiniMax-Music3-8bit", "mlx-community/MiniMax-Music3-4bit"],
+  },
+  wsl_cuda: {
+    chat: ["Qwen/Qwen2.5-7B-Instruct"],
+    image: ["Tongyi-MAI/Z-Image-Turbo", "black-forest-labs/FLUX.1-schnell"],
+    video: ["Wan-AI/Wan2.2-TI2V-5B-Diffusers"],
+    music: ["facebook/musicgen-medium"],
+  },
+  colab: {
+    chat: ["colab/qwen3.8-27b-heretic"],
+    image: ["colab/minimax-h3-image", "https://huggingface.co/owner/repo/resolve/main/model.safetensors"],
+    video: ["colab/minimax-h3-video", "colab/sulphur-3"],
+    music: ["colab/minimax-music3"],
+  },
+};
+
+function renderAddModelExamples() {
+  const wrap = $("add-model-examples");
+  const repoInput = $("add-model-repo");
+  if (!wrap) return;
+  const node = $("add-model-node")?.value || "mac_local";
+  const mod = $("add-model-modality")?.value || "image";
+  const list = ADD_MODEL_EXAMPLES[node]?.[mod] || ADD_MODEL_EXAMPLES.mac_local.image;
+  if (repoInput && list.length) repoInput.placeholder = `e.g. ${list[0]}`;
+  wrap.innerHTML = list
+    .map((ex) => `<button type="button" class="example-chip" data-example-repo="${escapeAttr(ex)}">${escapeHtml(ex)}</button>`)
+    .join("");
+}
+
+function setAddModelNode(node) {
+  const normalized = ["mac_local", "wsl_cuda", "colab"].includes(node) ? node : "mac_local";
+  if ($("add-model-node")) $("add-model-node").value = normalized;
+  $("add-model-node-grid")?.querySelectorAll(".add-node-card").forEach((c) => {
+    c.classList.toggle("active", c.dataset.addNode === normalized);
+  });
+  renderAddModelExamples();
+}
+
+function openAddModelModal() {
+  const initialNode = ["mac_local", "wsl_cuda", "colab"].includes(state.catalogFilter) ? state.catalogFilter : "mac_local";
+  setAddModelNode(initialNode);
+  if ($("add-model-modality")) $("add-model-modality").value = "image";
+  if ($("add-model-repo")) $("add-model-repo").value = "";
+  if ($("add-model-name")) $("add-model-name").value = "";
+  if ($("add-model-steps")) $("add-model-steps").value = "";
+  if ($("add-model-guidance")) $("add-model-guidance").value = "";
+  if ($("add-model-download")) $("add-model-download").checked = true;
+  if ($("add-model-adv")) $("add-model-adv").open = false;
+  $("add-model-feedback")?.classList.add("hidden");
+  $("add-model-job-monitor")?.classList.add("hidden");
+  renderAddModelExamples();
+  $("add-model-modal")?.classList.remove("hidden");
+  $("add-model-repo")?.focus();
+}
+
+function closeAddModelModal() {
+  $("add-model-modal")?.classList.add("hidden");
+}
+
+function showAddModelFeedback(ok, text) {
+  const box = $("add-model-feedback");
+  if (!box) return;
+  box.className = `probe-banner ${ok ? "ok" : "fail"}`;
+  box.textContent = text;
+}
+
+async function submitAddModel(e) {
+  e.preventDefault();
+  const repo = $("add-model-repo").value.trim();
+  if (!repo) {
+    showAddModelFeedback(false, t("catalog.add_need_repo", "请填写模型仓库 ID 或直链 URL"));
+    $("add-model-repo").focus();
+    return;
+  }
+  const name = $("add-model-name").value.trim();
+  const stepsRaw = $("add-model-steps").value.trim();
+  const guidanceRaw = $("add-model-guidance").value.trim();
+  const stepsNum = stepsRaw !== "" ? parseInt(stepsRaw, 10) : null;
+  const guidanceNum = guidanceRaw !== "" ? parseFloat(guidanceRaw) : null;
+
+  const payload = {
+    node: $("add-model-node").value || "mac_local",
+    modality: $("add-model-modality").value || "image",
+    repo_or_url: repo,
+    name: name || null,
+    default_steps: Number.isFinite(stepsNum) ? stepsNum : null,
+    default_guidance: Number.isFinite(guidanceNum) ? guidanceNum : null,
+    download_now: Boolean($("add-model-download").checked),
+  };
+
+  const btn = $("btn-add-model-submit");
+  const origText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = t("catalog.add_submitting", "正在提交...");
+  $("add-model-feedback")?.classList.add("hidden");
+
+  try {
+    const res = await apiJson("/api/catalog/add", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    await refreshCatalog(false);
+    if (res?.job_id) {
+      showAddModelFeedback(true, `${t("catalog.add_saved", "模型已添加到模型中心")} · ${res.job_id}`);
+      watchCatalogJob(res.job_id, { showInModal: true });
+    } else {
+      showAddModelFeedback(true, t("catalog.add_saved", "模型已添加到模型中心"));
+      setTimeout(() => {
+        if (!$("add-model-modal")?.classList.contains("hidden")) closeAddModelModal();
+      }, 650);
+    }
+  } catch (err) {
+    showAddModelFeedback(false, err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = origText;
   }
 }
 
@@ -841,6 +1308,7 @@ async function refreshNodes() {
     if (hasColab) await refreshColabWorkbench();
     renderComputeNodes();
     syncStudioNodeSelects();
+    populateModelSelects();
   } catch (e) {
     grid.innerHTML = `<div class="surface empty-canvas"><div class="empty-title">${escapeHtml(t("nodes.empty", "暂未配置算力节点"))}</div><div class="empty-sub">${escapeHtml(e.message)}</div></div>`;
   }
@@ -2362,6 +2830,7 @@ function bindEvents() {
       $("meta-modal").classList.add("hidden");
       $("node-modal").classList.add("hidden");
       $("about-modal").classList.add("hidden");
+      closeAddModelModal();
       return;
     }
     if ((e.metaKey || e.altKey) && e.key >= "1" && e.key <= "7") {
@@ -2545,10 +3014,12 @@ function bindEvents() {
     if (!c) return;
     $("img-presets").querySelectorAll(".chip").forEach((x) => x.classList.remove("active"));
     c.classList.add("active");
-    $("img-node").value = c.dataset.node;
-    $("img-model").value = c.dataset.model;
-    $("img-steps").value = c.dataset.steps;
-    $("img-guidance").value = c.dataset.guidance;
+    if (c.dataset.node && Array.from($("img-node").options).some((o) => o.value === c.dataset.node)) {
+      $("img-node").value = c.dataset.node;
+    }
+    if (c.dataset.model) $("img-model").value = c.dataset.model;
+    if (c.dataset.steps != null && c.dataset.steps !== "") $("img-steps").value = c.dataset.steps;
+    if (c.dataset.guidance != null && c.dataset.guidance !== "") $("img-guidance").value = c.dataset.guidance;
   });
   $("img-ratio-group").addEventListener("click", (e) => {
     const b = e.target.closest(".seg-btn");
@@ -2563,9 +3034,12 @@ function bindEvents() {
     if (!c) return;
     $("vid-presets").querySelectorAll(".chip").forEach((x) => x.classList.remove("active"));
     c.classList.add("active");
-    $("vid-node").value = c.dataset.node;
-    $("vid-model").value = c.dataset.model;
-    $("vid-steps").value = c.dataset.steps;
+    if (c.dataset.node && Array.from($("vid-node").options).some((o) => o.value === c.dataset.node)) {
+      $("vid-node").value = c.dataset.node;
+    }
+    if (c.dataset.model) $("vid-model").value = c.dataset.model;
+    if (c.dataset.steps != null && c.dataset.steps !== "") $("vid-steps").value = c.dataset.steps;
+    if (c.dataset.guidance != null && c.dataset.guidance !== "") $("vid-guidance").value = c.dataset.guidance;
     if (c.dataset.frames) $("vid-frames").value = c.dataset.frames;
     if (c.dataset.fps) $("vid-fps").value = c.dataset.fps;
     if (c.dataset.size) {
@@ -2649,7 +3123,10 @@ function bindEvents() {
     b.classList.add("active");
     document.querySelectorAll(".models-pane").forEach((p) => p.classList.toggle("active", p.id === `mtab-${b.dataset.mtab}`));
     if (b.dataset.mtab === "nodes") refreshNodes();
-    if (b.dataset.mtab === "local") refreshModels();
+    if (b.dataset.mtab === "local") {
+      refreshModels();
+      refreshCatalog(false);
+    }
     if (b.dataset.mtab === "cache") refreshWslCache(false);
     if (b.dataset.mtab === "flows") refreshWorkflows();
   });
@@ -2735,8 +3212,60 @@ function bindEvents() {
     a.click();
   });
 
-  $("btn-refresh-models").addEventListener("click", refreshModels);
+  $("btn-refresh-models").addEventListener("click", () => {
+    refreshModels();
+    refreshCatalog(false);
+    refreshV1Models();
+  });
+  $("btn-catalog-refresh-wsl").addEventListener("click", () => refreshCatalog(true));
+  $("btn-colab-prepare").addEventListener("click", runColabPrepare);
+  $("btn-add-model").addEventListener("click", openAddModelModal);
+  $("btn-add-model-close").addEventListener("click", closeAddModelModal);
+  $("btn-add-model-cancel").addEventListener("click", closeAddModelModal);
+  $("add-model-modal").addEventListener("click", (e) => {
+    if (e.target.id === "add-model-modal") closeAddModelModal();
+  });
+  $("add-model-node-grid").addEventListener("click", (e) => {
+    const card = e.target.closest(".add-node-card");
+    if (card) setAddModelNode(card.dataset.addNode);
+  });
+  $("add-model-modality").addEventListener("change", renderAddModelExamples);
+  $("add-model-examples").addEventListener("click", (e) => {
+    const ex = e.target.closest("button[data-example-repo]");
+    if (!ex) return;
+    $("add-model-repo").value = ex.dataset.exampleRepo;
+    $("add-model-repo").focus();
+  });
+  $("add-model-form").addEventListener("submit", submitAddModel);
+  const cancelCatalogJob = () => {
+    if (state.activeCatalogJobId) apiJson(`/api/jobs/${encodeURIComponent(state.activeCatalogJobId)}/cancel`, { method: "POST" });
+  };
+  $("btn-catalog-job-cancel").addEventListener("click", cancelCatalogJob);
+  $("btn-add-model-job-cancel").addEventListener("click", cancelCatalogJob);
+
+  $("catalog-filter-pills").addEventListener("click", (e) => {
+    const pillBtn = e.target.closest("button[data-catalog-filter]");
+    if (!pillBtn) return;
+    state.catalogFilter = pillBtn.dataset.catalogFilter || "all";
+    $("catalog-filter-pills").querySelectorAll("button[data-catalog-filter]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.catalogFilter === state.catalogFilter);
+    });
+    renderModelsTable();
+  });
+
   $("models-tbody").addEventListener("click", async (e) => {
+    const delBtn = e.target.closest("button[data-cat-del-id]");
+    if (delBtn) {
+      delBtn.disabled = true;
+      try {
+        await deleteCatalogItem(delBtn.dataset.catDelNode, delBtn.dataset.catDelId, delBtn.dataset.catDelSource);
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        if (delBtn.isConnected) delBtn.disabled = false;
+      }
+      return;
+    }
     const btn = e.target.closest("button[data-mact]");
     if (!btn) return;
     btn.disabled = true;
@@ -2746,7 +3275,7 @@ function bindEvents() {
         headers: { "Content-Type": "application/json" },
         body: btn.dataset.mact === "pin" ? JSON.stringify({ pinned: btn.dataset.pinned === "true" }) : "{}",
       });
-      await refreshModels();
+      await Promise.all([refreshModels(), refreshCatalog(false)]);
     } catch (err) { alert(err.message); } finally { btn.disabled = false; }
   });
 
@@ -2766,6 +3295,6 @@ function bindEvents() {
   bindEvents();
   applyLedgerCollapseState();
   await loadLocale(state.locale);
-  await Promise.all([refreshOverview(), refreshVoices(), refreshNodes(), loadVersionInfo()]);
+  await Promise.all([refreshOverview(), refreshVoices(), refreshNodes(), refreshV1Models(), refreshCatalog(false), loadVersionInfo()]);
   connectTelemetrySse();
 })();

@@ -313,7 +313,7 @@
           <div>
             <div class="kicker" data-i18n="image.kicker">IMAGE STUDIO</div>
             <h1 data-i18n="image.title">生图工坊</h1>
-            <p data-i18n="image.desc">按需调度 WSL 4070 Ti Super 或 Mac 本地 MLX，任务结束自动清空显存。</p>
+            <p data-i18n="image.desc">按需调度 WSL 4070 Ti Super、Mac 本地 MLX 与 Colab 云端 GPU，任务结束自动释放显存。</p>
           </div>
         </header>
 
@@ -322,6 +322,7 @@
             <button type="button" class="chip active" data-node="wsl_cuda" data-model="Tongyi-MAI/Z-Image-Turbo" data-steps="8" data-guidance="0.0">WSL · Z-Image-Turbo (快)</button>
             <button type="button" class="chip" data-node="mac_local" data-model="nativ-community/MiniMax-H3-Image-8bit" data-steps="6" data-guidance="0.0">Mac · MiniMax-H3-Image 8-bit</button>
             <button type="button" class="chip" data-node="mac_local" data-model="cguldogan/MiniMax-H3-Image-MLX-4bit" data-steps="6" data-guidance="0.0">Mac · MiniMax-H3-Image 4-bit</button>
+            <button type="button" class="chip chip-colab" data-node="colab" data-model="colab/minimax-h3-image" data-steps="6" data-guidance="0.0">Colab · MiniMax-H3-Image (2K 精品)</button>
           </div>
           <textarea id="img-prompt" rows="3" placeholder="描述你想生成的画面（中英文均可，可附带参考图进行图生图编辑）..."></textarea>
           <div id="img-ref-preview" class="attach-bar hidden"></div>
@@ -350,7 +351,7 @@
           </div>
           <div class="inline-drawer hidden" id="img-opts-drawer">
             <div class="mini-field wide"><label>自定义模型（HF / ModelScope / 无审查权重）</label><input id="img-model" type="text" value="Tongyi-MAI/Z-Image-Turbo" /></div>
-            <div class="mini-field"><label>节点</label><select id="img-node"><option value="wsl_cuda">WSL 4070 Ti Super</option><option value="mac_local">Mac M5 Max MLX</option></select></div>
+            <div class="mini-field"><label>节点</label><select id="img-node"><option value="wsl_cuda">WSL 4070 Ti Super</option><option value="mac_local">Mac M5 Max MLX</option><option value="colab" data-i18n="node.colab_gpu">Colab 弹性云端 GPU</option></select></div>
             <div class="mini-field"><label>Steps</label><input id="img-steps" type="number" value="8" min="1" max="60" /></div>
             <div class="mini-field"><label>Guidance</label><input id="img-guidance" type="number" step="0.5" value="0.0" /></div>
             <div class="mini-field"><label>Seed (-1 随机)</label><input id="img-seed" type="number" value="-1" /></div>
@@ -381,7 +382,7 @@
           <div>
             <div class="kicker" data-i18n="video.kicker">VIDEO STUDIO</div>
             <h1 data-i18n="video.title">生视频工坊</h1>
-            <p data-i18n="video.desc">支持 WSL Wan2.2、Mac MiniMax-H3 MLX 与自定义加速 LoRA。</p>
+            <p data-i18n="video.desc">支持 WSL Wan2.2、Mac MiniMax-H3 MLX、Colab 云端音画同步与自定义加速 LoRA。</p>
           </div>
         </header>
 
@@ -390,6 +391,8 @@
             <button type="button" class="chip active" data-node="wsl_cuda" data-model="Wan-AI/Wan2.2-TI2V-5B-Diffusers" data-steps="40" data-frames="49" data-fps="24" data-size="1280x704">WSL · Wan2.2 5B 720P 精品 (40步)</button>
             <button type="button" class="chip" data-node="wsl_cuda" data-model="Wan-AI/Wan2.2-TI2V-5B-Diffusers" data-steps="32" data-frames="49" data-fps="24" data-size="960x544">WSL · Wan2.2 5B 均衡 (32步)</button>
             <button type="button" class="chip" data-node="mac_local" data-model="PipeNetwork/MiniMax-H3-MLX-8bit" data-steps="24" data-frames="49" data-fps="24" data-size="1280x704">Mac · MiniMax-H3 8-bit (音画同步)</button>
+            <button type="button" class="chip chip-colab" data-node="colab" data-model="colab/minimax-h3-video" data-steps="8" data-frames="121" data-fps="24" data-size="1280x704">Colab · MiniMax-H3 (音画同步)</button>
+            <button type="button" class="chip chip-colab" data-node="colab" data-model="colab/sulphur-3" data-steps="8" data-frames="121" data-fps="24" data-size="1280x704">Colab · Sulphur-3 (无审查有声)</button>
           </div>
           <textarea id="vid-prompt" rows="3" placeholder="详细描述主体、动作节奏、镜头运镜与光影氛围（支持附带首帧图生成 I2V 视频）..."></textarea>
           <div id="vid-ref-preview" class="attach-bar hidden"></div>
@@ -417,7 +420,7 @@
           </div>
           <div class="inline-drawer hidden" id="vid-opts-drawer">
             <div class="mini-field wide"><label>模型（HF / ModelScope / 自定义）</label><input id="vid-model" type="text" value="Wan-AI/Wan2.2-TI2V-5B-Diffusers" /></div>
-            <div class="mini-field"><label>节点</label><select id="vid-node"><option value="wsl_cuda">WSL 4070 Ti Super</option><option value="mac_local">Mac M5 Max MLX</option></select></div>
+            <div class="mini-field"><label>节点</label><select id="vid-node"><option value="wsl_cuda">WSL 4070 Ti Super</option><option value="mac_local">Mac M5 Max MLX</option><option value="colab" data-i18n="node.colab_gpu">Colab 弹性云端 GPU</option></select></div>
             <div class="mini-field"><label>帧数 (4k+1)</label><input id="vid-frames" type="number" value="49" min="9" max="121" step="4" /></div>
             <div class="mini-field"><label>FPS</label><input id="vid-fps" type="number" value="24" min="8" max="30" /></div>
             <div class="mini-field"><label>Steps</label><input id="vid-steps" type="number" value="40" min="4" max="60" /></div>
@@ -634,11 +637,11 @@
           <div>
             <div class="kicker" data-i18n="models.kicker">NODES &amp; WORKFLOWS</div>
             <h1 data-i18n="models.title">算力与工作流</h1>
-            <p data-i18n="models.desc">管理本地模型热驻、WSL 磁盘缓存与 Agent PEP 723 脚本任务。</p>
+            <p data-i18n="models.desc">统一管理全节点模型、WSL 磁盘缓存与 Agent PEP 723 脚本任务。</p>
           </div>
           <div class="seg-tabs" id="models-tabs">
             <button class="seg-tab active" data-mtab="nodes" data-i18n="tab.compute_nodes">算力节点</button>
-            <button class="seg-tab" data-mtab="local" data-i18n="tab.local_models">本地模型</button>
+            <button class="seg-tab" data-mtab="local" data-i18n="tab.local_models">模型中心</button>
             <button class="seg-tab" data-mtab="cache" data-i18n="tab.wsl_cache">WSL 缓存</button>
             <button class="seg-tab" data-mtab="flows" data-i18n="tab.workflows">Agent 工作流</button>
           </div>
@@ -659,21 +662,53 @@
         </div>
 
         <div class="models-pane" id="mtab-local">
-          <section class="surface">
-            <div class="section-head">
-              <h2>Splash 自适应模型池</h2>
-              <button class="btn-soft" id="btn-refresh-models" data-i18n="action.refresh">刷新</button>
+          <section class="surface stack">
+            <div class="catalog-toolbar">
+              <div class="catalog-filter-pills" id="catalog-filter-pills" role="tablist">
+                <button type="button" class="chip active" data-catalog-filter="all">
+                  <span data-i18n="catalog.filter_all">全部</span>
+                  <span class="filter-count" id="catalog-count-all">0</span>
+                </button>
+                <button type="button" class="chip" data-catalog-filter="mac_local">
+                  <span data-i18n="catalog.filter_mac">本机 Mac</span>
+                  <span class="filter-count" id="catalog-count-mac">0</span>
+                </button>
+                <button type="button" class="chip" data-catalog-filter="wsl_cuda">
+                  <span data-i18n="catalog.filter_wsl">远端 WSL</span>
+                  <span class="filter-count" id="catalog-count-wsl">0</span>
+                </button>
+                <button type="button" class="chip" data-catalog-filter="colab">
+                  <span data-i18n="catalog.filter_colab">云端 Colab</span>
+                  <span class="filter-count" id="catalog-count-colab">0</span>
+                </button>
+              </div>
+              <div class="inline-actions">
+                <button type="button" class="btn-soft" id="btn-catalog-refresh-wsl" data-i18n="catalog.refresh_wsl">刷新 WSL 缓存</button>
+                <button type="button" class="btn-soft" id="btn-colab-prepare" data-i18n="catalog.sync_gdrive">0 CU 同步 GDrive</button>
+                <button type="button" class="btn-soft" id="btn-refresh-models" data-i18n="action.refresh">刷新</button>
+                <button type="button" class="btn-cta" id="btn-add-model" data-i18n="catalog.add_model">+ 添加新模型</button>
+              </div>
             </div>
+
+            <div class="job-strip hidden" id="catalog-job-monitor">
+              <div class="node-foot-row">
+                <span id="catalog-job-step">准备中...</span>
+                <button type="button" class="link-btn hidden" id="btn-catalog-job-cancel" data-i18n="action.cancel">取消</button>
+              </div>
+              <div class="meter"><div class="meter-bar amber" id="catalog-job-bar" style="width:0%"></div></div>
+              <details class="log-toggle" open><summary>运行日志</summary><pre class="log-box" id="catalog-job-logs"></pre></details>
+            </div>
+
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>模型 ID</th>
-                    <th>架构族</th>
-                    <th>端口</th>
-                    <th>状态</th>
-                    <th>在途</th>
-                    <th>操作</th>
+                    <th data-i18n="catalog.col_model">模型 / 仓库</th>
+                    <th data-i18n="catalog.col_node">节点</th>
+                    <th data-i18n="catalog.col_modality">模态</th>
+                    <th data-i18n="catalog.col_size">占用</th>
+                    <th data-i18n="catalog.col_status">状态</th>
+                    <th data-i18n="catalog.col_actions">操作</th>
                   </tr>
                 </thead>
                 <tbody id="models-tbody"></tbody>
@@ -974,6 +1009,100 @@ print("GPU:", gpu)
         </div>
         <div class="about-release-notes hidden" id="about-release-notes"></div>
       </div>
+    </div>
+  </div>
+
+  <!-- Add / Pull Model Modal -->
+  <div class="modal-backdrop hidden" id="add-model-modal">
+    <div class="modal-card add-model-modal-card surface" role="dialog" aria-modal="true" aria-labelledby="add-model-title">
+      <div class="section-head" style="margin-bottom:8px">
+        <div>
+          <h2 id="add-model-title" data-i18n="catalog.add_title">添加 / 拉取新模型</h2>
+          <div class="node-foot" data-i18n="catalog.add_sub">将 ModelScope、HuggingFace 或直链模型注册到 Mira，并可选立即后台拉取权重。</div>
+        </div>
+        <button type="button" class="btn-soft" id="btn-add-model-close" data-i18n="action.close">关闭</button>
+      </div>
+
+      <form id="add-model-form" class="stack" novalidate>
+        <div class="mini-field">
+          <label data-i18n="catalog.add_node_label">1. 目标算力节点</label>
+          <div class="add-node-grid" id="add-model-node-grid">
+            <button type="button" class="add-node-card active" data-add-node="mac_local">
+              <div class="add-node-title" data-i18n="catalog.add_node_mac">本机 Mac (Splash / MLX)</div>
+              <div class="add-node-desc" data-i18n="catalog.add_node_mac_desc">本地统一内存 MLX 推理与 Splash 对话池</div>
+            </button>
+            <button type="button" class="add-node-card" data-add-node="wsl_cuda">
+              <div class="add-node-title" data-i18n="catalog.add_node_wsl">远端 WSL CUDA</div>
+              <div class="add-node-desc" data-i18n="catalog.add_node_wsl_desc">按需独显 Diffusers 权重缓存</div>
+            </button>
+            <button type="button" class="add-node-card" data-add-node="colab">
+              <div class="add-node-title" data-i18n="catalog.add_node_colab">云端 Colab</div>
+              <div class="add-node-desc" data-i18n="catalog.add_node_colab_desc">ComfyUI / GDrive 弹性大显存权重</div>
+            </button>
+          </div>
+          <input type="hidden" id="add-model-node" value="mac_local" />
+        </div>
+
+        <div class="node-form-grid">
+          <div class="mini-field">
+            <label for="add-model-modality" data-i18n="catalog.add_modality_label">2. 模型模态</label>
+            <select id="add-model-modality">
+              <option value="chat" data-i18n="catalog.mod_chat">对话 LLM</option>
+              <option value="image" data-i18n="catalog.mod_image">生图</option>
+              <option value="video" data-i18n="catalog.mod_video">生视频</option>
+              <option value="music" data-i18n="catalog.mod_music">音乐</option>
+            </select>
+          </div>
+          <div class="mini-field">
+            <label for="add-model-name" data-i18n="catalog.add_name_label">显示名称（可选）</label>
+            <input id="add-model-name" type="text" data-i18n-placeholder="catalog.add_name_placeholder" placeholder="留空自动从仓库名推导" />
+          </div>
+        </div>
+
+        <div class="mini-field">
+          <label for="add-model-repo" data-i18n="catalog.add_repo_label">3. ModelScope / HuggingFace 仓库 ID 或直链 URL</label>
+          <input id="add-model-repo" type="text" class="mono-input" placeholder="e.g. mlx-community/MiniMax-Music3-4bit" required />
+          <div class="add-model-examples">
+            <span class="add-examples-label" data-i18n="catalog.add_examples_label">示例（点击填入）：</span>
+            <div class="add-examples-chips" id="add-model-examples"></div>
+          </div>
+        </div>
+
+        <details class="node-adv-details" id="add-model-adv">
+          <summary data-i18n="catalog.add_advanced">默认生成参数（可选：Steps / Guidance）</summary>
+          <div class="node-form-grid" style="margin-top:12px">
+            <div class="mini-field">
+              <label for="add-model-steps" data-i18n="catalog.add_steps">默认 Steps</label>
+              <input id="add-model-steps" type="number" min="1" max="100" step="1" placeholder="8" />
+            </div>
+            <div class="mini-field">
+              <label for="add-model-guidance" data-i18n="catalog.add_guidance">默认 Guidance</label>
+              <input id="add-model-guidance" type="number" min="0" max="20" step="0.5" placeholder="0.0" />
+            </div>
+          </div>
+        </details>
+
+        <label class="check-pill">
+          <input type="checkbox" id="add-model-download" checked />
+          <span data-i18n="catalog.add_download_now">立即后台拉取权重（优先国内 ModelScope 镜像）</span>
+        </label>
+
+        <div class="probe-banner hidden" id="add-model-feedback"></div>
+
+        <div class="job-strip hidden" id="add-model-job-monitor">
+          <div class="node-foot-row">
+            <span id="add-model-job-step">准备中...</span>
+            <button type="button" class="link-btn hidden" id="btn-add-model-job-cancel" data-i18n="action.cancel">取消</button>
+          </div>
+          <div class="meter"><div class="meter-bar amber" id="add-model-job-bar" style="width:0%"></div></div>
+          <details class="log-toggle" open><summary>运行日志</summary><pre class="log-box" id="add-model-job-logs"></pre></details>
+        </div>
+
+        <div class="composer-bar" style="margin-top:4px">
+          <button type="button" class="btn-soft" id="btn-add-model-cancel" data-i18n="action.cancel">取消</button>
+          <button type="submit" class="btn-cta" id="btn-add-model-submit" data-i18n="catalog.add_submit">添加模型</button>
+        </div>
+      </form>
     </div>
   </div>
 
