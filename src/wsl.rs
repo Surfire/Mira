@@ -13,10 +13,12 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::config::{MiraConfig, NodeConfig, expand_tilde};
+use crate::config::{MiraConfig, NodeConfig, expand_tilde, parse_duration_secs};
 use crate::jobs::JobRegistry;
 use crate::ledger::{JobRecord, Ledger, WorkflowRecord};
 use crate::telemetry::{TelemetryHub, WslGpuTelemetry};
+
+const WSL_WARM_PORT: u16 = 18091;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImageGenRequest {
@@ -50,7 +52,7 @@ fn default_img_height() -> u32 {
     1024
 }
 fn default_img_steps() -> u32 {
-    9
+    8
 }
 fn default_lora_scale() -> f32 {
     1.0
@@ -86,19 +88,19 @@ pub struct VideoGenRequest {
 }
 
 fn default_vid_width() -> u32 {
-    832
+    640
 }
 fn default_vid_height() -> u32 {
-    480
+    384
 }
 fn default_vid_frames() -> u32 {
-    49
+    25
 }
 fn default_vid_fps() -> u32 {
     16
 }
 fn default_vid_steps() -> u32 {
-    20
+    16
 }
 fn default_vid_guidance() -> f32 {
     5.0
@@ -117,7 +119,6 @@ pub struct WorkflowRunRequest {
     pub model: Option<String>,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
-    /// Optional local input files to upload into remote job workspace (`filename -> base64` or local path via CLI).
     #[serde(default)]
     pub input_files: Vec<WorkflowInputFile>,
 }
@@ -162,7 +163,6 @@ pub struct WslRunner {
     jobs: Arc<JobRegistry>,
     ledger: Arc<Ledger>,
     telemetry: Arc<TelemetryHub>,
-    /// Serialize heavy GPU runs on single 16 GB RTX card so jobs never OOM each other.
     gpu_lock: AsyncMutex<()>,
 }
 
@@ -221,7 +221,6 @@ impl WslRunner {
         "if [ -x \"$HOME/.local/bin/uv\" ]; then echo \"$HOME/.local/bin/uv\"; else command -v uv; fi".to_string()
     }
 
-    /// Lightweight idle/active GPU telemetry probe without launching any Python or GPU workload.
     pub async fn probe_gpu(&self, active_job_id: Option<String>) -> WslGpuTelemetry {
         let Ok((cfg, host)) = self.require_cfg() else {
             return WslGpuTelemetry {
@@ -272,6 +271,21 @@ impl WslRunner {
         let snap = parse_nvidia_smi_csv(&line, active_job_id);
         self.telemetry.update_wsl(snap.clone());
         snap
+    }
+
+    /// Immediately shut down any warm WSL worker and verify VRAM drops back to idle.
+    pub async fn unload_warm_worker(&self) -> Result<WslGpuTelemetry> {
+        let (_, host) = self.require_cfg()?;
+        let cmd = format!(
+            "curl -fsS --max-time 3 -X POST http://127.0.0.1:{WSL_WARM_PORT}/shutdown >/dev/null 2>&1 || true; \
+             if [ -f /tmp/mira-warm/pgid ]; then PGID=$(cat /tmp/mira-warm/pgid); kill -TERM -$PGID 2>/dev/null || true; sleep 0.5; kill -KILL -$PGID 2>/dev/null || true; rm -f /tmp/mira-warm/pgid; fi"
+        );
+        let _ = Command::new("ssh")
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, &cmd])
+            .output()
+            .await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        Ok(self.probe_gpu(None).await)
     }
 
     pub async fn inspect_cache(&self, prune: bool) -> Result<WslCacheReport> {
@@ -363,12 +377,9 @@ print(json.dumps(dict(
         Ok(report)
     }
 
-    /// Spawn a standardized image generation job on WSL using `workers/wsl_cuda_runner.py`.
+    /// Spawn a standardized image job using the warm Idle-TTL CUDA worker on WSL.
     pub fn spawn_image_job(self: &Arc<Self>, req: ImageGenRequest) -> Result<String> {
         let (cfg, _) = self.require_cfg()?;
-        let runner_path = self.workers_dir.join("wsl_cuda_runner.py");
-        let script = fs::read_to_string(&runner_path)
-            .with_context(|| format!("missing {}", runner_path.display()))?;
         let model = req
             .model
             .clone()
@@ -382,118 +393,537 @@ print(json.dumps(dict(
                 3.5
             }
         });
-
-        let mut args = vec![
-            "--task".to_string(),
-            "image".to_string(),
-            "--model".to_string(),
-            model.clone(),
-            "--prompt".to_string(),
-            req.prompt.clone(),
-            "--width".to_string(),
-            req.width.to_string(),
-            "--height".to_string(),
-            req.height.to_string(),
-            "--steps".to_string(),
-            req.steps.to_string(),
-            "--guidance".to_string(),
-            guidance.to_string(),
-        ];
-        if let Some(neg) = req.negative_prompt.filter(|s| !s.trim().is_empty()) {
-            args.push("--negative-prompt".to_string());
-            args.push(neg);
-        }
-        if let Some(seed) = req.seed {
-            args.push("--seed".to_string());
-            args.push(seed.to_string());
-        }
-        if let Some(lora) = req.lora.filter(|s| !s.trim().is_empty()) {
-            args.push("--lora".to_string());
-            args.push(lora);
-            args.push("--lora-scale".to_string());
-            args.push(req.lora_scale.to_string());
-        }
-
-        self.spawn_workflow_job(WorkflowRunRequest {
-            name: "wsl_cuda_runner.py (image)".to_string(),
-            script,
-            args,
-            modality: "image".to_string(),
-            model: Some(model),
-            timeout_secs: 1800,
-            input_files: Vec::new(),
-        })
+        let payload = serde_json::json!({
+            "task": "image",
+            "model": model,
+            "prompt": req.prompt,
+            "negative_prompt": req.negative_prompt.unwrap_or_default(),
+            "width": req.width,
+            "height": req.height,
+            "steps": req.steps,
+            "guidance": guidance,
+            "seed": req.seed.unwrap_or(-1),
+            "lora": req.lora.unwrap_or_default(),
+            "lora_scale": req.lora_scale,
+            "quant": "auto",
+            "offload": "auto",
+        });
+        self.spawn_warm_media_job("image", model, payload, 1800)
     }
 
-    /// Spawn a standardized video generation job on WSL using `workers/wsl_cuda_runner.py`.
+    /// Spawn a standardized video job using the warm Idle-TTL CUDA worker on WSL.
     pub fn spawn_video_job(self: &Arc<Self>, req: VideoGenRequest) -> Result<String> {
         let (cfg, _) = self.require_cfg()?;
-        let runner_path = self.workers_dir.join("wsl_cuda_runner.py");
-        let script = fs::read_to_string(&runner_path)
-            .with_context(|| format!("missing {}", runner_path.display()))?;
         let model = req
             .model
             .clone()
             .filter(|m| !m.trim().is_empty())
             .or_else(|| cfg.default_video_model.clone())
             .unwrap_or_else(|| "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_string());
-
-        let mut args = vec![
-            "--task".to_string(),
-            "video".to_string(),
-            "--model".to_string(),
-            model.clone(),
-            "--prompt".to_string(),
-            req.prompt.clone(),
-            "--width".to_string(),
-            req.width.to_string(),
-            "--height".to_string(),
-            req.height.to_string(),
-            "--num-frames".to_string(),
-            req.num_frames.to_string(),
-            "--fps".to_string(),
-            req.fps.to_string(),
-            "--steps".to_string(),
-            req.steps.to_string(),
-            "--guidance".to_string(),
-            req.guidance.to_string(),
-        ];
-        if let Some(neg) = req.negative_prompt.filter(|s| !s.trim().is_empty()) {
-            args.push("--negative-prompt".to_string());
-            args.push(neg);
-        }
-        if let Some(seed) = req.seed {
-            args.push("--seed".to_string());
-            args.push(seed.to_string());
-        }
-        if let Some(lora) = req.lora.filter(|s| !s.trim().is_empty()) {
-            args.push("--lora".to_string());
-            args.push(lora);
-            args.push("--lora-scale".to_string());
-            args.push(req.lora_scale.to_string());
-        }
-
-        self.spawn_workflow_job(WorkflowRunRequest {
-            name: "wsl_cuda_runner.py (video)".to_string(),
-            script,
-            args,
-            modality: "video".to_string(),
-            model: Some(model),
-            timeout_secs: 3600,
-            input_files: Vec::new(),
-        })
+        let payload = serde_json::json!({
+            "task": "video",
+            "model": model,
+            "prompt": req.prompt,
+            "negative_prompt": req.negative_prompt.unwrap_or_default(),
+            "width": req.width,
+            "height": req.height,
+            "num_frames": req.num_frames,
+            "fps": req.fps,
+            "steps": req.steps,
+            "guidance": req.guidance,
+            "seed": req.seed.unwrap_or(-1),
+            "lora": req.lora.unwrap_or_default(),
+            "lora_scale": req.lora_scale,
+            "quant": "auto",
+            "offload": "auto",
+        });
+        self.spawn_warm_media_job("video", model, payload, 3600)
     }
 
-    /// Spawn an arbitrary Agent-authored PEP 723 Python workflow on WSL with full isolation,
-    /// live SSE logs, live `nvidia-smi` telemetry, artifact retrieval, and 100% VRAM cleanup.
+    fn spawn_warm_media_job(
+        self: &Arc<Self>,
+        modality: &str,
+        model: String,
+        payload: serde_json::Value,
+        timeout_secs: u64,
+    ) -> Result<String> {
+        let _ = self.require_cfg()?;
+        let prefix = if modality == "image" { "img" } else { "vid" };
+        let job_id = format!("{prefix}-{}", &Uuid::new_v4().to_string()[..8]);
+        let cancel_rx = self.jobs.create_job(
+            job_id.clone(),
+            modality.to_string(),
+            self.node_name.clone(),
+            model.clone(),
+        );
+        let runner = Arc::clone(self);
+        let jid = job_id.clone();
+        let modality_str = modality.to_string();
+        tokio::spawn(async move {
+            runner
+                .execute_warm_media(jid, modality_str, model, payload, timeout_secs, cancel_rx)
+                .await;
+        });
+        Ok(job_id)
+    }
+
+    async fn ensure_warm_worker(&self, job_id: &str, cfg: &NodeConfig, host: &str) -> Result<()> {
+        // Fast check: is warm worker already alive on WSL?
+        let check = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                host,
+                &format!("curl -fsS --max-time 2 http://127.0.0.1:{WSL_WARM_PORT}/health"),
+            ])
+            .output()
+            .await;
+        if let Ok(out) = check
+            && out.status.success()
+        {
+            self.jobs.push_log(
+                job_id,
+                "[mira-wsl] warm CUDA worker already hot (0s boot)".to_string(),
+            );
+            return Ok(());
+        }
+
+        // Upload latest wsl_cuda_runner.py and launch detached warm server with idle_ttl
+        self.jobs
+            .set_progress(job_id, 2.0, "starting warm WSL CUDA worker".to_string());
+        let runner_path = self.workers_dir.join("wsl_cuda_runner.py");
+        let script = fs::read_to_string(&runner_path)
+            .with_context(|| format!("missing {}", runner_path.display()))?;
+
+        let mut up = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                host,
+                "mkdir -p /tmp/mira-warm && cat > /tmp/mira-warm/runner.py",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = up.stdin.take() {
+            stdin.write_all(script.as_bytes()).await?;
+            stdin.shutdown().await?;
+        }
+        let up_out = up.wait_with_output().await?;
+        if !up_out.status.success() {
+            return Err(anyhow!("failed to upload warm CUDA runner"));
+        }
+
+        let cache_dir = cfg
+            .model_cache_dir
+            .clone()
+            .unwrap_or_else(|| "~/.cache/mira/models".to_string());
+        let hf_endpoint = cfg
+            .hf_endpoint
+            .clone()
+            .unwrap_or_else(|| "https://hf-mirror.com".to_string());
+        let idle_ttl = parse_duration_secs(cfg.idle_ttl.as_deref().unwrap_or("3m"), 180).max(30);
+        let uv_expr = Self::uv_bin_expr(cfg);
+        let prefer_ms = if hf_endpoint.contains("hf-mirror") {
+            "1"
+        } else {
+            "0"
+        };
+        let uv_idx = if hf_endpoint.contains("hf-mirror") {
+            "export UV_DEFAULT_INDEX='https://pypi.tuna.tsinghua.edu.cn/simple';"
+        } else {
+            ""
+        };
+
+        let start_cmd = format!(
+            "export PATH=\"$HOME/.local/bin:/usr/lib/wsl/lib:/usr/local/cuda/bin:$PATH\"; \
+             CACHE_ROOT=$(eval echo {cache_dir}); \
+             export MIRA_MODEL_CACHE=\"$CACHE_ROOT\"; \
+             export HF_HOME=\"$CACHE_ROOT/hf\"; \
+             export MODELSCOPE_CACHE=\"$CACHE_ROOT/modelscope\"; \
+             export UV_CACHE_DIR=\"$CACHE_ROOT/uv\"; \
+             export HF_ENDPOINT={hf_ep}; \
+             export MIRA_PREFER_MODELSCOPE={prefer_ms}; \
+             {uv_idx} \
+             export PYTHONUNBUFFERED=1; \
+             mkdir -p \"$HF_HOME\" \"$MODELSCOPE_CACHE\" \"$UV_CACHE_DIR\" /tmp/mira-warm; \
+             UV_BIN=$({uv_expr}); \
+             nohup setsid bash -c 'echo $$ > /tmp/mira-warm/pgid; exec \"$@\"' _ \
+               \"$UV_BIN\" run --script /tmp/mira-warm/runner.py --serve --port {WSL_WARM_PORT} --idle-ttl {idle_ttl} \
+               >/tmp/mira-warm/worker.log 2>&1 </dev/null &",
+            cache_dir = shell_quote(&cache_dir),
+            hf_ep = shell_quote(&hf_endpoint),
+        );
+
+        let _ = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                host,
+                &start_cmd,
+            ])
+            .output()
+            .await?;
+
+        // Wait up to 180s for uv/torchao install & server boot
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while Instant::now() < deadline {
+            let hc = Command::new("ssh")
+                .args([
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "ConnectTimeout=4",
+                    host,
+                    &format!("curl -fsS --max-time 2 http://127.0.0.1:{WSL_WARM_PORT}/health"),
+                ])
+                .output()
+                .await;
+            if let Ok(o) = hc
+                && o.status.success()
+            {
+                self.jobs.push_log(
+                    job_id,
+                    format!("[mira-wsl] warm CUDA worker ready (idle_ttl={idle_ttl}s)"),
+                );
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        Err(anyhow!(
+            "timed out waiting for warm WSL CUDA worker to boot"
+        ))
+    }
+
+    async fn execute_warm_media(
+        self: Arc<Self>,
+        job_id: String,
+        modality: String,
+        model_label: String,
+        mut payload: serde_json::Value,
+        timeout_secs: u64,
+        mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let Ok((cfg, host)) = self.require_cfg() else {
+            self.jobs.finish_job(
+                &job_id,
+                "failed",
+                Vec::new(),
+                Some("WSL disabled".to_string()),
+            );
+            return;
+        };
+        let cfg = cfg.clone();
+        let host = host.to_string();
+
+        let _gpu_guard = self.gpu_lock.lock().await;
+        let created_at = Utc::now().to_rfc3339();
+        let started = Instant::now();
+        let local_out_dir = self.outputs_dir.join(&job_id);
+        if let Err(err) = fs::create_dir_all(&local_out_dir) {
+            self.jobs
+                .finish_job(&job_id, "failed", Vec::new(), Some(err.to_string()));
+            return;
+        }
+
+        self.ledger
+            .record_job(JobRecord {
+                id: job_id.clone(),
+                modality: modality.clone(),
+                node: self.node_name.clone(),
+                model: model_label.clone(),
+                status: "running".to_string(),
+                created_at: created_at.clone(),
+                finished_at: None,
+                duration_ms: None,
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: None,
+                estimated_cu: None,
+                artifact_path: Some(local_out_dir.to_string_lossy().into_owned()),
+                summary: Some(format!("warm-wsl {modality}")),
+                error: None,
+            })
+            .await;
+
+        if let Err(err) = self.ensure_warm_worker(&job_id, &cfg, &host).await {
+            self.jobs
+                .finish_job(&job_id, "failed", Vec::new(), Some(err.to_string()));
+            return;
+        }
+
+        let remote_out = format!("/tmp/mira-jobs/{job_id}/out");
+        payload["out_dir"] = serde_json::Value::String(remote_out.clone());
+        let body_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+
+        // Start 2s nvidia-smi telemetry poller
+        let peak_vram = Arc::new(tokio::sync::Mutex::new(0.0f64));
+        let power_samples = Arc::new(tokio::sync::Mutex::new(Vec::<f64>::new()));
+        let (poll_stop_tx, mut poll_stop_rx) = tokio::sync::watch::channel(false);
+        let poll_runner = Arc::clone(&self);
+        let poll_jid = job_id.clone();
+        let poll_peak = Arc::clone(&peak_vram);
+        let poll_power = Arc::clone(&power_samples);
+        let poller = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tokio::select! {
+                    _ = poll_stop_rx.changed() => break,
+                    _ = interval.tick() => {
+                        let snap = poll_runner.probe_gpu(Some(poll_jid.clone())).await;
+                        if snap.reachable {
+                            let mut pk = poll_peak.lock().await;
+                            if snap.vram_used_mb > *pk { *pk = snap.vram_used_mb; }
+                            if snap.power_w > 0.0 { poll_power.lock().await.push(snap.power_w); }
+                            poll_runner.jobs.emit_telemetry(&poll_jid, serde_json::json!({
+                                "vram_used_mb": snap.vram_used_mb,
+                                "vram_total_mb": snap.vram_total_mb,
+                                "gpu_util_pct": snap.gpu_util_pct,
+                                "temp_c": snap.temp_c,
+                                "power_w": snap.power_w,
+                            }));
+                        }
+                    }
+                }
+            }
+        });
+
+        let remote_call = format!(
+            "mkdir -p {remote_out} && curl -fsS -N --no-buffer -X POST http://127.0.0.1:{WSL_WARM_PORT}/run -H 'Content-Type: application/json' --data-binary @-"
+        );
+        let mut child = match Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                &host,
+                &remote_call,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = poll_stop_tx.send(true);
+                let _ = poller.await;
+                self.jobs
+                    .finish_job(&job_id, "failed", Vec::new(), Some(err.to_string()));
+                return;
+            }
+        };
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(body_json.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+
+        let done_ok = Arc::new(tokio::sync::Mutex::new(false));
+        let downloaded_new = Arc::new(tokio::sync::Mutex::new(false));
+        let run_err = Arc::new(tokio::sync::Mutex::new(None::<String>));
+
+        let stdout = child.stdout.take();
+        let j_out = Arc::clone(&self.jobs);
+        let id_out = job_id.clone();
+        let d_ok = Arc::clone(&done_ok);
+        let dl_new = Arc::clone(&downloaded_new);
+        let r_err = Arc::clone(&run_err);
+        let t_out = tokio::spawn(async move {
+            if let Some(s) = stdout {
+                let mut lines = BufReader::new(s).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(rest) = line.strip_prefix("MIRA_PROGRESS ")
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(rest)
+                    {
+                        let pct = val.get("pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let phase = val
+                            .get("phase")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("running")
+                            .to_string();
+                        j_out.set_progress(&id_out, pct, phase);
+                    } else if let Some(rest) = line.strip_prefix("MIRA_DONE ") {
+                        *d_ok.lock().await = true;
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(rest)
+                            && val.get("downloaded_new").and_then(|v| v.as_bool()) == Some(true)
+                        {
+                            *dl_new.lock().await = true;
+                        }
+                    } else if let Some(rest) = line.strip_prefix("MIRA_ERROR ") {
+                        *r_err.lock().await = Some(rest.to_string());
+                    }
+                    j_out.push_log(&id_out, line);
+                }
+            }
+        });
+
+        let mut cancelled = false;
+        let mut timed_out = false;
+        let _exit_status = tokio::select! {
+            st = child.wait() => st.ok(),
+            _ = cancel_rx.changed() => {
+                cancelled = true;
+                let _ = child.kill().await;
+                // On user cancel, kill warm worker so GPU stops immediately
+                let _ = self.unload_warm_worker().await;
+                None
+            }
+            _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
+                timed_out = true;
+                let _ = child.kill().await;
+                let _ = self.unload_warm_worker().await;
+                None
+            }
+        };
+
+        let _ = t_out.await;
+        let _ = poll_stop_tx.send(true);
+        let _ = poller.await;
+
+        let succeeded = !cancelled && !timed_out && *done_ok.lock().await;
+        let mut artifacts = Vec::new();
+        if succeeded {
+            let pull = Command::new("ssh")
+                .args([
+                    "-o",
+                    "BatchMode=yes",
+                    &host,
+                    &format!("tar -C {remote_out} -cf - ."),
+                ])
+                .output()
+                .await;
+            if let Ok(out) = pull
+                && out.status.success()
+                && !out.stdout.is_empty()
+                && let Ok(mut untar) = Command::new("tar")
+                    .args(["-C", &local_out_dir.to_string_lossy(), "-xf", "-"])
+                    .stdin(Stdio::piped())
+                    .spawn()
+            {
+                if let Some(mut stdin) = untar.stdin.take() {
+                    let _ = stdin.write_all(&out.stdout).await;
+                    let _ = stdin.shutdown().await;
+                }
+                let _ = untar.wait().await;
+            }
+            if let Ok(entries) = fs::read_dir(&local_out_dir) {
+                let mut names: Vec<String> = entries
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.path().is_file())
+                    .filter_map(|e| e.file_name().to_str().map(ToString::to_string))
+                    .collect();
+                names.sort();
+                artifacts = names
+                    .into_iter()
+                    .map(|n| format!("/api/artifacts/{job_id}/{n}"))
+                    .collect();
+            }
+        }
+
+        // Clean only temp job dir (keep warm worker hot until idle_ttl!)
+        let _ = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                &host,
+                &format!("rm -rf /tmp/mira-jobs/{job_id}"),
+            ])
+            .output()
+            .await;
+
+        // Only run LRU cache prune when a new model was actually downloaded
+        if *downloaded_new.lock().await && cfg.model_cache_max_gb.unwrap_or(0) > 0 {
+            let _ = self.inspect_cache(true).await;
+        }
+        let _ = self.probe_gpu(None).await;
+
+        let elapsed = started.elapsed().as_secs_f64();
+        let pk = *peak_vram.lock().await;
+        let pw_vec = power_samples.lock().await;
+        let avg_pw = if pw_vec.is_empty() {
+            None
+        } else {
+            Some((pw_vec.iter().sum::<f64>() / pw_vec.len() as f64 * 10.0).round() / 10.0)
+        };
+        let err_msg = if cancelled {
+            Some("cancelled by user".to_string())
+        } else if timed_out {
+            Some(format!("timed out after {timeout_secs}s"))
+        } else if !succeeded {
+            r_err_clone(&run_err)
+                .await
+                .or_else(|| Some("remote warm worker failed".to_string()))
+        } else {
+            None
+        };
+        let final_status = if cancelled {
+            "cancelled"
+        } else if succeeded {
+            "succeeded"
+        } else {
+            "failed"
+        };
+
+        info!(
+            job_id,
+            modality,
+            status = final_status,
+            elapsed_s = elapsed,
+            peak_vram_mb = pk,
+            "WSL warm media job finished"
+        );
+        self.jobs
+            .finish_job(&job_id, final_status, artifacts.clone(), err_msg.clone());
+        let primary_art = artifacts
+            .iter()
+            .find(|a| a.ends_with(".png") || a.ends_with(".mp4") || a.ends_with(".wav"))
+            .cloned()
+            .or_else(|| artifacts.first().cloned());
+
+        self.ledger
+            .record_job(JobRecord {
+                id: job_id,
+                modality,
+                node: self.node_name.clone(),
+                model: model_label,
+                status: final_status.to_string(),
+                created_at,
+                finished_at: Some(Utc::now().to_rfc3339()),
+                duration_ms: Some((elapsed * 1000.0) as i64),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb: if pk > 0.0 { Some(pk) } else { None },
+                avg_power_w: avg_pw,
+                gpu_seconds: Some((elapsed * 100.0).round() / 100.0),
+                estimated_cu: None,
+                artifact_path: primary_art,
+                summary: Some("warm-wsl".to_string()),
+                error: err_msg,
+            })
+            .await;
+    }
+
+    /// Spawn an arbitrary Agent-authored PEP 723 Python workflow on WSL with full isolation.
     pub fn spawn_workflow_job(self: &Arc<Self>, req: WorkflowRunRequest) -> Result<String> {
         let _ = self.require_cfg()?;
-        let prefix = match req.modality.as_str() {
-            "image" => "img",
-            "video" => "vid",
-            _ => "wf",
-        };
-        let job_id = format!("{prefix}-{}", &Uuid::new_v4().to_string()[..8]);
+        let job_id = format!("wf-{}", &Uuid::new_v4().to_string()[..8]);
         let model_label = req.model.clone().unwrap_or_else(|| req.name.clone());
         let cancel_rx = self.jobs.create_job(
             job_id.clone(),
@@ -531,6 +961,9 @@ print(json.dumps(dict(
         self.jobs
             .set_progress(&job_id, 1.0, "waiting for WSL GPU slot".to_string());
         let _gpu_guard = self.gpu_lock.lock().await;
+
+        // Free warm worker VRAM before running an arbitrary custom GPU workflow
+        let _ = self.unload_warm_worker().await;
 
         let created_at = Utc::now().to_rfc3339();
         let wf_id = format!("wfr-{}", &Uuid::new_v4().to_string()[..8]);
@@ -597,7 +1030,6 @@ print(json.dumps(dict(
             .clone()
             .unwrap_or_else(|| "https://hf-mirror.com".to_string());
 
-        // 1. Prepare remote workspace and upload script (+ optional input files)
         self.jobs
             .set_progress(&job_id, 3.0, "syncing workflow to WSL".to_string());
         let setup_cmd = format!("mkdir -p {remote_out} && cat > {remote_dir}/workflow.py");
@@ -670,7 +1102,6 @@ print(json.dumps(dict(
             return;
         }
 
-        // 2. Spawn concurrent 2-second nvidia-smi poller
         let peak_vram = Arc::new(tokio::sync::Mutex::new(0.0f64));
         let power_samples = Arc::new(tokio::sync::Mutex::new(Vec::<f64>::new()));
         let (poll_stop_tx, mut poll_stop_rx) = tokio::sync::watch::channel(false);
@@ -687,12 +1118,8 @@ print(json.dumps(dict(
                         let snap = poll_runner.probe_gpu(Some(poll_jid.clone())).await;
                         if snap.reachable {
                             let mut pk = poll_peak.lock().await;
-                            if snap.vram_used_mb > *pk {
-                                *pk = snap.vram_used_mb;
-                            }
-                            if snap.power_w > 0.0 {
-                                poll_power.lock().await.push(snap.power_w);
-                            }
+                            if snap.vram_used_mb > *pk { *pk = snap.vram_used_mb; }
+                            if snap.power_w > 0.0 { poll_power.lock().await.push(snap.power_w); }
                             poll_runner.jobs.emit_telemetry(&poll_jid, serde_json::json!({
                                 "vram_used_mb": snap.vram_used_mb,
                                 "vram_total_mb": snap.vram_total_mb,
@@ -706,7 +1133,6 @@ print(json.dumps(dict(
             }
         });
 
-        // 3. Execute workflow remotely inside its own session/process-group via `setsid`
         self.jobs
             .set_progress(&job_id, 5.0, "running on WSL RTX GPU".to_string());
         let uv_expr = Self::uv_bin_expr(&cfg);
@@ -716,7 +1142,6 @@ print(json.dumps(dict(
             .map(|a| shell_quote(a))
             .collect::<Vec<_>>()
             .join(" ");
-
         let prefer_ms = if hf_endpoint.contains("hf-mirror") {
             "1"
         } else {
@@ -774,7 +1199,7 @@ print(json.dumps(dict(
                     &model_label,
                     &created_at,
                     started,
-                    format!("failed to start ssh workflow: {err}"),
+                    err.to_string(),
                 )
                 .await;
                 return;
@@ -804,7 +1229,6 @@ print(json.dumps(dict(
                 }
             }
         });
-
         let jobs_err = Arc::clone(&self.jobs);
         let jid_err = job_id.clone();
         let stderr_task = tokio::spawn(async move {
@@ -821,19 +1245,10 @@ print(json.dumps(dict(
         let mut timed_out = false;
         let exit_status = tokio::select! {
             status = child.wait() => status.ok(),
-            _ = cancel_rx.changed() => {
-                cancelled = true;
-                let _ = child.kill().await;
-                None
-            }
-            _ = tokio::time::sleep(timeout) => {
-                timed_out = true;
-                let _ = child.kill().await;
-                None
-            }
+            _ = cancel_rx.changed() => { cancelled = true; let _ = child.kill().await; None }
+            _ = tokio::time::sleep(timeout) => { timed_out = true; let _ = child.kill().await; None }
         };
 
-        // Guarantee remote process group teardown so 100% VRAM is freed even on cancel/timeout
         let kill_cmd = format!(
             "if [ -f {remote_pid} ]; then PGID=$(cat {remote_pid}); kill -TERM -$PGID 2>/dev/null || true; sleep 1; kill -KILL -$PGID 2>/dev/null || true; fi"
         );
@@ -853,15 +1268,10 @@ print(json.dumps(dict(
         let _ = stderr_task.await;
         let _ = poll_stop_tx.send(true);
         let _ = poller.await;
-
-        // Refresh idle GPU state to verify VRAM release
         let _ = self.probe_gpu(None).await;
 
-        // 4. Retrieve artifacts back to Mac and clean remote temp dir
         let mut artifacts: Vec<String> = Vec::new();
         if !cancelled && !timed_out && exit_status.is_some_and(|s| s.success()) {
-            self.jobs
-                .set_progress(&job_id, 96.0, "pulling artifacts from WSL".to_string());
             let pull = Command::new("ssh")
                 .args([
                     "-o",
@@ -900,7 +1310,6 @@ print(json.dumps(dict(
             }
         }
 
-        // Always remove remote temp workspace
         let _ = Command::new("ssh")
             .args([
                 "-o",
@@ -913,11 +1322,6 @@ print(json.dumps(dict(
             .output()
             .await;
 
-        // Enforce remote LRU cache cap in background if configured
-        if cfg.model_cache_max_gb.unwrap_or(0) > 0 {
-            let _ = self.inspect_cache(true).await;
-        }
-
         let elapsed = started.elapsed().as_secs_f64();
         let duration_ms = (elapsed * 1000.0) as i64;
         let pk = *peak_vram.lock().await;
@@ -927,7 +1331,6 @@ print(json.dumps(dict(
         } else {
             Some((pw_vec.iter().sum::<f64>() / pw_vec.len() as f64 * 10.0).round() / 10.0)
         };
-
         let (final_status, err_msg) = if cancelled {
             ("cancelled", Some("cancelled by user".to_string()))
         } else if timed_out {
@@ -947,17 +1350,8 @@ print(json.dumps(dict(
             )
         };
 
-        info!(
-            job_id,
-            status = final_status,
-            elapsed_s = elapsed,
-            peak_vram_mb = pk,
-            artifacts = artifacts.len(),
-            "WSL job finished"
-        );
         self.jobs
             .finish_job(&job_id, final_status, artifacts.clone(), err_msg.clone());
-
         self.ledger
             .record_job(JobRecord {
                 id: job_id.clone(),
@@ -977,15 +1371,11 @@ print(json.dumps(dict(
                 avg_power_w: avg_pw,
                 gpu_seconds: Some((elapsed * 100.0).round() / 100.0),
                 estimated_cu: None,
-                artifact_path: artifacts
-                    .first()
-                    .cloned()
-                    .or_else(|| Some(local_out_dir.to_string_lossy().into_owned())),
+                artifact_path: artifacts.first().cloned(),
                 summary: Some(req.name.clone()),
                 error: err_msg,
             })
             .await;
-
         self.ledger
             .record_workflow(WorkflowRecord {
                 id: wf_id,
@@ -1056,6 +1446,10 @@ print(json.dumps(dict(
             })
             .await;
     }
+}
+
+async fn r_err_clone(err: &Arc<tokio::sync::Mutex<Option<String>>>) -> Option<String> {
+    err.lock().await.clone()
 }
 
 pub fn shell_quote(raw: &str) -> String {

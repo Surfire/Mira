@@ -118,7 +118,10 @@
             <div class="meter"><div class="meter-bar amber" id="wsl-vram-bar" style="width:0%"></div></div>
             <div class="node-foot-row">
               <span class="node-foot" id="wsl-gpu-sub">温度 --°C · 功耗 -- W</span>
-              <button class="link-btn" id="btn-probe-wsl" data-i18n="action.probe">探测</button>
+              <div class="inline-actions">
+                <button class="link-btn" id="btn-wsl-unload" data-i18n="action.release">释放</button>
+                <button class="link-btn" id="btn-probe-wsl" data-i18n="action.probe">探测</button>
+              </div>
             </div>
           </article>
 
@@ -134,6 +137,7 @@
             <div class="node-foot-row">
               <span class="node-foot" id="colab-sub">等待探测 18788 网关</span>
               <div class="inline-actions">
+                <button class="link-btn" id="btn-colab-probe" data-i18n="action.probe">探测</button>
                 <button class="link-btn" id="btn-colab-wake" data-i18n="action.wake">唤醒</button>
                 <button class="link-btn" id="btn-colab-stop" data-i18n="action.stop">休眠</button>
               </div>
@@ -163,6 +167,7 @@
                   <th data-i18n="col.status">状态</th>
                   <th data-i18n="col.speed">耗时 / 速率</th>
                   <th data-i18n="col.vram">峰值显存 / 功耗</th>
+                  <th></th>
                 </tr>
               </thead>
               <tbody id="ledger-tbody"></tbody>

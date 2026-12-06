@@ -211,6 +211,10 @@ impl JobRegistry {
         items
     }
 
+    pub fn remove(&self, job_id: &str) -> bool {
+        self.jobs.write().unwrap().remove(job_id).is_some()
+    }
+
     pub fn subscribe(&self, job_id: &str) -> Option<broadcast::Receiver<JobEvent>> {
         self.jobs
             .read()

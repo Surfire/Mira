@@ -71,9 +71,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/voice/transcribe", post(api_voice_transcribe))
         .route("/voice/unload", post(api_voice_unload))
         .route("/jobs", get(api_list_jobs))
-        .route("/jobs/{id}", get(api_get_job))
+        .route("/jobs/{id}", get(api_get_job).delete(api_delete_job))
         .route("/jobs/{id}/events", get(api_job_events))
         .route("/jobs/{id}/cancel", post(api_cancel_job))
+        .route("/gallery", get(api_gallery))
         .route("/workflows", get(api_list_workflows).post(api_run_workflow))
         .route("/images/generate", post(api_generate_image))
         .route("/videos/generate", post(api_generate_video))
@@ -82,6 +83,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/colab/wake", post(api_colab_wake))
         .route("/colab/stop", post(api_colab_stop))
         .route("/wsl/probe", get(api_wsl_probe))
+        .route("/wsl/unload", post(api_wsl_unload))
         .route("/wsl/cache", get(api_wsl_cache).post(api_wsl_cache_prune))
         .route("/telemetry/stream", get(api_telemetry_stream))
         .route("/ledger/summary", get(api_ledger_summary))
@@ -171,7 +173,7 @@ pub async fn run_server(cfg: MiraConfig) -> anyhow::Result<()> {
     if colab.is_enabled() {
         let colab_init = Arc::clone(&colab);
         tokio::spawn(async move {
-            let _ = colab_init.probe().await;
+            let _ = colab_init.probe(true).await;
         });
     }
 
@@ -1168,6 +1170,135 @@ async fn api_cancel_job(
     }
 }
 
+async fn api_delete_job(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if id.is_empty()
+        || id.contains("..")
+        || id.contains('/')
+        || id.contains('\\')
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return json_error(&headers, StatusCode::BAD_REQUEST, "invalid job id");
+    }
+    if let Some(active) = state.jobs.get(&id)
+        && (active.status == "running" || active.status == "queued")
+    {
+        return json_error(
+            &headers,
+            StatusCode::CONFLICT,
+            "cannot delete a running job; cancel it first",
+        );
+    }
+
+    let dir = state.outputs_dir.join(&id);
+    let mut removed_disk = false;
+    if dir.is_dir() {
+        if let Err(err) = std::fs::remove_dir_all(&dir) {
+            return json_error(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to delete artifact directory: {err}"),
+            );
+        }
+        removed_disk = true;
+    }
+    state.jobs.remove(&id);
+    state.ledger.delete_job(&id).await;
+    info!(job_id = %id, removed_disk, "deleted job record and disk artifacts");
+
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "job_id": id,
+            "removed_disk": removed_disk,
+        }),
+    )
+}
+
+async fn api_gallery(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<JobsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let limit = q.limit.unwrap_or(24).clamp(1, 100);
+    let jobs = state
+        .ledger
+        .list_jobs(limit, q.modality.as_deref())
+        .unwrap_or_default();
+
+    let mut items = Vec::new();
+    for job in jobs {
+        if job.status != "succeeded" {
+            continue;
+        }
+        let dir = state.outputs_dir.join(&job.id);
+        if !dir.is_dir() {
+            continue;
+        }
+        let media_file = std::fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .filter_map(|e| e.file_name().to_str().map(ToString::to_string))
+            .find(|name| {
+                let low = name.to_ascii_lowercase();
+                low.ends_with(".png")
+                    || low.ends_with(".jpg")
+                    || low.ends_with(".webp")
+                    || low.ends_with(".mp4")
+                    || low.ends_with(".webm")
+                    || low.ends_with(".wav")
+                    || low.ends_with(".mp3")
+            });
+        let Some(fname) = media_file else {
+            continue;
+        };
+        let meta: serde_json::Value = std::fs::read_to_string(dir.join("metadata.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(serde_json::Value::Null);
+
+        items.push(serde_json::json!({
+            "job_id": job.id,
+            "modality": job.modality,
+            "node": job.node,
+            "model": job.model,
+            "created_at": job.created_at,
+            "duration_ms": job.duration_ms,
+            "peak_vram_mb": job.peak_vram_mb,
+            "media_url": format!("/api/artifacts/{}/{}", job.id, fname),
+            "filename": fname,
+            "prompt": meta.get("prompt").and_then(|v| v.as_str()).unwrap_or(""),
+            "width": meta.get("width"),
+            "height": meta.get("height"),
+            "gen_sec": meta.get("gen_sec"),
+            "load_sec": meta.get("load_sec"),
+            "warm_hit": meta.get("warm_hit"),
+        }));
+    }
+
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({ "items": items }),
+    )
+}
+
 async fn api_job_events(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1309,7 +1440,7 @@ async fn api_colab_status(State(state): State<Arc<AppState>>, headers: HeaderMap
     if !check_api_access(&headers, &state.cfg.server.api_key) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let detail = state.colab.probe().await;
+    let detail = state.colab.probe(true).await;
     json_with_cors(
         &headers,
         StatusCode::OK,
@@ -1353,6 +1484,20 @@ async fn api_wsl_probe(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         StatusCode::OK,
         serde_json::to_value(snap).unwrap_or_default(),
     )
+}
+
+async fn api_wsl_unload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !check_api_access(&headers, &state.cfg.server.api_key) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match state.wsl.unload_warm_worker().await {
+        Ok(snap) => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::to_value(snap).unwrap_or_default(),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
+    }
 }
 
 async fn api_wsl_cache(

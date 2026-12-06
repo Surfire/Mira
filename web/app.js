@@ -77,6 +77,8 @@ function switchView(name) {
     refreshWorkflows();
   } else if (name === "voice" && state.voices.length === 0) {
     refreshVoices();
+  } else if (name === "image" || name === "video" || name === "music") {
+    refreshGallery(name);
   }
 }
 
@@ -210,13 +212,77 @@ async function refreshOverview() {
               <td>${pill(j.status)}</td>
               <td>${escapeHtml(speed)}</td>
               <td>${escapeHtml(vram)}</td>
+              <td>${j.status !== "running" ? `<button class="danger-link" data-del-job="${escapeAttr(j.id)}">删除</button>` : ""}</td>
             </tr>`;
           })
           .join("")
-      : `<tr><td colspan="7" class="empty-sub" style="text-align:center;padding:24px">${t("ledger.empty", "暂无任务记录")}</td></tr>`;
+      : `<tr><td colspan="8" class="empty-sub" style="text-align:center;padding:24px">${t("ledger.empty", "暂无任务记录")}</td></tr>`;
   } catch (e) {
     console.error("overview refresh failed", e);
   }
+}
+
+async function refreshGallery(modality) {
+  const stageId = modality === "image" ? "img-preview" : modality === "video" ? "vid-preview" : "music-preview";
+  const stage = $(stageId);
+  if (!stage) return;
+  try {
+    const data = await apiJson(`/api/gallery?modality=${modality}&limit=24`);
+    const items = data.items || [];
+    if (!items.length) {
+      stage.innerHTML = `<div class="empty-canvas"><div class="empty-title">${modality === "image" ? "作品画廊" : modality === "video" ? "视频放映台" : "音乐曲库"}</div><div class="empty-sub">暂无本地归档资产。</div></div>`;
+      return;
+    }
+    if (modality === "music") {
+      stage.innerHTML = `<div class="music-list">${items
+        .map(
+          (it) => `<div class="music-item">
+            <div class="asset-foot"><strong>${escapeHtml(it.model.split("/").pop())}</strong><span>${it.gen_sec ? `${it.gen_sec}s` : ""}</span></div>
+            <div class="asset-prompt">${escapeHtml(it.prompt || it.job_id)}</div>
+            <audio src="${it.media_url}" controls style="width:100%"></audio>
+            <div class="asset-foot">
+              <span class="mono-input">${escapeHtml(it.job_id)}</span>
+              <div class="inline-actions">
+                <a class="link-btn" href="${it.media_url}" download>下载</a>
+                <button class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="music">删除</button>
+              </div>
+            </div>
+          </div>`
+        )
+        .join("")}</div>`;
+      return;
+    }
+    stage.innerHTML = `<div class="gallery-grid">${items
+      .map((it) => {
+        const media =
+          modality === "image"
+            ? `<a href="${it.media_url}" target="_blank" rel="noopener"><img src="${it.media_url}" loading="lazy" alt="asset" /></a>`
+            : `<video src="${it.media_url}" controls preload="metadata"></video>`;
+        const perf = [it.gen_sec ? `${it.gen_sec}s` : "", it.warm_hit ? "热命中" : "", it.peak_vram_mb ? `${Math.round(it.peak_vram_mb)}MiB` : ""].filter(Boolean).join(" · ");
+        return `<article class="asset-card">
+          <div class="asset-media">${media}</div>
+          <div class="asset-body">
+            <div class="asset-prompt" title="${escapeAttr(it.prompt)}">${escapeHtml(it.prompt || it.job_id)}</div>
+            <div class="asset-foot">
+              <span>${escapeHtml(perf || it.job_id)}</span>
+              <div class="inline-actions">
+                <a class="link-btn" href="${it.media_url}" download>下载</a>
+                <button class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="${modality}">删除</button>
+              </div>
+            </div>
+          </div>
+        </article>`;
+      })
+      .join("")}</div>`;
+  } catch (e) {
+    console.error("gallery load failed", e);
+  }
+}
+
+async function deleteJobAsset(jobId, modality) {
+  await apiJson(`/api/jobs/${jobId}`, { method: "DELETE" });
+  refreshOverview();
+  if (modality) refreshGallery(modality);
 }
 
 async function refreshModels() {
@@ -462,10 +528,8 @@ async function runImageGen() {
       { monitor: $("img-monitor"), step: $("img-step-text"), gpu: $("img-gpu-live"), bar: $("img-progress-bar"), logs: $("img-logs"), cancelBtn: $("btn-img-cancel") },
       (d) => {
         $("btn-img-gen").disabled = false;
-        const imgUrl = (d.data?.artifacts || []).find((a) => /\.(png|jpg|webp)$/i.test(a));
-        if (imgUrl) {
-          $("img-preview").innerHTML = `<img src="${imgUrl}" alt="Generated" /><a class="btn-soft" href="${imgUrl}" download>${t("action.download", "下载")}</a>`;
-        }
+        refreshGallery("image");
+        void d;
       }
     );
   } catch (err) {
@@ -502,10 +566,8 @@ async function runVideoGen() {
       { monitor: $("vid-monitor"), step: $("vid-step-text"), gpu: $("vid-gpu-live"), bar: $("vid-progress-bar"), logs: $("vid-logs"), cancelBtn: $("btn-vid-cancel") },
       (d) => {
         $("btn-vid-gen").disabled = false;
-        const vidUrl = (d.data?.artifacts || []).find((a) => /\.(mp4|webm)$/i.test(a));
-        if (vidUrl) {
-          $("vid-preview").innerHTML = `<video src="${vidUrl}" controls autoplay loop></video><a class="btn-soft" href="${vidUrl}" download>${t("action.download", "下载")}</a>`;
-        }
+        refreshGallery("video");
+        void d;
       }
     );
   } catch (err) {
@@ -537,14 +599,8 @@ async function runMusicGen() {
       { monitor: $("music-monitor"), step: $("music-step-text"), gpu: null, bar: $("music-progress-bar"), logs: $("music-logs"), cancelBtn: $("btn-music-cancel") },
       (d) => {
         $("btn-music-gen").disabled = false;
-        const wavUrl = (d.data?.artifacts || []).find((a) => /\.(wav|mp3|flac)$/i.test(a));
-        if (wavUrl) {
-          $("music-preview").innerHTML = `
-            <div class="vinyl-icon">♪</div>
-            <div class="empty-title">${escapeHtml(state.musicModel.split("/").pop())}</div>
-            <audio src="${wavUrl}" controls style="width:100%"></audio>
-            <a class="btn-soft" href="${wavUrl}" download>${t("action.download", "下载")}</a>`;
-        }
+        refreshGallery("music");
+        void d;
       }
     );
   } catch (err) {
@@ -702,11 +758,28 @@ function bindEvents() {
 
   $("btn-refresh-overview").addEventListener("click", refreshOverview);
   $("btn-probe-wsl").addEventListener("click", async () => { await apiJson("/api/wsl/probe"); refreshOverview(); });
+  $("btn-wsl-unload").addEventListener("click", async () => { await apiJson("/api/wsl/unload", { method: "POST" }); refreshOverview(); });
+  $("btn-colab-probe").addEventListener("click", async () => { await apiJson("/api/colab/status"); refreshOverview(); });
   $("btn-colab-wake").addEventListener("click", async () => {
     try { await apiJson("/api/colab/wake", { method: "POST", body: "{}" }); refreshOverview(); } catch (e) { alert(e.message); }
   });
   $("btn-colab-stop").addEventListener("click", async () => {
     try { await apiJson("/api/colab/stop", { method: "POST", body: "{}" }); refreshOverview(); } catch (e) { alert(e.message); }
+  });
+
+  // Global delegated one-click delete for gallery & ledger items
+  document.addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-del-job]");
+    if (!btn) return;
+    const jid = btn.dataset.delJob;
+    const mod = btn.dataset.delMod || null;
+    btn.disabled = true;
+    try {
+      await deleteJobAsset(jid, mod);
+    } catch (err) {
+      alert(err.message);
+      btn.disabled = false;
+    }
   });
 
   // Drawers

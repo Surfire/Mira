@@ -81,6 +81,7 @@ enum LedgerCmd {
     UpsertJob(Box<JobRecord>),
     UpsertWorkflow(Box<WorkflowRecord>),
     RecordTelemetry(TelemetrySample),
+    DeleteJob(String),
 }
 
 pub struct Ledger {
@@ -114,6 +115,7 @@ impl Ledger {
                         LedgerCmd::UpsertJob(job) => upsert_job(&write_conn, &job),
                         LedgerCmd::UpsertWorkflow(wf) => upsert_workflow(&write_conn, &wf),
                         LedgerCmd::RecordTelemetry(sample) => record_sample(&write_conn, &sample),
+                        LedgerCmd::DeleteJob(id) => delete_job_rows(&write_conn, &id),
                     };
                     if let Err(err) = res {
                         warn!(%err, "ledger write error");
@@ -146,6 +148,10 @@ impl Ledger {
 
     pub async fn record_workflow(&self, wf: WorkflowRecord) {
         let _ = self.tx.send(LedgerCmd::UpsertWorkflow(Box::new(wf))).await;
+    }
+
+    pub async fn delete_job(&self, job_id: &str) {
+        let _ = self.tx.send(LedgerCmd::DeleteJob(job_id.to_string())).await;
     }
 
     pub fn record_telemetry_async(&self, sample: TelemetrySample) {
@@ -403,6 +409,12 @@ fn upsert_workflow(conn: &Connection, wf: &WorkflowRecord) -> Result<()> {
             wf.artifact_dir,
         ],
     )?;
+    Ok(())
+}
+
+fn delete_job_rows(conn: &Connection, job_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM jobs WHERE id = ?1", params![job_id])?;
+    conn.execute("DELETE FROM workflows WHERE job_id = ?1", params![job_id])?;
     Ok(())
 }
 
