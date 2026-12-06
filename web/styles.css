@@ -619,6 +619,8 @@ html[data-theme="dark"] #btn-theme .ico-moon { display: block; }
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
   background: var(--well-bg);
   color: var(--text-secondary);
 }
@@ -766,7 +768,7 @@ input[type="file"]::file-selector-button {
   cursor: pointer;
 }
 
-.pill-select { width: auto; max-width: 260px; padding: 6px 11px; border-radius: 9px; font-size: 12.5px; }
+.pill-select { width: auto; max-width: 360px; padding: 6px 28px 6px 11px; border-radius: 9px; font-size: 12.5px; }
 .pill-select.subtle { color: var(--text-secondary); }
 .chip-select { width: auto; padding: 5px 10px; border-radius: 8px; font-size: 12px; background: var(--well-bg); border-color: transparent; }
 
@@ -1921,6 +1923,23 @@ html.mira-macos-app .page-head .kicker {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   color: var(--text-secondary);
+}
+
+#mtab-local table th:nth-child(n+2),
+#mtab-local table td:nth-child(n+2) {
+  white-space: nowrap;
+}
+
+#mtab-local tbody .inline-actions {
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+
+#mtab-local tbody .inline-actions .btn-soft,
+#mtab-local tbody .inline-actions .btn-danger-soft {
+  padding: 5px 10px;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .btn-danger-soft {
