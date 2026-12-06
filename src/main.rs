@@ -73,6 +73,12 @@ enum Commands {
         #[arg(long)]
         prune: bool,
     },
+    /// Check GitHub Releases for a newer version of Mira
+    Update {
+        /// Output raw JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -299,6 +305,53 @@ async fn main() -> Result<()> {
                 .await?;
             let report: serde_json::Value = resp.json().await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Update { json } => {
+            let result = gateway::check_github_release(None).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!("Mira v{} ({})", result.current, gateway::MIRA_SLOGAN_EN);
+                match result.status.as_str() {
+                    "update_available" => {
+                        println!(
+                            "Update available: v{} -> v{}",
+                            result.current,
+                            result.latest.as_deref().unwrap_or("?")
+                        );
+                        println!("Release: {}", result.release_url);
+                        if let Some(notes) = &result.release_notes {
+                            println!("\nRelease notes:\n{notes}");
+                        }
+                        println!(
+                            "\nUpgrade instructions:\n  git pull && cargo install --path . --locked\n  # or download binaries from {}",
+                            result.release_url
+                        );
+                    }
+                    "no_releases" => {
+                        println!(
+                            "No published GitHub Releases yet — you are running v{}.",
+                            result.current
+                        );
+                        println!("Releases page: {}", result.release_url);
+                    }
+                    "up_to_date" => {
+                        println!(
+                            "You are up to date (current: v{}, latest: v{}).",
+                            result.current,
+                            result.latest.as_deref().unwrap_or(&result.current)
+                        );
+                        println!("Releases page: {}", result.release_url);
+                    }
+                    _ => {
+                        println!(
+                            "Could not check GitHub Releases ({}).",
+                            result.release_notes.as_deref().unwrap_or("unknown error")
+                        );
+                        println!("Check manually at: {}", result.release_url);
+                    }
+                }
+            }
         }
     }
 

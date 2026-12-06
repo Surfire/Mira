@@ -9,8 +9,31 @@ use tokio::process::Command;
 use tracing::info;
 
 use crate::config::{MiraConfig, NodeConfig, expand_tilde};
-use crate::nodes::active_colab_gate_node;
+use crate::nodes::{
+    DEFAULT_COLAB_FALLBACK_TIMEOUT_SECS, DEFAULT_COLAB_IDLE_TIMEOUT_MIN, active_colab_gate_node,
+    deserialize_opt_string_vec_flexible, deserialize_opt_u32_flexible,
+    deserialize_opt_u64_flexible, normalize_accelerator_order,
+};
 use crate::telemetry::{ColabTelemetry, TelemetryHub};
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ColabWakeOptions {
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_vec_flexible")]
+    pub accelerator_order: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_flexible")]
+    pub fallback_timeout_secs: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u32_flexible")]
+    pub idle_timeout_min: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColabExposedModel {
+    pub id: String,
+    pub max_model_len: Option<u64>,
+    pub on_demand: bool,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 struct CuLedgerFile {
@@ -52,10 +75,20 @@ pub struct ColabClient {
     telemetry: Arc<TelemetryHub>,
     cached_usage: Mutex<Option<CachedUsage>>,
     runtime_cache: RwLock<ColabRuntimeCache>,
+    wake_lock: tokio::sync::Mutex<()>,
+    poll_interval: Duration,
 }
 
 impl ColabClient {
     pub fn new(config: Arc<RwLock<MiraConfig>>, telemetry: Arc<TelemetryHub>) -> Arc<Self> {
+        Self::new_with_poll_interval(config, telemetry, Duration::from_secs(2))
+    }
+
+    pub fn new_with_poll_interval(
+        config: Arc<RwLock<MiraConfig>>,
+        telemetry: Arc<TelemetryHub>,
+        poll_interval: Duration,
+    ) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .no_proxy()
             .build()
@@ -66,6 +99,8 @@ impl ColabClient {
             telemetry,
             cached_usage: Mutex::new(None),
             runtime_cache: RwLock::new(ColabRuntimeCache::default()),
+            wake_lock: tokio::sync::Mutex::new(()),
+            poll_interval,
         })
     }
 
@@ -101,25 +136,28 @@ impl ColabClient {
             .to_string())
     }
 
-    /// Zero-I/O lookup for `GET /v1/models`. Only returns `colab/<model>` entries when the
-    /// Colab gate is enabled AND cached as `ready` from background telemetry.
-    pub fn cached_ready_vlm_models(&self) -> Vec<(String, Option<u64>)> {
+    /// Zero-I/O lookup for `GET /v1/models`. Whenever the Colab gate node is enabled,
+    /// exposes `colab/<model>` (defaulting to `colab/qwen3.8-27b-heretic`) with
+    /// `on_demand = true` until both the Colab VM and VLM are ready.
+    pub fn exposed_vlm_models(&self) -> Vec<ColabExposedModel> {
         if !self.is_enabled() {
             return Vec::new();
         }
         let cache = self.runtime_cache.read().unwrap();
-        let ready = cache.state == "ready" || cache.vlm_state.as_deref() == Some("ready");
-        if !ready {
-            return Vec::new();
-        }
+        let vlm_ready = cache.state == "ready" && cache.vlm_state.as_deref() == Some("ready");
         let models = if cache.vlm_models.is_empty() {
             vec!["qwen3.8-27b-heretic".to_string()]
         } else {
             cache.vlm_models.clone()
         };
+        let max_model_len = cache.vlm_context.or(Some(131072));
         models
             .into_iter()
-            .map(|m| (format!("colab/{m}"), cache.vlm_context))
+            .map(|m| ColabExposedModel {
+                id: format!("colab/{m}"),
+                max_model_len,
+                on_demand: !vlm_ready,
+            })
             .collect()
     }
 
@@ -133,7 +171,7 @@ impl ColabClient {
         if cache.vlm_models.iter().any(|m| m == model) {
             return true;
         }
-        cache.vlm_models.is_empty() && cache.reachable && model == "qwen3.8-27b-heretic"
+        model == "qwen3.8-27b-heretic"
     }
 
     fn update_runtime_from_status(
@@ -519,7 +557,9 @@ impl ColabClient {
             }
             "load" | "unload" | "sleep" | "wake" => {
                 info!(action, "forwarding VLM lifecycle action to Colab gate");
-                let timeout = if action == "load" || action == "wake" {
+                let timeout = if action == "load" {
+                    Duration::from_secs(900)
+                } else if action == "wake" {
                     Duration::from_secs(300)
                 } else {
                     Duration::from_secs(30)
@@ -548,12 +588,66 @@ impl ColabClient {
         }
     }
 
-    pub async fn wake(&self, profile: Option<String>) -> Result<serde_json::Value> {
+    async fn fetch_gate_status(&self, base: &str) -> Result<serde_json::Value> {
+        let resp = self
+            .http
+            .get(format!("{base}/_gate/status"))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!("Colab gate status failed ({status}): {text}"));
+        }
+        let data: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| anyhow!("invalid JSON from Colab gate /_gate/status: {e}"))?;
+        let st = data
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        self.update_runtime_from_status(true, st, Some(&data), None);
+        Ok(data)
+    }
+
+    async fn wake_inner(
+        &self,
+        opts: ColabWakeOptions,
+        refresh_probe: bool,
+    ) -> Result<serde_json::Value> {
         let base = self.base_url()?;
-        info!(?profile, "sending wake to Colab gate");
-        let mut body = serde_json::json!({});
-        if let Some(p) = profile {
+        let node = self.active_node();
+        let norm_order = normalize_accelerator_order(opts.accelerator_order)?;
+        let accelerator_order = norm_order.or_else(|| {
+            node.as_ref()
+                .and_then(|n| n.accelerator_order.clone())
+                .filter(|v| !v.is_empty())
+        });
+        let fallback_timeout_secs = opts
+            .fallback_timeout_secs
+            .or_else(|| node.as_ref().and_then(|n| n.fallback_timeout_secs))
+            .unwrap_or(DEFAULT_COLAB_FALLBACK_TIMEOUT_SECS);
+        let idle_timeout_min = opts
+            .idle_timeout_min
+            .or_else(|| node.as_ref().and_then(|n| n.idle_timeout_min))
+            .unwrap_or(DEFAULT_COLAB_IDLE_TIMEOUT_MIN);
+
+        info!(
+            profile = ?opts.profile,
+            accelerator_order = ?accelerator_order,
+            fallback_timeout_secs,
+            idle_timeout_min,
+            "sending wake to Colab gate"
+        );
+        let mut body = serde_json::json!({
+            "fallback_timeout_secs": fallback_timeout_secs,
+            "idle_timeout_min": idle_timeout_min,
+        });
+        if let Some(p) = opts.profile.filter(|s| !s.trim().is_empty()) {
             body["profile"] = serde_json::Value::String(p);
+        }
+        if let Some(order) = accelerator_order {
+            body["accelerator_order"] = serde_json::json!(order);
         }
         let resp = self
             .http
@@ -564,12 +658,179 @@ impl ColabClient {
             .await?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        let _ = self.probe(false).await;
+        if refresh_probe {
+            let _ = self.probe(false).await;
+        }
         if status.is_success() {
             Ok(serde_json::from_str(&text)
                 .unwrap_or_else(|_| serde_json::json!({ "ok": true, "raw": text })))
         } else {
             Err(anyhow!("Colab gate wake failed ({status}): {text}"))
+        }
+    }
+
+    pub async fn wake(&self, opts: ColabWakeOptions) -> Result<serde_json::Value> {
+        self.wake_inner(opts, true).await
+    }
+
+    /// Ensure the Colab VM is awake AND the VLM is loaded before proxying `/v1/chat/completions`.
+    /// Serialized by `wake_lock` so concurrent requests share a single cold boot + VLM load.
+    pub async fn ensure_vlm_ready(&self) -> Result<()> {
+        let base = self.base_url()?;
+        let is_ready = |data: &serde_json::Value| -> bool {
+            let gate_st = data.get("state").and_then(|v| v.as_str()).unwrap_or("");
+            let vlm_st = data
+                .pointer("/vlm/state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            gate_st == "ready" && vlm_st == "ready"
+        };
+
+        if let Ok(st) = self.fetch_gate_status(&base).await
+            && is_ready(&st)
+        {
+            return Ok(());
+        }
+
+        let _guard = self.wake_lock.lock().await;
+        let mut status = self.fetch_gate_status(&base).await?;
+        if is_ready(&status) {
+            return Ok(());
+        }
+
+        // If a previous stop is still draining, wait briefly before waking.
+        let stop_deadline = Instant::now() + Duration::from_secs(60);
+        while status.get("state").and_then(|v| v.as_str()) == Some("stopping") {
+            if Instant::now() >= stop_deadline {
+                return Err(anyhow!("Colab gate remained in 'stopping' state"));
+            }
+            tokio::time::sleep(self.poll_interval).await;
+            status = self.fetch_gate_status(&base).await?;
+        }
+
+        let initial_state = status
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("sleeping");
+        if matches!(initial_state, "sleeping" | "failed") {
+            info!(
+                state = initial_state,
+                "auto-waking Colab VM for VLM request"
+            );
+            self.wake_inner(ColabWakeOptions::default(), false).await?;
+            status = self.fetch_gate_status(&base).await?;
+        }
+
+        // Poll /_gate/status until VM state == ready
+        let vm_deadline = Instant::now() + Duration::from_secs(1200);
+        loop {
+            let st = status
+                .get("state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            if st == "ready" {
+                break;
+            }
+            if matches!(st, "failed" | "sleeping") {
+                let reason = status
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                return Err(anyhow!(
+                    "Colab VM failed to become ready (state={st}, reason={reason})"
+                ));
+            }
+            if Instant::now() >= vm_deadline {
+                return Err(anyhow!(
+                    "timed out waiting for Colab VM to become ready (last state={st})"
+                ));
+            }
+            tokio::time::sleep(self.poll_interval).await;
+            status = self.fetch_gate_status(&base).await?;
+        }
+
+        // VM is ready: ensure VLM is loaded/awake
+        let vlm_state = status
+            .pointer("/vlm/state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unloaded");
+        if vlm_state == "ready" {
+            return Ok(());
+        }
+
+        if vlm_state != "loading" {
+            let action = if vlm_state == "sleeping" {
+                "wake"
+            } else {
+                "load"
+            };
+            let timeout = if action == "load" {
+                Duration::from_secs(900)
+            } else {
+                Duration::from_secs(300)
+            };
+            info!(
+                vlm_state,
+                action, "auto-loading Colab VLM before proxying chat"
+            );
+            let resp = self
+                .http
+                .post(format!("{base}/_gate/vlm/{action}"))
+                .timeout(timeout)
+                .send()
+                .await?;
+            let resp_status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !resp_status.is_success() {
+                return Err(anyhow!(
+                    "Colab gate VLM '{action}' failed ({resp_status}): {text}"
+                ));
+            }
+            if let Ok(vlm_json) = serde_json::from_str::<serde_json::Value>(&text)
+                && vlm_json.get("state").and_then(|v| v.as_str()) == Some("ready")
+            {
+                let mut merged = status.clone();
+                if let Some(obj) = merged.as_object_mut() {
+                    obj.insert("vlm".to_string(), vlm_json);
+                }
+                self.update_runtime_from_status(true, "ready", Some(&merged), None);
+                return Ok(());
+            }
+        }
+
+        // Poll /_gate/status until VLM finishes loading
+        let vlm_deadline = Instant::now() + Duration::from_secs(900);
+        loop {
+            status = self.fetch_gate_status(&base).await?;
+            let st = status
+                .get("state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let vs = status
+                .pointer("/vlm/state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unloaded");
+            if st == "ready" && vs == "ready" {
+                return Ok(());
+            }
+            if vs == "failed" {
+                let err_msg = status
+                    .pointer("/vlm/error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("VLM load failed");
+                return Err(anyhow!("Colab VLM load failed: {err_msg}"));
+            }
+            if matches!(st, "sleeping" | "failed" | "stopping") {
+                return Err(anyhow!(
+                    "Colab VM left ready state while loading VLM (state={st})"
+                ));
+            }
+            if Instant::now() >= vlm_deadline {
+                return Err(anyhow!(
+                    "timed out waiting for Colab VLM to become ready (last vlm state={vs})"
+                ));
+            }
+            tokio::time::sleep(self.poll_interval).await;
         }
     }
 
@@ -617,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_ready_models_only_exposed_when_enabled_and_ready() {
+    fn exposed_vlm_models_always_visible_when_enabled_with_on_demand_flag() {
         let mut cfg = MiraConfig::default();
         cfg.nodes.insert(
             "colab".to_string(),
@@ -636,16 +897,31 @@ mod tests {
         let shared = Arc::new(RwLock::new(cfg));
         let client = ColabClient::new(Arc::clone(&shared), telemetry);
 
-        // Sleeping -> zero models exposed on /v1/models
+        // Fresh/sleeping -> still exposed on /v1/models with on_demand = true (zero I/O)
+        assert_eq!(
+            client.exposed_vlm_models(),
+            vec![ColabExposedModel {
+                id: "colab/qwen3.8-27b-heretic".to_string(),
+                max_model_len: Some(131072),
+                on_demand: true,
+            }]
+        );
         let sleeping_status = serde_json::json!({
             "state": "sleeping",
             "vlm": { "model": "qwen3.8-27b-heretic", "context": 131072, "state": "unloaded" }
         });
         client.update_runtime_from_status(true, "sleeping", Some(&sleeping_status), None);
-        assert!(client.cached_ready_vlm_models().is_empty());
+        assert_eq!(
+            client.exposed_vlm_models(),
+            vec![ColabExposedModel {
+                id: "colab/qwen3.8-27b-heretic".to_string(),
+                max_model_len: Some(131072),
+                on_demand: true,
+            }]
+        );
         assert!(client.matches_unprefixed_vlm_model("qwen3.8-27b-heretic"));
 
-        // Ready -> colab/<model> exposed with zero network I/O
+        // Ready + VLM ready -> on_demand flips to false
         let ready_status = serde_json::json!({
             "state": "ready",
             "vlm": { "model": "qwen3.8-27b-heretic", "context": 131072, "state": "ready" }
@@ -657,8 +933,12 @@ mod tests {
             Some(vec!["qwen3.8-27b-heretic".to_string()]),
         );
         assert_eq!(
-            client.cached_ready_vlm_models(),
-            vec![("colab/qwen3.8-27b-heretic".to_string(), Some(131072))]
+            client.exposed_vlm_models(),
+            vec![ColabExposedModel {
+                id: "colab/qwen3.8-27b-heretic".to_string(),
+                max_model_len: Some(131072),
+                on_demand: false,
+            }]
         );
 
         // Live config disable takes effect immediately without restart
@@ -669,7 +949,7 @@ mod tests {
             .get_mut("colab")
             .unwrap()
             .enabled = false;
-        assert!(client.cached_ready_vlm_models().is_empty());
+        assert!(client.exposed_vlm_models().is_empty());
         assert!(!client.matches_unprefixed_vlm_model("qwen3.8-27b-heretic"));
 
         let _ = std::fs::remove_dir_all(&dir);

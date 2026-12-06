@@ -14,6 +14,12 @@ pub const MAC_LOCAL_ID: &str = "mac_local";
 pub const KIND_LOCAL_MAC: &str = "local_mac";
 pub const KIND_REMOTE_SSH: &str = "remote_ssh";
 pub const KIND_COLAB_GATE: &str = "colab_gate";
+pub const DEFAULT_COLAB_FALLBACK_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_COLAB_IDLE_TIMEOUT_MIN: u32 = 10;
+
+pub fn default_colab_accelerator_order() -> Vec<String> {
+    vec!["G4".to_string(), "H100".to_string(), "A100".to_string()]
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeView {
@@ -29,6 +35,9 @@ pub struct NodeView {
     pub default_image_model: Option<String>,
     pub default_video_model: Option<String>,
     pub hf_endpoint: Option<String>,
+    pub accelerator_order: Option<Vec<String>>,
+    pub fallback_timeout_secs: Option<u64>,
+    pub idle_timeout_min: Option<u32>,
     pub capabilities: Vec<String>,
     pub status: String,
     pub detail: Option<String>,
@@ -66,6 +75,12 @@ pub struct NodeUpsertRequest {
     pub uv_bin: Option<String>,
     #[serde(default)]
     pub nvidia_smi_bin: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_vec_flexible")]
+    pub accelerator_order: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_flexible")]
+    pub fallback_timeout_secs: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u32_flexible")]
+    pub idle_timeout_min: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -135,7 +150,7 @@ where
     }
 }
 
-fn deserialize_opt_u64_flexible<'de, D>(
+pub(crate) fn deserialize_opt_u64_flexible<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<u64>, D::Error>
 where
@@ -172,6 +187,103 @@ where
         Some(_) => Err(serde::de::Error::custom(
             "expected number or numeric string",
         )),
+    }
+}
+
+pub(crate) fn deserialize_opt_u32_flexible<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match deserialize_opt_u64_flexible(deserializer)? {
+        None => Ok(None),
+        Some(v) => u32::try_from(v)
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom("number out of u32 range")),
+    }
+}
+
+pub(crate) fn deserialize_opt_string_vec_flexible<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            let parts: Vec<String> = s
+                .split(',')
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect();
+            if parts.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(parts))
+            }
+        }
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return Err(serde::de::Error::custom(
+                        "accelerator_order array elements must be strings",
+                    ));
+                };
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            if out.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(out))
+            }
+        }
+        Some(_) => Err(serde::de::Error::custom(
+            "expected string array or comma-separated string",
+        )),
+    }
+}
+
+pub fn normalize_accelerator_order(raw: Option<Vec<String>>) -> Result<Option<Vec<String>>> {
+    let Some(items) = raw else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for item in items {
+        for part in item.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.len() > 32
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Err(anyhow!(
+                    "invalid accelerator name '{trimmed}'; use letters, digits, '-' or '_'"
+                ));
+            }
+            let normalized = if trimmed.eq_ignore_ascii_case("none") {
+                "none".to_string()
+            } else {
+                trimmed.to_ascii_uppercase()
+            };
+            if !out.contains(&normalized) {
+                out.push(normalized);
+            }
+        }
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(out))
     }
 }
 
@@ -415,6 +527,20 @@ pub fn normalize_upsert(
         },
     };
 
+    let accelerator_order = normalize_accelerator_order(req.accelerator_order)?
+        .or_else(|| existing.and_then(|e| e.accelerator_order.clone()));
+
+    if let Some(secs) = req.fallback_timeout_secs
+        && (secs == 0 || secs > 3600)
+    {
+        return Err(anyhow!("fallback_timeout_secs must be between 1 and 3600"));
+    }
+    if let Some(mins) = req.idle_timeout_min
+        && mins > 1440
+    {
+        return Err(anyhow!("idle_timeout_min must be between 0 and 1440"));
+    }
+
     let node = NodeConfig {
         enabled: if id == MAC_LOCAL_ID {
             true
@@ -454,6 +580,23 @@ pub fn normalize_upsert(
             .or_else(|| existing.and_then(|e| e.nvidia_smi_bin.clone())),
         default_image_model: clean_opt(req.default_image_model),
         default_video_model: clean_opt(req.default_video_model),
+        accelerator_order,
+        fallback_timeout_secs: req
+            .fallback_timeout_secs
+            .or_else(|| existing.and_then(|e| e.fallback_timeout_secs))
+            .or(if canonical_kind == KIND_COLAB_GATE && existing.is_none() {
+                Some(DEFAULT_COLAB_FALLBACK_TIMEOUT_SECS)
+            } else {
+                None
+            }),
+        idle_timeout_min: req
+            .idle_timeout_min
+            .or_else(|| existing.and_then(|e| e.idle_timeout_min))
+            .or(if canonical_kind == KIND_COLAB_GATE && existing.is_none() {
+                Some(DEFAULT_COLAB_IDLE_TIMEOUT_MIN)
+            } else {
+                None
+            }),
     };
 
     Ok((id, node))
@@ -504,6 +647,9 @@ pub fn build_node_views(
         default_image_model: mac_override.and_then(|n| n.default_image_model.clone()),
         default_video_model: mac_override.and_then(|n| n.default_video_model.clone()),
         hf_endpoint: mac_override.and_then(|n| n.hf_endpoint.clone()),
+        accelerator_order: None,
+        fallback_timeout_secs: None,
+        idle_timeout_min: None,
         capabilities: capabilities_for(KIND_LOCAL_MAC, cfg),
         status: "online".to_string(),
         detail: mac_detail,
@@ -581,6 +727,30 @@ pub fn build_node_views(
             ),
         };
 
+        let (accelerator_order, fallback_timeout_secs, idle_timeout_min) =
+            if kind == KIND_COLAB_GATE {
+                (
+                    node.accelerator_order
+                        .clone()
+                        .filter(|v| !v.is_empty())
+                        .or_else(|| Some(default_colab_accelerator_order())),
+                    Some(
+                        node.fallback_timeout_secs
+                            .unwrap_or(DEFAULT_COLAB_FALLBACK_TIMEOUT_SECS),
+                    ),
+                    Some(
+                        node.idle_timeout_min
+                            .unwrap_or(DEFAULT_COLAB_IDLE_TIMEOUT_MIN),
+                    ),
+                )
+            } else {
+                (
+                    node.accelerator_order.clone(),
+                    node.fallback_timeout_secs,
+                    node.idle_timeout_min,
+                )
+            };
+
         let view = NodeView {
             id: id.clone(),
             kind: kind.clone(),
@@ -594,6 +764,9 @@ pub fn build_node_views(
             default_image_model: node.default_image_model.clone(),
             default_video_model: node.default_video_model.clone(),
             hf_endpoint: node.hf_endpoint.clone(),
+            accelerator_order,
+            fallback_timeout_secs,
+            idle_timeout_min,
             capabilities: capabilities_for(&kind, cfg),
             status,
             detail,
@@ -985,6 +1158,9 @@ mod tests {
                 fallback_node: None,
                 uv_bin: None,
                 nvidia_smi_bin: None,
+                accelerator_order: None,
+                fallback_timeout_secs: None,
+                idle_timeout_min: None,
             },
             None,
         )
@@ -1032,9 +1208,60 @@ mod tests {
                 fallback_node: None,
                 uv_bin: None,
                 nvidia_smi_bin: None,
+                accelerator_order: None,
+                fallback_timeout_secs: None,
+                idle_timeout_min: None,
             },
             None,
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn normalizes_and_persists_colab_priority_and_timeouts() {
+        let dir = std::env::temp_dir().join(format!("mira-colab-node-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+        fs::write(&cfg_path, include_str!("../mira.example.toml")).unwrap();
+
+        let mut cfg = MiraConfig::load_or_default(&cfg_path).unwrap();
+        let req: NodeUpsertRequest = serde_json::from_value(serde_json::json!({
+            "kind": "colab_gate",
+            "label": "Colab Elastic",
+            "enabled": true,
+            "base_url": "http://127.0.0.1:18788",
+            "accelerator_order": "g4, a100, g4",
+            "fallback_timeout_secs": "45",
+            "idle_timeout_min": 10
+        }))
+        .unwrap();
+
+        let (id, node) = normalize_upsert(Some("colab"), req, cfg.nodes.get("colab")).unwrap();
+        assert_eq!(id, "colab");
+        assert_eq!(
+            node.accelerator_order.as_deref(),
+            Some(&["G4".to_string(), "A100".to_string()][..])
+        );
+        assert_eq!(node.fallback_timeout_secs, Some(45));
+        assert_eq!(node.idle_timeout_min, Some(10));
+
+        cfg.nodes.insert(id, node);
+        cfg.persist_nodes(&cfg_path).unwrap();
+        let reloaded = MiraConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(
+            reloaded.nodes["colab"].accelerator_order.as_deref(),
+            Some(&["G4".to_string(), "A100".to_string()][..])
+        );
+        assert_eq!(reloaded.nodes["colab"].fallback_timeout_secs, Some(45));
+        assert_eq!(reloaded.nodes["colab"].idle_timeout_min, Some(10));
+
+        let bad_req: NodeUpsertRequest = serde_json::from_value(serde_json::json!({
+            "kind": "colab_gate",
+            "accelerator_order": ["G4; rm -rf /"]
+        }))
+        .unwrap();
+        assert!(normalize_upsert(Some("colab"), bad_req, None).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

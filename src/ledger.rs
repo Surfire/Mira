@@ -79,6 +79,38 @@ pub struct LedgerSummary {
     pub by_modality: Vec<ModalitySummary>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct MemorySeriesPoint {
+    pub ts: String,
+    pub node: String,
+    pub used_gb: f64,
+    pub total_gb: f64,
+    pub gpu_util_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LlmSeriesPoint {
+    pub id: String,
+    pub ts: String,
+    pub tok_per_sec: f64,
+    pub ttft_ms: Option<i64>,
+    pub tokens: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModalityCount {
+    pub modality: String,
+    pub total: i64,
+    pub succeeded: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OverviewCharts {
+    pub memory_series: Vec<MemorySeriesPoint>,
+    pub llm_series: Vec<LlmSeriesPoint>,
+    pub modality_counts: Vec<ModalityCount>,
+}
+
 enum LedgerCmd {
     UpsertJob(Box<JobRecord>),
     UpsertWorkflow(Box<WorkflowRecord>),
@@ -112,11 +144,21 @@ impl Ledger {
             .name("mira-ledger-writer".to_string())
             .spawn(move || {
                 let _ = write_conn.busy_timeout(std::time::Duration::from_secs(5));
+                let mut telemetry_writes: u64 = 0;
                 while let Some(cmd) = rx.blocking_recv() {
                     let res = match cmd {
                         LedgerCmd::UpsertJob(job) => upsert_job(&write_conn, &job),
                         LedgerCmd::UpsertWorkflow(wf) => upsert_workflow(&write_conn, &wf),
-                        LedgerCmd::RecordTelemetry(sample) => record_sample(&write_conn, &sample),
+                        LedgerCmd::RecordTelemetry(sample) => {
+                            let r = record_sample(&write_conn, &sample);
+                            telemetry_writes += 1;
+                            if telemetry_writes.is_multiple_of(200)
+                                && let Err(err) = prune_telemetry_and_checkpoint(&write_conn)
+                            {
+                                warn!(%err, "telemetry retention / WAL checkpoint error");
+                            }
+                            r
+                        }
                         LedgerCmd::DeleteJob(id) => delete_job_rows(&write_conn, &id),
                     };
                     if let Err(err) = res {
@@ -289,6 +331,80 @@ impl Ledger {
             by_modality,
         })
     }
+
+    pub fn overview_charts(&self) -> Result<OverviewCharts> {
+        let conn = self.read_conn.lock().unwrap();
+
+        let mut mem_stmt = conn.prepare(
+            "SELECT ts, node, mem_used_mb, mem_total_mb, gpu_util_pct
+             FROM (
+                 SELECT id, ts, node, mem_used_mb, mem_total_mb, gpu_util_pct,
+                        ROW_NUMBER() OVER (PARTITION BY node ORDER BY id DESC) AS rn
+                 FROM telemetry_samples
+             )
+             WHERE rn <= 60
+             ORDER BY id ASC",
+        )?;
+        let mut mem_rows = mem_stmt.query([])?;
+        let mut memory_series = Vec::new();
+        while let Some(row) = mem_rows.next()? {
+            let used_mb: f64 = row.get(2)?;
+            let total_mb: f64 = row.get(3)?;
+            memory_series.push(MemorySeriesPoint {
+                ts: row.get(0)?,
+                node: row.get(1)?,
+                used_gb: ((used_mb / 1024.0) * 100.0).round() / 100.0,
+                total_gb: ((total_mb / 1024.0) * 100.0).round() / 100.0,
+                gpu_util_pct: row.get(4)?,
+            });
+        }
+
+        let mut llm_stmt = conn.prepare(
+            "SELECT id, created_at, tok_per_sec, ttft_ms, COALESCE(completion_tokens, 0)
+             FROM jobs
+             WHERE modality IN ('chat', 'vision')
+               AND status = 'succeeded'
+               AND ttft_ms IS NOT NULL
+               AND tok_per_sec IS NOT NULL
+               AND tok_per_sec > 0
+             ORDER BY created_at DESC
+             LIMIT 20",
+        )?;
+        let mut llm_rows = llm_stmt.query([])?;
+        let mut llm_series = Vec::new();
+        while let Some(row) = llm_rows.next()? {
+            llm_series.push(LlmSeriesPoint {
+                id: row.get(0)?,
+                ts: row.get(1)?,
+                tok_per_sec: row.get(2)?,
+                ttft_ms: row.get(3)?,
+                tokens: row.get(4)?,
+            });
+        }
+        llm_series.reverse();
+
+        let mut mod_stmt = conn.prepare(
+            "SELECT modality, COUNT(*), SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END)
+             FROM jobs
+             GROUP BY modality
+             ORDER BY COUNT(*) DESC",
+        )?;
+        let mut mod_rows = mod_stmt.query([])?;
+        let mut modality_counts = Vec::new();
+        while let Some(row) = mod_rows.next()? {
+            modality_counts.push(ModalityCount {
+                modality: row.get(0)?,
+                total: row.get(1)?,
+                succeeded: row.get(2)?,
+            });
+        }
+
+        Ok(OverviewCharts {
+            memory_series,
+            llm_series,
+            modality_counts,
+        })
+    }
 }
 
 fn init_schema(conn: &Connection) -> Result<()> {
@@ -443,11 +559,16 @@ fn record_sample(conn: &Connection, sample: &TelemetrySample) -> Result<()> {
             sample.power_w,
         ],
     )?;
-    // Keep telemetry table bounded to latest 10,000 rows
-    let _ = conn.execute(
-        "DELETE FROM telemetry_samples WHERE id NOT IN (SELECT id FROM telemetry_samples ORDER BY id DESC LIMIT 10000)",
-        [],
-    );
+    Ok(())
+}
+
+fn prune_telemetry_and_checkpoint(conn: &Connection) -> Result<()> {
+    let cutoff = (Utc::now() - chrono::Duration::hours(72)).to_rfc3339();
+    conn.execute(
+        "DELETE FROM telemetry_samples WHERE ts < ?1",
+        params![cutoff],
+    )?;
+    conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
     Ok(())
 }
 
@@ -494,5 +615,180 @@ mod tests {
         assert_eq!(summary.total_completion_tokens, 250);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn overview_charts_and_72h_retention_checkpoint_work() {
+        let tmp = std::env::temp_dir().join(format!("mira_charts_{}.db", uuid::Uuid::new_v4()));
+        let ledger = Ledger::open(&tmp).expect("open ledger");
+
+        // Insert 65 samples for mac_local (charts should keep latest 60) + 2 for wsl_cuda
+        let base_ts = Utc::now() - chrono::Duration::minutes(70);
+        for i in 0..65i64 {
+            ledger.record_telemetry_async(TelemetrySample {
+                ts: (base_ts + chrono::Duration::minutes(i)).to_rfc3339(),
+                node: "mac_local".into(),
+                mem_used_mb: (20_480 + i * 10) as f64,
+                mem_total_mb: 65_536.0,
+                gpu_util_pct: None,
+                temp_c: None,
+                power_w: None,
+            });
+        }
+        ledger.record_telemetry_async(TelemetrySample {
+            ts: Utc::now().to_rfc3339(),
+            node: "wsl_cuda".into(),
+            mem_used_mb: 8_192.0,
+            mem_total_mb: 16_384.0,
+            gpu_util_pct: Some(72.0),
+            temp_c: Some(64.0),
+            power_w: Some(185.0),
+        });
+
+        // Insert 22 streaming LLM jobs + 1 non-streaming chat job (ttft_ms = None) + 1 image job
+        for i in 0..22i64 {
+            ledger
+                .record_job(JobRecord {
+                    id: format!("stream-{i:02}"),
+                    modality: "chat".into(),
+                    node: "mac_local".into(),
+                    model: "m".into(),
+                    status: "succeeded".into(),
+                    created_at: (base_ts + chrono::Duration::seconds(i * 10)).to_rfc3339(),
+                    finished_at: Some(Utc::now().to_rfc3339()),
+                    duration_ms: Some(500),
+                    ttft_ms: Some(10 + i),
+                    prompt_tokens: Some(20),
+                    completion_tokens: Some(100 + i),
+                    tok_per_sec: Some(40.0 + i as f64),
+                    rtf: None,
+                    peak_vram_mb: None,
+                    avg_power_w: None,
+                    gpu_seconds: Some(0.5),
+                    estimated_cu: None,
+                    artifact_path: None,
+                    summary: None,
+                    error: None,
+                })
+                .await;
+        }
+        ledger
+            .record_job(JobRecord {
+                id: "non-stream".into(),
+                modality: "chat".into(),
+                node: "mac_local".into(),
+                model: "m".into(),
+                status: "succeeded".into(),
+                created_at: Utc::now().to_rfc3339(),
+                finished_at: Some(Utc::now().to_rfc3339()),
+                duration_ms: Some(400),
+                ttft_ms: None,
+                prompt_tokens: Some(10),
+                completion_tokens: Some(50),
+                tok_per_sec: Some(30.0),
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: Some(0.4),
+                estimated_cu: None,
+                artifact_path: None,
+                summary: None,
+                error: None,
+            })
+            .await;
+        ledger
+            .record_job(JobRecord {
+                id: "img-1".into(),
+                modality: "image".into(),
+                node: "wsl_cuda".into(),
+                model: "z-image".into(),
+                status: "failed".into(),
+                created_at: Utc::now().to_rfc3339(),
+                finished_at: Some(Utc::now().to_rfc3339()),
+                duration_ms: Some(1000),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: Some(1.0),
+                estimated_cu: None,
+                artifact_path: None,
+                summary: None,
+                error: Some("oom".into()),
+            })
+            .await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let charts = ledger.overview_charts().unwrap();
+        let mac_points: Vec<_> = charts
+            .memory_series
+            .iter()
+            .filter(|p| p.node == "mac_local")
+            .collect();
+        let wsl_points: Vec<_> = charts
+            .memory_series
+            .iter()
+            .filter(|p| p.node == "wsl_cuda")
+            .collect();
+        assert_eq!(mac_points.len(), 60);
+        assert_eq!(wsl_points.len(), 1);
+        assert_eq!(wsl_points[0].used_gb, 8.0);
+        assert_eq!(wsl_points[0].total_gb, 16.0);
+        assert_eq!(wsl_points[0].gpu_util_pct, Some(72.0));
+        // Chronological order for mac_points
+        assert!(mac_points.first().unwrap().ts < mac_points.last().unwrap().ts);
+
+        // Only last 20 streaming LLM jobs (excluding non-stream with ttft_ms = None)
+        assert_eq!(charts.llm_series.len(), 20);
+        assert_eq!(charts.llm_series.first().unwrap().id, "stream-02");
+        assert_eq!(charts.llm_series.last().unwrap().id, "stream-21");
+
+        let chat_mod = charts
+            .modality_counts
+            .iter()
+            .find(|m| m.modality == "chat")
+            .unwrap();
+        assert_eq!(chat_mod.total, 23);
+        assert_eq!(chat_mod.succeeded, 23);
+        let img_mod = charts
+            .modality_counts
+            .iter()
+            .find(|m| m.modality == "image")
+            .unwrap();
+        assert_eq!(img_mod.total, 1);
+        assert_eq!(img_mod.succeeded, 0);
+
+        // Verify 72h telemetry pruning + WAL checkpoint directly
+        let conn = Connection::open(&tmp).unwrap();
+        let stale_ts = (Utc::now() - chrono::Duration::hours(80)).to_rfc3339();
+        record_sample(
+            &conn,
+            &TelemetrySample {
+                ts: stale_ts.clone(),
+                node: "mac_local".into(),
+                mem_used_mb: 1024.0,
+                mem_total_mb: 65536.0,
+                gpu_util_pct: None,
+                temp_c: None,
+                power_w: None,
+            },
+        )
+        .unwrap();
+        prune_telemetry_and_checkpoint(&conn).unwrap();
+        let stale_remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM telemetry_samples WHERE ts = ?1",
+                params![stale_ts],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale_remaining, 0);
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
     }
 }
