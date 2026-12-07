@@ -445,6 +445,63 @@ impl MiraConfig {
         }
         write_result
     }
+
+    /// Atomically persist only `[llm].pinned_models` into `path`, preserving all other config sections.
+    pub fn persist_pinned_models(&self, path: &Path, pinned: &[String]) -> Result<()> {
+        let mut root: toml::Table = if path.exists() {
+            let raw = fs::read_to_string(path)
+                .with_context(|| format!("failed to read config at {}", path.display()))?;
+            toml::from_str(&raw)
+                .with_context(|| format!("failed to parse existing TOML at {}", path.display()))?
+        } else {
+            match toml::Value::try_from(self).context("failed to encode default config")? {
+                toml::Value::Table(t) => t,
+                _ => toml::Table::new(),
+            }
+        };
+
+        let llm_tbl = root
+            .entry("llm".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(tbl) = llm_tbl {
+            let arr = pinned
+                .iter()
+                .map(|m| toml::Value::String(m.clone()))
+                .collect();
+            tbl.insert("pinned_models".to_string(), toml::Value::Array(arr));
+        }
+
+        let serialized =
+            toml::to_string_pretty(&root).context("failed to serialize updated mira.toml")?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create config dir {}", parent.display()))?;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("mira.toml");
+        let tmp_name = format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            &Uuid::new_v4().to_string()[..8]
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        let write_result = (|| -> Result<()> {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(serialized.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_result
+    }
 }
 
 #[cfg(test)]

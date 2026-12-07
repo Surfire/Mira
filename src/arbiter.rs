@@ -10,7 +10,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 
-use crate::config::{LlmConfig, expand_tilde};
+use crate::config::{LlmConfig, expand_tilde, parse_duration_secs};
 use crate::discovery::{ModelSpec, SkippedModel, discover_models};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +40,7 @@ pub struct ArbiterCore {
     pub states: BTreeMap<String, ResidencyState>,
     pub inflight: HashMap<String, usize>,
     pub last_used_tick: HashMap<String, u64>,
+    pub last_used_at: HashMap<String, Instant>,
     tick: u64,
 }
 
@@ -51,6 +52,7 @@ impl ArbiterCore {
             states: BTreeMap::new(),
             inflight: HashMap::new(),
             last_used_tick: HashMap::new(),
+            last_used_at: HashMap::new(),
             tick: 0,
         }
     }
@@ -67,6 +69,7 @@ impl ArbiterCore {
             self.states.remove(id);
             self.inflight.remove(id);
             self.last_used_tick.remove(id);
+            self.last_used_at.remove(id);
             self.pinned.remove(id);
         }
         for id in ids {
@@ -80,6 +83,13 @@ impl ArbiterCore {
     pub fn set_state(&mut self, model: &str, state: ResidencyState) {
         if self.states.contains_key(model) {
             self.states.insert(model.to_string(), state);
+            if state == ResidencyState::Loaded {
+                self.last_used_at
+                    .entry(model.to_string())
+                    .or_insert_with(Instant::now);
+            } else {
+                self.last_used_at.remove(model);
+            }
         }
     }
 
@@ -97,6 +107,12 @@ impl ArbiterCore {
 
     pub fn is_pinned(&self, model: &str) -> bool {
         self.pinned.contains(model)
+    }
+
+    pub fn pinned_list(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.pinned.iter().cloned().collect();
+        out.sort();
+        out
     }
 
     pub fn inflight_count(&self, model: &str) -> usize {
@@ -117,6 +133,7 @@ impl ArbiterCore {
             self.tick += 1;
             *self.inflight.entry(model.to_string()).or_insert(0) += 1;
             self.last_used_tick.insert(model.to_string(), self.tick);
+            self.last_used_at.insert(model.to_string(), Instant::now());
             true
         } else {
             false
@@ -166,6 +183,7 @@ impl ArbiterCore {
         if self.states.contains_key(model) && self.inflight_count(model) == 0 {
             self.states
                 .insert(model.to_string(), ResidencyState::Released);
+            self.last_used_at.remove(model);
         }
     }
 
@@ -175,6 +193,7 @@ impl ArbiterCore {
             .insert(model.to_string(), ResidencyState::Loaded);
         *self.inflight.entry(model.to_string()).or_insert(0) += 1;
         self.last_used_tick.insert(model.to_string(), self.tick);
+        self.last_used_at.insert(model.to_string(), Instant::now());
     }
 
     pub fn release_inflight(&mut self, model: &str) {
@@ -183,6 +202,25 @@ impl ArbiterCore {
             *cnt = cnt.saturating_sub(1);
         }
         self.last_used_tick.insert(model.to_string(), self.tick);
+        self.last_used_at.insert(model.to_string(), Instant::now());
+    }
+
+    /// Return unpinned, non-inflight `Loaded` models that have been idle for at least `idle_ttl`.
+    /// Pinned models and models with active requests are never eligible.
+    pub fn plan_idle_releases(&self, now: Instant, idle_ttl: Duration) -> Vec<String> {
+        self.states
+            .iter()
+            .filter(|(m, st)| {
+                **st == ResidencyState::Loaded
+                    && !self.pinned.contains(*m)
+                    && self.inflight_count(m) == 0
+                    && self
+                        .last_used_at
+                        .get(*m)
+                        .is_some_and(|ts| now.saturating_duration_since(*ts) >= idle_ttl)
+            })
+            .map(|(m, _)| m.clone())
+            .collect()
     }
 
     pub fn can_manual_release(&self, model: &str) -> bool {
@@ -343,7 +381,20 @@ impl Arbiter {
 
     pub fn set_pinned(&self, model: &str, pinned: bool) -> bool {
         let mut guard = self.inner.lock().unwrap();
-        guard.core.set_pinned(model, pinned)
+        let ok = guard.core.set_pinned(model, pinned);
+        if ok && !pinned && guard.core.states.get(model) == Some(&ResidencyState::Loaded) {
+            // Reset idle countdown when unpinning so the model gets a full idle window.
+            guard
+                .core
+                .last_used_at
+                .insert(model.to_string(), Instant::now());
+        }
+        ok
+    }
+
+    pub fn pinned_models(&self) -> Vec<String> {
+        let guard = self.inner.lock().unwrap();
+        guard.core.pinned_list()
     }
 
     pub async fn probe_splash(&self, port: u16, timeout_ms: u64) -> SplashProbe {
@@ -490,8 +541,10 @@ impl Arbiter {
             .arg("--announce-served-name")
             .arg("--max-memory")
             .arg(&spec.max_memory)
+            // Keep Splash's own idle-release disabled so Arbiter is the single source of truth:
+            // pinned models never auto-release, and unpinned models are reaped by Arbiter.
             .arg("--idle-release")
-            .arg(&self.cfg.idle_release)
+            .arg("off")
             .arg("--max-context")
             .arg("262144")
             .arg("--no-webui");
@@ -661,6 +714,42 @@ impl Arbiter {
         released
     }
 
+    /// Reap unpinned `Loaded` models whose idle time exceeds `[llm].idle_release`.
+    /// Pinned models and models with inflight requests are never touched.
+    pub async fn reap_idle_models(&self) -> Vec<String> {
+        let raw = self.cfg.idle_release.trim().to_ascii_lowercase();
+        if raw.is_empty() || matches!(raw.as_str(), "off" | "0" | "none" | "never") {
+            return Vec::new();
+        }
+        let ttl_secs = parse_duration_secs(&raw, 600);
+        if ttl_secs == 0 {
+            return Vec::new();
+        }
+        let idle_ttl = Duration::from_secs(ttl_secs);
+
+        let _switch = self.switch_lock.lock().await;
+        let (specs, _) = self.current_specs();
+        let candidates: Vec<(String, u16)> = {
+            let guard = self.inner.lock().unwrap();
+            guard
+                .core
+                .plan_idle_releases(Instant::now(), idle_ttl)
+                .into_iter()
+                .filter_map(|m| specs.get(&m).map(|s| (m, s.port)))
+                .collect()
+        };
+        let mut released = Vec::new();
+        for (model, port) in candidates {
+            info!(model = %model, idle_secs = ttl_secs, "reaping idle unpinned Splash model");
+            if self.release_weights_http(&model, port).await {
+                let mut guard = self.inner.lock().unwrap();
+                guard.core.mark_evicted(&model);
+                released.push(model);
+            }
+        }
+        released
+    }
+
     pub async fn manual_release(&self, model: &str) -> Result<bool> {
         let _switch = self.switch_lock.lock().await;
         let spec = self
@@ -684,14 +773,24 @@ impl Arbiter {
 
     pub async fn manual_load(&self, model: &str) -> Result<ModelSpec> {
         let spec = self.acquire(model, true).await?;
-        // Trigger lightweight restore if Splash was in released state
-        let url = format!("http://127.0.0.1:{}/v1/models", spec.port);
-        let _ = self
-            .http
-            .get(&url)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await;
+        let probe = self.probe_splash(spec.port, 1500).await;
+        if probe.state == ResidencyState::Released {
+            // Splash restores released weights on the first completion request; a 1-token warm ping
+            // loads the weights back into unified memory cleanly.
+            let url = format!("http://127.0.0.1:{}/v1/chat/completions", spec.port);
+            let _ = self
+                .http
+                .post(&url)
+                .json(&serde_json::json!({
+                    "model": spec.model_id,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 1,
+                    "reasoning_effort": "none",
+                }))
+                .timeout(Duration::from_secs(120))
+                .send()
+                .await;
+        }
         self.release_inflight(model);
         Ok(spec)
     }
@@ -810,6 +909,42 @@ mod tests {
 
         let victims = core.plan_evictions("c");
         assert_eq!(victims, vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn idle_reaper_never_evicts_pinned_or_inflight_or_fresh_models() {
+        let mut core = ArbiterCore::new(3, ["pinned_m".to_string()]);
+        core.sync_catalog(&[
+            "pinned_m".into(),
+            "stale_unpinned".into(),
+            "fresh_unpinned".into(),
+            "busy_unpinned".into(),
+        ]);
+        for m in [
+            "pinned_m",
+            "stale_unpinned",
+            "fresh_unpinned",
+            "busy_unpinned",
+        ] {
+            core.commit_acquire(m);
+            if m != "busy_unpinned" {
+                core.release_inflight(m);
+            }
+        }
+        let now = Instant::now();
+        let stale_ts = now - Duration::from_secs(2000);
+        core.last_used_at.insert("pinned_m".into(), stale_ts);
+        core.last_used_at.insert("stale_unpinned".into(), stale_ts);
+        core.last_used_at.insert("busy_unpinned".into(), stale_ts);
+        core.last_used_at
+            .insert("fresh_unpinned".into(), now - Duration::from_secs(10));
+
+        let to_release = core.plan_idle_releases(now, Duration::from_secs(1800));
+        assert_eq!(
+            to_release,
+            vec!["stale_unpinned".to_string()],
+            "only expired unpinned non-inflight models may be idle-released"
+        );
     }
 
     /// Deterministic property test over 500 pseudo-random interleaved acquire/release/pin steps.

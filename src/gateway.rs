@@ -313,6 +313,18 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
             }
         });
     }
+    // Single-source-of-truth idle reaper for unpinned local Splash models (pinned models stay hot)
+    {
+        let arbiter_bg = Arc::clone(&arbiter);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let _ = arbiter_bg.reap_idle_models().await;
+            }
+        });
+    }
 
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
@@ -1469,10 +1481,26 @@ async fn api_model_action(
         "pin" => {
             let parsed: PinBody = serde_json::from_slice(&body).unwrap_or(PinBody { pinned: true });
             if state.arbiter.set_pinned(model_id, parsed.pinned) {
+                let pinned_list = state.arbiter.pinned_models();
+                let cfg_snapshot = {
+                    let mut guard = state.config.write().unwrap();
+                    guard.llm.pinned_models = pinned_list.clone();
+                    guard.clone()
+                };
+                if let Err(err) =
+                    cfg_snapshot.persist_pinned_models(&state.config_path, &pinned_list)
+                {
+                    tracing::warn!(error = %err, "failed to persist pinned_models to mira.toml");
+                }
                 json_with_cors(
                     &headers,
                     StatusCode::OK,
-                    serde_json::json!({ "ok": true, "model_id": model_id, "pinned": parsed.pinned }),
+                    serde_json::json!({
+                        "ok": true,
+                        "model_id": model_id,
+                        "pinned": parsed.pinned,
+                        "pinned_models": pinned_list,
+                    }),
                 )
             } else {
                 json_error(
