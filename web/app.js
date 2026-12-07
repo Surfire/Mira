@@ -24,6 +24,8 @@ const state = {
   vidRefDataUrl: null,
   vidRefs: [],
   galleryById: {},
+  imageGalleryIds: [],
+  imageLightboxIndex: -1,
   currentMetaJobId: null,
   lastSrt: "",
   imgSize: "1024x1024",
@@ -400,34 +402,56 @@ function renderCustomStudioChips() {
   for (const cfg of studioMap) {
     const row = $(cfg.containerId);
     if (!row) continue;
-    const prevActiveModel = row.querySelector(".chip[data-custom-chip='true'].active")?.dataset.model || null;
-    row.querySelectorAll(".chip[data-custom-chip='true']").forEach((el) => el.remove());
+    const prevActiveModel = row.querySelector(".chip[data-dynamic-chip='true'].active")?.dataset.model || null;
+    row.querySelectorAll(".chip[data-dynamic-chip='true']").forEach((el) => el.remove());
 
-    const customs = state.catalog.filter((m) => m.source === "custom" && m.modality === cfg.modality);
-    for (const m of customs) {
+    const existingKeys = new Set(
+      Array.from(row.querySelectorAll(".chip")).map((el) => {
+        const n = String(el.dataset.node || "").toLowerCase();
+        const m = String(el.dataset.model || "").toLowerCase();
+        return `${n}::${m}`;
+      })
+    );
+
+    const dynamicModels = state.catalog.filter(
+      (m) => (m.source === "custom" || m.source === "builtin") && m.modality === cfg.modality
+    );
+    for (const m of dynamicModels) {
       const nMeta = catalogNodeMeta(m.node);
       const modelRef = m.repo_or_url || m.id;
+      const key = `${nMeta.key.toLowerCase()}::${String(modelRef).toLowerCase()}`;
+      if (existingKeys.has(key)) continue;
+      existingKeys.add(key);
+
       const baseName = m.name || String(modelRef).split("/").pop();
       const label = baseName.toLowerCase().startsWith(nMeta.short.toLowerCase()) ? baseName : `${nMeta.short} · ${baseName}`;
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "chip chip-custom";
-      btn.dataset.customChip = "true";
+      btn.className = m.source === "custom" ? "chip chip-custom" : (nMeta.key === "colab" ? "chip chip-colab" : "chip");
+      btn.dataset.dynamicChip = "true";
       btn.dataset.node = nMeta.key;
       btn.dataset.model = modelRef;
+      const lowModel = String(modelRef).toLowerCase();
       if (cfg.modality === "image") {
-        btn.dataset.steps = String(m.default_steps ?? 8);
-        btn.dataset.guidance = String(m.default_guidance ?? 0.0);
+        btn.dataset.steps = String(m.default_steps ?? (lowModel.includes("minimax-h3") ? 6 : 8));
+        btn.dataset.guidance = String(m.default_guidance ?? (lowModel.includes("minimax-h3") ? 1.0 : 0.0));
       } else if (cfg.modality === "video") {
-        btn.dataset.steps = String(m.default_steps ?? 24);
+        const isWslH3 = nMeta.key === "wsl_cuda" && (lowModel.includes("minimax-h3") || lowModel.includes("sulphur"));
+        btn.dataset.steps = String(m.default_steps ?? (lowModel.includes("ref2v") ? 4 : isWslH3 ? 8 : 24));
         if (m.default_guidance != null) btn.dataset.guidance = String(m.default_guidance);
-        btn.dataset.frames = "49";
+        btn.dataset.frames = isWslH3 ? "73" : "49";
         btn.dataset.fps = "24";
-        btn.dataset.size = "1280x704";
+        btn.dataset.size = isWslH3 ? "832x480" : "1280x704";
       }
       if (prevActiveModel && prevActiveModel === modelRef) btn.classList.add("active");
       btn.textContent = label;
-      row.appendChild(btn);
+      if (m.source === "builtin" && nMeta.key === "wsl_cuda") {
+        const firstNonWsl = row.querySelector(".chip:not([data-node='wsl_cuda'])");
+        if (firstNonWsl) row.insertBefore(btn, firstNonWsl);
+        else row.appendChild(btn);
+      } else {
+        row.appendChild(btn);
+      }
     }
   }
 }
@@ -773,6 +797,9 @@ async function refreshGallery(modality) {
     const data = await apiJson(`/api/gallery?modality=${modality}&limit=24`);
     const items = data.items || [];
     for (const it of items) state.galleryById[it.job_id] = it;
+    if (modality === "image") {
+      state.imageGalleryIds = items.map((it) => it.job_id);
+    }
     if (!items.length) {
       stage.innerHTML = `<div class="empty-canvas"><div class="empty-title">${modality === "image" ? "作品画廊" : modality === "video" ? "视频放映台" : "音乐曲库"}</div><div class="empty-sub">暂无本地归档资产。</div></div>`;
       return;
@@ -812,7 +839,7 @@ async function refreshGallery(modality) {
         const mediaClass = isVideo ? `asset-media is-video ${isPortrait ? "is-portrait" : "is-landscape"}` : "asset-media";
         const media =
           modality === "image"
-            ? `<a href="${it.media_url}" target="_blank" rel="noopener"><img src="${it.media_url}" loading="lazy" alt="asset" /></a>`
+            ? `<button type="button" class="img-preview-trigger" data-image-lightbox="${escapeAttr(it.job_id)}" aria-label="${escapeAttr(t("lightbox.image_title", "图片预览"))}"><img src="${it.media_url}" loading="lazy" alt="asset" /></button>`
             : `<video src="${it.media_url}" controls preload="metadata" playsinline></video>`;
         const shortModel = (it.model || "").split("/").pop();
         const dim = it.width && it.height ? `${it.width}×${it.height}` : "";
@@ -880,6 +907,75 @@ function closeVideoLightbox() {
   video.removeAttribute("src");
   video.load();
   modal.classList.add("hidden");
+}
+
+function renderImageLightboxAt(idx) {
+  const ids = state.imageGalleryIds;
+  if (!ids.length) return;
+  const normalized = ((idx % ids.length) + ids.length) % ids.length;
+  const jobId = ids[normalized];
+  const it = state.galleryById[jobId];
+  if (!it) return;
+  state.imageLightboxIndex = normalized;
+
+  const shortModel = (it.model || "").split("/").pop();
+  const dim = it.width && it.height ? `${it.width}×${it.height}` : "";
+  const steps = it.steps ? `${it.steps}步` : "";
+  $("img-lightbox-counter").textContent = `${normalized + 1} / ${ids.length}`;
+  $("img-lightbox-meta-pill").textContent = [shortModel, dim, steps].filter(Boolean).join(" · ");
+  $("img-lightbox-caption").textContent = it.prompt || it.job_id;
+  $("btn-img-lightbox-download").href = it.media_url;
+  $("lightbox-image").src = it.media_url;
+  $("btn-img-lightbox-prev").disabled = ids.length <= 1;
+  $("btn-img-lightbox-next").disabled = ids.length <= 1;
+}
+
+function openImageLightbox(jobId) {
+  let idx = state.imageGalleryIds.indexOf(jobId);
+  if (idx < 0) {
+    state.imageGalleryIds = [jobId];
+    idx = 0;
+  }
+  renderImageLightboxAt(idx);
+  $("image-lightbox").classList.remove("hidden");
+}
+
+function stepImageLightbox(delta) {
+  const modal = $("image-lightbox");
+  if (!modal || modal.classList.contains("hidden") || state.imageGalleryIds.length <= 1) return;
+  renderImageLightboxAt(state.imageLightboxIndex + delta);
+}
+
+function closeImageLightbox() {
+  const modal = $("image-lightbox");
+  if (!modal || modal.classList.contains("hidden")) return;
+  $("lightbox-image").removeAttribute("src");
+  modal.classList.add("hidden");
+}
+
+async function useLightboxImageAsRef() {
+  const jobId = state.imageGalleryIds[state.imageLightboxIndex];
+  const it = state.galleryById[jobId];
+  if (!it?.media_url) return;
+  try {
+    const resp = await fetch(it.media_url, { headers: authHeaders() });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const blob = await resp.blob();
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error("读取图片失败"));
+      reader.readAsDataURL(blob);
+    });
+    if (state.imgRefs.length >= 4) state.imgRefs.pop();
+    state.imgRefs.push({ name: `${jobId}.png`, dataUrl });
+    renderImageRefs();
+    closeImageLightbox();
+    switchView("image");
+    $("img-prompt").focus();
+  } catch (err) {
+    alert(err.message || "设为参考图失败");
+  }
 }
 
 function openMetaModal(jobId) {
@@ -2925,7 +3021,20 @@ function bindEvents() {
     if (btn) switchView(btn.dataset.view);
   });
   window.addEventListener("keydown", (e) => {
+    const imgModal = $("image-lightbox");
+    const imgOpen = imgModal && !imgModal.classList.contains("hidden");
+    if (imgOpen && e.key === "ArrowLeft") {
+      e.preventDefault();
+      stepImageLightbox(-1);
+      return;
+    }
+    if (imgOpen && e.key === "ArrowRight") {
+      e.preventDefault();
+      stepImageLightbox(1);
+      return;
+    }
     if (e.key === "Escape") {
+      closeImageLightbox();
       closeVideoLightbox();
       $("meta-modal").classList.add("hidden");
       $("node-modal").classList.add("hidden");
@@ -2963,6 +3072,11 @@ function bindEvents() {
 
   // Global delegated one-click delete, metadata inspector, video lightbox, and music format selector
   document.addEventListener("click", async (e) => {
+    const imgLbBtn = e.target.closest("[data-image-lightbox]");
+    if (imgLbBtn) {
+      openImageLightbox(imgLbBtn.dataset.imageLightbox);
+      return;
+    }
     const contBtn = e.target.closest("button[data-continue-video]");
     if (contBtn) {
       await continueFromVideoLastFrame(contBtn.dataset.continueVideo);
@@ -3013,6 +3127,21 @@ function bindEvents() {
   $("btn-lightbox-close").addEventListener("click", closeVideoLightbox);
   $("video-lightbox").addEventListener("click", (e) => {
     if (e.target.id === "video-lightbox") closeVideoLightbox();
+  });
+
+  $("btn-img-lightbox-close").addEventListener("click", closeImageLightbox);
+  $("btn-img-lightbox-prev").addEventListener("click", () => stepImageLightbox(-1));
+  $("btn-img-lightbox-next").addEventListener("click", () => stepImageLightbox(1));
+  $("btn-img-lightbox-ref").addEventListener("click", useLightboxImageAsRef);
+  $("btn-img-lightbox-meta").addEventListener("click", () => {
+    const jid = state.imageGalleryIds[state.imageLightboxIndex];
+    if (jid) {
+      closeImageLightbox();
+      openMetaModal(jid);
+    }
+  });
+  $("image-lightbox").addEventListener("click", (e) => {
+    if (e.target.id === "image-lightbox") closeImageLightbox();
   });
 
   // Compute Nodes Manager & Guided Onboarding Modal

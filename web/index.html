@@ -826,6 +826,31 @@ print("GPU:", gpu)
     </div>
   </div>
 
+  <!-- Image Gallery Lightbox Modal (Prev / Next in-app preview) -->
+  <div class="modal-backdrop lightbox-backdrop hidden" id="image-lightbox">
+    <div class="lightbox-card lightbox-image-card" role="dialog" aria-modal="true" aria-labelledby="img-lightbox-title">
+      <div class="lightbox-head">
+        <div class="inline-actions">
+          <h2 id="img-lightbox-title" data-i18n="lightbox.image_title">图片预览</h2>
+          <span class="pill pill-amber" id="img-lightbox-counter">1 / 1</span>
+          <span class="pill" id="img-lightbox-meta-pill"></span>
+        </div>
+        <div class="inline-actions">
+          <button type="button" class="btn-soft" id="btn-img-lightbox-ref" data-i18n="action.use_as_ref">设为参考图</button>
+          <button type="button" class="btn-soft" id="btn-img-lightbox-meta" data-i18n="action.details">详情</button>
+          <a class="btn-soft" id="btn-img-lightbox-download" href="#" download data-i18n="action.download">下载</a>
+          <button type="button" class="btn-soft" id="btn-img-lightbox-close" data-i18n="action.close">关闭</button>
+        </div>
+      </div>
+      <div class="lightbox-stage is-image">
+        <button type="button" class="lightbox-nav-btn prev" id="btn-img-lightbox-prev" aria-label="Previous image" title="上一张 (←)">‹</button>
+        <img id="lightbox-image" alt="preview" />
+        <button type="button" class="lightbox-nav-btn next" id="btn-img-lightbox-next" aria-label="Next image" title="下一张 (→)">›</button>
+      </div>
+      <div class="lightbox-caption" id="img-lightbox-caption"></div>
+    </div>
+  </div>
+
   <!-- Compute Node Guided Onboarding / Edit Modal -->
   <div class="modal-backdrop hidden" id="node-modal">
     <div class="modal-card node-modal-card surface" role="dialog" aria-modal="true" aria-labelledby="node-modal-title">
