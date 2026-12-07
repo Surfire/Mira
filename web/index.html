@@ -391,6 +391,8 @@
         <div class="studio-composer surface">
           <div class="preset-row" id="vid-presets">
             <button type="button" class="chip active" data-node="wsl_cuda" data-model="wsl/minimax-h3-video" data-steps="8" data-frames="73" data-fps="24" data-size="832x480">WSL · MiniMax-H3 Q4 (8步有声)</button>
+            <button type="button" class="chip" data-node="wsl_cuda" data-model="wsl/minimax-h3-ref2v" data-steps="4" data-frames="73" data-fps="24" data-size="832x480">WSL · MiniMax-H3 Ref2V (4步角色一致)</button>
+            <button type="button" class="chip" data-node="wsl_cuda" data-model="wsl/sulphur-3" data-steps="8" data-frames="73" data-fps="24" data-size="832x480">WSL · Sulphur-3 Q4 (无审查有声)</button>
             <button type="button" class="chip" data-node="wsl_cuda" data-model="Wan-AI/Wan2.2-TI2V-5B-Diffusers" data-steps="40" data-frames="49" data-fps="24" data-size="1280x704">WSL · Wan2.2 5B 720P 精品 (40步)</button>
             <button type="button" class="chip" data-node="mac_local" data-model="PipeNetwork/MiniMax-H3-MLX-8bit" data-steps="24" data-frames="49" data-fps="24" data-size="1280x704">Mac · MiniMax-H3 8-bit (音画同步)</button>
             <button type="button" class="chip chip-colab" data-node="colab" data-model="colab/minimax-h3-video" data-steps="8" data-frames="121" data-fps="24" data-size="1280x704">Colab · MiniMax-H3 (音画同步)</button>
@@ -403,7 +405,7 @@
               <label class="chip-btn">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
                 <span data-i18n="action.ref_frame">首帧图 (I2V)</span>
-                <input type="file" id="vid-ref-file" accept="image/*" hidden />
+                <input type="file" id="vid-ref-file" accept="image/*" multiple hidden />
               </label>
               <div class="seg-mini" id="vid-ratio-group">
                 <button type="button" class="seg-btn active" data-size="832x480">16:9 流畅 (WSL)</button>

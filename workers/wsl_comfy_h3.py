@@ -660,14 +660,17 @@ def build_video_graph(
             "class_type": "VAEDecode",
             "inputs": {"samples": ["140:125", 0], "vae": ["140:119", 0]},
         },
-        "140:123": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "res_multistep"}},
+        "140:123": {
+            "class_type": "KSamplerSelect",
+            "inputs": {"sampler_name": "euler" if (is_ref2v and use_turbo) else "res_multistep"},
+        },
         "140:124": {
             "class_type": "BasicScheduler",
             "inputs": {
                 "scheduler": "simple",
                 "steps": ["140:136", 0],
                 "denoise": 1,
-                "model": ["140:135", 0],
+                "model": ["140:140", 0] if is_ref2v else ["140:135", 0],
             },
         },
         "140:125": {
@@ -682,7 +685,10 @@ def build_video_graph(
         },
         "140:126": {
             "class_type": "BasicGuider",
-            "inputs": {"model": ["140:135", 0], "conditioning": ["140:131", 0]},
+            "inputs": {
+                "model": ["140:140", 0] if is_ref2v else ["140:135", 0],
+                "conditioning": ["140:131", 0],
+            },
         },
         "140:127": {"class_type": unet_cls, "inputs": unet_inputs},
         "140:128": {"class_type": clip_cls, "inputs": clip_inputs},
@@ -736,6 +742,14 @@ def build_video_graph(
     }
 
     if is_ref2v:
+        graph["140:140"] = {
+            "class_type": "MiniMaxH3SigmaShift",
+            "inputs": {
+                "model": ["140:135", 0],
+                "shift_video": 12.0,
+                "shift_audio": 3.0,
+            },
+        }
         ref_inputs: dict = {
             "prompt": prompt,
             "width": width,

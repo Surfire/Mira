@@ -14,8 +14,10 @@ Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Musi
 ## Default Node & Routing Policy (Important!)
 
 - **Image generation, reference portrait editing, and video generation default to local WSL CUDA (`wsl_cuda`)**:
-  - Default image/edit model: **`wsl/minimax-h3-image`** (6 steps, 1024×1024, high-fidelity face/identity preservation on `--ref`, ~53–67s on RTX 4070 Ti SUPER; auto-releases VRAM after idle TTL).
-  - Default video model: **`wsl/minimax-h3-video`** (8-step Turbo, 832×480 @ 24fps, 73 frames ~3.0s, **native 32 kHz stereo audio**, T2V & I2V `--ref`, ~114s; auto-releases VRAM after idle TTL).
+  - Default image/edit model: **`wsl/minimax-h3-image`** (6 steps, 1024×1024, single/multi-reference `<Picture 1..9>` high-fidelity face preservation, ~27–30s warm on RTX 4070 Ti SUPER; auto-releases VRAM after idle TTL).
+  - Default video model: **`wsl/minimax-h3-video`** (8-step Turbo, 832×480 @ 24fps, 73 frames ~3.0s, **native 32 kHz stereo audio**, T2V & I2V `--ref` / `--from-last-frame`, ~81s warm).
+  - Character-consistent multi-ref video: **`wsl/minimax-h3-ref2v`** (4-step Turbo, `<Picture 1..9>` + optional `--ref-audio <wav>`, **native 32 kHz stereo audio**, ~60–75s).
+  - Uncensored video with native stereo audio: **`wsl/sulphur-3`** (8-step Turbo, T2V & I2V, **native 32 kHz stereo audio**).
 - **NEVER wake or route to Colab (`--node colab`, `--model colab/...`, or `mira colab wake`) unless the user explicitly asks for Colab.** Colab GPU capacity is often contended; always use WSL by default.
 - **LLM/VLM chat, Music, TTS, and ASR default to local Apple Silicon Mac** (`Splash` / `MLX`).
 
@@ -45,6 +47,10 @@ mira video "rain on neon window with soft thunder and distant traffic" --out ./r
 mira video "gentle smile and hair swaying in evening breeze, soft harbour ambience" --ref ./portrait.jpg --out ./portrait_vid.mp4
 # Seamless shot continuation (auto-extracts last frame of shot1.mp4 via ffmpeg as opening frame):
 mira video "camera pulls back slowly as character walks down the neon alley, footsteps and rain" --from-last-frame ./shot1.mp4 --out ./shot2.mp4
+# Multi-character reference-to-video (4-step Turbo, <Picture 1..9> + optional --ref-audio voice anchor):
+mira video "<Picture 1> woman and <Picture 2> man walking along sunlit riverside, warm laughter and breeze" --model wsl/minimax-h3-ref2v --ref ./woman.png --ref ./man.png --out ./ref2v.mp4
+# Uncensored synchronized audio+video on WSL:
+mira video "dramatic cinematic duel in misty courtyard" --model wsl/sulphur-3 --out ./sulphur.mp4
 
 # 5. Local Apple Silicon Music Generation (ACE-Step MLX + lossless FLAC/MP3/M4A export)
 mira music "warm lo-fi acoustic guitar, gentle rain, cozy evening" --instrumental --duration 30 --out ./lofi.flac
@@ -130,7 +136,7 @@ Control-plane `/api/*` routes accept either Bearer token or loopback same-origin
 - **Ephemeral Remote SSH/WSL CUDA Image & Video Generation (Zero Resident VRAM)**:
   - `POST /v1/images/generations` — async job (`prompt`, `model`, `width`, `height`, `steps`, `guidance`, `seed`, `lora`, `lora_scale`, `negative_prompt`).
   - `POST /v1/videos/generations` — async job (`prompt`, `model`, `width`, `height`, `num_frames`, `fps`, `steps`, `guidance`, `lora`, `lora_scale`).
-  - Supports official checkpoints (`wsl/minimax-h3-image`, `wsl/minimax-h3-video` via ephemeral Idle-TTL ComfyUI-GGUF on 16 GB+ GPUs with native 32 kHz stereo audio & reference portrait editing; `Tongyi-MAI/Z-Image-Turbo`, `Wan-AI/Wan2.2-TI2V-5B-Diffusers` via warm diffusers worker) as well as custom HuggingFace/ModelScope checkpoints and acceleration LoRAs.
+  - Supports official checkpoints (`wsl/minimax-h3-image`, `wsl/minimax-h3-video`, `wsl/minimax-h3-ref2v`, `wsl/sulphur-3` via ephemeral Idle-TTL ComfyUI-GGUF + SageAttention + Plato's Key on 16 GB+ GPUs with native 32 kHz stereo audio & multi-reference portrait editing; `Tongyi-MAI/Z-Image-Turbo`, `Wan-AI/Wan2.2-TI2V-5B-Diffusers` via warm diffusers worker) as well as custom HuggingFace/ModelScope checkpoints and acceleration LoRAs.
 - **Agent-Authored PEP 723 Python Workflow Sandbox**:
   - CLI: `mira run --node wsl [--input FILE ...] script.py [-- args...]`
   - HTTP: `POST /v1/workflows/run` with `{ "name", "script", "args" }`

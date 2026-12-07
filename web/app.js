@@ -22,6 +22,7 @@ const state = {
   imgRefDataUrl: null,
   imgRefs: [],
   vidRefDataUrl: null,
+  vidRefs: [],
   galleryById: {},
   currentMetaJobId: null,
   lastSrt: "",
@@ -2058,12 +2059,36 @@ function renderImageRefs() {
   if (clrAll) clrAll.onclick = () => clearStudioRef("image");
 }
 
-function setVideoRefFrame(dataUrl, label) {
-  state.vidRefDataUrl = dataUrl;
+function renderVideoRefs() {
   const p = $("vid-ref-preview");
+  state.vidRefDataUrl = state.vidRefs[0]?.dataUrl || null;
+  if (!state.vidRefs.length) {
+    p.classList.add("hidden");
+    p.innerHTML = "";
+    return;
+  }
   p.classList.remove("hidden");
-  p.innerHTML = `<img src="${dataUrl}" /><span>${escapeHtml(label)}</span><button type="button" class="link-btn" id="btn-rm-vid-ref">移除</button>`;
-  $("btn-rm-vid-ref").onclick = () => clearStudioRef("video");
+  p.innerHTML =
+    state.vidRefs
+      .map(
+        (r, i) =>
+          `<div style="display:inline-flex;align-items:center;gap:6px;margin-right:10px"><img src="${r.dataUrl}" /><span class="pill pill-amber">${state.vidRefs.length > 1 ? `&lt;Picture ${i + 1}&gt;` : "首帧 / 参考图"}</span><span>${escapeHtml(r.name)}</span><button type="button" class="link-btn" data-rm-vid-ref="${i}">×</button></div>`
+      )
+      .join("") +
+    (state.vidRefs.length > 1 ? `<button type="button" class="link-btn" id="btn-rm-vid-ref-all">清空</button>` : "");
+  p.querySelectorAll("button[data-rm-vid-ref]").forEach((btn) => {
+    btn.onclick = () => {
+      state.vidRefs.splice(Number(btn.dataset.rmVidRef), 1);
+      renderVideoRefs();
+    };
+  });
+  const clrAll = $("btn-rm-vid-ref-all");
+  if (clrAll) clrAll.onclick = () => clearStudioRef("video");
+}
+
+function setVideoRefFrame(dataUrl, label) {
+  state.vidRefs = [{ name: label, dataUrl }];
+  renderVideoRefs();
 }
 
 async function continueFromVideoLastFrame(jobId) {
@@ -2108,6 +2133,7 @@ function clearStudioRef(kind) {
     $("img-ref-preview").innerHTML = "";
   } else {
     state.vidRefDataUrl = null;
+    state.vidRefs = [];
     $("vid-ref-file").value = "";
     $("vid-ref-preview").classList.add("hidden");
     $("vid-ref-preview").innerHTML = "";
@@ -2216,7 +2242,8 @@ async function runVideoGen() {
         seed: parseInt($("vid-seed").value, 10),
         lora: $("vid-lora").value.trim() || null,
         negative_prompt: $("vid-neg").value.trim() || null,
-        input_image_base64: state.vidRefDataUrl || null,
+        input_image_base64: state.vidRefs[0]?.dataUrl || state.vidRefDataUrl || null,
+        input_images_base64: state.vidRefs.map((r) => r.dataUrl),
         encoder: $("vid-encoder")?.value || "auto",
       }),
     });
@@ -3255,13 +3282,19 @@ function bindEvents() {
     e.target.value = "";
   });
   $("vid-ref-file").addEventListener("change", (e) => {
-    const f = e.target.files?.[0];
-    if (!f) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      setVideoRefFrame(reader.result, `首帧图 (I2V) · ${f.name}`);
-    };
-    reader.readAsDataURL(f);
+    const files = Array.from(e.target.files || []).slice(0, Math.max(1, 4 - state.vidRefs.length));
+    if (!files.length) return;
+    for (const f of files) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (state.vidRefs.length < 4) {
+          state.vidRefs.push({ name: f.name, dataUrl: reader.result });
+          renderVideoRefs();
+        }
+      };
+      reader.readAsDataURL(f);
+    }
+    e.target.value = "";
   });
 
   // Studio actions

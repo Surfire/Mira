@@ -1024,7 +1024,23 @@ pub async fn build_unified_catalog(
                 "video",
                 10.64,
                 8,
-                "WSL RTX GGUF · 8步 Turbo 音画同步",
+                "WSL RTX GGUF · 8步 Turbo 音画同步 (T2V/I2V)",
+            ),
+            (
+                "wsl/minimax-h3-ref2v",
+                "MiniMax-H3-Ref2VA Q4_K (WSL)",
+                "video",
+                10.64,
+                4,
+                "WSL RTX GGUF · 4步 Turbo 多参考图角色一致有声视频",
+            ),
+            (
+                "wsl/sulphur-3",
+                "Sulphur-3 Q4_K_M (WSL)",
+                "video",
+                10.77,
+                8,
+                "WSL RTX GGUF · 8步无审查音画同步",
             ),
         ] {
             if !models.iter().any(|m| m.node == "wsl_cuda" && m.id == id) {
