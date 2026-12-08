@@ -247,6 +247,7 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
     let outputs_dir = expand_tilde(&cfg.storage.outputs_dir);
     let ledger = Ledger::open(expand_tilde(&cfg.storage.ledger_db))?;
     let arbiter = Arbiter::new(cfg.llm.clone());
+    arbiter.set_logs_dir(expand_tilde(&cfg.storage.data_dir).join("logs"));
     let wsl_enabled = nodes::has_enabled_remote_ssh(&cfg);
     let colab_enabled = nodes::has_enabled_colab_gate(&cfg);
     let live_config = Arc::new(RwLock::new(cfg.clone()));
@@ -290,7 +291,9 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
     if wsl.is_enabled() {
         let wsl_init = Arc::clone(&wsl);
         tokio::spawn(async move {
-            let _ = wsl_init.probe_gpu(None).await;
+            let snap = wsl_init.probe_gpu(None).await;
+            let ttl = wsl_init.configured_idle_ttl();
+            wsl_init.arm_post_idle_probe_if_warm(&snap, ttl.as_deref(), 300, 60);
         });
     }
     if colab.is_enabled() {

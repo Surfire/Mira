@@ -2,8 +2,11 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+
+const MAC_TELEMETRY_PERSIST_INTERVAL: Duration = Duration::from_secs(20);
+const WIDGET_REUSE_FRESHNESS: Duration = Duration::from_secs(3);
 
 use anyhow::Result;
 use chrono::Utc;
@@ -123,6 +126,8 @@ pub struct TelemetryHub {
     wsl_state: RwLock<WslGpuTelemetry>,
     colab_state: RwLock<ColabTelemetry>,
     latest: RwLock<Option<TelemetrySnapshot>>,
+    last_collected: RwLock<Option<Instant>>,
+    last_mac_persisted: RwLock<Option<Instant>>,
     tx: broadcast::Sender<TelemetrySnapshot>,
 }
 
@@ -154,8 +159,30 @@ impl TelemetryHub {
             wsl_state: RwLock::new(wsl),
             colab_state: RwLock::new(colab),
             latest: RwLock::new(None),
+            last_collected: RwLock::new(None),
+            last_mac_persisted: RwLock::new(None),
             tx,
         })
+    }
+
+    fn should_persist_mac(&self, now: Instant) -> bool {
+        let mut guard = self.last_mac_persisted.write().unwrap();
+        let due = guard.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= MAC_TELEMETRY_PERSIST_INTERVAL
+        });
+        if due {
+            *guard = Some(now);
+        }
+        due
+    }
+
+    fn fresh_snapshot(&self, max_age: Duration) -> Option<TelemetrySnapshot> {
+        let collected = (*self.last_collected.read().unwrap())?;
+        if collected.elapsed() <= max_age {
+            self.latest.read().unwrap().clone()
+        } else {
+            None
+        }
     }
 
     pub fn set_widget_snapshot_path(&self, path: PathBuf) {
@@ -228,10 +255,13 @@ impl TelemetryHub {
             .find_map(|m| m.memory_pressure.clone())
             .unwrap_or_else(|| "normal".to_string());
 
-        let mut mac = sample_mac_memory();
+        let mut mac = tokio::task::spawn_blocking(sample_mac_memory)
+            .await
+            .unwrap_or_default();
         mac.thermal_state = thermal_state;
         mac.memory_pressure = memory_pressure;
 
+        let now = Instant::now();
         let snap = TelemetrySnapshot {
             ts: Utc::now().to_rfc3339(),
             mac: mac.clone(),
@@ -240,9 +270,10 @@ impl TelemetryHub {
             colab: self.colab_state.read().unwrap().clone(),
         };
         *self.latest.write().unwrap() = Some(snap.clone());
+        *self.last_collected.write().unwrap() = Some(now);
         let _ = self.tx.send(snap.clone());
 
-        if mac.total_gb > 0.0 {
+        if mac.total_gb > 0.0 && self.should_persist_mac(now) {
             self.ledger.record_telemetry_async(TelemetrySample {
                 ts: snap.ts.clone(),
                 node: "mac_local".to_string(),
@@ -318,7 +349,10 @@ impl TelemetryHub {
                     }
                     _ = widget_ticker.tick() => {
                         if last_widget_write.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
-                            let snap = hub.collect_once().await;
+                            let snap = match hub.fresh_snapshot(WIDGET_REUSE_FRESHNESS) {
+                                Some(fresh) => fresh,
+                                None => hub.collect_once().await,
+                            };
                             let _ = hub.write_widget_snapshot(&snap);
                             last_widget_write = Some(Instant::now());
                         }
@@ -362,13 +396,22 @@ pub fn write_widget_snapshot_file(widget: &WidgetSnapshot, path: &Path) -> Resul
 pub fn sample_mac_memory() -> MacMemoryTelemetry {
     #[cfg(target_os = "macos")]
     {
-        let total_bytes: u64 = Command::new("/usr/sbin/sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0);
+        static TOTAL_MEM_BYTES: OnceLock<u64> = OnceLock::new();
+        let total_bytes: u64 = if let Some(&cached) = TOTAL_MEM_BYTES.get() {
+            cached
+        } else {
+            let detected = Command::new("/usr/sbin/sysctl")
+                .args(["-n", "hw.memsize"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if detected > 0 {
+                let _ = TOTAL_MEM_BYTES.set(detected);
+            }
+            detected
+        };
 
         let vm_out = Command::new("/usr/bin/vm_stat")
             .output()
@@ -573,6 +616,44 @@ mod tests {
         assert_eq!(decoded.media_counts.music, 1);
         assert_eq!(decoded.media_counts.voice, 1);
         assert_eq!(decoded.recent_jobs.len(), 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn throttles_mac_telemetry_ledger_writes_while_broadcasting_live_snapshots() {
+        use crate::config::LlmConfig;
+
+        let dir = std::env::temp_dir().join(format!("mira-telem-throttle-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let arbiter = Arbiter::new(LlmConfig::default());
+        let hub = TelemetryHub::new(arbiter, Arc::clone(&ledger), false, false);
+        let mut rx = hub.subscribe();
+
+        for _ in 0..3 {
+            let _ = hub.collect_once().await;
+            assert!(
+                rx.try_recv().is_ok(),
+                "every collect_once must broadcast SSE"
+            );
+        }
+        assert!(hub.fresh_snapshot(WIDGET_REUSE_FRESHNESS).is_some());
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let charts = ledger.overview_charts().unwrap();
+        let mac_points = charts
+            .memory_series
+            .iter()
+            .filter(|p| p.node == "mac_local")
+            .count();
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            mac_points, 1,
+            "rapid collect_once ticks within persist interval must write only 1 SQLite row"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(mac_points, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

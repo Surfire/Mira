@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+const MAX_SPLASH_LOG_BYTES: u64 = 10 * 1024 * 1024;
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -277,6 +280,7 @@ pub struct Arbiter {
     cfg: LlmConfig,
     models_root: PathBuf,
     hf_cache: PathBuf,
+    logs_dir: Mutex<PathBuf>,
     http: reqwest::Client,
     inner: Mutex<ArbiterInner>,
     switch_lock: AsyncMutex<()>,
@@ -287,6 +291,7 @@ impl Arbiter {
     pub fn new(cfg: LlmConfig) -> Arc<Self> {
         let models_root = expand_tilde(&cfg.models_root);
         let hf_cache = expand_tilde(&cfg.hf_cache);
+        let logs_dir = expand_tilde("~/.local/share/mira/logs");
         let core = ArbiterCore::new(cfg.max_hot, cfg.pinned_models.clone());
         let http = reqwest::Client::builder()
             .no_proxy()
@@ -298,6 +303,7 @@ impl Arbiter {
             cfg,
             models_root,
             hf_cache,
+            logs_dir: Mutex::new(logs_dir),
             http,
             inner: Mutex::new(ArbiterInner {
                 core,
@@ -315,6 +321,10 @@ impl Arbiter {
 
     pub fn http_client(&self) -> &reqwest::Client {
         &self.http
+    }
+
+    pub fn set_logs_dir(&self, dir: PathBuf) {
+        *self.logs_dir.lock().unwrap() = dir;
     }
 
     pub fn refresh_models_sync(&self, force: bool) -> (BTreeMap<String, ModelSpec>, Vec<String>) {
@@ -519,38 +529,18 @@ impl Arbiter {
 
     async fn spawn_splash(&self, spec: &ModelSpec) -> Result<()> {
         let splash_bin = self.resolve_splash_bin();
+        let logs_dir = self.logs_dir.lock().unwrap().clone();
+        let (stdout_io, stderr_io, log_path) = open_splash_log_stdio(&logs_dir, &spec.service);
         info!(
             model = %spec.model_id,
             port = spec.port,
             bin = %splash_bin.display(),
+            log = %log_path.display(),
             "cold-starting Splash backend"
         );
 
         let mut cmd = Command::new(&splash_bin);
-        cmd.arg("serve")
-            .arg("--port")
-            .arg(spec.port.to_string())
-            .arg("--model")
-            .arg(&spec.model_id)
-            .arg("--model-dir")
-            .arg(&spec.model_dir)
-            .arg("--draft-model")
-            .arg(&spec.draft_dir)
-            .arg("--served-model-name")
-            .arg(&spec.model_id)
-            .arg("--announce-served-name")
-            .arg("--max-memory")
-            .arg(&spec.max_memory)
-            // Keep Splash's own idle-release disabled so Arbiter is the single source of truth:
-            // pinned models never auto-release, and unpinned models are reaped by Arbiter.
-            .arg("--idle-release")
-            .arg("off")
-            .arg("--max-context")
-            .arg("262144")
-            .arg("--no-webui");
-        for arg in &spec.extra_args {
-            cmd.arg(arg);
-        }
+        cmd.args(build_splash_serve_args(spec));
         for key in [
             "ALL_PROXY",
             "HTTPS_PROXY",
@@ -564,8 +554,8 @@ impl Arbiter {
         cmd.env("HF_HUB_CACHE", &self.hf_cache)
             .env("HF_HUB_OFFLINE", "1")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(stdout_io)
+            .stderr(stderr_io);
 
         let child = cmd
             .spawn()
@@ -871,6 +861,72 @@ impl Arbiter {
     }
 }
 
+fn build_splash_serve_args(spec: &ModelSpec) -> Vec<String> {
+    let mut args = vec![
+        "serve".to_string(),
+        "--port".to_string(),
+        spec.port.to_string(),
+        "--model".to_string(),
+        spec.model_id.clone(),
+        "--model-dir".to_string(),
+        spec.model_dir.clone(),
+        "--draft-model".to_string(),
+        spec.draft_dir.clone(),
+        "--served-model-name".to_string(),
+        spec.model_id.clone(),
+        "--announce-served-name".to_string(),
+        "--max-memory".to_string(),
+        spec.max_memory.clone(),
+        // Keep Splash's own idle-release disabled so Arbiter is the single source of truth:
+        // pinned models never auto-release, and unpinned models are reaped by Arbiter.
+        "--idle-release".to_string(),
+        "off".to_string(),
+        // Serve each model's native context window (e.g., 1M on Qwen4) without enabling YaRN.
+        "--max-context".to_string(),
+        "auto".to_string(),
+        // Preserve per-model-hashed SSD prefix caches across restarts (14-day Splash GC).
+        "--persistent-cache".to_string(),
+        "--no-webui".to_string(),
+    ];
+    args.extend(spec.extra_args.iter().cloned());
+    args
+}
+
+fn splash_log_path(logs_dir: &Path, service: &str) -> PathBuf {
+    let safe: String = service
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if safe.is_empty() { "model" } else { &safe };
+    logs_dir.join(format!("splash-{stem}.log"))
+}
+
+fn open_splash_log_stdio(logs_dir: &Path, service: &str) -> (Stdio, Stdio, PathBuf) {
+    let path = splash_log_path(logs_dir, service);
+    if fs::create_dir_all(logs_dir).is_err() {
+        return (Stdio::null(), Stdio::null(), path);
+    }
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.len() >= MAX_SPLASH_LOG_BYTES
+    {
+        let prev = path.with_extension("log.prev");
+        let _ = fs::rename(&path, prev);
+    }
+    match OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(out_file) => match out_file.try_clone() {
+            Ok(err_file) => (Stdio::from(out_file), Stdio::from(err_file), path),
+            Err(_) => (Stdio::from(out_file), Stdio::null(), path),
+        },
+        Err(_) => (Stdio::null(), Stdio::null(), path),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -945,6 +1001,45 @@ mod tests {
             vec!["stale_unpinned".to_string()],
             "only expired unpinned non-inflight models may be idle-released"
         );
+    }
+
+    #[test]
+    fn splash_serve_args_enable_persistent_cache_and_auto_context() {
+        let spec = ModelSpec {
+            model_id: "incoai/Qwen4-35B-A3B-Splash".into(),
+            port: 8007,
+            service: "qwen4".into(),
+            family: "Qwen4-35B-A3B".into(),
+            model_dir: "/models/qwen4".into(),
+            draft_dir: "/hf/dflash2".into(),
+            max_memory: "52G".into(),
+            extra_args: vec!["--activations".into(), "auto".into()],
+            weight_key: "/models/qwen4/w.safetensors".into(),
+        };
+        let args = build_splash_serve_args(&spec);
+        assert!(args.windows(2).any(|w| w == ["--idle-release", "off"]));
+        assert!(args.windows(2).any(|w| w == ["--max-context", "auto"]));
+        assert!(args.iter().any(|a| a == "--persistent-cache"));
+        assert!(args.windows(2).any(|w| w == ["--activations", "auto"]));
+    }
+
+    #[test]
+    fn splash_log_file_creates_and_rotates_oversized_log() {
+        let dir = std::env::temp_dir().join(format!("mira-splash-log-{}", uuid::Uuid::new_v4()));
+        let (_, _, path) = open_splash_log_stdio(&dir, "qwen4/v1");
+        assert_eq!(path.file_name().unwrap(), "splash-qwen4_v1.log");
+        assert!(path.is_file());
+
+        // Oversized log rotates to .log.prev on next open
+        let f = fs::File::create(&path).unwrap();
+        f.set_len(MAX_SPLASH_LOG_BYTES + 1).unwrap();
+        drop(f);
+        let (_, _, path2) = open_splash_log_stdio(&dir, "qwen4/v1");
+        assert_eq!(path2, path);
+        assert!(path.with_extension("log.prev").is_file());
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Deterministic property test over 500 pseudo-random interleaved acquire/release/pin steps.

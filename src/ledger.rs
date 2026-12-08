@@ -369,29 +369,49 @@ impl Ledger {
     pub fn overview_charts(&self) -> Result<OverviewCharts> {
         let conn = self.read_conn.lock().unwrap();
 
-        let mut mem_stmt = conn.prepare(
-            "SELECT ts, node, mem_used_mb, mem_total_mb, gpu_util_pct
-             FROM (
-                 SELECT id, ts, node, mem_used_mb, mem_total_mb, gpu_util_pct,
-                        ROW_NUMBER() OVER (PARTITION BY node ORDER BY id DESC) AS rn
-                 FROM telemetry_samples
+        let mut node_stmt = conn.prepare(
+            "WITH RECURSIVE nodes(n) AS (
+                 SELECT MIN(node) FROM telemetry_samples WHERE node IS NOT NULL
+                 UNION ALL
+                 SELECT (SELECT MIN(node) FROM telemetry_samples WHERE node > n)
+                 FROM nodes
+                 WHERE n IS NOT NULL
              )
-             WHERE rn <= 60
-             ORDER BY id ASC",
+             SELECT n FROM nodes WHERE n IS NOT NULL",
         )?;
-        let mut mem_rows = mem_stmt.query([])?;
-        let mut memory_series = Vec::new();
-        while let Some(row) = mem_rows.next()? {
-            let used_mb: f64 = row.get(2)?;
-            let total_mb: f64 = row.get(3)?;
-            memory_series.push(MemorySeriesPoint {
-                ts: row.get(0)?,
-                node: row.get(1)?,
-                used_gb: ((used_mb / 1024.0) * 100.0).round() / 100.0,
-                total_gb: ((total_mb / 1024.0) * 100.0).round() / 100.0,
-                gpu_util_pct: row.get(4)?,
-            });
+        let nodes: Vec<String> = node_stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut mem_stmt = conn.prepare(
+            "SELECT id, ts, node, mem_used_mb, mem_total_mb, gpu_util_pct
+             FROM telemetry_samples
+             WHERE node = ?1
+             ORDER BY id DESC
+             LIMIT 60",
+        )?;
+        let mut keyed_series: Vec<(i64, MemorySeriesPoint)> = Vec::new();
+        for node in &nodes {
+            let mut mem_rows = mem_stmt.query(params![node])?;
+            while let Some(row) = mem_rows.next()? {
+                let id: i64 = row.get(0)?;
+                let used_mb: f64 = row.get(3)?;
+                let total_mb: f64 = row.get(4)?;
+                keyed_series.push((
+                    id,
+                    MemorySeriesPoint {
+                        ts: row.get(1)?,
+                        node: row.get(2)?,
+                        used_gb: ((used_mb / 1024.0) * 100.0).round() / 100.0,
+                        total_gb: ((total_mb / 1024.0) * 100.0).round() / 100.0,
+                        gpu_util_pct: row.get(5)?,
+                    },
+                ));
+            }
         }
+        keyed_series.sort_by_key(|(id, _)| *id);
+        let memory_series: Vec<MemorySeriesPoint> =
+            keyed_series.into_iter().map(|(_, p)| p).collect();
 
         let mut llm_stmt = conn.prepare(
             "SELECT id, created_at, tok_per_sec, ttft_ms, COALESCE(completion_tokens, 0)
@@ -554,7 +574,8 @@ fn init_schema(conn: &Connection) -> Result<()> {
              temp_c REAL,
              power_w REAL
          );
-         CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry_samples(ts DESC);",
+         CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry_samples(ts DESC);
+         CREATE INDEX IF NOT EXISTS idx_telemetry_node_id ON telemetry_samples(node, id DESC);",
     )?;
     Ok(())
 }
@@ -847,6 +868,29 @@ mod tests {
         assert_eq!(wsl_points[0].gpu_util_pct, Some(72.0));
         // Chronological order for mac_points
         assert!(mac_points.first().unwrap().ts < mac_points.last().unwrap().ts);
+
+        // Verify composite index idx_telemetry_node_id is installed and used by per-node query plan
+        {
+            let conn = Connection::open(&tmp).unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN SELECT id, ts, node, mem_used_mb, mem_total_mb, gpu_util_pct
+                     FROM telemetry_samples
+                     WHERE node = 'mac_local'
+                     ORDER BY id DESC
+                     LIMIT 60",
+                )
+                .unwrap();
+            let plan: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(
+                plan.iter().any(|p| p.contains("idx_telemetry_node_id")),
+                "expected idx_telemetry_node_id in query plan, got {plan:?}"
+            );
+        }
 
         // Only last 20 streaming LLM jobs (excluding non-stream with ttft_ms = None)
         assert_eq!(charts.llm_series.len(), 20);

@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,21 @@ use crate::telemetry::{TelemetryHub, WslGpuTelemetry};
 
 const WSL_WARM_PORT: u16 = 18091;
 const WSL_COMFY_H3_PORT: u16 = 18189;
+const WSL_POST_IDLE_PROBE_GRACE_SECS: u64 = 15;
+const WSL_WARM_VRAM_THRESHOLD_MB: f64 = 1024.0;
+
+pub fn post_idle_probe_delay_secs(
+    idle_ttl_raw: Option<&str>,
+    default_secs: u64,
+    min_secs: u64,
+) -> u64 {
+    let ttl = match idle_ttl_raw {
+        Some(raw) if !raw.trim().is_empty() => parse_duration_secs(raw, default_secs),
+        _ => default_secs,
+    };
+    ttl.max(min_secs)
+        .saturating_add(WSL_POST_IDLE_PROBE_GRACE_SECS)
+}
 
 pub fn is_wsl_h3_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
@@ -212,6 +228,7 @@ pub struct WslRunner {
     ledger: Arc<Ledger>,
     telemetry: Arc<TelemetryHub>,
     gpu_lock: AsyncMutex<()>,
+    idle_probe_gen: AtomicU64,
     cached_report: RwLock<Option<WslCacheReport>>,
 }
 
@@ -237,8 +254,53 @@ impl WslRunner {
             ledger,
             telemetry,
             gpu_lock: AsyncMutex::new(()),
+            idle_probe_gen: AtomicU64::new(0),
             cached_report: RwLock::new(None),
         })
+    }
+
+    pub fn configured_idle_ttl(&self) -> Option<String> {
+        self.active_node().and_then(|(_, cfg)| cfg.idle_ttl)
+    }
+
+    pub fn cancel_pending_idle_probes(&self) {
+        self.idle_probe_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Schedule a single generation-guarded GPU re-probe after the remote worker's `idle_ttl`
+    /// elapses so dashboard/widget VRAM telemetry returns to idle without periodic idle SSH polling.
+    pub fn schedule_post_idle_probe(self: &Arc<Self>, delay_secs: u64) {
+        let token = self.idle_probe_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let runner = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+            if runner.idle_probe_gen.load(Ordering::SeqCst) != token {
+                return;
+            }
+            if !runner.is_enabled() {
+                return;
+            }
+            let Ok(_gpu_guard) = runner.gpu_lock.try_lock() else {
+                return;
+            };
+            drop(_gpu_guard);
+            let _ = runner.probe_gpu(None).await;
+        });
+    }
+
+    pub fn arm_post_idle_probe_if_warm(
+        self: &Arc<Self>,
+        snap: &WslGpuTelemetry,
+        idle_ttl_raw: Option<&str>,
+        default_secs: u64,
+        min_secs: u64,
+    ) {
+        if snap.reachable && snap.vram_used_mb > WSL_WARM_VRAM_THRESHOLD_MB {
+            let delay = post_idle_probe_delay_secs(idle_ttl_raw, default_secs, min_secs);
+            self.schedule_post_idle_probe(delay);
+        } else {
+            self.cancel_pending_idle_probes();
+        }
     }
 
     pub fn cached_cache_report(&self) -> Option<WslCacheReport> {
@@ -338,6 +400,7 @@ impl WslRunner {
     /// Immediately shut down any warm WSL worker (both diffusers :18091 and ComfyUI-H3 :18189)
     /// and verify VRAM drops back to idle.
     pub async fn unload_warm_worker(&self) -> Result<WslGpuTelemetry> {
+        self.cancel_pending_idle_probes();
         let (_, _, host) = self.require_cfg()?;
         let cmd = format!(
             "curl -fsS --max-time 3 -X POST http://127.0.0.1:{WSL_WARM_PORT}/shutdown >/dev/null 2>&1 || true; \
@@ -1148,6 +1211,7 @@ if not used_ms:
                 return;
             }
         };
+        self.cancel_pending_idle_probes();
         self.jobs
             .set_status(&job_id, "running", "preparing warm WSL worker".to_string());
         let created_at = Utc::now().to_rfc3339();
@@ -1377,7 +1441,8 @@ if not used_ms:
         if *downloaded_new.lock().await && cfg.model_cache_max_gb.unwrap_or(0) > 0 {
             let _ = self.inspect_cache(true).await;
         }
-        let _ = self.probe_gpu(None).await;
+        let post_snap = self.probe_gpu(None).await;
+        self.arm_post_idle_probe_if_warm(&post_snap, cfg.idle_ttl.as_deref(), 180, 30);
 
         let elapsed = started.elapsed().as_secs_f64();
         let pk = *peak_vram.lock().await;
@@ -1504,6 +1569,7 @@ if not used_ms:
                 return;
             }
         };
+        self.cancel_pending_idle_probes();
         self.jobs
             .set_status(&job_id, "running", "syncing workflow to WSL".to_string());
 
@@ -1823,7 +1889,8 @@ if not used_ms:
         let _ = stderr_task.await;
         let _ = poll_stop_tx.send(true);
         let _ = poller.await;
-        let _ = self.probe_gpu(None).await;
+        let post_snap = self.probe_gpu(None).await;
+        self.arm_post_idle_probe_if_warm(&post_snap, cfg.idle_ttl.as_deref(), 300, 60);
 
         let mut artifacts: Vec<String> = Vec::new();
         if !cancelled && !timed_out && exit_status.is_some_and(|s| s.success()) {
@@ -2119,5 +2186,13 @@ mod tests {
             resolve_wsl_video_defaults("Wan-AI/Wan2.2-TI2V-5B-Diffusers", None, None, None, None),
             (1280, 704, 49, 40)
         );
+    }
+
+    #[test]
+    fn computes_post_idle_probe_delay_with_floor_and_grace() {
+        assert_eq!(post_idle_probe_delay_secs(Some("10m"), 300, 60), 615);
+        assert_eq!(post_idle_probe_delay_secs(Some("10s"), 300, 60), 75);
+        assert_eq!(post_idle_probe_delay_secs(None, 180, 30), 195);
+        assert_eq!(post_idle_probe_delay_secs(Some(""), 300, 60), 315);
     }
 }
