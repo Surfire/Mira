@@ -1,0 +1,1105 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+
+use super::chat::{execute_chat, execute_enhance};
+use super::client::{
+    CliContext, CliError, DaemonClient, build_transcription_multipart,
+    extract_last_frame_as_base64, read_file_as_base64,
+};
+use super::media::finish_async_media_job;
+
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const MAX_CONTENT_LENGTH: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    NewlineDelimited,
+    ContentLength,
+}
+
+pub async fn run_mcp_stdio(ctx: &CliContext) -> Result<()> {
+    let client = DaemonClient::from_context(ctx)?;
+    let stdin = BufReader::new(tokio::io::stdin());
+    let stdout = tokio::io::stdout();
+    serve_mcp_io(stdin, stdout, &client).await
+}
+
+pub async fn serve_mcp_io<R, W>(mut reader: R, mut writer: W, client: &DaemonClient) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    while let Some((framing, raw_payload)) = read_mcp_message(&mut reader).await? {
+        if raw_payload.trim().is_empty() {
+            continue;
+        }
+        let response = match serde_json::from_str::<Value>(&raw_payload) {
+            Ok(msg) => handle_jsonrpc_message(client, msg).await,
+            Err(err) => Some(jsonrpc_error(
+                Value::Null,
+                -32700,
+                format!("Parse error: {err}"),
+            )),
+        };
+        if let Some(resp) = response {
+            write_mcp_message(&mut writer, framing, &resp).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn read_mcp_message<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<(Framing, String)>> {
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((header_name, header_val)) = trimmed.split_once(':')
+            && header_name.trim().eq_ignore_ascii_case("content-length")
+        {
+            let mut content_length = header_val
+                .trim()
+                .parse::<usize>()
+                .context("invalid Content-Length header")?;
+            // Consume remaining headers until empty line
+            loop {
+                let mut hdr = String::new();
+                let hn = reader.read_line(&mut hdr).await?;
+                if hn == 0 {
+                    return Ok(None);
+                }
+                let htrim = hdr.trim();
+                if htrim.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = htrim.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse::<usize>()?;
+                }
+            }
+            if content_length > MAX_CONTENT_LENGTH {
+                return Err(CliError::Usage(format!(
+                    "MCP message Content-Length {content_length} exceeds limit"
+                ))
+                .into());
+            }
+            let mut buf = vec![0u8; content_length];
+            reader.read_exact(&mut buf).await?;
+            let payload = String::from_utf8(buf).context("MCP payload is not valid UTF-8")?;
+            return Ok(Some((Framing::ContentLength, payload)));
+        }
+
+        return Ok(Some((Framing::NewlineDelimited, trimmed.to_string())));
+    }
+}
+
+async fn write_mcp_message<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    framing: Framing,
+    payload: &Value,
+) -> Result<()> {
+    let encoded = serde_json::to_string(payload)?;
+    match framing {
+        Framing::NewlineDelimited => {
+            writer.write_all(encoded.as_bytes()).await?;
+            writer.write_all(b"\n").await?;
+        }
+        Framing::ContentLength => {
+            let header = format!("Content-Length: {}\r\n\r\n", encoded.len());
+            writer.write_all(header.as_bytes()).await?;
+            writer.write_all(encoded.as_bytes()).await?;
+        }
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+        }
+    })
+}
+
+async fn handle_jsonrpc_message(client: &DaemonClient, msg: Value) -> Option<Value> {
+    let obj = match msg.as_object() {
+        Some(o) => o,
+        None => {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: expected JSON object",
+            ));
+        }
+    };
+
+    let id = obj.get("id").cloned();
+    let method = match obj.get("method").and_then(|v| v.as_str()) {
+        Some(m) => m,
+        None => {
+            // If it has no method and no id, ignore; otherwise invalid request.
+            return id
+                .map(|req_id| jsonrpc_error(req_id, -32600, "Invalid Request: missing method"));
+        }
+    };
+    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    // JSON-RPC 2.0 notifications carry no `id` and MUST NOT produce a response.
+    if id.is_none() {
+        if method == "notifications/initialized" || method.starts_with("notifications/") {
+            tracing::debug!(method, "received MCP notification");
+        }
+        return None;
+    }
+    let req_id = id.unwrap();
+
+    match method {
+        "initialize" => Some(jsonrpc_ok(
+            req_id,
+            json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": {
+                        "listChanged": false
+                    }
+                },
+                "serverInfo": {
+                    "name": "mira",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }),
+        )),
+        "ping" => Some(jsonrpc_ok(req_id, json!({}))),
+        "tools/list" => Some(jsonrpc_ok(req_id, json!({ "tools": tool_definitions() }))),
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return Some(jsonrpc_error(
+                    req_id,
+                    -32602,
+                    "Invalid params: missing tool 'name'",
+                ));
+            };
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if !is_known_tool(name) {
+                return Some(jsonrpc_error(
+                    req_id,
+                    -32602,
+                    format!("Unknown tool '{name}'"),
+                ));
+            }
+            match dispatch_tool_call(client, name, &args).await {
+                Ok(data) => {
+                    let rendered =
+                        serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
+                    Some(jsonrpc_ok(
+                        req_id,
+                        json!({
+                            "content": [{ "type": "text", "text": rendered }],
+                            "isError": false,
+                        }),
+                    ))
+                }
+                Err(err) => Some(jsonrpc_ok(
+                    req_id,
+                    json!({
+                        "content": [{ "type": "text", "text": format!("{err:#}") }],
+                        "isError": true,
+                    }),
+                )),
+            }
+        }
+        other => Some(jsonrpc_error(
+            req_id,
+            -32601,
+            format!("Method not found: {other}"),
+        )),
+    }
+}
+
+pub fn tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "mira_status",
+            "description": "Get live Mira gateway overview including Apple Silicon memory, loaded local models, WSL CUDA telemetry, and active jobs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "mira_models",
+            "description": "List unified models across Mac (Splash/MLX), WSL CUDA, and Colab.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node": { "type": "string", "description": "Optional node filter: mac_local, wsl_cuda, or colab" },
+                    "refresh_wsl": { "type": "boolean", "description": "Refresh remote WSL model cache over SSH" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_nodes",
+            "description": "List configured Mira compute nodes or probe a specific node's hardware readiness.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "probe"], "description": "Operation to perform (default: list)" },
+                    "node_id": { "type": "string", "description": "Node ID to probe when action='probe' (e.g. mac_local, wsl_cuda, colab)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_chat",
+            "description": "Send a text or multimodal vision prompt to Mira's local Apple Silicon Splash LLM/VLM (or colab/<model> when explicitly requested).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["prompt"],
+                "properties": {
+                    "prompt": { "type": "string", "description": "User prompt text" },
+                    "model": { "type": "string", "description": "Optional model ID override" },
+                    "system": { "type": "string", "description": "Optional system instruction" },
+                    "image_path": { "type": "string", "description": "Optional local image path for vision input" },
+                    "temperature": { "type": "number" },
+                    "max_tokens": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_enhance",
+            "description": "Enhance an image or video generation prompt using a warm local Splash LLM.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["prompt"],
+                "properties": {
+                    "prompt": { "type": "string", "description": "Raw prompt to enrich" },
+                    "modality": { "type": "string", "enum": ["image", "video"], "description": "Target modality (default: image)" },
+                    "target_model": { "type": "string", "description": "Target generation model ID" },
+                    "chat_model": { "type": "string", "description": "Optional local Splash chat model override" },
+                    "language": { "type": "string", "description": "Preferred output language (e.g. en, zh)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_image",
+            "description": "Generate or edit an image (defaults to local WSL CUDA wsl/minimax-h3-image). Supports single/multi-reference editing.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["prompt"],
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "node": { "type": "string", "description": "Target node (default: wsl_cuda; pass colab only if explicitly requested)" },
+                    "model": { "type": "string" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "steps": { "type": "integer" },
+                    "guidance": { "type": "number" },
+                    "seed": { "type": "integer" },
+                    "negative_prompt": { "type": "string" },
+                    "reference_paths": { "type": "array", "items": { "type": "string" } },
+                    "encoder": { "type": "string" },
+                    "strength": { "type": "number" },
+                    "lora": { "type": "string" },
+                    "lora_scale": { "type": "number" },
+                    "out_path": { "type": "string", "description": "Optional destination path to save the output image" },
+                    "wait": { "type": "boolean", "description": "Wait for job completion via SSE (default: true)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_video",
+            "description": "Generate a video with native stereo audio (defaults to local WSL CUDA wsl/minimax-h3-video). Supports I2V, Ref2V, and --from-last-frame continuation.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["prompt"],
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "node": { "type": "string" },
+                    "model": { "type": "string" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "num_frames": { "type": "integer" },
+                    "fps": { "type": "integer" },
+                    "steps": { "type": "integer" },
+                    "guidance": { "type": "number" },
+                    "seed": { "type": "integer" },
+                    "negative_prompt": { "type": "string" },
+                    "reference_paths": { "type": "array", "items": { "type": "string" } },
+                    "from_last_frame": { "type": "string", "description": "Path to video whose last frame becomes the opening frame" },
+                    "ref_audio_path": { "type": "string", "description": "Optional WAV voice anchor for Ref2V" },
+                    "encoder": { "type": "string" },
+                    "lora": { "type": "string" },
+                    "lora_scale": { "type": "number" },
+                    "out_path": { "type": "string" },
+                    "wait": { "type": "boolean", "description": "Wait for job completion via SSE (default: true)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_music",
+            "description": "Generate music locally on Apple Silicon MLX (ACE-Step) with optional FLAC/MP3/M4A/WAV export.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["prompt"],
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "lyrics": { "type": "string" },
+                    "instrumental": { "type": "boolean" },
+                    "duration_sec": { "type": "integer" },
+                    "steps": { "type": "integer" },
+                    "seed": { "type": "integer" },
+                    "format": { "type": "string", "enum": ["flac", "mp3", "m4a", "wav"] },
+                    "out_path": { "type": "string" },
+                    "wait": { "type": "boolean", "description": "Wait for job completion via SSE (default: true)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_tts",
+            "description": "Synthesize speech locally via Qwen3-TTS (supports cloned voices and ASR verification) or list available voices.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Text to synthesize (required unless list_voices=true)" },
+                    "voice": { "type": "string", "description": "Voice ID or preset (default: Vivian)" },
+                    "language": { "type": "string", "description": "Spoken language (default: chinese)" },
+                    "instruct": { "type": "string" },
+                    "verify_asr": { "type": "boolean" },
+                    "loudnorm": { "type": "boolean" },
+                    "list_voices": { "type": "boolean" },
+                    "out_path": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_asr",
+            "description": "Transcribe a local audio or video file via Qwen3-ASR (plain text and SRT subtitles).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["file_path"],
+                "properties": {
+                    "file_path": { "type": "string", "description": "Local path to audio or video file" },
+                    "language": { "type": "string", "description": "Language hint (default: Chinese)" },
+                    "srt": { "type": "boolean", "description": "Write SRT subtitles when out_path is provided" },
+                    "out_path": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_colab_control",
+            "description": "Control the elastic Colab GPU gateway and remote VLM lifecycle. Only wake Colab when explicitly requested by the user.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "wake", "stop", "vlm_status", "vlm_load", "vlm_sleep", "vlm_unload", "vlm_wake", "prepare"]
+                    },
+                    "accelerator_order": { "type": "array", "items": { "type": "string" } },
+                    "fallback_timeout_secs": { "type": "integer" },
+                    "idle_timeout_min": { "type": "integer" },
+                    "profile": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_run_workflow",
+            "description": "Execute a PEP 723 Python workflow script on the ephemeral WSL CUDA runner and stream until completion.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "script": { "type": "string", "description": "Inline Python script source (provide either script or script_path)" },
+                    "script_path": { "type": "string", "description": "Local path to Python script" },
+                    "name": { "type": "string", "description": "Workflow script filename (default: workflow.py)" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "input_paths": { "type": "array", "items": { "type": "string" } },
+                    "timeout_secs": { "type": "integer" },
+                    "wait": { "type": "boolean", "description": "Wait for workflow completion via SSE (default: true)" }
+                }
+            }
+        }),
+    ]
+}
+
+fn is_known_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "mira_status"
+            | "mira_models"
+            | "mira_nodes"
+            | "mira_chat"
+            | "mira_enhance"
+            | "mira_image"
+            | "mira_video"
+            | "mira_music"
+            | "mira_tts"
+            | "mira_asr"
+            | "mira_colab_control"
+            | "mira_run_workflow"
+    )
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| CliError::Usage(format!("missing required string parameter '{key}'")).into())
+}
+
+fn opt_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+}
+
+fn opt_bool(args: &Value, key: &str, default: bool) -> bool {
+    args.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+fn opt_str_list(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> Result<Value> {
+    match name {
+        "mira_status" => {
+            client
+                .get_json("/api/overview", Duration::from_secs(5))
+                .await
+        }
+        "mira_models" => {
+            let refresh_wsl = opt_bool(args, "refresh_wsl", false);
+            let path = if refresh_wsl {
+                "/api/catalog?refresh_wsl=true"
+            } else {
+                "/api/catalog"
+            };
+            let mut data = client.get_json(path, Duration::from_secs(30)).await?;
+            if let Some(node_filter) = opt_str(args, "node")
+                && let Some(models) = data.get_mut("models").and_then(|v| v.as_array_mut())
+            {
+                models.retain(|m| {
+                    m.get("node")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&node_filter))
+                });
+            }
+            Ok(data)
+        }
+        "mira_nodes" => {
+            let action = opt_str(args, "action").unwrap_or_else(|| "list".to_string());
+            match action.as_str() {
+                "list" => client.get_json("/api/nodes", Duration::from_secs(10)).await,
+                "probe" => {
+                    let id = req_str(args, "node_id")?;
+                    client
+                        .post_json(
+                            &format!("/api/nodes/{id}/probe"),
+                            None,
+                            Duration::from_secs(20),
+                        )
+                        .await
+                }
+                other => Err(CliError::Usage(format!(
+                    "unsupported mira_nodes action '{other}' (expected list or probe)"
+                ))
+                .into()),
+            }
+        }
+        "mira_chat" => {
+            let prompt = req_str(args, "prompt")?.to_string();
+            let model = opt_str(args, "model");
+            let system = opt_str(args, "system");
+            let image = opt_str(args, "image_path").map(PathBuf::from);
+            let temperature = args
+                .get("temperature")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32);
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            execute_chat(
+                client,
+                prompt,
+                model,
+                system,
+                image,
+                temperature,
+                max_tokens,
+            )
+            .await
+        }
+        "mira_enhance" => {
+            let prompt = req_str(args, "prompt")?.to_string();
+            let modality = opt_str(args, "modality").unwrap_or_else(|| "image".to_string());
+            execute_enhance(
+                client,
+                prompt,
+                modality,
+                opt_str(args, "target_model"),
+                opt_str(args, "chat_model"),
+                opt_str(args, "language"),
+            )
+            .await
+        }
+        "mira_image" => {
+            let prompt = req_str(args, "prompt")?;
+            let mut body = json!({ "prompt": prompt });
+            let obj = body.as_object_mut().unwrap();
+            for key in [
+                "node",
+                "model",
+                "width",
+                "height",
+                "steps",
+                "guidance",
+                "seed",
+                "negative_prompt",
+                "encoder",
+                "strength",
+                "lora",
+                "lora_scale",
+            ] {
+                if let Some(v) = args.get(key)
+                    && !v.is_null()
+                {
+                    obj.insert(key.to_string(), v.clone());
+                }
+            }
+            let refs = opt_str_list(args, "reference_paths");
+            if !refs.is_empty() {
+                let mut encoded = Vec::with_capacity(refs.len());
+                for p in &refs {
+                    encoded.push(read_file_as_base64(Path::new(p))?);
+                }
+                obj.insert("input_image_base64".into(), json!(encoded[0]));
+                if encoded.len() > 1 {
+                    obj.insert("input_images_base64".into(), json!(encoded));
+                }
+            }
+            let submitted = client
+                .post_json("/api/images/generate", Some(&body), Duration::from_secs(30))
+                .await?;
+            let out_path = opt_str(args, "out_path").map(PathBuf::from);
+            let wait = opt_bool(args, "wait", true);
+            finish_async_media_job(client, submitted, out_path.as_deref(), None, wait, false).await
+        }
+        "mira_video" => {
+            let prompt = req_str(args, "prompt")?;
+            let mut body = json!({ "prompt": prompt });
+            let obj = body.as_object_mut().unwrap();
+            for key in [
+                "node",
+                "model",
+                "width",
+                "height",
+                "num_frames",
+                "fps",
+                "steps",
+                "guidance",
+                "seed",
+                "negative_prompt",
+                "encoder",
+                "lora",
+                "lora_scale",
+            ] {
+                if let Some(v) = args.get(key)
+                    && !v.is_null()
+                {
+                    obj.insert(key.to_string(), v.clone());
+                }
+            }
+            let mut encoded_refs = Vec::new();
+            if let Some(vid) = opt_str(args, "from_last_frame") {
+                encoded_refs.push(extract_last_frame_as_base64(Path::new(&vid))?);
+            }
+            for p in opt_str_list(args, "reference_paths") {
+                encoded_refs.push(read_file_as_base64(Path::new(&p))?);
+            }
+            if !encoded_refs.is_empty() {
+                obj.insert("input_image_base64".into(), json!(encoded_refs[0]));
+                if encoded_refs.len() > 1 {
+                    obj.insert("input_images_base64".into(), json!(encoded_refs));
+                }
+            }
+            if let Some(audio) = opt_str(args, "ref_audio_path") {
+                obj.insert(
+                    "input_audio_base64".into(),
+                    json!(read_file_as_base64(Path::new(&audio))?),
+                );
+            }
+            let submitted = client
+                .post_json("/api/videos/generate", Some(&body), Duration::from_secs(30))
+                .await?;
+            let out_path = opt_str(args, "out_path").map(PathBuf::from);
+            let wait = opt_bool(args, "wait", true);
+            finish_async_media_job(client, submitted, out_path.as_deref(), None, wait, false).await
+        }
+        "mira_music" => {
+            let prompt = req_str(args, "prompt")?;
+            let mut body = json!({
+                "prompt": prompt,
+                "instrumental": opt_bool(args, "instrumental", false),
+                "duration_sec": args.get("duration_sec").and_then(|v| v.as_u64()).unwrap_or(30),
+                "steps": args.get("steps").and_then(|v| v.as_u64()).unwrap_or(30),
+            });
+            let obj = body.as_object_mut().unwrap();
+            if let Some(lyrics) = opt_str(args, "lyrics") {
+                obj.insert("lyrics".into(), json!(lyrics));
+            }
+            if let Some(seed) = args.get("seed").and_then(|v| v.as_i64()) {
+                obj.insert("seed".into(), json!(seed));
+            }
+            let out_path = opt_str(args, "out_path").map(PathBuf::from);
+            let export_fmt = opt_str(args, "format").or_else(|| {
+                out_path
+                    .as_ref()
+                    .and_then(|p| p.extension())
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .filter(|e| matches!(e.as_str(), "flac" | "mp3" | "m4a" | "wav"))
+            });
+            let submitted = client
+                .post_json("/api/music/generate", Some(&body), Duration::from_secs(30))
+                .await?;
+            let wait = opt_bool(args, "wait", true);
+            finish_async_media_job(
+                client,
+                submitted,
+                out_path.as_deref(),
+                export_fmt.as_deref(),
+                wait,
+                false,
+            )
+            .await
+        }
+        "mira_tts" => {
+            if opt_bool(args, "list_voices", false) {
+                return client
+                    .get_json("/api/voices", Duration::from_secs(15))
+                    .await;
+            }
+            let text = req_str(args, "text")?;
+            let mut body = json!({
+                "input": text,
+                "voice": opt_str(args, "voice").unwrap_or_else(|| "Vivian".to_string()),
+                "language": opt_str(args, "language").unwrap_or_else(|| "chinese".to_string()),
+                "verify_asr": opt_bool(args, "verify_asr", false),
+                "loudnorm": opt_bool(args, "loudnorm", true),
+            });
+            if let Some(inst) = opt_str(args, "instruct") {
+                body["instruct"] = json!(inst);
+            }
+            let mut data = client
+                .post_json(
+                    "/api/voice/synthesize",
+                    Some(&body),
+                    Duration::from_secs(600),
+                )
+                .await?;
+            if let Some(dest_str) = opt_str(args, "out_path") {
+                let dest = PathBuf::from(dest_str);
+                if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                let art_path = data
+                    .get("artifact_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !art_path.is_empty() && Path::new(art_path).is_file() {
+                    fs::copy(art_path, &dest)?;
+                } else if let Some(url) = data.get("artifact_url").and_then(|v| v.as_str()) {
+                    client.download_artifact_url(url, None, &dest).await?;
+                }
+                data["saved_to"] = json!(dest.display().to_string());
+            }
+            Ok(data)
+        }
+        "mira_asr" => {
+            let file_path = PathBuf::from(req_str(args, "file_path")?);
+            let language = opt_str(args, "language").unwrap_or_else(|| "Chinese".to_string());
+            let bytes = fs::read(&file_path)
+                .with_context(|| format!("failed to read audio file {}", file_path.display()))?;
+            let filename = file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("audio.wav");
+            let (content_type, body) = build_transcription_multipart(filename, &bytes, &language);
+            let mut data = client
+                .post_multipart_json(
+                    "/api/voice/transcribe",
+                    content_type,
+                    body,
+                    Duration::from_secs(600),
+                )
+                .await?;
+            if let Some(dest_str) = opt_str(args, "out_path") {
+                let dest = PathBuf::from(dest_str);
+                if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                let rendered = if opt_bool(args, "srt", false) {
+                    data.get("srt").and_then(|v| v.as_str()).unwrap_or("")
+                } else {
+                    data.get("text").and_then(|v| v.as_str()).unwrap_or("")
+                };
+                fs::write(&dest, rendered)?;
+                data["saved_to"] = json!(dest.display().to_string());
+            }
+            Ok(data)
+        }
+        "mira_colab_control" => {
+            let action = req_str(args, "action")?.trim().to_ascii_lowercase();
+            match action.as_str() {
+                "status" => {
+                    client
+                        .get_json("/api/colab/status", Duration::from_secs(15))
+                        .await
+                }
+                "wake" => {
+                    let mut body = serde_json::Map::new();
+                    for key in [
+                        "accelerator_order",
+                        "fallback_timeout_secs",
+                        "idle_timeout_min",
+                        "profile",
+                    ] {
+                        if let Some(v) = args.get(key)
+                            && !v.is_null()
+                        {
+                            body.insert(key.to_string(), v.clone());
+                        }
+                    }
+                    let payload = Value::Object(body);
+                    client
+                        .post_json("/api/colab/wake", Some(&payload), Duration::from_secs(20))
+                        .await
+                }
+                "stop" => {
+                    client
+                        .post_json("/api/colab/stop", None, Duration::from_secs(20))
+                        .await
+                }
+                "prepare" => {
+                    client
+                        .post_json("/api/colab/prepare", None, Duration::from_secs(20))
+                        .await
+                }
+                "vlm_status" => {
+                    client
+                        .get_json("/api/colab/vlm/status", Duration::from_secs(15))
+                        .await
+                }
+                "vlm_load" | "vlm_sleep" | "vlm_unload" | "vlm_wake" => {
+                    let vlm_act = action.strip_prefix("vlm_").unwrap();
+                    client
+                        .post_json(
+                            &format!("/api/colab/vlm/{vlm_act}"),
+                            None,
+                            Duration::from_secs(900),
+                        )
+                        .await
+                }
+                other => Err(CliError::Usage(format!(
+                    "unsupported mira_colab_control action '{other}'"
+                ))
+                .into()),
+            }
+        }
+        "mira_run_workflow" => {
+            let (source, default_name) = if let Some(inline) = opt_str(args, "script") {
+                (inline, "workflow.py".to_string())
+            } else if let Some(path_str) = opt_str(args, "script_path") {
+                let path = PathBuf::from(path_str);
+                let src = fs::read_to_string(&path)
+                    .with_context(|| format!("failed to read script {}", path.display()))?;
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("workflow.py")
+                    .to_string();
+                (src, fname)
+            } else {
+                return Err(CliError::Usage(
+                    "mira_run_workflow requires either 'script' or 'script_path'".to_string(),
+                )
+                .into());
+            };
+            let name = opt_str(args, "name").unwrap_or(default_name);
+            let script_args = opt_str_list(args, "args");
+            let input_files: Vec<Value> = opt_str_list(args, "input_paths")
+                .into_iter()
+                .map(|p| {
+                    let pb = PathBuf::from(&p);
+                    let abs = fs::canonicalize(&pb).unwrap_or(pb);
+                    json!({
+                        "name": abs.file_name().and_then(|n| n.to_str()).unwrap_or("input.bin"),
+                        "path": abs.to_string_lossy(),
+                    })
+                })
+                .collect();
+            let timeout_secs = args
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1800);
+            let payload = json!({
+                "name": name,
+                "script": source,
+                "args": script_args,
+                "modality": "workflow",
+                "timeout_secs": timeout_secs,
+                "input_files": input_files,
+            });
+            let submitted = client
+                .post_json("/v1/workflows/run", Some(&payload), Duration::from_secs(30))
+                .await?;
+            let wait = opt_bool(args, "wait", true);
+            if !wait {
+                return Ok(submitted);
+            }
+            let job_id = submitted
+                .get("job_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| CliError::General(format!("missing job_id: {submitted}")))?;
+            client.stream_job_until_done(job_id, |_| {}).await
+        }
+        other => Err(CliError::Usage(format!("unknown tool '{other}'")).into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mira::config::MiraConfig;
+    use std::io::Cursor;
+
+    async fn spawn_mock_mira() -> (String, tokio::task::JoinHandle<()>) {
+        use axum::{Json, Router, routing::get, routing::post};
+
+        let app = Router::new()
+            .route(
+                "/api/overview",
+                get(|| async { Json(json!({ "version": "0.1.0", "status": "ok" })) }),
+            )
+            .route(
+                "/api/catalog",
+                get(|| async {
+                    Json(json!({
+                        "models": [
+                            { "id": "Qwen-Local", "node": "mac_local", "modality": "chat" },
+                            { "id": "wsl/minimax-h3-image", "node": "wsl_cuda", "modality": "image" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/api/colab/status",
+                get(|| async { Json(json!({ "state": "stopped", "reachable": true })) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    Json(json!({
+                        "choices": [{ "message": { "role": "assistant", "content": "Hello from Mira" } }]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn mcp_newline_session_initialize_list_call_and_errors() {
+        let (base_url, server) = spawn_mock_mira().await;
+        let client = DaemonClient::new(base_url, "test-key".into(), MiraConfig::default()).unwrap();
+
+        let input = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}).to_string(),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string(),
+            json!({"jsonrpc":"2.0","id":2,"method":"ping"}).to_string(),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}).to_string(),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mira_status","arguments":{}}}).to_string(),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mira_models","arguments":{"node":"mac_local"}}}).to_string(),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"mira_chat","arguments":{"prompt":"hi"}}}).to_string(),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"mira_nonexistent","arguments":{}}}).to_string(),
+            json!({"jsonrpc":"2.0","id":8,"method":"unknown/method"}).to_string(),
+            "{not-valid-json".to_string(),
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"mira_chat","arguments":{}}}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+
+        let reader = BufReader::new(Cursor::new(input.into_bytes()));
+        let mut out_buf = Vec::new();
+        serve_mcp_io(reader, &mut out_buf, &client).await.unwrap();
+
+        let output_str = String::from_utf8(out_buf).unwrap();
+        let responses: Vec<Value> = output_str
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("each line must be valid JSON-RPC"))
+            .collect();
+
+        // 11 input messages minus 1 notification = 10 responses
+        assert_eq!(responses.len(), 10, "got responses: {responses:#?}");
+
+        // 1. initialize
+        assert_eq!(responses[0]["id"], 1);
+        assert_eq!(
+            responses[0]["result"]["protocolVersion"],
+            MCP_PROTOCOL_VERSION
+        );
+        assert_eq!(responses[0]["result"]["serverInfo"]["name"], "mira");
+
+        // 2. ping (notifications/initialized produced no response)
+        assert_eq!(responses[1]["id"], 2);
+        assert_eq!(responses[1]["result"], json!({}));
+
+        // 3. tools/list has all 12 tools
+        assert_eq!(responses[2]["id"], 3);
+        let tools = responses[2]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 12);
+        let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        for expected in [
+            "mira_status",
+            "mira_models",
+            "mira_nodes",
+            "mira_chat",
+            "mira_enhance",
+            "mira_image",
+            "mira_video",
+            "mira_music",
+            "mira_tts",
+            "mira_asr",
+            "mira_colab_control",
+            "mira_run_workflow",
+        ] {
+            assert!(tool_names.contains(&expected), "missing tool {expected}");
+        }
+
+        // 4. mira_status tool call
+        assert_eq!(responses[3]["id"], 4);
+        assert_eq!(responses[3]["result"]["isError"], false);
+        let status_text = responses[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(status_text.contains("\"version\": \"0.1.0\""));
+
+        // 5. mira_models filtered by node
+        assert_eq!(responses[4]["id"], 5);
+        let models_text = responses[4]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(models_text.contains("Qwen-Local"));
+        assert!(!models_text.contains("minimax-h3-image"));
+
+        // 6. mira_chat tool call
+        assert_eq!(responses[5]["id"], 6);
+        let chat_text = responses[5]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(chat_text.contains("Hello from Mira"));
+
+        // 7. unknown tool -> -32602
+        assert_eq!(responses[6]["id"], 7);
+        assert_eq!(responses[6]["error"]["code"], -32602);
+
+        // 8. unknown method -> -32601
+        assert_eq!(responses[7]["id"], 8);
+        assert_eq!(responses[7]["error"]["code"], -32601);
+
+        // 9. parse error -> -32700
+        assert_eq!(responses[8]["error"]["code"], -32700);
+
+        // 10. missing required arg -> tool isError=true
+        assert_eq!(responses[9]["id"], 9);
+        assert_eq!(responses[9]["result"]["isError"], true);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_content_length_framing_round_trip() {
+        let (base_url, server) = spawn_mock_mira().await;
+        let client = DaemonClient::new(base_url, "test-key".into(), MiraConfig::default()).unwrap();
+
+        let body1 = json!({"jsonrpc":"2.0","id":"cl-1","method":"initialize"}).to_string();
+        let body2 = json!({"jsonrpc":"2.0","id":"cl-2","method":"tools/call","params":{"name":"mira_colab_control","arguments":{"action":"status"}}}).to_string();
+        let framed = format!(
+            "Content-Length: {}\r\n\r\n{}Content-Length: {}\r\n\r\n{}",
+            body1.len(),
+            body1,
+            body2.len(),
+            body2
+        );
+
+        let reader = BufReader::new(Cursor::new(framed.into_bytes()));
+        let mut out_buf = Vec::new();
+        serve_mcp_io(reader, &mut out_buf, &client).await.unwrap();
+
+        let mut resp_reader = BufReader::new(Cursor::new(out_buf));
+        let (f1, p1) = read_mcp_message(&mut resp_reader).await.unwrap().unwrap();
+        assert_eq!(f1, Framing::ContentLength);
+        let v1: Value = serde_json::from_str(&p1).unwrap();
+        assert_eq!(v1["id"], "cl-1");
+        assert_eq!(v1["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+
+        let (f2, p2) = read_mcp_message(&mut resp_reader).await.unwrap().unwrap();
+        assert_eq!(f2, Framing::ContentLength);
+        let v2: Value = serde_json::from_str(&p2).unwrap();
+        assert_eq!(v2["id"], "cl-2");
+        assert_eq!(v2["result"]["isError"], false);
+        assert!(
+            v2["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"state\": \"stopped\"")
+        );
+
+        server.abort();
+    }
+}

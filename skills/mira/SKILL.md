@@ -9,7 +9,29 @@ description: >-
 
 Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Music inference, ephemeral remote SSH/WSL CUDA image/video/Python workflows, and elastic Colab GPU & VLM routing.
 
-**Always prefer the `mira` CLI first** (progress prints to `stderr`, final artifact path or `--json` prints to `stdout`). Fall back to direct HTTP calls on `http://127.0.0.1:8003` only when you need streaming SSE or fine-grained control.
+**Always prefer the `mira` CLI or native `mira mcp` stdio server first** (progress and structured errors print to `stderr`; final artifact path or global `--json` prints to `stdout`). Global flags `--json`, `--host`, `--port`, and `--config` work before or after any subcommand, with semantic exit codes (`1` general/API, `2` usage/validation, `3` daemon unreachable, `4` auth failed). Fall back to direct HTTP calls on `http://127.0.0.1:8003` only when you need custom raw endpoints.
+
+## Native MCP Server (`mira mcp`), Background Daemon & Self-Healing
+
+- **Native stdio MCP (2024-11-05)**: Expose `mira_status`, `mira_models`, `mira_nodes`, `mira_chat`, `mira_enhance`, `mira_image`, `mira_video`, `mira_music`, `mira_tts`, `mira_asr`, `mira_colab_control`, and `mira_run_workflow` directly to Claude Desktop, Cursor, Codex, or Antigravity:
+  ```json
+  {
+    "mcpServers": {
+      "mira": {
+        "command": "mira",
+        "args": ["mcp"]
+      }
+    }
+  }
+  ```
+- **macOS LaunchAgent Daemon & Diagnostics**:
+  ```sh
+  mira diagnose --fix               # Auto-init 0600 mira.toml, storage dirs & embedded Python workers
+  mira daemon install               # Install & start ~/Library/LaunchAgents/local.mira.gateway.plist
+  mira daemon status --json         # Inspect LaunchAgent PID, plist state, and live /health
+  mira daemon logs -f               # Follow ~/.local/share/mira/mira.log
+  mira completions zsh              # Emit zsh/bash/fish shell completions
+  ```
 
 ## Default Node & Routing Policy (Important!)
 
@@ -30,8 +52,9 @@ mira nodes list
 mira models list
 mira tts --list-voices
 
-# 2. Text / Vision Chat (Local Apple Silicon Splash by default; Colab only if explicitly requested)
+# 2. Text / Vision Chat & Stdin Piping (Local Apple Silicon Splash by default; Colab only if explicitly requested)
 mira chat "用三句话总结量子纠缠"
+echo "用一句话总结这段日志" | mira chat -
 mira chat --image ./screenshot.png "描述这张截图里的布局问题"
 
 # 3. Image Generation & High-Fidelity Multi-Reference Editing (Defaults to WSL wsl/minimax-h3-image, 6 steps)
@@ -71,7 +94,7 @@ mira skill install --target auto                         # Install this SKILL.md
 # mira colab stop                                        # Always stop Colab when finished!
 ```
 
-Every generation command supports `--json` (machine-readable metadata + `local_path`) and `--no-wait` (return `job_id` immediately).
+Every command supports global `--json` (machine-readable stdout + structured error stderr), real-time SSE job streaming via `/api/jobs/{id}/events`, stdin piping (`-` or piped stdin on `chat`, `enhance`, `tts`), and `--no-wait` on async media commands.
 
 ## Short-Drama Production Pipeline (Zero Cloud Cost, Local Mac + WSL)
 
@@ -147,20 +170,23 @@ Control-plane `/api/*` routes accept either Bearer token or loopback same-origin
 ## CLI Quick Reference
 
 ```sh
-mira status [--json]                                     # Live multi-node telemetry + model residency
-mira diagnose                                            # Toolchain & config readiness check
-mira chat "<prompt>" [--model ...] [--image FILE]        # Local Splash or Colab remote LLM/VLM chat
-mira image "<prompt>" [--node ...] [--ref FILE] [-o OUT] # Generate or edit an image (waits for output)
-mira video "<prompt>" [--node ...] [--ref FILE] [-o OUT] # Generate T2V or I2V video (waits for output)
+mira --json status                                       # Live multi-node telemetry + model residency (global --json/--host/--port)
+mira diagnose [--fix] [--network] [--json]               # Toolchain, API key, daemon, node readiness & self-healing
+mira daemon [install|uninstall|status|logs [-f]]         # Manage macOS LaunchAgent (local.mira.gateway)
+mira mcp                                                 # Native stdio MCP JSON-RPC 2.0 server (12 multimodal tools)
+mira completions <zsh|bash|fish>                         # Lightweight shell completions
+mira chat ["<prompt>"|-] [--model ...] [--image FILE]    # Local Splash or Colab LLM/VLM chat (supports piped stdin)
+mira image "<prompt>" [--node ...] [--ref FILE] [-o OUT] # Generate or edit an image (SSE progress stream)
+mira video "<prompt>" [--node ...] [--ref FILE] [-o OUT] # Generate T2V or I2V video (SSE progress stream)
 mira music "<style>" [--lyrics ...] [-o OUT.flac]        # Local MLX music + FLAC/MP3/M4A/WAV export
-mira tts "<text>" [--voice ...] [--verify-asr] [-o OUT]  # Local voice-clone TTS + ASR verification
+mira tts ["<text>"|-] [--voice ...] [--verify-asr] [-o]  # Local voice-clone TTS (supports piped stdin)
 mira asr <file> [--srt] [-o OUT]                         # Local Qwen3-ASR audio/video transcription
 mira nodes [list|probe <id>]                             # List or probe compute nodes
 mira models [list|add|delete]                            # Unified model catalog CRUD & background pulls
 mira colab [status|wake|stop|vlm <action>|prepare]       # Elastic Colab GPU, VLM & 0-CU cache sync
-mira enhance "<prompt>" [--modality image|video]         # Enrich image/video prompts via warm local LLM
-mira run --node wsl my_pipeline.py                       # Run PEP 723 CUDA workflow & pull outputs
-mira cache [--prune]                                     # Inspect or prune remote SSH/WSL LRU cache
+mira enhance ["<prompt>"|-] [--modality image|video]     # Enrich image/video prompts via warm local LLM
+mira run --node wsl my_pipeline.py [--json]              # Run PEP 723 CUDA workflow with live SSE logs
+mira cache [--prune] [--json]                            # Inspect or prune remote SSH/WSL LRU cache
 mira skill [show|install --target auto|pi|agents|all]    # Print or install Mira SKILL.md for agents
-mira update                                              # Check GitHub Releases for a newer Mira version
+mira update [--json]                                     # Check GitHub Releases for a newer Mira version
 ```

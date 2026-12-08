@@ -1,0 +1,496 @@
+pub mod chat;
+pub mod client;
+pub mod daemon;
+pub mod mcp;
+pub mod media;
+pub mod nodes;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand, ValueEnum};
+use mira::config::{MiraConfig, default_config_path, generate_local_api_key, render_init_config};
+use mira::diagnose::{
+    DiagnoseOptions, SEVERITY_CRITICAL, apply_diagnose_fixes, run_diagnose_async,
+};
+use mira::gateway;
+
+use self::chat::{ChatArgs, EnhanceArgs};
+use self::client::{CliContext, CliError};
+use self::daemon::DaemonAction;
+use self::media::{AsrArgs, ImageArgs, MusicArgs, RunArgs, TtsArgs, VideoArgs};
+use self::nodes::{ColabAction, ModelsAction, NodesAction, SkillAction};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "mira",
+    version,
+    about = "Personal multi-node, multimodal local AI hub"
+)]
+pub struct Cli {
+    /// Path to mira.toml (defaults to ~/.config/mira/mira.toml)
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+
+    /// Output machine-readable JSON on stdout (and structured JSON errors on stderr)
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Override Mira gateway host (for serve and client commands)
+    #[arg(long, global = true)]
+    pub host: Option<String>,
+
+    /// Override Mira gateway port (for serve and client commands)
+    #[arg(long, global = true)]
+    pub port: Option<u16>,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionShell {
+    Zsh,
+    Bash,
+    Fish,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Commands {
+    /// Start the Mira control-plane daemon and embedded Web Workbench
+    Serve,
+    /// Show live daemon status, models, and compute telemetry
+    Status,
+    /// Check local toolchain, engines, config, daemon, and node readiness
+    Diagnose {
+        /// Safely initialize missing mira.toml (0600), storage dirs, and embedded Python workers
+        #[arg(long)]
+        fix: bool,
+        /// Probe enabled remote SSH/Colab nodes with an extended network timeout
+        #[arg(long)]
+        network: bool,
+    },
+    /// Print a starter mira.toml configuration with a fresh local API key
+    InitConfig,
+    /// Manage the macOS LaunchAgent background daemon (`local.mira.gateway`)
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+    /// Run Mira's native stdio Model Context Protocol (MCP 2024-11-05) JSON-RPC server
+    Mcp,
+    /// Emit lightweight shell completion script for zsh, bash, or fish
+    Completions {
+        /// Target shell
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
+    /// Execute a PEP 723 Python workflow script on the ephemeral WSL CUDA runner
+    Run(RunArgs),
+    /// Inspect or prune the remote WSL LRU model cache
+    Cache {
+        /// Prune oldest models exceeding configured max_gb
+        #[arg(long)]
+        prune: bool,
+    },
+    /// Check GitHub Releases for a newer version of Mira
+    Update,
+    /// Manage and probe Mira compute nodes (Mac, SSH/WSL CUDA, Colab Gate)
+    Nodes {
+        #[command(subcommand)]
+        action: Option<NodesAction>,
+    },
+    /// Inspect, add, or delete models across Mac, WSL CUDA, and Colab
+    Models {
+        #[command(subcommand)]
+        action: Option<ModelsAction>,
+    },
+    /// Control the elastic Colab GPU gateway and 27B VLM lifecycle
+    Colab {
+        #[command(subcommand)]
+        action: Option<ColabAction>,
+    },
+    /// Enhance an image or video prompt using a warm local Splash LLM
+    Enhance(EnhanceArgs),
+    /// Generate or edit an image (defaults to local WSL CUDA MiniMax-H3; pass --node colab only to wake Colab)
+    Image(ImageArgs),
+    /// Generate a video with native stereo audio (defaults to local WSL CUDA MiniMax-H3; pass --node colab only to wake Colab)
+    Video(VideoArgs),
+    /// Generate music locally on Apple Silicon MLX (ACE-Step)
+    Music(MusicArgs),
+    /// Synthesize speech locally via Qwen3-TTS (supports cloned voices and ASR verification)
+    Tts(TtsArgs),
+    /// Transcribe an audio or video file locally via Qwen3-ASR
+    Asr(AsrArgs),
+    /// Send a prompt (and optional image) to Mira's local Splash or Colab remote LLM/VLM
+    Chat(ChatArgs),
+    /// Inspect or install the Mira Agent Skill for Pi, Claude, Codex, and Agents
+    Skill {
+        #[command(subcommand)]
+        action: Option<SkillAction>,
+    },
+}
+
+pub async fn run(cli: Cli) -> Result<()> {
+    let ctx = CliContext {
+        config_path: cli.config.unwrap_or_else(default_config_path),
+        host_override: cli.host,
+        port_override: cli.port,
+        json: cli.json,
+    };
+
+    match cli.command {
+        Commands::Serve => {
+            let cfg = ctx.load_config()?;
+            gateway::run_server(cfg, ctx.config_path).await?;
+        }
+        Commands::Status => nodes::run_status(&ctx).await?,
+        Commands::Diagnose { fix, network } => run_diagnose_cmd(&ctx, fix, network).await?,
+        Commands::InitConfig => {
+            let api_key = generate_local_api_key();
+            print!("{}", render_init_config(&api_key));
+        }
+        Commands::Daemon { action } => daemon::run_daemon(&ctx, action).await?,
+        Commands::Mcp => mcp::run_mcp_stdio(&ctx).await?,
+        Commands::Completions { shell } => {
+            print!("{}", render_completions(shell));
+        }
+        Commands::Run(args) => media::run_workflow_cmd(&ctx, args).await?,
+        Commands::Cache { prune } => nodes::run_cache(&ctx, prune).await?,
+        Commands::Update => nodes::run_update(&ctx).await?,
+        Commands::Nodes { action } => nodes::run_nodes(&ctx, action).await?,
+        Commands::Models { action } => nodes::run_models(&ctx, action).await?,
+        Commands::Colab { action } => nodes::run_colab(&ctx, action).await?,
+        Commands::Enhance(args) => chat::run_enhance(&ctx, args).await?,
+        Commands::Image(args) => media::run_image(&ctx, args).await?,
+        Commands::Video(args) => media::run_video(&ctx, args).await?,
+        Commands::Music(args) => media::run_music(&ctx, args).await?,
+        Commands::Tts(args) => media::run_tts(&ctx, args).await?,
+        Commands::Asr(args) => media::run_asr(&ctx, args).await?,
+        Commands::Chat(args) => chat::run_chat(&ctx, args).await?,
+        Commands::Skill { action } => nodes::run_skill(&ctx, action)?,
+    }
+
+    Ok(())
+}
+
+async fn run_diagnose_cmd(ctx: &CliContext, fix: bool, network: bool) -> Result<()> {
+    // Allow diagnose to inspect an invalid mira.toml instead of crashing early.
+    let mut cfg = MiraConfig::load_or_default(&ctx.config_path).unwrap_or_default();
+    if let Some(ref host) = ctx.host_override {
+        cfg.server.host = host.clone();
+    }
+    if let Some(port) = ctx.port_override {
+        cfg.server.port = port;
+    }
+
+    let fixes = if fix {
+        let (healed_cfg, applied) = apply_diagnose_fixes(&ctx.config_path, &cfg)?;
+        cfg = healed_cfg;
+        if let Some(ref host) = ctx.host_override {
+            cfg.server.host = host.clone();
+        }
+        if let Some(port) = ctx.port_override {
+            cfg.server.port = port;
+        }
+        applied
+    } else {
+        Vec::new()
+    };
+
+    let opts = DiagnoseOptions {
+        probe_daemon: true,
+        probe_network: true,
+        network_timeout: if network {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(1800)
+        },
+    };
+    let report = run_diagnose_async(&ctx.config_path, &cfg, opts, fixes).await;
+
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("Mira v{} diagnostics", env!("CARGO_PKG_VERSION"));
+        println!("Config: {} ({})", report.config_path, report.config_status);
+        println!("Bind:   http://{}:{}", report.bind_host, report.bind_port);
+        println!("SQLite: {}", report.sqlite_version);
+        if report.discovered_models.is_empty() {
+            println!("Models: (none found)");
+        } else {
+            println!("Models: {}", report.discovered_models.join(", "));
+        }
+        if !report.fixes_applied.is_empty() {
+            println!("Fixes applied:");
+            for f in &report.fixes_applied {
+                println!("  [FIX ] {:18} {}", f.name, f.detail);
+            }
+        }
+        for check in &report.checks {
+            let badge = if check.ok {
+                "OK  "
+            } else if check.severity == SEVERITY_CRITICAL {
+                "FAIL"
+            } else {
+                "WARN"
+            };
+            println!("  [{badge}] {:18} {}", check.name, check.detail);
+        }
+        if report.discovered_models.is_empty() {
+            println!(
+                "Tip:    No local LLM models found yet. Place MLX/Splash models in {} (or {}), or pull one from the Web Workbench after `mira serve`.",
+                cfg.llm.models_root, cfg.llm.hf_cache
+            );
+        }
+    }
+
+    if report.has_critical_failures {
+        return Err(CliError::General(
+            "diagnostics reported critical failures (run `mira diagnose --fix` to repair local config/storage/workers)"
+                .to_string(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub fn render_completions(shell: CompletionShell) -> &'static str {
+    match shell {
+        CompletionShell::Zsh => ZSH_COMPLETIONS,
+        CompletionShell::Bash => BASH_COMPLETIONS,
+        CompletionShell::Fish => FISH_COMPLETIONS,
+    }
+}
+
+const ZSH_COMPLETIONS: &str = r#"#compdef mira
+# Mira CLI zsh completions — add via: eval "$(mira completions zsh)"
+
+_mira() {
+  local -a commands daemon_cmds nodes_cmds models_cmds colab_cmds skill_cmds shells
+  commands=(
+    'serve:Start the Mira control-plane daemon and Web Workbench'
+    'status:Show live daemon status, models, and compute telemetry'
+    'diagnose:Check local toolchain, config, daemon, and node readiness'
+    'init-config:Print a starter mira.toml with a fresh local API key'
+    'daemon:Manage the macOS LaunchAgent background daemon'
+    'mcp:Run native stdio MCP JSON-RPC server'
+    'completions:Generate shell completion scripts'
+    'run:Execute a PEP 723 Python workflow on WSL CUDA'
+    'cache:Inspect or prune remote WSL LRU model cache'
+    'update:Check GitHub Releases for a newer version of Mira'
+    'nodes:Manage and probe compute nodes'
+    'models:Inspect, add, or delete models across nodes'
+    'colab:Control elastic Colab GPU gateway and VLM'
+    'enhance:Enhance an image or video prompt via local Splash LLM'
+    'image:Generate or edit an image'
+    'video:Generate a video with native stereo audio'
+    'music:Generate music locally on Apple Silicon MLX'
+    'tts:Synthesize speech locally via Qwen3-TTS'
+    'asr:Transcribe audio or video locally via Qwen3-ASR'
+    'chat:Send a prompt or image to local/remote LLM/VLM'
+    'skill:Inspect or install the Mira Agent Skill'
+  )
+  daemon_cmds=('install:Install and start LaunchAgent' 'uninstall:Stop and remove LaunchAgent' 'status:Show LaunchAgent and health status' 'logs:Show or follow daemon logs')
+  nodes_cmds=('list:List compute nodes' 'probe:Probe a compute node')
+  models_cmds=('list:List unified model catalog' 'add:Register a custom model' 'delete:Delete a custom model')
+  colab_cmds=('status:Show Colab gate status' 'wake:Wake Colab GPU VM' 'stop:Stop Colab GPU VM' 'vlm:Control Colab VLM' 'prepare:Sync 0-CU Colab Drive cache')
+  skill_cmds=('show:Print embedded SKILL.md' 'install:Install SKILL.md for agents')
+  shells=('zsh' 'bash' 'fish')
+
+  _arguments -C \
+    '--config[Path to mira.toml]:file:_files' \
+    '--json[Output machine-readable JSON]' \
+    '--host[Override Mira gateway host]:host:' \
+    '--port[Override Mira gateway port]:port:' \
+    '1:command:->cmd' \
+    '*::arg:->args'
+
+  case "$state" in
+    cmd)
+      _describe -t commands 'mira commands' commands
+      ;;
+    args)
+      case "$words[1]" in
+        daemon) _describe -t daemon_cmds 'daemon subcommands' daemon_cmds ;;
+        nodes) _describe -t nodes_cmds 'nodes subcommands' nodes_cmds ;;
+        models) _describe -t models_cmds 'models subcommands' models_cmds ;;
+        colab) _describe -t colab_cmds 'colab subcommands' colab_cmds ;;
+        skill) _describe -t skill_cmds 'skill subcommands' skill_cmds ;;
+        completions) _values 'shell' $shells ;;
+        diagnose) _arguments '--fix[Auto-repair config, storage, and workers]' '--network[Extended remote node probe timeout]' '--json[Output JSON]' ;;
+        *) _files ;;
+      esac
+      ;;
+  esac
+}
+
+compdef _mira mira
+"#;
+
+const BASH_COMPLETIONS: &str = r#"# Mira CLI bash completions — add via: eval "$(mira completions bash)"
+
+_mira_completions() {
+  local cur prev cmd
+  COMPREPLY=()
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  cmd="${COMP_WORDS[1]}"
+
+  local global_flags="--config --json --host --port --help --version"
+  local commands="serve status diagnose init-config daemon mcp completions run cache update nodes models colab enhance image video music tts asr chat skill"
+
+  if [[ ${COMP_CWORD} -eq 1 ]]; then
+    COMPREPLY=( $(compgen -W "${commands} ${global_flags}" -- "${cur}") )
+    return 0
+  fi
+
+  case "${cmd}" in
+    daemon)
+      COMPREPLY=( $(compgen -W "install uninstall status logs --bin --lines --follow ${global_flags}" -- "${cur}") )
+      ;;
+    nodes)
+      COMPREPLY=( $(compgen -W "list probe ${global_flags}" -- "${cur}") )
+      ;;
+    models)
+      COMPREPLY=( $(compgen -W "list add delete --node --refresh-wsl --modality --download --delete-files ${global_flags}" -- "${cur}") )
+      ;;
+    colab)
+      COMPREPLY=( $(compgen -W "status wake stop vlm prepare --accelerator-order --fallback-timeout-secs --idle-timeout-min --profile ${global_flags}" -- "${cur}") )
+      ;;
+    skill)
+      COMPREPLY=( $(compgen -W "show install --target ${global_flags}" -- "${cur}") )
+      ;;
+    diagnose)
+      COMPREPLY=( $(compgen -W "--fix --network ${global_flags}" -- "${cur}") )
+      ;;
+    completions)
+      COMPREPLY=( $(compgen -W "zsh bash fish" -- "${cur}") )
+      ;;
+    *)
+      COMPREPLY=( $(compgen -W "${global_flags}" -- "${cur}") )
+      ;;
+  esac
+}
+
+complete -o default -F _mira_completions mira
+"#;
+
+const FISH_COMPLETIONS: &str = r#"# Mira CLI fish completions — add via: mira completions fish | source
+
+set -l mira_cmds serve status diagnose init-config daemon mcp completions run cache update nodes models colab enhance image video music tts asr chat skill
+
+complete -c mira -l config -r -d 'Path to mira.toml'
+complete -c mira -l json -d 'Output machine-readable JSON'
+complete -c mira -l host -r -d 'Override Mira gateway host'
+complete -c mira -l port -r -d 'Override Mira gateway port'
+
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a serve -d 'Start Mira control-plane daemon'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a status -d 'Show live daemon status and telemetry'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a diagnose -d 'Check toolchain, config, daemon, and nodes'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a init-config -d 'Print starter mira.toml'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a daemon -d 'Manage macOS LaunchAgent daemon'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a mcp -d 'Run native stdio MCP JSON-RPC server'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a completions -d 'Emit shell completions'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a run -d 'Run PEP 723 Python workflow on WSL CUDA'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a cache -d 'Inspect or prune WSL LRU cache'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a update -d 'Check GitHub Releases for updates'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a nodes -d 'Manage and probe compute nodes'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a models -d 'Unified model catalog CRUD'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a colab -d 'Control Colab GPU gateway and VLM'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a enhance -d 'Enhance prompt via local Splash LLM'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a image -d 'Generate or edit an image'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a video -d 'Generate a video with stereo audio'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a music -d 'Generate music on Apple Silicon MLX'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a tts -d 'Synthesize speech via Qwen3-TTS'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a asr -d 'Transcribe audio/video via Qwen3-ASR'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a chat -d 'Chat or vision prompt to LLM/VLM'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a skill -d 'Inspect or install Mira SKILL.md'
+
+complete -c mira -n "__fish_seen_subcommand_from daemon" -a "install uninstall status logs"
+complete -c mira -n "__fish_seen_subcommand_from nodes" -a "list probe"
+complete -c mira -n "__fish_seen_subcommand_from models" -a "list add delete"
+complete -c mira -n "__fish_seen_subcommand_from colab" -a "status wake stop vlm prepare"
+complete -c mira -n "__fish_seen_subcommand_from skill" -a "show install"
+complete -c mira -n "__fish_seen_subcommand_from completions" -a "zsh bash fish"
+complete -c mira -n "__fish_seen_subcommand_from diagnose" -l fix -d 'Self-heal config, storage, and workers'
+complete -c mira -n "__fish_seen_subcommand_from diagnose" -l network -d 'Extended remote node probe timeout'
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_global_flags_before_and_after_subcommands() {
+        let c1 = Cli::try_parse_from(["mira", "--json", "status"]).unwrap();
+        assert!(c1.json);
+        assert!(matches!(c1.command, Commands::Status));
+
+        let c2 = Cli::try_parse_from(["mira", "status", "--json"]).unwrap();
+        assert!(c2.json);
+        assert!(matches!(c2.command, Commands::Status));
+
+        let c3 =
+            Cli::try_parse_from(["mira", "serve", "--host", "0.0.0.0", "--port", "9000"]).unwrap();
+        assert_eq!(c3.host.as_deref(), Some("0.0.0.0"));
+        assert_eq!(c3.port, Some(9000));
+        assert!(matches!(c3.command, Commands::Serve));
+
+        let c4 = Cli::try_parse_from([
+            "mira",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8009",
+            "nodes",
+            "list",
+            "--json",
+        ])
+        .unwrap();
+        assert!(c4.json);
+        assert_eq!(c4.port, Some(8009));
+
+        let c5 = Cli::try_parse_from(["mira", "diagnose", "--fix", "--network", "--json"]).unwrap();
+        assert!(c5.json);
+        assert!(matches!(
+            c5.command,
+            Commands::Diagnose {
+                fix: true,
+                network: true
+            }
+        ));
+
+        let c6 = Cli::try_parse_from(["mira", "chat", "-"]).unwrap();
+        assert!(matches!(c6.command, Commands::Chat(_)));
+
+        let c7 = Cli::try_parse_from(["mira", "daemon", "status", "--json"]).unwrap();
+        assert!(c7.json);
+        assert!(matches!(
+            c7.command,
+            Commands::Daemon {
+                action: DaemonAction::Status
+            }
+        ));
+
+        let c8 = Cli::try_parse_from(["mira", "mcp"]).unwrap();
+        assert!(matches!(c8.command, Commands::Mcp));
+    }
+
+    #[test]
+    fn generates_non_empty_shell_completions() {
+        let zsh = render_completions(CompletionShell::Zsh);
+        assert!(zsh.contains("#compdef mira"));
+        assert!(zsh.contains("daemon"));
+        assert!(zsh.contains("mcp"));
+
+        let bash = render_completions(CompletionShell::Bash);
+        assert!(bash.contains("complete -o default -F _mira_completions mira"));
+        assert!(bash.contains("completions"));
+
+        let fish = render_completions(CompletionShell::Fish);
+        assert!(fish.contains("complete -c mira"));
+        assert!(fish.contains("diagnose"));
+    }
+}
