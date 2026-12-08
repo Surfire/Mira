@@ -1,7 +1,9 @@
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
+use std::io::SeekFrom;
 use std::path::{Path as StdPath, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
@@ -16,9 +18,11 @@ use bytes::Bytes;
 use chrono::Utc;
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::process::Command;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -57,6 +61,9 @@ pub struct UpdateCheckResult {
     pub status: String,
 }
 
+pub type TranscodeLockMap =
+    Arc<parking_lot::Mutex<HashMap<(String, String, &'static str), Arc<tokio::sync::Mutex<()>>>>>;
+
 pub struct AppState {
     pub config_path: PathBuf,
     pub config: Arc<RwLock<MiraConfig>>,
@@ -72,6 +79,7 @@ pub struct AppState {
     pub colab: Arc<ColabClient>,
     pub catalog: Arc<CatalogStore>,
     pub update_cache: Arc<tokio::sync::RwLock<Option<(Instant, UpdateCheckResult)>>>,
+    pub transcode_locks: TranscodeLockMap,
 }
 
 impl AppState {
@@ -359,6 +367,7 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         colab,
         catalog,
         update_cache: Arc::new(tokio::sync::RwLock::new(None)),
+        transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
     });
 
     let app = build_router(state);
@@ -742,13 +751,140 @@ impl Drop for InflightGuard {
     }
 }
 
-/// Zero-copy streaming body wrapper that measures TTFT and token usage without buffering chunks.
+const TAIL_RING_CAPACITY: usize = 8192;
+const MAX_SSE_LINE_PROBE_BYTES: usize = 64 * 1024;
+
+fn push_tail_bytes(buf: &mut VecDeque<u8>, chunk: &[u8]) {
+    if chunk.len() >= TAIL_RING_CAPACITY {
+        buf.clear();
+        buf.extend(&chunk[chunk.len() - TAIL_RING_CAPACITY..]);
+        return;
+    }
+    let overflow = (buf.len() + chunk.len()).saturating_sub(TAIL_RING_CAPACITY);
+    if overflow > 0 {
+        buf.drain(..overflow);
+    }
+    buf.extend(chunk);
+}
+
+#[derive(Deserialize)]
+struct SseDeltaProbe<'a> {
+    #[serde(default, borrow)]
+    choices: Vec<SseChoiceProbe<'a>>,
+}
+
+#[derive(Deserialize)]
+struct SseChoiceProbe<'a> {
+    #[serde(default, borrow)]
+    delta: Option<SseDeltaFields<'a>>,
+    #[serde(default, borrow)]
+    text: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct SseDeltaFields<'a> {
+    #[serde(default, borrow)]
+    content: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    reasoning_content: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    reasoning: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    tool_calls: Option<serde::de::IgnoredAny>,
+}
+
+fn sse_line_has_content_delta(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(':') {
+        return false;
+    }
+    let Some(payload) = trimmed.strip_prefix("data:").map(str::trim) else {
+        return false;
+    };
+    if payload.is_empty() || payload == "[DONE]" || !payload.starts_with('{') {
+        return false;
+    }
+    let Ok(parsed) = serde_json::from_str::<SseDeltaProbe<'_>>(payload) else {
+        return false;
+    };
+    parsed.choices.iter().any(|choice| {
+        if choice.text.as_deref().is_some_and(|t| !t.is_empty()) {
+            return true;
+        }
+        choice.delta.as_ref().is_some_and(|d| {
+            d.content.as_deref().is_some_and(|s| !s.is_empty())
+                || d.reasoning_content
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty())
+                || d.reasoning.as_deref().is_some_and(|s| !s.is_empty())
+                || d.tool_calls.is_some()
+        })
+    })
+}
+
+/// Zero-copy streaming body wrapper that measures TTFT on the first non-empty SSE delta
+/// and keeps a fixed 8KB rolling byte ring decoded only once on completion or Drop.
 struct InstrumentedStream<S> {
     inner: Pin<Box<S>>,
     guard: InflightGuard,
-    tail_buf: String,
-    chunk_count: usize,
+    tail_bytes: VecDeque<u8>,
+    sse_line_buf: Vec<u8>,
     is_sse: bool,
+    finalized: bool,
+}
+
+impl<S> InstrumentedStream<S> {
+    fn new(inner: S, guard: InflightGuard, is_sse: bool) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            guard,
+            tail_bytes: VecDeque::with_capacity(TAIL_RING_CAPACITY.min(4096)),
+            sse_line_buf: Vec::new(),
+            is_sse,
+            finalized: false,
+        }
+    }
+
+    fn inspect_sse_ttft(&mut self, chunk: &[u8]) {
+        if !self.is_sse || self.guard.ttft_ms.is_some() {
+            return;
+        }
+        for &b in chunk {
+            if b == b'\n' {
+                let line = std::str::from_utf8(&self.sse_line_buf)
+                    .unwrap_or("")
+                    .trim_end_matches('\r');
+                let hit = sse_line_has_content_delta(line);
+                self.sse_line_buf.clear();
+                if hit {
+                    self.guard.ttft_ms = Some(self.guard.started.elapsed().as_millis() as i64);
+                    self.sse_line_buf.shrink_to_fit();
+                    return;
+                }
+            } else if self.sse_line_buf.len() < MAX_SSE_LINE_PROBE_BYTES {
+                self.sse_line_buf.push(b);
+            }
+        }
+    }
+
+    fn finalize(&mut self) {
+        if self.finalized {
+            return;
+        }
+        self.finalized = true;
+        if !self.tail_bytes.is_empty() {
+            let slice = self.tail_bytes.make_contiguous();
+            let tail = String::from_utf8_lossy(slice);
+            extract_usage_from_tail(&tail, &mut self.guard);
+        }
+        self.guard.finish();
+    }
+}
+
+impl<S> Drop for InstrumentedStream<S> {
+    fn drop(&mut self) {
+        self.finalize();
+    }
 }
 
 impl<S> Stream for InstrumentedStream<S>
@@ -757,37 +893,23 @@ where
 {
     type Item = Result<Bytes, std::io::Error>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
-        match self.inner.as_mut().poll_next(cx) {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match this.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
                 if !chunk.is_empty() {
-                    if self.is_sse && self.guard.ttft_ms.is_none() {
-                        self.guard.ttft_ms = Some(self.guard.started.elapsed().as_millis() as i64);
-                    }
-                    self.chunk_count += 1;
-                    if let Ok(txt) = std::str::from_utf8(&chunk) {
-                        // Keep a small rolling tail buffer (~4KB) to extract OpenAI `usage` if present
-                        self.tail_buf.push_str(txt);
-                        if self.tail_buf.len() > 4096 {
-                            let mut cut = self.tail_buf.len() - 4096;
-                            while !self.tail_buf.is_char_boundary(cut) {
-                                cut += 1;
-                            }
-                            self.tail_buf.drain(..cut);
-                        }
-                    }
+                    this.inspect_sse_ttft(&chunk);
+                    push_tail_bytes(&mut this.tail_bytes, &chunk);
                 }
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(Some(Err(err))) => {
-                self.guard.status_ok = false;
-                self.guard.finish();
+                this.guard.status_ok = false;
+                this.finalize();
                 Poll::Ready(Some(Err(std::io::Error::other(err))))
             }
             Poll::Ready(None) => {
-                let this = self.get_mut();
-                extract_usage_from_tail(&this.tail_buf, &mut this.guard);
-                this.guard.finish();
+                this.finalize();
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -889,20 +1011,487 @@ fn extract_trailing_json_object(haystack: &str, key_literal: &str) -> Option<ser
     None
 }
 
-fn payload_has_vision(payload: &serde_json::Value) -> bool {
-    let Some(msgs) = payload.get("messages").and_then(|v| v.as_array()) else {
-        return false;
-    };
-    for msg in msgs {
-        if let Some(parts) = msg.get("content").and_then(|v| v.as_array()) {
-            for part in parts {
-                if part.get("type").and_then(|v| v.as_str()) == Some("image_url") {
-                    return true;
-                }
+#[derive(Debug, PartialEq, Eq)]
+enum ModelField {
+    MissingOrNull,
+    Valid(String),
+    InvalidType,
+}
+
+impl<'de> Deserialize<'de> for ModelField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ModelVisitor;
+        impl<'de> serde::de::Visitor<'de> for ModelVisitor {
+            type Value = ModelField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("optional model string")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ModelField::Valid(v.to_string()))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(ModelField::Valid(v))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ModelField::MissingOrNull)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ModelField::MissingOrNull)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ModelField::InvalidType)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ModelField::InvalidType)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ModelField::InvalidType)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ModelField::InvalidType)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ModelField::InvalidType)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ModelField::InvalidType)
             }
         }
+        deserializer.deserialize_any(ModelVisitor)
     }
-    false
+}
+
+struct OptBoolField(Option<bool>);
+
+impl<'de> Deserialize<'de> for OptBoolField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BoolVisitor;
+        impl<'de> serde::de::Visitor<'de> for BoolVisitor {
+            type Value = OptBoolField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("optional boolean")
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(OptBoolField(Some(v)))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptBoolField(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptBoolField(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptBoolField(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptBoolField(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptBoolField(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptBoolField(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptBoolField(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(OptBoolField(None))
+            }
+        }
+        deserializer.deserialize_any(BoolVisitor)
+    }
+}
+
+struct VisionPartProbe(bool);
+
+impl<'de> Deserialize<'de> for VisionPartProbe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PartVisitor;
+        impl<'de> serde::de::Visitor<'de> for PartVisitor {
+            type Value = VisionPartProbe;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("message content part")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut is_vision = false;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "type" {
+                        let val = map.next_value::<ModelField>()?;
+                        if let ModelField::Valid(t) = val
+                            && (t == "image_url" || t == "image")
+                        {
+                            is_vision = true;
+                        }
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(VisionPartProbe(is_vision))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(VisionPartProbe(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(VisionPartProbe(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(VisionPartProbe(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(VisionPartProbe(false))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(VisionPartProbe(false))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(VisionPartProbe(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(VisionPartProbe(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(VisionPartProbe(false))
+            }
+        }
+        deserializer.deserialize_any(PartVisitor)
+    }
+}
+
+struct VisionContentProbe(bool);
+
+impl<'de> Deserialize<'de> for VisionContentProbe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentVisitor;
+        impl<'de> serde::de::Visitor<'de> for ContentVisitor {
+            type Value = VisionContentProbe;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("message content")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut found = false;
+                while let Some(part) = seq.next_element::<VisionPartProbe>()? {
+                    if part.0 {
+                        found = true;
+                    }
+                }
+                Ok(VisionContentProbe(found))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(VisionContentProbe(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(VisionContentProbe(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(VisionContentProbe(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(VisionContentProbe(false))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(VisionContentProbe(false))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(VisionContentProbe(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(VisionContentProbe(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(VisionContentProbe(false))
+            }
+        }
+        deserializer.deserialize_any(ContentVisitor)
+    }
+}
+
+struct VisionMessageProbe(bool);
+
+impl<'de> Deserialize<'de> for VisionMessageProbe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MsgVisitor;
+        impl<'de> serde::de::Visitor<'de> for MsgVisitor {
+            type Value = VisionMessageProbe;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("chat message")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut found = false;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "content" {
+                        if map.next_value::<VisionContentProbe>()?.0 {
+                            found = true;
+                        }
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(VisionMessageProbe(found))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(VisionMessageProbe(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(VisionMessageProbe(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(VisionMessageProbe(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(VisionMessageProbe(false))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(VisionMessageProbe(false))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(VisionMessageProbe(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(VisionMessageProbe(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(VisionMessageProbe(false))
+            }
+        }
+        deserializer.deserialize_any(MsgVisitor)
+    }
+}
+
+struct VisionMessagesProbe(bool);
+
+impl<'de> Deserialize<'de> for VisionMessagesProbe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MessagesVisitor;
+        impl<'de> serde::de::Visitor<'de> for MessagesVisitor {
+            type Value = VisionMessagesProbe;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("messages array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut found = false;
+                while let Some(msg) = seq.next_element::<VisionMessageProbe>()? {
+                    if msg.0 {
+                        found = true;
+                    }
+                }
+                Ok(VisionMessagesProbe(found))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(VisionMessagesProbe(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(VisionMessagesProbe(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(VisionMessagesProbe(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(VisionMessagesProbe(false))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(VisionMessagesProbe(false))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(VisionMessagesProbe(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(VisionMessagesProbe(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(VisionMessagesProbe(false))
+            }
+        }
+        deserializer.deserialize_any(MessagesVisitor)
+    }
+}
+
+struct ProxyBodyHead {
+    model: ModelField,
+    stream: Option<bool>,
+    has_stream_options: bool,
+    has_reasoning_effort: bool,
+    has_vision: bool,
+}
+
+enum ProxyBodyParsed {
+    Object(ProxyBodyHead),
+    NonObject,
+}
+
+impl<'de> Deserialize<'de> for ProxyBodyParsed {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BodyVisitor;
+        impl<'de> serde::de::Visitor<'de> for BodyVisitor {
+            type Value = ProxyBodyParsed;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON request body")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut model = ModelField::MissingOrNull;
+                let mut stream = None;
+                let mut has_stream_options = false;
+                let mut has_reasoning_effort = false;
+                let mut has_vision = false;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "model" => model = map.next_value::<ModelField>()?,
+                        "stream" => stream = map.next_value::<OptBoolField>()?.0,
+                        "stream_options" => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            has_stream_options = true;
+                        }
+                        "reasoning_effort" => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            has_reasoning_effort = true;
+                        }
+                        "messages" => {
+                            if map.next_value::<VisionMessagesProbe>()?.0 {
+                                has_vision = true;
+                            }
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ProxyBodyParsed::Object(ProxyBodyHead {
+                    model,
+                    stream,
+                    has_stream_options,
+                    has_reasoning_effort,
+                    has_vision,
+                }))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ProxyBodyParsed::NonObject)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ProxyBodyParsed::NonObject)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ProxyBodyParsed::NonObject)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ProxyBodyParsed::NonObject)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ProxyBodyParsed::NonObject)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ProxyBodyParsed::NonObject)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(ProxyBodyParsed::NonObject)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ProxyBodyParsed::NonObject)
+            }
+        }
+        deserializer.deserialize_any(BodyVisitor)
+    }
+}
+
+#[inline]
+fn is_hop_by_hop_req_header(name: &HeaderName, strip_auth_and_ct: bool) -> bool {
+    let s = name.as_str();
+    s.eq_ignore_ascii_case("host")
+        || s.eq_ignore_ascii_case("origin")
+        || s.eq_ignore_ascii_case("referer")
+        || s.eq_ignore_ascii_case("content-length")
+        || s.eq_ignore_ascii_case("connection")
+        || s.eq_ignore_ascii_case("keep-alive")
+        || s.eq_ignore_ascii_case("transfer-encoding")
+        || s.eq_ignore_ascii_case("upgrade")
+        || (strip_auth_and_ct
+            && (s.eq_ignore_ascii_case("authorization") || s.eq_ignore_ascii_case("content-type")))
+}
+
+#[inline]
+fn is_hop_by_hop_resp_header(name: &HeaderName) -> bool {
+    let s = name.as_str();
+    s.eq_ignore_ascii_case("connection")
+        || s.eq_ignore_ascii_case("keep-alive")
+        || s.eq_ignore_ascii_case("transfer-encoding")
+        || s.eq_ignore_ascii_case("upgrade")
+        || s.eq_ignore_ascii_case("access-control-allow-origin")
+        || s.eq_ignore_ascii_case("content-length")
+}
+
+#[inline]
+fn is_event_stream_content_type(headers: &HeaderMap) -> bool {
+    const NEEDLE: &[u8] = b"text/event-stream";
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| {
+            s.as_bytes()
+                .windows(NEEDLE.len())
+                .any(|w| w.eq_ignore_ascii_case(NEEDLE))
+        })
 }
 
 async fn proxy_to_splash(
@@ -916,113 +1505,146 @@ async fn proxy_to_splash(
         return json_error(&req_headers, StatusCode::UNAUTHORIZED, "invalid API key");
     }
 
-    let mut model = state.arbiter.default_model();
+    let model: Option<String>;
     let mut modality = "chat".to_string();
     let path_only = upstream_path.split('?').next().unwrap_or(&upstream_path);
 
     if method == Method::POST && !body.is_empty() {
-        match serde_json::from_slice::<serde_json::Value>(&body) {
-            Ok(mut payload) => {
-                if payload_has_vision(&payload) {
+        match serde_json::from_slice::<ProxyBodyParsed>(&body) {
+            Ok(ProxyBodyParsed::Object(head)) => {
+                if head.has_vision {
                     modality = "vision".to_string();
                 }
-                if let Some(obj) = payload.as_object_mut() {
-                    if let Some(req_model) = obj.get("model") {
-                        if !req_model.is_null() && !req_model.is_string() {
-                            return json_error(
-                                &req_headers,
-                                StatusCode::BAD_REQUEST,
-                                "model must be a string",
-                            );
-                        }
-                        if let Some(s) = req_model.as_str()
-                            && !s.trim().is_empty()
-                            && !matches!(s.trim().to_ascii_lowercase().as_str(), "default" | "auto")
-                        {
-                            model = Some(s.trim().to_string());
-                        }
-                    }
-
-                    // Transparent Colab VLM branch BEFORE touching local Splash arbiter (zero hot-path tax)
-                    if let Some(ref requested) = model
-                        && let Some(upstream_model) = requested.strip_prefix("colab/")
-                    {
-                        let upstream_model = upstream_model.trim().to_string();
-                        if upstream_model.is_empty() {
-                            return json_error(
-                                &req_headers,
-                                StatusCode::BAD_REQUEST,
-                                "missing model name after 'colab/' prefix",
-                            );
-                        }
-                        return proxy_to_colab_vlm(
-                            state,
-                            method,
-                            upstream_path,
-                            req_headers,
-                            payload,
-                            upstream_model,
-                            modality,
-                        )
-                        .await;
-                    }
-
-                    let Some(resolved_model) = model.clone() else {
+                let raw_model: Option<String> = match head.model {
+                    ModelField::InvalidType => {
                         return json_error(
                             &req_headers,
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "no valid Splash models found on disk",
+                            StatusCode::BAD_REQUEST,
+                            "model must be a string",
                         );
-                    };
-                    let resolved_spec = if let Some(spec) =
-                        state.arbiter.resolve_spec(&resolved_model)
-                    {
-                        spec
-                    } else if state.colab.matches_unprefixed_vlm_model(&resolved_model) {
-                        return proxy_to_colab_vlm(
-                            state,
-                            method,
-                            upstream_path,
-                            req_headers,
-                            payload,
-                            resolved_model,
-                            modality,
-                        )
-                        .await;
-                    } else {
-                        let (_, available) = state.arbiter.current_specs();
+                    }
+                    ModelField::MissingOrNull => None,
+                    ModelField::Valid(s) => Some(s),
+                };
+
+                let explicit_model = raw_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|trimmed| {
+                        !trimmed.is_empty()
+                            && !trimmed.eq_ignore_ascii_case("default")
+                            && !trimmed.eq_ignore_ascii_case("auto")
+                    })
+                    .map(ToString::to_string);
+
+                // Only resolve default model from memory cache when request omitted model or used default/auto.
+                let requested_model =
+                    explicit_model.or_else(|| state.arbiter.default_model_cached());
+
+                // Transparent Colab VLM branch BEFORE touching local Splash arbiter (zero hot-path tax)
+                if let Some(ref requested) = requested_model
+                    && let Some(upstream_model) = requested.strip_prefix("colab/")
+                {
+                    let upstream_model = upstream_model.trim().to_string();
+                    if upstream_model.is_empty() {
                         return json_error(
                             &req_headers,
-                            StatusCode::NOT_FOUND,
-                            format!(
-                                "unknown or unavailable model '{resolved_model}'; available models: {}",
-                                available.join(", ")
-                            ),
+                            StatusCode::BAD_REQUEST,
+                            "missing model name after 'colab/' prefix",
                         );
-                    };
-                    let canonical_model = resolved_spec.model_id.clone();
-                    model = Some(canonical_model.clone());
-                    obj.insert(
-                        "model".to_string(),
-                        serde_json::Value::String(canonical_model),
+                    }
+                    let needs_stream_usage = head.stream == Some(true) && !head.has_stream_options;
+                    return proxy_to_colab_vlm(
+                        state,
+                        method,
+                        upstream_path,
+                        req_headers,
+                        body,
+                        true,
+                        needs_stream_usage,
+                        upstream_model,
+                        modality,
+                    )
+                    .await;
+                }
+
+                let Some(resolved_model) = requested_model else {
+                    return json_error(
+                        &req_headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "no valid Splash models found on disk",
                     );
-                    if path_only == "/v1/chat/completions" {
-                        obj.entry("reasoning_effort".to_string())
-                            .or_insert_with(|| serde_json::Value::String("none".to_string()));
-                        // Request usage chunk in streaming mode for ledger accounting without modifying content
-                        if obj.get("stream").and_then(|v| v.as_bool()) == Some(true)
-                            && !obj.contains_key("stream_options")
-                        {
-                            obj.insert(
-                                "stream_options".to_string(),
-                                serde_json::json!({ "include_usage": true }),
-                            );
-                        }
+                };
+                let resolved_spec = if let Some(spec) = state.arbiter.resolve_spec(&resolved_model)
+                {
+                    spec
+                } else if state.colab.matches_unprefixed_vlm_model(&resolved_model) {
+                    let needs_model_rewrite = raw_model.as_deref() != Some(resolved_model.as_str());
+                    let needs_stream_usage = head.stream == Some(true) && !head.has_stream_options;
+                    return proxy_to_colab_vlm(
+                        state,
+                        method,
+                        upstream_path,
+                        req_headers,
+                        body,
+                        needs_model_rewrite,
+                        needs_stream_usage,
+                        resolved_model,
+                        modality,
+                    )
+                    .await;
+                } else {
+                    let (_, available) = state.arbiter.current_specs();
+                    return json_error(
+                        &req_headers,
+                        StatusCode::NOT_FOUND,
+                        format!(
+                            "unknown or unavailable model '{resolved_model}'; available models: {}",
+                            available.join(", ")
+                        ),
+                    );
+                };
+
+                let canonical_model = resolved_spec.model_id.clone();
+                model = Some(canonical_model.clone());
+
+                let needs_model_rewrite = raw_model.as_deref() != Some(canonical_model.as_str());
+                let needs_reasoning_default =
+                    path_only == "/v1/chat/completions" && !head.has_reasoning_effort;
+                let needs_stream_usage = path_only == "/v1/chat/completions"
+                    && head.stream == Some(true)
+                    && !head.has_stream_options;
+
+                // Zero-DOM fast path: skip full JSON round-trip when no field requires injection.
+                if (needs_model_rewrite || needs_reasoning_default || needs_stream_usage)
+                    && let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(&body)
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    if needs_model_rewrite {
+                        obj.insert(
+                            "model".to_string(),
+                            serde_json::Value::String(canonical_model),
+                        );
+                    }
+                    if needs_reasoning_default {
+                        obj.insert(
+                            "reasoning_effort".to_string(),
+                            serde_json::Value::String("none".to_string()),
+                        );
+                    }
+                    if needs_stream_usage {
+                        obj.insert(
+                            "stream_options".to_string(),
+                            serde_json::json!({ "include_usage": true }),
+                        );
                     }
                     if let Ok(encoded) = serde_json::to_vec(&payload) {
                         body = Bytes::from(encoded);
                     }
                 }
+            }
+            Ok(ProxyBodyParsed::NonObject) => {
+                model = state.arbiter.default_model_cached();
             }
             Err(_) => {
                 return json_error(
@@ -1032,6 +1654,8 @@ async fn proxy_to_splash(
                 );
             }
         }
+    } else {
+        model = state.arbiter.default_model_cached();
     }
 
     let Some(model_id) = model else {
@@ -1065,18 +1689,7 @@ async fn proxy_to_splash(
             .timeout(Duration::from_secs(600));
 
         for (name, val) in &req_headers {
-            let lname = name.as_str().to_ascii_lowercase();
-            if matches!(
-                lname.as_str(),
-                "host"
-                    | "origin"
-                    | "referer"
-                    | "content-length"
-                    | "connection"
-                    | "keep-alive"
-                    | "transfer-encoding"
-                    | "upgrade"
-            ) {
+            if is_hop_by_hop_req_header(name, false) {
                 continue;
             }
             req_builder = req_builder.header(name, val);
@@ -1137,35 +1750,15 @@ async fn proxy_to_splash(
         released: false,
     };
 
-    let is_sse = resp_headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.to_ascii_lowercase().contains("text/event-stream"));
-    let stream = InstrumentedStream {
-        inner: Box::pin(resp.bytes_stream()),
-        guard,
-        tail_buf: String::new(),
-        chunk_count: 0,
-        is_sse,
-    };
+    let is_sse = is_event_stream_content_type(&resp_headers);
+    let stream = InstrumentedStream::new(resp.bytes_stream(), guard, is_sse);
 
     let mut builder = Response::builder().status(status);
     for (name, val) in &resp_headers {
-        let lname = name.as_str().to_ascii_lowercase();
-        if matches!(
-            lname.as_str(),
-            "connection"
-                | "keep-alive"
-                | "transfer-encoding"
-                | "upgrade"
-                | "access-control-allow-origin"
-                | "content-length"
-        ) {
+        if is_hop_by_hop_resp_header(name) {
             continue;
         }
-        if let Ok(hn) = HeaderName::from_bytes(name.as_str().as_bytes()) {
-            builder = builder.header(hn, val);
-        }
+        builder = builder.header(name, val);
     }
 
     let mut final_resp = builder
@@ -1175,12 +1768,15 @@ async fn proxy_to_splash(
     final_resp
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_to_colab_vlm(
     state: Arc<AppState>,
     method: Method,
     upstream_path: String,
     req_headers: HeaderMap,
-    mut payload: serde_json::Value,
+    mut body: Bytes,
+    needs_model_rewrite: bool,
+    needs_stream_usage: bool,
     upstream_model: String,
     modality: String,
 ) -> Response {
@@ -1194,30 +1790,42 @@ async fn proxy_to_colab_vlm(
             );
         }
     };
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert(
-            "model".to_string(),
-            serde_json::Value::String(upstream_model.clone()),
-        );
-        if obj.get("stream").and_then(|v| v.as_bool()) == Some(true)
-            && !obj.contains_key("stream_options")
-        {
-            obj.insert(
-                "stream_options".to_string(),
-                serde_json::json!({ "include_usage": true }),
-            );
+    if needs_model_rewrite || needs_stream_usage {
+        let mut payload = match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(v) => v,
+            Err(err) => {
+                return json_error(
+                    &req_headers,
+                    StatusCode::BAD_REQUEST,
+                    format!("failed to parse Colab VLM request: {err}"),
+                );
+            }
+        };
+        if let Some(obj) = payload.as_object_mut() {
+            if needs_model_rewrite {
+                obj.insert(
+                    "model".to_string(),
+                    serde_json::Value::String(upstream_model.clone()),
+                );
+            }
+            if needs_stream_usage {
+                obj.insert(
+                    "stream_options".to_string(),
+                    serde_json::json!({ "include_usage": true }),
+                );
+            }
         }
+        body = match serde_json::to_vec(&payload) {
+            Ok(b) => Bytes::from(b),
+            Err(err) => {
+                return json_error(
+                    &req_headers,
+                    StatusCode::BAD_REQUEST,
+                    format!("failed to encode Colab VLM request: {err}"),
+                );
+            }
+        };
     }
-    let body = match serde_json::to_vec(&payload) {
-        Ok(b) => Bytes::from(b),
-        Err(err) => {
-            return json_error(
-                &req_headers,
-                StatusCode::BAD_REQUEST,
-                format!("failed to encode Colab VLM request: {err}"),
-            );
-        }
-    };
 
     // Acquire shared Colab VLM GPU lease (mutually exclusive with ComfyUI media runs)
     // and transparently wake Colab VM & load VLM if sleeping/allocating/unloaded.
@@ -1242,20 +1850,7 @@ async fn proxy_to_colab_vlm(
         .timeout(Duration::from_secs(900));
 
     for (name, val) in &req_headers {
-        let lname = name.as_str().to_ascii_lowercase();
-        if matches!(
-            lname.as_str(),
-            "host"
-                | "origin"
-                | "referer"
-                | "authorization"
-                | "content-type"
-                | "content-length"
-                | "connection"
-                | "keep-alive"
-                | "transfer-encoding"
-                | "upgrade"
-        ) {
+        if is_hop_by_hop_req_header(name, true) {
             continue;
         }
         req_builder = req_builder.header(name, val);
@@ -1295,35 +1890,15 @@ async fn proxy_to_colab_vlm(
         released: false,
     };
 
-    let is_sse = resp_headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.to_ascii_lowercase().contains("text/event-stream"));
-    let stream = InstrumentedStream {
-        inner: Box::pin(resp.bytes_stream()),
-        guard,
-        tail_buf: String::new(),
-        chunk_count: 0,
-        is_sse,
-    };
+    let is_sse = is_event_stream_content_type(&resp_headers);
+    let stream = InstrumentedStream::new(resp.bytes_stream(), guard, is_sse);
 
     let mut builder = Response::builder().status(status);
     for (name, val) in &resp_headers {
-        let lname = name.as_str().to_ascii_lowercase();
-        if matches!(
-            lname.as_str(),
-            "connection"
-                | "keep-alive"
-                | "transfer-encoding"
-                | "upgrade"
-                | "access-control-allow-origin"
-                | "content-length"
-        ) {
+        if is_hop_by_hop_resp_header(name) {
             continue;
         }
-        if let Ok(hn) = HeaderName::from_bytes(name.as_str().as_bytes()) {
-            builder = builder.header(hn, val);
-        }
+        builder = builder.header(name, val);
     }
 
     let mut final_resp = builder
@@ -1344,7 +1919,7 @@ async fn v1_audio_speech(
         return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
     }
     match state.voice.synthesize(req).await {
-        Ok(res) => match std::fs::read(&res.artifact_path) {
+        Ok(res) => match tokio::fs::read(&res.artifact_path).await {
             Ok(wav) => {
                 let mut resp = (
                     StatusCode::OK,
@@ -1509,10 +2084,17 @@ async fn api_overview(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let cfg_snap = state.cfg_snapshot();
-    let telemetry = state.telemetry.collect_once().await;
-    let summary = state.ledger.summary().ok();
-    let recent_jobs = state.ledger.list_jobs(15, None).unwrap_or_default();
-    let active_jobs = state.jobs.list();
+    let telemetry = match state.telemetry.fresh_snapshot(Duration::from_secs(2)) {
+        Some(snap) => snap,
+        None => state.telemetry.collect_once().await,
+    };
+    let (summary, recent_jobs) = tokio::join!(
+        state.ledger.summary_async(),
+        state.ledger.list_jobs_async(15, None),
+    );
+    let summary = summary.ok();
+    let recent_jobs = recent_jobs.unwrap_or_default();
+    let active_jobs = state.jobs.list_summaries();
     let voices = state.voice.list_voices();
 
     json_with_cors(
@@ -1521,7 +2103,7 @@ async fn api_overview(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "default_locale": cfg_snap.server.default_locale,
-            "default_model": state.arbiter.default_model(),
+            "default_model": state.arbiter.default_model_cached(),
             "max_hot": cfg_snap.llm.max_hot,
             "api_key_configured": !cfg_snap.server.api_key.is_empty(),
             "telemetry": telemetry,
@@ -1537,7 +2119,7 @@ async fn api_overview_charts(State(state): State<Arc<AppState>>, headers: Header
     if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match state.ledger.overview_charts() {
+    match state.ledger.overview_charts_async().await {
         Ok(charts) => json_with_cors(
             &headers,
             StatusCode::OK,
@@ -1810,9 +2392,10 @@ async fn api_list_jobs(
     let limit = q.limit.unwrap_or(50);
     let ledger_jobs = state
         .ledger
-        .list_jobs(limit, q.modality.as_deref())
+        .list_jobs_async(limit, q.modality)
+        .await
         .unwrap_or_default();
-    let active_jobs = state.jobs.list();
+    let active_jobs = state.jobs.list_summaries();
     json_with_cors(
         &headers,
         StatusCode::OK,
@@ -1898,8 +2481,12 @@ async fn api_delete_job(
 
     let dir = state.outputs_dir.join(&id);
     let mut removed_disk = false;
-    if dir.is_dir() {
-        if let Err(err) = std::fs::remove_dir_all(&dir) {
+    if tokio::fs::metadata(&dir)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        if let Err(err) = tokio::fs::remove_dir_all(&dir).await {
             return json_error(
                 &headers,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1934,69 +2521,76 @@ async fn api_gallery(
     let limit = q.limit.unwrap_or(24).clamp(1, 100);
     let jobs = state
         .ledger
-        .list_jobs(limit, q.modality.as_deref())
+        .list_jobs_async(limit, q.modality)
+        .await
         .unwrap_or_default();
 
-    let mut items = Vec::new();
-    for job in jobs {
-        if job.status != "succeeded" {
-            continue;
-        }
-        let dir = state.outputs_dir.join(&job.id);
-        if !dir.is_dir() {
-            continue;
-        }
-        let entries: Vec<String> = std::fs::read_dir(&dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().is_file())
-            .filter_map(|e| e.file_name().to_str().map(ToString::to_string))
-            .collect();
-        let Some(fname) = pick_primary_media_file(&entries) else {
-            continue;
-        };
-        let meta: serde_json::Value = std::fs::read_to_string(dir.join("metadata.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(serde_json::Value::Null);
-        let ref_image_url = if dir.join("ref.png").is_file() {
-            Some(format!("/api/artifacts/{}/ref.png", job.id))
-        } else {
-            None
-        };
+    let outputs_dir = state.outputs_dir.clone();
+    let items = tokio::task::spawn_blocking(move || {
+        let mut items = Vec::new();
+        for job in jobs {
+            if job.status != "succeeded" {
+                continue;
+            }
+            let dir = outputs_dir.join(&job.id);
+            if !dir.is_dir() {
+                continue;
+            }
+            let entries: Vec<String> = std::fs::read_dir(&dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().is_file())
+                .filter_map(|e| e.file_name().to_str().map(ToString::to_string))
+                .collect();
+            let Some(fname) = pick_primary_media_file(&entries) else {
+                continue;
+            };
+            let meta: serde_json::Value = std::fs::read_to_string(dir.join("metadata.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or(serde_json::Value::Null);
+            let ref_image_url = if dir.join("ref.png").is_file() {
+                Some(format!("/api/artifacts/{}/ref.png", job.id))
+            } else {
+                None
+            };
 
-        items.push(serde_json::json!({
-            "job_id": job.id,
-            "modality": job.modality,
-            "node": job.node,
-            "model": job.model,
-            "created_at": job.created_at,
-            "duration_ms": job.duration_ms,
-            "peak_vram_mb": job.peak_vram_mb,
-            "avg_power_w": job.avg_power_w,
-            "media_url": format!("/api/artifacts/{}/{}", job.id, fname),
-            "ref_image_url": ref_image_url,
-            "filename": fname,
-            "prompt": meta.get("prompt").and_then(|v| v.as_str()).unwrap_or(""),
-            "negative_prompt": meta.get("negative_prompt").and_then(|v| v.as_str()).unwrap_or(""),
-            "width": meta.get("width"),
-            "height": meta.get("height"),
-            "steps": meta.get("steps"),
-            "guidance": meta.get("guidance"),
-            "seed": meta.get("seed"),
-            "num_frames": meta.get("num_frames"),
-            "fps": meta.get("fps"),
-            "lora": meta.get("lora"),
-            "has_input_image": meta.get("has_input_image").and_then(|v| v.as_bool()).unwrap_or(false),
-            "strength": meta.get("strength"),
-            "gen_sec": meta.get("gen_sec"),
-            "load_sec": meta.get("load_sec"),
-            "warm_hit": meta.get("warm_hit"),
-            "metadata": meta,
-        }));
-    }
+            items.push(serde_json::json!({
+                "job_id": job.id,
+                "modality": job.modality,
+                "node": job.node,
+                "model": job.model,
+                "created_at": job.created_at,
+                "duration_ms": job.duration_ms,
+                "peak_vram_mb": job.peak_vram_mb,
+                "avg_power_w": job.avg_power_w,
+                "media_url": format!("/api/artifacts/{}/{}", job.id, fname),
+                "ref_image_url": ref_image_url,
+                "filename": fname,
+                "prompt": meta.get("prompt").and_then(|v| v.as_str()).unwrap_or(""),
+                "negative_prompt": meta.get("negative_prompt").and_then(|v| v.as_str()).unwrap_or(""),
+                "width": meta.get("width"),
+                "height": meta.get("height"),
+                "steps": meta.get("steps"),
+                "guidance": meta.get("guidance"),
+                "seed": meta.get("seed"),
+                "num_frames": meta.get("num_frames"),
+                "fps": meta.get("fps"),
+                "lora": meta.get("lora"),
+                "has_input_image": meta.get("has_input_image").and_then(|v| v.as_bool()).unwrap_or(false),
+                "strength": meta.get("strength"),
+                "gen_sec": meta.get("gen_sec"),
+                "load_sec": meta.get("load_sec"),
+                "warm_hit": meta.get("warm_hit"),
+                "metadata": meta,
+            }));
+        }
+        items
+    })
+    .await
+    .unwrap_or_default();
 
     json_with_cors(
         &headers,
@@ -2040,7 +2634,11 @@ async fn api_list_workflows(State(state): State<Arc<AppState>>, headers: HeaderM
     if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let workflows = state.ledger.list_workflows(50).unwrap_or_default();
+    let workflows = state
+        .ledger
+        .list_workflows_async(50)
+        .await
+        .unwrap_or_default();
     json_with_cors(
         &headers,
         StatusCode::OK,
@@ -3136,8 +3734,11 @@ async fn api_telemetry_stream(State(state): State<Arc<AppState>>, headers: Heade
     if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let initial = state.telemetry.collect_once().await;
     let rx: broadcast::Receiver<_> = state.telemetry.subscribe();
+    let initial = match state.telemetry.fresh_snapshot(Duration::from_secs(2)) {
+        Some(snap) => snap,
+        None => state.telemetry.collect_once().await,
+    };
 
     let first = futures_util::stream::once(async move {
         let payload = serde_json::to_string(&initial).unwrap_or_default();
@@ -3164,13 +3765,144 @@ async fn api_ledger_summary(State(state): State<Arc<AppState>>, headers: HeaderM
     if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match state.ledger.summary() {
+    match state.ledger.summary_async().await {
         Ok(summary) => json_with_cors(
             &headers,
             StatusCode::OK,
             serde_json::to_value(summary).unwrap_or_default(),
         ),
         Err(err) => json_error(&headers, StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+enum ByteRangeParse {
+    None,
+    Valid(u64, u64),
+    Unsatisfiable,
+}
+
+fn parse_single_byte_range(headers: &HeaderMap, total_len: u64) -> ByteRangeParse {
+    let Some(raw) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
+        return ByteRangeParse::None;
+    };
+    let trimmed = raw.trim();
+    let Some(spec) = trimmed
+        .strip_prefix("bytes=")
+        .or_else(|| trimmed.strip_prefix("BYTES="))
+    else {
+        return ByteRangeParse::None;
+    };
+    // Only handle single byte-range specs (ignore multi-range cleanly as full response)
+    if spec.contains(',') {
+        return ByteRangeParse::None;
+    }
+    let Some((start_s, end_s)) = spec.trim().split_once('-') else {
+        return ByteRangeParse::Unsatisfiable;
+    };
+    if total_len == 0 {
+        return ByteRangeParse::Unsatisfiable;
+    }
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if start_s.is_empty() {
+        // Suffix byte range: bytes=-N
+        let Ok(suffix) = end_s.parse::<u64>() else {
+            return ByteRangeParse::Unsatisfiable;
+        };
+        if suffix == 0 {
+            return ByteRangeParse::Unsatisfiable;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return ByteRangeParse::Valid(start, total_len - 1);
+    }
+    let Ok(start) = start_s.parse::<u64>() else {
+        return ByteRangeParse::Unsatisfiable;
+    };
+    if start >= total_len {
+        return ByteRangeParse::Unsatisfiable;
+    }
+    let end = if end_s.is_empty() {
+        total_len - 1
+    } else {
+        let Ok(e) = end_s.parse::<u64>() else {
+            return ByteRangeParse::Unsatisfiable;
+        };
+        if e < start {
+            return ByteRangeParse::Unsatisfiable;
+        }
+        e.min(total_len - 1)
+    };
+    ByteRangeParse::Valid(start, end)
+}
+
+async fn serve_file_streaming(
+    path: &StdPath,
+    content_type: Option<HeaderValue>,
+    content_disposition: Option<HeaderValue>,
+    req_headers: &HeaderMap,
+) -> Response {
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(meta) = file.metadata().await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let total_len = meta.len();
+
+    match parse_single_byte_range(req_headers, total_len) {
+        ByteRangeParse::Unsatisfiable => {
+            let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                resp.headers_mut().insert(header::CONTENT_RANGE, hv);
+            }
+            resp.headers_mut()
+                .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            cors_headers(req_headers, resp.headers_mut());
+            resp
+        }
+        ByteRangeParse::Valid(start, end) => {
+            if file.seek(SeekFrom::Start(start)).await.is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            let chunk_len = end - start + 1;
+            let stream = ReaderStream::with_capacity(file.take(chunk_len), 64 * 1024);
+            let mut resp = Response::new(Body::from_stream(stream));
+            *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+            if let Some(ct) = content_type {
+                resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+            }
+            if let Some(cd) = content_disposition {
+                resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+            }
+            resp.headers_mut()
+                .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if let Ok(hv) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total_len}")) {
+                resp.headers_mut().insert(header::CONTENT_RANGE, hv);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&chunk_len.to_string()) {
+                resp.headers_mut().insert(header::CONTENT_LENGTH, hv);
+            }
+            cors_headers(req_headers, resp.headers_mut());
+            resp
+        }
+        ByteRangeParse::None => {
+            let stream = ReaderStream::with_capacity(file, 64 * 1024);
+            let mut resp = Response::new(Body::from_stream(stream));
+            *resp.status_mut() = StatusCode::OK;
+            if let Some(ct) = content_type {
+                resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+            }
+            if let Some(cd) = content_disposition {
+                resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+            }
+            resp.headers_mut()
+                .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if let Ok(hv) = HeaderValue::from_str(&total_len.to_string()) {
+                resp.headers_mut().insert(header::CONTENT_LENGTH, hv);
+            }
+            cors_headers(req_headers, resp.headers_mut());
+            resp
+        }
     }
 }
 
@@ -3196,13 +3928,17 @@ async fn api_serve_artifact(
     }
     let job_dir = state.outputs_dir.join(&job_id);
     let src_path = job_dir.join(&filename);
-    let Ok(canon_root) = std::fs::canonicalize(&state.outputs_dir) else {
+    let Ok(canon_root) = tokio::fs::canonicalize(&state.outputs_dir).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(canon_src) = std::fs::canonicalize(&src_path) else {
+    let Ok(canon_src) = tokio::fs::canonicalize(&src_path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if !canon_src.starts_with(&canon_root) || !canon_src.is_file() {
+    let is_regular_file = tokio::fs::metadata(&canon_src)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false);
+    if !canon_src.starts_with(&canon_root) || !is_regular_file {
         return StatusCode::FORBIDDEN.into_response();
     }
 
@@ -3214,10 +3950,7 @@ async fn api_serve_artifact(
                 format!("unsupported format '{raw_fmt}'; allowed: flac, mp3, m4a, wav"),
             );
         };
-        if !src_path.is_file() {
-            return StatusCode::NOT_FOUND.into_response();
-        }
-        let src_ext = src_path
+        let src_ext = canon_src
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
@@ -3234,97 +3967,100 @@ async fn api_serve_artifact(
         }
 
         let target_path = if src_ext == fmt.ext() {
-            src_path.clone()
+            canon_src.clone()
         } else {
-            let stem = src_path
+            let stem = canon_src
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("audio");
             let cached = job_dir.join(format!("{stem}.{}", fmt.ext()));
-            if !cached.is_file() {
-                let tmp = job_dir.join(format!(
-                    ".transcode-{}.{}",
-                    &Uuid::new_v4().to_string()[..8],
-                    fmt.ext()
-                ));
-                let mut cmd = Command::new(resolve_ffmpeg_bin());
-                cmd.args(["-y", "-v", "error", "-i"])
-                    .arg(&src_path)
-                    .args(fmt.ffmpeg_codec_args())
-                    .arg(&tmp);
-                let out = match cmd.output().await {
-                    Ok(o) => o,
-                    Err(err) => {
+            if !tokio::fs::try_exists(&cached).await.unwrap_or(false) {
+                // Singleflight per (job_id, stem, format) prevents duplicate concurrent ffmpeg runs.
+                let lock = {
+                    let mut locks = state.transcode_locks.lock();
+                    locks.retain(|_, v| Arc::strong_count(v) > 1);
+                    Arc::clone(
+                        locks
+                            .entry((job_id.clone(), stem.to_string(), fmt.ext()))
+                            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+                    )
+                };
+                let _flight_guard = lock.lock().await;
+                if !tokio::fs::try_exists(&cached).await.unwrap_or(false) {
+                    let tmp = job_dir.join(format!(
+                        ".transcode-{}.{}",
+                        &Uuid::new_v4().to_string()[..8],
+                        fmt.ext()
+                    ));
+                    let mut cmd = Command::new(resolve_ffmpeg_bin());
+                    cmd.args(["-y", "-v", "error", "-i"])
+                        .arg(&canon_src)
+                        .args(fmt.ffmpeg_codec_args())
+                        .arg(&tmp);
+                    let out = match cmd.output().await {
+                        Ok(o) => o,
+                        Err(err) => {
+                            let _ = tokio::fs::remove_file(&tmp).await;
+                            return json_error(
+                                &headers,
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("failed to spawn ffmpeg: {err}"),
+                            );
+                        }
+                    };
+                    if !out.status.success() {
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                         let _ = tokio::fs::remove_file(&tmp).await;
                         return json_error(
                             &headers,
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("failed to spawn ffmpeg: {err}"),
+                            format!("ffmpeg transcode failed: {stderr}"),
                         );
                     }
-                };
-                if !out.status.success() {
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    let _ = tokio::fs::remove_file(&tmp).await;
-                    return json_error(
-                        &headers,
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("ffmpeg transcode failed: {stderr}"),
-                    );
-                }
-                if let Err(err) = tokio::fs::rename(&tmp, &cached).await {
-                    let _ = tokio::fs::remove_file(&tmp).await;
-                    if !cached.is_file() {
-                        return json_error(
-                            &headers,
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("failed to commit transcoded audio: {err}"),
-                        );
+                    if let Err(err) = tokio::fs::rename(&tmp, &cached).await {
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        if !tokio::fs::try_exists(&cached).await.unwrap_or(false) {
+                            return json_error(
+                                &headers,
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("failed to commit transcoded audio: {err}"),
+                            );
+                        }
                     }
                 }
             }
             cached
         };
 
-        return match tokio::fs::read(&target_path).await {
-            Ok(bytes) => {
-                let safe_stem: String = job_id
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                    .collect();
-                let dl_name = if safe_stem.is_empty() {
-                    format!("audio.{}", fmt.ext())
-                } else {
-                    format!("{safe_stem}.{}", fmt.ext())
-                };
-                let mut resp = (StatusCode::OK, bytes).into_response();
-                resp.headers_mut()
-                    .insert(header::CONTENT_TYPE, HeaderValue::from_static(fmt.mime()));
-                if let Ok(hv) =
-                    HeaderValue::from_str(&format!("attachment; filename=\"{dl_name}\""))
-                {
-                    resp.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
-                }
-                cors_headers(&headers, resp.headers_mut());
-                resp
-            }
-            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        let safe_stem: String = job_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let dl_name = if safe_stem.is_empty() {
+            format!("audio.{}", fmt.ext())
+        } else {
+            format!("{safe_stem}.{}", fmt.ext())
         };
+        let disposition =
+            HeaderValue::from_str(&format!("attachment; filename=\"{dl_name}\"")).ok();
+        return serve_file_streaming(
+            &target_path,
+            Some(HeaderValue::from_static(fmt.mime())),
+            disposition,
+            &headers,
+        )
+        .await;
     }
 
-    match tokio::fs::read(&canon_src).await {
-        Ok(bytes) => {
-            let mime = mime_guess::from_path(&canon_src).first_or_octet_stream();
-            let mut resp = (StatusCode::OK, bytes).into_response();
-            if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
-                resp.headers_mut().insert(header::CONTENT_TYPE, hv);
-            }
-            cors_headers(&headers, resp.headers_mut());
-            resp
-        }
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
+    let mime = mime_guess::from_path(&canon_src).first_or_octet_stream();
+    serve_file_streaming(
+        &canon_src,
+        HeaderValue::from_str(mime.as_ref()).ok(),
+        None,
+        &headers,
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3759,28 +4495,31 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
+fn shared_github_release_client(no_proxy: bool) -> &'static reqwest::Client {
+    static DEFAULT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    static NO_PROXY_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let slot = if no_proxy {
+        &NO_PROXY_CLIENT
+    } else {
+        &DEFAULT_CLIENT
+    };
+    slot.get_or_init(|| {
+        let mut builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .user_agent(concat!("mira/", env!("CARGO_PKG_VERSION")));
+        if no_proxy {
+            builder = builder.no_proxy();
+        }
+        builder
+            .build()
+            .expect("failed to build shared GitHub release HTTP client")
+    })
+}
+
 pub async fn check_github_release(api_url_override: Option<&str>) -> UpdateCheckResult {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let url = api_url_override.unwrap_or(MIRA_RELEASES_API_URL);
-    let client_builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .user_agent(format!("mira/{current}"));
-    let client_builder = if api_url_override.is_some() {
-        client_builder.no_proxy()
-    } else {
-        client_builder
-    };
-    let Ok(client) = client_builder.build() else {
-        return UpdateCheckResult {
-            current,
-            latest: None,
-            update_available: false,
-            up_to_date: true,
-            release_url: MIRA_RELEASES_PAGE_URL.to_string(),
-            release_notes: Some("failed to initialize HTTP client".to_string()),
-            status: "check_failed".to_string(),
-        };
-    };
+    let client = shared_github_release_client(api_url_override.is_some());
 
     let resp = match client
         .get(url)
@@ -4100,6 +4839,7 @@ mod tests {
             colab,
             catalog,
             update_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4564,6 +5304,7 @@ mod tests {
             colab,
             catalog,
             update_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         });
 
         let mira_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4965,6 +5706,7 @@ mod tests {
             colab,
             catalog,
             update_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5229,6 +5971,7 @@ mod tests {
             colab,
             catalog,
             update_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5359,6 +6102,278 @@ mod tests {
                 .unwrap();
             assert_eq!(escape.status(), StatusCode::FORBIDDEN);
         }
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_dom_proxy_head_detects_vision_and_validates_model() {
+        let text_only = br#"{"model":"org/m1","stream":true,"stream_options":{"include_usage":true},"reasoning_effort":"none","messages":[{"role":"user","content":"please explain image_url format"}]}"#;
+        let ProxyBodyParsed::Object(head) = serde_json::from_slice(text_only).unwrap() else {
+            panic!("expected object");
+        };
+        assert_eq!(head.model, ModelField::Valid("org/m1".into()));
+        assert_eq!(head.stream, Some(true));
+        assert!(head.has_stream_options);
+        assert!(head.has_reasoning_effort);
+        assert!(
+            !head.has_vision,
+            "plain text mentioning image_url must not trigger vision modality"
+        );
+
+        let vision_req = br#"{"model":"org/vlm","messages":[{"role":"user","content":[{"type":"text","text":"describe"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}"#;
+        let ProxyBodyParsed::Object(vhead) = serde_json::from_slice(vision_req).unwrap() else {
+            panic!("expected object");
+        };
+        assert!(vhead.has_vision);
+        assert!(!vhead.has_stream_options);
+        assert!(!vhead.has_reasoning_effort);
+
+        let bad_model = br#"{"model":123,"messages":[]}"#;
+        let ProxyBodyParsed::Object(bhead) = serde_json::from_slice(bad_model).unwrap() else {
+            panic!("expected object");
+        };
+        assert_eq!(bhead.model, ModelField::InvalidType);
+    }
+
+    #[tokio::test]
+    async fn instrumented_stream_measures_first_content_delta_and_extracts_usage_on_drop() {
+        assert!(!sse_line_has_content_delta(": keepalive"));
+        assert!(!sse_line_has_content_delta(""));
+        assert!(!sse_line_has_content_delta("data: [DONE]"));
+        assert!(!sse_line_has_content_delta(
+            r#"data: {"choices":[{"delta":{"role":"assistant","content":""}}]}"#
+        ));
+        assert!(sse_line_has_content_delta(
+            r#"data: {"choices":[{"delta":{"reasoning_content":"think"}}]}"#
+        ));
+        assert!(sse_line_has_content_delta(
+            r#"data: {"choices":[{"delta":{"content":"hello"}}]}"#
+        ));
+
+        let dir = std::env::temp_dir().join(format!("mira-stream-drop-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+
+        let chunks: Vec<Result<Bytes, reqwest::Error>> = vec![
+            Ok(Bytes::from_static(b": keepalive\n\n")),
+            Ok(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            )),
+            Ok(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+            )),
+            Ok(Bytes::from_static(
+                b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":34}}\n\n",
+            )),
+            // Unconsumed trailing chunk to simulate mid-stream client disconnect
+            Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+        ];
+        let guard = InflightGuard {
+            arbiter: None,
+            colab_vlm_lease: None,
+            ledger: Arc::clone(&ledger),
+            node: MAC_LOCAL_ID.to_string(),
+            model: "test/model".to_string(),
+            modality: "chat".to_string(),
+            started: Instant::now(),
+            created_at: Utc::now().to_rfc3339(),
+            ttft_ms: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            tok_per_sec: None,
+            status_ok: true,
+            released: false,
+        };
+        let mut stream = InstrumentedStream::new(futures_util::stream::iter(chunks), guard, true);
+        // Consume keepalive + role-only frame -> TTFT must still be None
+        let _ = stream.next().await;
+        assert!(stream.guard.ttft_ms.is_none());
+        let _ = stream.next().await;
+        assert!(stream.guard.ttft_ms.is_none());
+        // Consume first non-empty content delta -> TTFT recorded
+        let _ = stream.next().await;
+        assert!(stream.guard.ttft_ms.is_some());
+        // Consume usage chunk, then DROP stream before EOF!
+        let _ = stream.next().await;
+        drop(stream);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let jobs = ledger.list_jobs_async(10, None).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].prompt_tokens, Some(12));
+        assert_eq!(jobs[0].completion_tokens, Some(34));
+        assert!(jobs[0].ttft_ms.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn artifact_range_streaming_supports_206_partial_content_and_416() {
+        let dir = std::env::temp_dir().join(format!("mira-range-test-{}", Uuid::new_v4()));
+        let outputs_dir = dir.join("outputs");
+        let job_dir = outputs_dir.join("job-range-1");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        let payload: Vec<u8> = (0u8..100u8).collect();
+        std::fs::write(job_dir.join("clip.bin"), &payload).unwrap();
+
+        let cfg_path = dir.join("mira.toml");
+        std::fs::write(&cfg_path, include_str!("../mira.example.toml")).unwrap();
+        let mut cfg = MiraConfig::load_or_default(&cfg_path).unwrap();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().into_owned();
+        cfg.storage.voices_dir = dir.join("voices").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let live_config = Arc::new(RwLock::new(cfg.clone()));
+        let telemetry = TelemetryHub::new(Arc::clone(&arbiter), Arc::clone(&ledger), false, false);
+        let jobs = JobRegistry::new();
+        let voice = VoiceManager::new(Arc::clone(&live_config), Arc::clone(&ledger));
+        let wsl = WslRunner::new(
+            Arc::clone(&live_config),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            Arc::clone(&telemetry),
+        );
+        let mac_mlx = MacMlxRunner::new(
+            Arc::clone(&live_config),
+            Arc::clone(&arbiter),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+        );
+        let colab = ColabClient::new(
+            Arc::clone(&live_config),
+            Arc::clone(&telemetry),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            outputs_dir.clone(),
+        );
+        let catalog = CatalogStore::new(dir.join("models.json"), dir.join("mac-mlx"));
+        let state = Arc::new(AppState {
+            config_path: cfg_path,
+            config: live_config,
+            session_token: AppState::new_session_token(),
+            outputs_dir: outputs_dir.clone(),
+            arbiter,
+            ledger,
+            telemetry,
+            jobs,
+            voice,
+            wsl,
+            mac_mlx,
+            colab,
+            catalog,
+            update_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/api/artifacts/job-range-1/clip.bin");
+
+        // Auth boundary still enforced
+        let unauth = client.get(&url).send().await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Full 200 OK with Accept-Ranges: bytes
+        let full = client
+            .get(&url)
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(
+            full.headers()
+                .get(header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(full.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+        // Bounded byte range -> 206 Partial Content
+        let r1 = client
+            .get(&url)
+            .bearer_auth(&cfg.server.api_key)
+            .header(header::ORIGIN, "http://127.0.0.1:8003")
+            .header(header::RANGE, "bytes=10-25")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r1.headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 10-25/100")
+        );
+        assert_eq!(
+            r1.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://127.0.0.1:8003")
+        );
+        assert_eq!(r1.bytes().await.unwrap().as_ref(), &payload[10..=25]);
+
+        // Open-ended byte range -> 206
+        let r2 = client
+            .get(&url)
+            .bearer_auth(&cfg.server.api_key)
+            .header(header::RANGE, "bytes=90-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r2.headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 90-99/100")
+        );
+        assert_eq!(r2.bytes().await.unwrap().as_ref(), &payload[90..]);
+
+        // Suffix byte range -> 206
+        let r3 = client
+            .get(&url)
+            .bearer_auth(&cfg.server.api_key)
+            .header(header::RANGE, "bytes=-5")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r3.headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 95-99/100")
+        );
+        assert_eq!(r3.bytes().await.unwrap().as_ref(), &payload[95..]);
+
+        // Out-of-bounds range -> 416 Range Not Satisfiable
+        let r416 = client
+            .get(&url)
+            .bearer_auth(&cfg.server.api_key)
+            .header(header::RANGE, "bytes=200-300")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            r416.headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes */100")
+        );
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);

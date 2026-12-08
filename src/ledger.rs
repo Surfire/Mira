@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
+use parking_lot::Mutex;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -161,6 +162,7 @@ impl Ledger {
 
         let write_conn = Connection::open(&db_path)
             .with_context(|| format!("failed to open SQLite ledger at {}", db_path.display()))?;
+        configure_sqlite_pragmas(&write_conn, true)?;
         init_schema(&write_conn)?;
         let reconciled = reconcile_interrupted_jobs(&write_conn)?;
         if reconciled > 0 {
@@ -173,6 +175,7 @@ impl Ledger {
         let read_conn = Connection::open(&db_path)
             .with_context(|| format!("failed to open SQLite reader at {}", db_path.display()))?;
         read_conn.busy_timeout(std::time::Duration::from_secs(3))?;
+        configure_sqlite_pragmas(&read_conn, false)?;
 
         let (tx, mut rx) = mpsc::channel::<LedgerCmd>(512);
         std::thread::Builder::new()
@@ -266,7 +269,7 @@ impl Ledger {
     }
 
     pub fn list_jobs(&self, limit: usize, modality: Option<&str>) -> Result<Vec<JobRecord>> {
-        let conn = self.read_conn.lock().unwrap();
+        let conn = self.read_conn.lock();
         let limit = limit.clamp(1, 500) as i64;
         let sql = if modality.is_some() {
             "SELECT id, modality, node, model, status, created_at, finished_at, duration_ms, \
@@ -279,7 +282,7 @@ impl Ledger {
              avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error \
              FROM jobs ORDER BY created_at DESC LIMIT ?1"
         };
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let mut rows = if let Some(m) = modality {
             stmt.query(params![m, limit])?
         } else {
@@ -314,9 +317,9 @@ impl Ledger {
     }
 
     pub fn list_workflows(&self, limit: usize) -> Result<Vec<WorkflowRecord>> {
-        let conn = self.read_conn.lock().unwrap();
+        let conn = self.read_conn.lock();
         let limit = limit.clamp(1, 200) as i64;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, job_id, name, node, script_source, args_json, status, created_at, duration_ms, artifact_dir \
              FROM workflows ORDER BY created_at DESC LIMIT ?1",
         )?;
@@ -340,28 +343,27 @@ impl Ledger {
     }
 
     pub fn summary(&self) -> Result<LedgerSummary> {
-        let conn = self.read_conn.lock().unwrap();
+        let conn = self.read_conn.lock();
         let cutoff = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+        let mut agg_stmt = conn.prepare_cached(
+            "SELECT COUNT(*), COALESCE(SUM(gpu_seconds), 0.0), COALESCE(SUM(completion_tokens), 0), \
+             AVG(CASE WHEN tok_per_sec > 0 THEN tok_per_sec END), \
+             AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END) FROM jobs",
+        )?;
         let (total_jobs, total_gpu_seconds, total_completion_tokens, avg_tok_per_sec, avg_ttft_ms): (
             i64,
             f64,
             i64,
             Option<f64>,
             Option<f64>,
-        ) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(gpu_seconds), 0.0), COALESCE(SUM(completion_tokens), 0), \
-             AVG(CASE WHEN tok_per_sec > 0 THEN tok_per_sec END), \
-             AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END) FROM jobs",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
-        let last_24h_jobs: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM jobs WHERE created_at >= ?1",
-            params![cutoff],
-            |r| r.get(0),
-        )?;
+        ) = agg_stmt.query_row([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        let mut recent_cnt_stmt =
+            conn.prepare_cached("SELECT COUNT(*) FROM jobs WHERE created_at >= ?1")?;
+        let last_24h_jobs: i64 = recent_cnt_stmt.query_row(params![cutoff], |r| r.get(0))?;
 
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT modality, COUNT(*), \
              SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), \
              COALESCE(SUM(duration_ms), 0), \
@@ -396,9 +398,9 @@ impl Ledger {
     }
 
     pub fn overview_charts(&self) -> Result<OverviewCharts> {
-        let conn = self.read_conn.lock().unwrap();
+        let conn = self.read_conn.lock();
 
-        let mut node_stmt = conn.prepare(
+        let mut node_stmt = conn.prepare_cached(
             "WITH RECURSIVE nodes(n) AS (
                  SELECT MIN(node) FROM telemetry_samples WHERE node IS NOT NULL
                  UNION ALL
@@ -412,7 +414,7 @@ impl Ledger {
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut mem_stmt = conn.prepare(
+        let mut mem_stmt = conn.prepare_cached(
             "SELECT id, ts, node, mem_used_mb, mem_total_mb, gpu_util_pct
              FROM telemetry_samples
              WHERE node = ?1
@@ -442,7 +444,7 @@ impl Ledger {
         let memory_series: Vec<MemorySeriesPoint> =
             keyed_series.into_iter().map(|(_, p)| p).collect();
 
-        let mut llm_stmt = conn.prepare(
+        let mut llm_stmt = conn.prepare_cached(
             "SELECT id, created_at, tok_per_sec, ttft_ms, COALESCE(completion_tokens, 0)
              FROM jobs
              WHERE modality IN ('chat', 'vision')
@@ -466,7 +468,7 @@ impl Ledger {
         }
         llm_series.reverse();
 
-        let mut mod_stmt = conn.prepare(
+        let mut mod_stmt = conn.prepare_cached(
             "SELECT modality, COUNT(*), SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END)
              FROM jobs
              GROUP BY modality
@@ -490,7 +492,7 @@ impl Ledger {
     }
 
     pub fn widget_stats(&self) -> Result<WidgetLedgerStats> {
-        let conn = self.read_conn.lock().unwrap();
+        let conn = self.read_conn.lock();
         let today_start_utc = chrono::Local::now()
             .date_naive()
             .and_hms_opt(0, 0, 0)
@@ -498,14 +500,14 @@ impl Ledger {
             .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
             .unwrap_or_else(|| (Utc::now() - chrono::Duration::hours(24)).to_rfc3339());
 
-        let (today_jobs, today_tokens): (i64, i64) = conn.query_row(
+        let mut today_stmt = conn.prepare_cached(
             "SELECT COUNT(*), COALESCE(SUM(completion_tokens), 0) FROM jobs WHERE created_at >= ?1",
-            params![today_start_utc],
-            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        let (today_jobs, today_tokens): (i64, i64) =
+            today_stmt.query_row(params![today_start_utc], |r| Ok((r.get(0)?, r.get(1)?)))?;
 
         let mut media_counts = WidgetMediaCounts::default();
-        let mut media_stmt = conn.prepare(
+        let mut media_stmt = conn.prepare_cached(
             "SELECT modality, COUNT(*) FROM jobs
              WHERE status = 'succeeded' AND modality IN ('image', 'video', 'music', 'tts', 'asr', 'voice')
              GROUP BY modality",
@@ -523,7 +525,7 @@ impl Ledger {
             }
         }
 
-        let mut recent_stmt = conn.prepare(
+        let mut recent_stmt = conn.prepare_cached(
             "SELECT id, modality, node, model, status, created_at, duration_ms
              FROM jobs ORDER BY created_at DESC LIMIT 4",
         )?;
@@ -548,6 +550,62 @@ impl Ledger {
             recent_jobs,
         })
     }
+
+    /// Non-blocking async read wrappers that offload SQLite execution off Tokio worker threads.
+    pub async fn list_jobs_async(
+        self: &Arc<Self>,
+        limit: usize,
+        modality: Option<String>,
+    ) -> Result<Vec<JobRecord>> {
+        let ledger = Arc::clone(self);
+        tokio::task::spawn_blocking(move || ledger.list_jobs(limit, modality.as_deref()))
+            .await
+            .context("ledger list_jobs blocking task failed")?
+    }
+
+    pub async fn list_workflows_async(
+        self: &Arc<Self>,
+        limit: usize,
+    ) -> Result<Vec<WorkflowRecord>> {
+        let ledger = Arc::clone(self);
+        tokio::task::spawn_blocking(move || ledger.list_workflows(limit))
+            .await
+            .context("ledger list_workflows blocking task failed")?
+    }
+
+    pub async fn summary_async(self: &Arc<Self>) -> Result<LedgerSummary> {
+        let ledger = Arc::clone(self);
+        tokio::task::spawn_blocking(move || ledger.summary())
+            .await
+            .context("ledger summary blocking task failed")?
+    }
+
+    pub async fn overview_charts_async(self: &Arc<Self>) -> Result<OverviewCharts> {
+        let ledger = Arc::clone(self);
+        tokio::task::spawn_blocking(move || ledger.overview_charts())
+            .await
+            .context("ledger overview_charts blocking task failed")?
+    }
+}
+
+fn configure_sqlite_pragmas(conn: &Connection, is_writer: bool) -> Result<()> {
+    if is_writer {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;
+             PRAGMA mmap_size = 67108864;",
+        )?;
+    } else {
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;
+             PRAGMA mmap_size = 67108864;",
+        )?;
+    }
+    Ok(())
 }
 
 fn init_schema(conn: &Connection) -> Result<()> {
@@ -592,6 +650,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
              artifact_dir TEXT
          );
          CREATE INDEX IF NOT EXISTS idx_workflows_created ON workflows(created_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_workflows_job_id ON workflows(job_id);
 
          CREATE TABLE IF NOT EXISTS telemetry_samples (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -623,7 +682,7 @@ fn reconcile_interrupted_jobs(conn: &Connection) -> Result<usize> {
 }
 
 fn upsert_job(conn: &Connection, job: &JobRecord) -> Result<()> {
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO jobs (
             id, modality, node, model, status, created_at, finished_at, duration_ms,
             ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb,
@@ -645,34 +704,34 @@ fn upsert_job(conn: &Connection, job: &JobRecord) -> Result<()> {
             artifact_path = excluded.artifact_path,
             summary = excluded.summary,
             error = excluded.error",
-        params![
-            job.id,
-            job.modality,
-            job.node,
-            job.model,
-            job.status,
-            job.created_at,
-            job.finished_at,
-            job.duration_ms,
-            job.ttft_ms,
-            job.prompt_tokens,
-            job.completion_tokens,
-            job.tok_per_sec,
-            job.rtf,
-            job.peak_vram_mb,
-            job.avg_power_w,
-            job.gpu_seconds,
-            job.estimated_cu,
-            job.artifact_path,
-            job.summary,
-            job.error,
-        ],
     )?;
+    stmt.execute(params![
+        job.id,
+        job.modality,
+        job.node,
+        job.model,
+        job.status,
+        job.created_at,
+        job.finished_at,
+        job.duration_ms,
+        job.ttft_ms,
+        job.prompt_tokens,
+        job.completion_tokens,
+        job.tok_per_sec,
+        job.rtf,
+        job.peak_vram_mb,
+        job.avg_power_w,
+        job.gpu_seconds,
+        job.estimated_cu,
+        job.artifact_path,
+        job.summary,
+        job.error,
+    ])?;
     Ok(())
 }
 
 fn upsert_workflow(conn: &Connection, wf: &WorkflowRecord) -> Result<()> {
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO workflows (
             id, job_id, name, node, script_source, args_json, status, created_at, duration_ms, artifact_dir
          ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
@@ -680,51 +739,51 @@ fn upsert_workflow(conn: &Connection, wf: &WorkflowRecord) -> Result<()> {
             status = excluded.status,
             duration_ms = excluded.duration_ms,
             artifact_dir = excluded.artifact_dir",
-        params![
-            wf.id,
-            wf.job_id,
-            wf.name,
-            wf.node,
-            wf.script_source,
-            wf.args_json,
-            wf.status,
-            wf.created_at,
-            wf.duration_ms,
-            wf.artifact_dir,
-        ],
     )?;
+    stmt.execute(params![
+        wf.id,
+        wf.job_id,
+        wf.name,
+        wf.node,
+        wf.script_source,
+        wf.args_json,
+        wf.status,
+        wf.created_at,
+        wf.duration_ms,
+        wf.artifact_dir,
+    ])?;
     Ok(())
 }
 
 fn delete_job_rows(conn: &Connection, job_id: &str) -> Result<()> {
-    conn.execute("DELETE FROM jobs WHERE id = ?1", params![job_id])?;
-    conn.execute("DELETE FROM workflows WHERE job_id = ?1", params![job_id])?;
+    conn.prepare_cached("DELETE FROM jobs WHERE id = ?1")?
+        .execute(params![job_id])?;
+    conn.prepare_cached("DELETE FROM workflows WHERE job_id = ?1")?
+        .execute(params![job_id])?;
     Ok(())
 }
 
 fn record_sample(conn: &Connection, sample: &TelemetrySample) -> Result<()> {
-    conn.execute(
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO telemetry_samples (ts, node, mem_used_mb, mem_total_mb, gpu_util_pct, temp_c, power_w)
          VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            sample.ts,
-            sample.node,
-            sample.mem_used_mb,
-            sample.mem_total_mb,
-            sample.gpu_util_pct,
-            sample.temp_c,
-            sample.power_w,
-        ],
     )?;
+    stmt.execute(params![
+        sample.ts,
+        sample.node,
+        sample.mem_used_mb,
+        sample.mem_total_mb,
+        sample.gpu_util_pct,
+        sample.temp_c,
+        sample.power_w,
+    ])?;
     Ok(())
 }
 
 fn prune_telemetry_and_checkpoint(conn: &Connection) -> Result<()> {
     let cutoff = (Utc::now() - chrono::Duration::hours(72)).to_rfc3339();
-    conn.execute(
-        "DELETE FROM telemetry_samples WHERE ts < ?1",
-        params![cutoff],
-    )?;
+    conn.prepare_cached("DELETE FROM telemetry_samples WHERE ts < ?1")?
+        .execute(params![cutoff])?;
     conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
     Ok(())
 }
@@ -1042,6 +1101,27 @@ mod tests {
         let ok = jobs.iter().find(|j| j.id == "done-ok").unwrap();
         assert_eq!(ok.status, "succeeded");
         assert!(ok.error.is_none());
+
+        // Verify idx_workflows_job_id is installed and async read helpers work cleanly
+        {
+            let conn = Connection::open(&tmp).unwrap();
+            let mut stmt = conn
+                .prepare("EXPLAIN QUERY PLAN SELECT id FROM workflows WHERE job_id = 'job-1'")
+                .unwrap();
+            let plan: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(
+                plan.iter().any(|p| p.contains("idx_workflows_job_id")),
+                "expected idx_workflows_job_id in query plan, got {plan:?}"
+            );
+        }
+        let async_jobs = reopened.list_jobs_async(10, None).await.unwrap();
+        assert_eq!(async_jobs.len(), 2);
+        let async_summary = reopened.summary_async().await.unwrap();
+        assert_eq!(async_summary.total_jobs, 2);
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(tmp.with_extension("db-wal"));

@@ -1,17 +1,26 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
 
 const MAC_TELEMETRY_PERSIST_INTERVAL: Duration = Duration::from_secs(20);
 const WIDGET_REUSE_FRESHNESS: Duration = Duration::from_secs(3);
+const ACTIVE_WIDGET_WRITE_INTERVAL: Duration = Duration::from_secs(5);
+const IDLE_WIDGET_FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
 
 use anyhow::Result;
 use chrono::Utc;
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
+use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
 use crate::arbiter::{Arbiter, ModelStatusSnapshot, ResidencyState};
@@ -128,6 +137,7 @@ pub struct TelemetryHub {
     latest: RwLock<Option<TelemetrySnapshot>>,
     last_collected: RwLock<Option<Instant>>,
     last_mac_persisted: RwLock<Option<Instant>>,
+    collection_count: AtomicU64,
     tx: broadcast::Sender<TelemetrySnapshot>,
 }
 
@@ -161,12 +171,13 @@ impl TelemetryHub {
             latest: RwLock::new(None),
             last_collected: RwLock::new(None),
             last_mac_persisted: RwLock::new(None),
+            collection_count: AtomicU64::new(0),
             tx,
         })
     }
 
     fn should_persist_mac(&self, now: Instant) -> bool {
-        let mut guard = self.last_mac_persisted.write().unwrap();
+        let mut guard = self.last_mac_persisted.write();
         let due = guard.is_none_or(|prev| {
             now.saturating_duration_since(prev) >= MAC_TELEMETRY_PERSIST_INTERVAL
         });
@@ -176,17 +187,21 @@ impl TelemetryHub {
         due
     }
 
-    fn fresh_snapshot(&self, max_age: Duration) -> Option<TelemetrySnapshot> {
-        let collected = (*self.last_collected.read().unwrap())?;
+    pub fn fresh_snapshot(&self, max_age: Duration) -> Option<TelemetrySnapshot> {
+        let collected = (*self.last_collected.read())?;
         if collected.elapsed() <= max_age {
-            self.latest.read().unwrap().clone()
+            self.latest.read().clone()
         } else {
             None
         }
     }
 
+    pub fn collection_count(&self) -> u64 {
+        self.collection_count.load(Ordering::Relaxed)
+    }
+
     pub fn set_widget_snapshot_path(&self, path: PathBuf) {
-        *self.widget_snapshot_path.write().unwrap() = path;
+        *self.widget_snapshot_path.write() = path;
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<TelemetrySnapshot> {
@@ -206,15 +221,15 @@ impl TelemetryHub {
         if snapshot.vram_total_mb > 0.0 {
             self.ledger.record_telemetry_async(sample);
         }
-        *self.wsl_state.write().unwrap() = snapshot;
+        *self.wsl_state.write() = snapshot;
     }
 
     pub fn current_wsl(&self) -> WslGpuTelemetry {
-        self.wsl_state.read().unwrap().clone()
+        self.wsl_state.read().clone()
     }
 
     pub fn set_wsl_enabled(&self, enabled: bool) {
-        let mut guard = self.wsl_state.write().unwrap();
+        let mut guard = self.wsl_state.write();
         guard.enabled = enabled;
         if !enabled {
             guard.reachable = false;
@@ -223,15 +238,15 @@ impl TelemetryHub {
     }
 
     pub fn update_colab(&self, snapshot: ColabTelemetry) {
-        *self.colab_state.write().unwrap() = snapshot;
+        *self.colab_state.write() = snapshot;
     }
 
     pub fn current_colab(&self) -> ColabTelemetry {
-        self.colab_state.read().unwrap().clone()
+        self.colab_state.read().clone()
     }
 
     pub fn set_colab_enabled(&self, enabled: bool) {
-        let mut guard = self.colab_state.write().unwrap();
+        let mut guard = self.colab_state.write();
         guard.enabled = enabled;
         if !enabled {
             guard.state = "disabled".to_string();
@@ -241,7 +256,7 @@ impl TelemetryHub {
     }
 
     pub fn latest_snapshot(&self) -> Option<TelemetrySnapshot> {
-        self.latest.read().unwrap().clone()
+        self.latest.read().clone()
     }
 
     pub async fn collect_once(&self) -> TelemetrySnapshot {
@@ -255,9 +270,9 @@ impl TelemetryHub {
             .find_map(|m| m.memory_pressure.clone())
             .unwrap_or_else(|| "normal".to_string());
 
-        let mut mac = tokio::task::spawn_blocking(sample_mac_memory)
-            .await
-            .unwrap_or_default();
+        // On macOS, native Mach `host_statistics64` + `sysctl` takes ~2us with zero subprocess
+        // spawning; only fall back to `spawn_blocking` if Mach unexpectedly fails.
+        let mut mac = sample_mac_memory_fast().await;
         mac.thermal_state = thermal_state;
         mac.memory_pressure = memory_pressure;
 
@@ -266,11 +281,12 @@ impl TelemetryHub {
             ts: Utc::now().to_rfc3339(),
             mac: mac.clone(),
             models,
-            wsl: self.wsl_state.read().unwrap().clone(),
-            colab: self.colab_state.read().unwrap().clone(),
+            wsl: self.wsl_state.read().clone(),
+            colab: self.colab_state.read().clone(),
         };
-        *self.latest.write().unwrap() = Some(snap.clone());
-        *self.last_collected.write().unwrap() = Some(now);
+        *self.latest.write() = Some(snap.clone());
+        *self.last_collected.write() = Some(now);
+        self.collection_count.fetch_add(1, Ordering::Relaxed);
         let _ = self.tx.send(snap.clone());
 
         if mac.total_gb > 0.0 && self.should_persist_mac(now) {
@@ -288,41 +304,34 @@ impl TelemetryHub {
     }
 
     pub fn build_widget_snapshot(&self, snap: &TelemetrySnapshot) -> WidgetSnapshot {
-        let stats = self.ledger.widget_stats().unwrap_or_default();
-        let loaded_models = snap
-            .models
-            .iter()
-            .filter(|m| m.state == ResidencyState::Loaded)
-            .map(|m| WidgetModelItem {
-                model_id: m.model_id.clone(),
-                state: m.state.as_str().to_string(),
-                pinned: m.pinned,
-                inflight: m.inflight,
-            })
-            .collect();
-        WidgetSnapshot {
-            updated_at: snap.ts.clone(),
-            mac: snap.mac.clone(),
-            wsl: snap.wsl.clone(),
-            colab: snap.colab.clone(),
-            loaded_models,
-            today_jobs: stats.today_jobs,
-            today_tokens: stats.today_tokens,
-            media_counts: stats.media_counts,
-            recent_jobs: stats.recent_jobs,
-        }
+        build_widget_snapshot_with_ledger(&self.ledger, snap)
     }
 
     pub fn write_widget_snapshot(&self, snap: &TelemetrySnapshot) -> Result<WidgetSnapshot> {
-        let path = self.widget_snapshot_path.read().unwrap().clone();
+        let path = self.widget_snapshot_path.read().clone();
         self.write_widget_snapshot_to(snap, &path)
+    }
+
+    /// Non-blocking widget snapshot writer for async contexts (offloads SQLite stats + disk write).
+    pub async fn write_widget_snapshot_async(
+        &self,
+        snap: TelemetrySnapshot,
+    ) -> Result<WidgetSnapshot> {
+        let ledger = Arc::clone(&self.ledger);
+        let path = self.widget_snapshot_path.read().clone();
+        tokio::task::spawn_blocking(move || {
+            let widget = build_widget_snapshot_with_ledger(&ledger, &snap);
+            write_widget_snapshot_file(&widget, &path)?;
+            Ok(widget)
+        })
+        .await?
     }
 
     /// Immediately collect fresh telemetry and rewrite `widget-snapshot.json` so interactive
     /// WidgetKit AppIntents never observe stale cached state after a state-changing mutation.
     pub async fn refresh_widget_snapshot_now(&self) {
         let snap = self.collect_once().await;
-        let _ = self.write_widget_snapshot(&snap);
+        let _ = self.write_widget_snapshot_async(snap).await;
     }
 
     pub fn write_widget_snapshot_to(
@@ -335,38 +344,76 @@ impl TelemetryHub {
         Ok(widget)
     }
 
-    pub fn spawn_background(self: &Arc<Self>) {
+    pub fn spawn_background(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let hub = Arc::clone(self);
         tokio::spawn(async move {
             let mut sse_ticker = tokio::time::interval(Duration::from_secs(3));
-            let mut widget_ticker = tokio::time::interval(Duration::from_secs(5));
+            sse_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+            let mut fallback_ticker = tokio::time::interval(IDLE_WIDGET_FALLBACK_INTERVAL);
+            fallback_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            // Consume immediate tick at t=0; initial seed happens on the first sse_ticker tick.
+            fallback_ticker.tick().await;
+
             let mut last_widget_write: Option<Instant> = None;
             loop {
                 tokio::select! {
                     _ = sse_ticker.tick() => {
                         let has_subscribers = hub.tx.receiver_count() > 0;
-                        let has_latest = hub.latest.read().unwrap().is_some();
-                        if has_subscribers || !has_latest {
+                        let needs_initial_seed = hub.latest.read().is_none();
+                        if has_subscribers || needs_initial_seed {
                             let snap = hub.collect_once().await;
-                            if last_widget_write.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
-                                let _ = hub.write_widget_snapshot(&snap);
+                            if last_widget_write
+                                .is_none_or(|t| t.elapsed() >= ACTIVE_WIDGET_WRITE_INTERVAL)
+                            {
+                                let _ = hub.write_widget_snapshot_async(snap).await;
                                 last_widget_write = Some(Instant::now());
                             }
                         }
                     }
-                    _ = widget_ticker.tick() => {
-                        if last_widget_write.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)) {
+                    _ = fallback_ticker.tick() => {
+                        // Low-frequency 60s fallback so widgets stay reasonably fresh even with
+                        // zero active SSE subscribers, without burning CPU/disk every 5s.
+                        if last_widget_write
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(55))
+                        {
                             let snap = match hub.fresh_snapshot(WIDGET_REUSE_FRESHNESS) {
                                 Some(fresh) => fresh,
                                 None => hub.collect_once().await,
                             };
-                            let _ = hub.write_widget_snapshot(&snap);
+                            let _ = hub.write_widget_snapshot_async(snap).await;
                             last_widget_write = Some(Instant::now());
                         }
                     }
                 }
             }
-        });
+        })
+    }
+}
+
+fn build_widget_snapshot_with_ledger(ledger: &Ledger, snap: &TelemetrySnapshot) -> WidgetSnapshot {
+    let stats = ledger.widget_stats().unwrap_or_default();
+    let loaded_models = snap
+        .models
+        .iter()
+        .filter(|m| m.state == ResidencyState::Loaded)
+        .map(|m| WidgetModelItem {
+            model_id: m.model_id.clone(),
+            state: m.state.as_str().to_string(),
+            pinned: m.pinned,
+            inflight: m.inflight,
+        })
+        .collect();
+    WidgetSnapshot {
+        updated_at: snap.ts.clone(),
+        mac: snap.mac.clone(),
+        wsl: snap.wsl.clone(),
+        colab: snap.colab.clone(),
+        loaded_models,
+        today_jobs: stats.today_jobs,
+        today_tokens: stats.today_tokens,
+        media_counts: stats.media_counts,
+        recent_jobs: stats.recent_jobs,
     }
 }
 
@@ -389,7 +436,6 @@ pub fn write_widget_snapshot_file(widget: &WidgetSnapshot, path: &Path) -> Resul
     let res = (|| -> Result<()> {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(&payload)?;
-        f.sync_all()?;
         drop(f);
         fs::rename(&tmp, path)?;
         Ok(())
@@ -400,33 +446,129 @@ pub fn write_widget_snapshot_file(widget: &WidgetSnapshot, path: &Path) -> Resul
     res
 }
 
+async fn sample_mac_memory_fast() -> MacMemoryTelemetry {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(mem) = sample_mac_memory_mach() {
+            return mem;
+        }
+        tokio::task::spawn_blocking(sample_mac_memory_vm_stat_fallback)
+            .await
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        sample_mac_memory()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_total_bytes_sysctl() -> u64 {
+    static TOTAL_MEM_BYTES: OnceLock<u64> = OnceLock::new();
+    if let Some(&cached) = TOTAL_MEM_BYTES.get() {
+        return cached;
+    }
+    let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
+    let mut memsize: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            2,
+            (&mut memsize as *mut u64).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && memsize > 0 {
+        let _ = TOTAL_MEM_BYTES.set(memsize);
+        return memsize;
+    }
+    let detected = Command::new("/usr/sbin/sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if detected > 0 {
+        let _ = TOTAL_MEM_BYTES.set(detected);
+    }
+    detected
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_page_size() -> u64 {
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if ps > 0 { ps as u64 } else { 16384 }
+    })
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+fn mach_host_port() -> libc::mach_port_t {
+    static HOST_PORT: OnceLock<libc::mach_port_t> = OnceLock::new();
+    *HOST_PORT.get_or_init(|| unsafe { libc::mach_host_self() })
+}
+
+#[cfg(target_os = "macos")]
+fn sample_mac_memory_mach() -> Option<MacMemoryTelemetry> {
+    let total_bytes = detect_macos_total_bytes_sysctl();
+    if total_bytes == 0 {
+        return None;
+    }
+    let page_size = detect_macos_page_size();
+    let mut stat: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    let kr = unsafe {
+        libc::host_statistics64(
+            mach_host_port(),
+            libc::HOST_VM_INFO64,
+            (&mut stat as *mut libc::vm_statistics64).cast(),
+            &mut count,
+        )
+    };
+    if kr != libc::KERN_SUCCESS {
+        return None;
+    }
+    let active = u64::from(stat.active_count);
+    let wired = u64::from(stat.wire_count);
+    let compressed = u64::from(stat.compressor_page_count);
+    // In XNU vm_statistics64, `free_count` already includes `speculative_count` (whereas
+    // `vm_stat` prints `free_count - speculative_count` as "Pages free"). Splitting them
+    // keeps `free + speculative == stat.free_count` and matches `parse_macos_vm_stat` identically.
+    let speculative = u64::from(stat.speculative_count);
+    let free = u64::from(stat.free_count).saturating_sub(speculative);
+
+    Some(compute_mac_memory(
+        total_bytes,
+        page_size,
+        active,
+        wired,
+        compressed,
+        free,
+        speculative,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn sample_mac_memory_vm_stat_fallback() -> MacMemoryTelemetry {
+    let total_bytes = detect_macos_total_bytes_sysctl();
+    let vm_out = Command::new("/usr/bin/vm_stat")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .unwrap_or_default();
+    parse_macos_vm_stat(total_bytes, &vm_out)
+}
+
 pub fn sample_mac_memory() -> MacMemoryTelemetry {
     #[cfg(target_os = "macos")]
     {
-        static TOTAL_MEM_BYTES: OnceLock<u64> = OnceLock::new();
-        let total_bytes: u64 = if let Some(&cached) = TOTAL_MEM_BYTES.get() {
-            cached
-        } else {
-            let detected = Command::new("/usr/sbin/sysctl")
-                .args(["-n", "hw.memsize"])
-                .output()
-                .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0);
-            if detected > 0 {
-                let _ = TOTAL_MEM_BYTES.set(detected);
-            }
-            detected
-        };
-
-        let vm_out = Command::new("/usr/bin/vm_stat")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .unwrap_or_default();
-
-        parse_macos_vm_stat(total_bytes, &vm_out)
+        sample_mac_memory_mach().unwrap_or_else(sample_mac_memory_vm_stat_fallback)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -435,6 +577,40 @@ pub fn sample_mac_memory() -> MacMemoryTelemetry {
             memory_pressure: "normal".to_string(),
             ..Default::default()
         }
+    }
+}
+
+fn compute_mac_memory(
+    total_bytes: u64,
+    page_size: u64,
+    active: u64,
+    wired: u64,
+    compressed: u64,
+    free: u64,
+    speculative: u64,
+) -> MacMemoryTelemetry {
+    let to_gb = |bytes: u64| -> f64 { (bytes as f64) / (1024.0 * 1024.0 * 1024.0) };
+    let total_gb = to_gb(total_bytes);
+    let wired_gb = to_gb(wired.saturating_mul(page_size));
+    let compressed_gb = to_gb(compressed.saturating_mul(page_size));
+    let active_gb = to_gb(active.saturating_mul(page_size));
+    let used_gb = (active_gb + wired_gb + compressed_gb).min(total_gb);
+    let free_gb = if total_gb > 0.0 {
+        (total_gb - used_gb).max(to_gb(
+            (free.saturating_add(speculative)).saturating_mul(page_size),
+        ))
+    } else {
+        0.0
+    };
+
+    MacMemoryTelemetry {
+        total_gb: round2(total_gb),
+        used_gb: round2(used_gb),
+        wired_gb: round2(wired_gb),
+        compressed_gb: round2(compressed_gb),
+        free_gb: round2(free_gb.min(total_gb)),
+        thermal_state: "nominal".to_string(),
+        memory_pressure: "normal".to_string(),
     }
 }
 
@@ -472,27 +648,15 @@ pub fn parse_macos_vm_stat(total_bytes: u64, vm_out: &str) -> MacMemoryTelemetry
         }
     }
 
-    let to_gb = |bytes: u64| -> f64 { (bytes as f64) / (1024.0 * 1024.0 * 1024.0) };
-    let total_gb = to_gb(total_bytes);
-    let wired_gb = to_gb(wired.saturating_mul(page_size));
-    let compressed_gb = to_gb(compressed.saturating_mul(page_size));
-    let active_gb = to_gb(active.saturating_mul(page_size));
-    let used_gb = (active_gb + wired_gb + compressed_gb).min(total_gb);
-    let free_gb = if total_gb > 0.0 {
-        (total_gb - used_gb).max(to_gb((free + speculative).saturating_mul(page_size)))
-    } else {
-        0.0
-    };
-
-    MacMemoryTelemetry {
-        total_gb: round2(total_gb),
-        used_gb: round2(used_gb),
-        wired_gb: round2(wired_gb),
-        compressed_gb: round2(compressed_gb),
-        free_gb: round2(free_gb.min(total_gb)),
-        thermal_state: "nominal".to_string(),
-        memory_pressure: "normal".to_string(),
-    }
+    compute_mac_memory(
+        total_bytes,
+        page_size,
+        active,
+        wired,
+        compressed,
+        free,
+        speculative,
+    )
 }
 
 fn round2(v: f64) -> f64 {
@@ -516,6 +680,58 @@ mod tests {
         assert!(mem.wired_gb > 7.0 && mem.wired_gb < 8.0);
         assert!(mem.used_gb > 26.0 && mem.used_gb < 28.0);
         assert!(mem.free_gb > 90.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mach_memory_sampling_is_fast_and_sane() {
+        let started = Instant::now();
+        let mem = sample_mac_memory_mach().expect("Mach host_statistics64 must succeed on macOS");
+        let elapsed = started.elapsed();
+        assert!(
+            mem.total_gb >= 4.0,
+            "expected >=4GB total RAM, got {:?}",
+            mem
+        );
+        assert!(mem.used_gb > 0.0 && mem.used_gb <= mem.total_gb);
+        assert!(mem.wired_gb > 0.0 && mem.wired_gb <= mem.total_gb);
+        assert!(mem.free_gb >= 0.0 && mem.free_gb <= mem.total_gb);
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "Mach memory sampling should be sub-millisecond, took {:?}",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn background_loop_does_not_spin_when_zero_subscribers() {
+        use crate::config::LlmConfig;
+
+        let dir = std::env::temp_dir().join(format!("mira-idle-spin-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let cfg = LlmConfig {
+            models_root: dir.join("empty-models").to_string_lossy().into_owned(),
+            hf_cache: dir.join("empty-hf").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let arbiter = Arbiter::new(cfg);
+        let hub = TelemetryHub::new(arbiter, ledger, false, false);
+        hub.set_widget_snapshot_path(dir.join("widget-snapshot.json"));
+
+        // Seed once before spawning background task; with 0 subscribers, 3s ticks must not collect.
+        let _ = hub.collect_once().await;
+        assert_eq!(hub.collection_count(), 1);
+
+        let handle = hub.spawn_background();
+        tokio::time::sleep(Duration::from_millis(3300)).await;
+        assert_eq!(
+            hub.collection_count(),
+            1,
+            "zero-subscriber background loop must not spin on 3s ticks"
+        );
+        handle.abort();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

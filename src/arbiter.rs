@@ -2,12 +2,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_SPLASH_LOG_BYTES: u64 = 10 * 1024 * 1024;
+const SPLASH_POLL_INITIAL_MS: u64 = 50;
+const SPLASH_POLL_MAX_MS: u64 = 400;
 
 use anyhow::{Context, Result, anyhow};
+use futures_util::future::join_all;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
@@ -318,6 +322,8 @@ impl Arbiter {
         let core = ArbiterCore::new(cfg.max_hot, cfg.pinned_models.clone());
         let http = reqwest::Client::builder()
             .no_proxy()
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_millis(500))
             .pool_max_idle_per_host(8)
             .build()
             .expect("failed to build reqwest client");
@@ -347,13 +353,13 @@ impl Arbiter {
     }
 
     pub fn set_logs_dir(&self, dir: PathBuf) {
-        *self.logs_dir.lock().unwrap() = dir;
+        *self.logs_dir.lock() = dir;
     }
 
     pub fn refresh_models_sync(&self, force: bool) -> (BTreeMap<String, ModelSpec>, Vec<String>) {
         let ttl = Duration::from_secs(self.cfg.scan_ttl_secs.max(1));
         {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.inner.lock();
             if !force
                 && !guard.specs.is_empty()
                 && guard.last_scan.map(|t| t.elapsed() < ttl).unwrap_or(false)
@@ -363,7 +369,7 @@ impl Arbiter {
         }
 
         let res = discover_models(&self.models_root, &self.hf_cache);
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock();
         let _removed = guard.core.sync_catalog(&res.ordered_ids);
         guard.specs = res.specs.clone();
         guard.ordered_ids = res.ordered_ids.clone();
@@ -373,7 +379,7 @@ impl Arbiter {
     }
 
     pub fn current_specs(&self) -> (BTreeMap<String, ModelSpec>, Vec<String>) {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.inner.lock();
         (guard.specs.clone(), guard.ordered_ids.clone())
     }
 
@@ -385,6 +391,23 @@ impl Arbiter {
             return Some(pref.clone());
         }
         ordered.into_iter().next()
+    }
+
+    /// Fast in-memory default model lookup for the hot proxy path.
+    /// Avoids disk rescans whenever the model catalog is already populated.
+    pub fn default_model_cached(&self) -> Option<String> {
+        {
+            let guard = self.inner.lock();
+            if !guard.specs.is_empty() {
+                if let Some(pref) = &self.cfg.default_model
+                    && guard.specs.contains_key(pref)
+                {
+                    return Some(pref.clone());
+                }
+                return guard.ordered_ids.first().cloned();
+            }
+        }
+        self.default_model()
     }
 
     pub fn resolve_spec(&self, model: &str) -> Option<ModelSpec> {
@@ -403,7 +426,7 @@ impl Arbiter {
             None
         };
         {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.inner.lock();
             if let Some(spec) = lookup(&guard.specs) {
                 return Some(spec);
             }
@@ -413,7 +436,7 @@ impl Arbiter {
     }
 
     pub fn set_pinned(&self, model: &str, pinned: bool) -> bool {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock();
         let ok = guard.core.set_pinned(model, pinned);
         if ok && !pinned && guard.core.states.get(model) == Some(&ResidencyState::Loaded) {
             // Reset idle countdown when unpinning so the model gets a full idle window.
@@ -426,7 +449,7 @@ impl Arbiter {
     }
 
     pub fn pinned_models(&self) -> Vec<String> {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.inner.lock();
         guard.core.pinned_list()
     }
 
@@ -552,7 +575,7 @@ impl Arbiter {
 
     async fn spawn_splash(&self, spec: &ModelSpec) -> Result<()> {
         let splash_bin = self.resolve_splash_bin();
-        let logs_dir = self.logs_dir.lock().unwrap().clone();
+        let logs_dir = self.logs_dir.lock().clone();
         let (stdout_io, stderr_io, log_path) = open_splash_log_stdio(&logs_dir, &spec.service);
         info!(
             model = %spec.model_id,
@@ -598,6 +621,7 @@ impl Arbiter {
         }
 
         let deadline = Instant::now() + Duration::from_secs(300);
+        let mut poll_delay_ms = SPLASH_POLL_INITIAL_MS;
         while Instant::now() < deadline {
             let probe = self.probe_splash(spec.port, 1500).await;
             if probe.state != ResidencyState::Stopped {
@@ -617,7 +641,8 @@ impl Arbiter {
                     ));
                 }
             }
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::sleep(Duration::from_millis(poll_delay_ms)).await;
+            poll_delay_ms = next_readiness_backoff_ms(poll_delay_ms);
         }
         {
             let mut children = self.children.lock().await;
@@ -635,7 +660,7 @@ impl Arbiter {
     /// Hot-path acquire: zero disk walk & zero HTTP probe if model is already known hot.
     pub async fn acquire(&self, model: &str, force_check: bool) -> Result<ModelSpec> {
         if !force_check {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock();
             if guard.core.try_fast_acquire(model)
                 && let Some(spec) = guard.specs.get(model).cloned()
             {
@@ -657,21 +682,25 @@ impl Arbiter {
         };
 
         if !force_check {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock();
             if guard.core.try_fast_acquire(model) {
                 return Ok(spec);
             }
         }
 
-        // Probe live states of all discovered models
-        let mut live_states: Vec<(String, ResidencyState)> = Vec::with_capacity(specs.len());
-        for (m, s) in &specs {
-            let probe = self.probe_splash(s.port, 1800).await;
-            live_states.push((m.clone(), probe.state));
-        }
+        // Probe live states of all discovered models concurrently
+        let live_states: Vec<(String, ResidencyState)> = join_all(specs.iter().map(|(m, s)| {
+            let model_name = m.clone();
+            let port = s.port;
+            async move {
+                let probe = self.probe_splash(port, 1800).await;
+                (model_name, probe.state)
+            }
+        }))
+        .await;
 
         let victims = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock();
             for (m, st) in &live_states {
                 guard.core.set_state(m, *st);
             }
@@ -685,10 +714,10 @@ impl Arbiter {
         for victim in victims {
             if let Some(vspec) = specs.get(&victim) {
                 if self.release_weights_http(&victim, vspec.port).await {
-                    let mut guard = self.inner.lock().unwrap();
+                    let mut guard = self.inner.lock();
                     guard.core.mark_evicted(&victim);
                 } else {
-                    let mut guard = self.inner.lock().unwrap();
+                    let mut guard = self.inner.lock();
                     guard.core.abort_release(&victim);
                 }
             }
@@ -707,19 +736,19 @@ impl Arbiter {
         }
 
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock();
             guard.core.commit_acquire(model);
         }
         Ok(spec)
     }
 
     pub fn release_inflight(&self, model: &str) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock();
         guard.core.release_inflight(model);
     }
 
     pub fn invalidate(&self, model: &str) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock();
         guard.core.set_state(model, ResidencyState::Stopped);
     }
 
@@ -727,7 +756,7 @@ impl Arbiter {
         let _switch = self.switch_lock.lock().await;
         let (specs, _) = self.current_specs();
         let candidates: Vec<(String, u16)> = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock();
             let list: Vec<(String, u16)> = specs
                 .iter()
                 .filter(|(m, _)| {
@@ -744,11 +773,11 @@ impl Arbiter {
         let mut released = Vec::new();
         for (model, port) in candidates {
             if self.release_weights_http(&model, port).await {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.inner.lock();
                 guard.core.mark_evicted(&model);
                 released.push(model);
             } else {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.inner.lock();
                 guard.core.abort_release(&model);
             }
         }
@@ -771,7 +800,7 @@ impl Arbiter {
         let _switch = self.switch_lock.lock().await;
         let (specs, _) = self.current_specs();
         let candidates: Vec<(String, u16)> = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock();
             let planned = guard.core.plan_idle_releases(Instant::now(), idle_ttl);
             planned
                 .into_iter()
@@ -789,11 +818,11 @@ impl Arbiter {
         for (model, port) in candidates {
             info!(model = %model, idle_secs = ttl_secs, "reaping idle unpinned Splash model");
             if self.release_weights_http(&model, port).await {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.inner.lock();
                 guard.core.mark_evicted(&model);
                 released.push(model);
             } else {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.inner.lock();
                 guard.core.abort_release(&model);
             }
         }
@@ -807,7 +836,7 @@ impl Arbiter {
             .ok_or_else(|| anyhow!("unknown model '{model}'"))?;
         let canonical = spec.model_id.clone();
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock();
             if !guard.core.can_manual_release(&canonical) {
                 return Err(anyhow!(
                     "cannot release model '{canonical}' while requests are in flight"
@@ -816,7 +845,7 @@ impl Arbiter {
             let _ = guard.core.begin_release(&canonical);
         }
         let ok = self.release_weights_http(&canonical, spec.port).await;
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock();
         if ok {
             guard.core.mark_evicted(&canonical);
         } else {
@@ -855,25 +884,32 @@ impl Arbiter {
 
     pub async fn model_snapshots(&self, force_refresh: bool) -> Vec<ModelStatusSnapshot> {
         let (specs, ordered_ids) = self.refresh_models_sync(force_refresh);
-        let mut out = Vec::with_capacity(ordered_ids.len());
+        let targets: Vec<ModelSpec> = ordered_ids
+            .into_iter()
+            .filter_map(|id| specs.get(&id).cloned())
+            .collect();
+        let probed: Vec<(ModelSpec, SplashProbe)> = join_all(targets.into_iter().map(|spec| {
+            let port = spec.port;
+            async move {
+                let probe = self.probe_splash(port, 1200).await;
+                (spec, probe)
+            }
+        }))
+        .await;
 
-        for id in ordered_ids {
-            let Some(spec) = specs.get(&id) else {
-                continue;
-            };
-            let probe = self.probe_splash(spec.port, 1200).await;
-            let (pinned, inflight) = {
-                let mut guard = self.inner.lock().unwrap();
-                guard.core.set_state(&id, probe.state);
-                (guard.core.is_pinned(&id), guard.core.inflight_count(&id))
-            };
+        let mut out = Vec::with_capacity(probed.len());
+        let mut guard = self.inner.lock();
+        for (spec, probe) in probed {
+            guard.core.set_state(&spec.model_id, probe.state);
+            let pinned = guard.core.is_pinned(&spec.model_id);
+            let inflight = guard.core.inflight_count(&spec.model_id);
             out.push(ModelStatusSnapshot {
-                model_id: spec.model_id.clone(),
+                model_id: spec.model_id,
                 port: spec.port,
-                service: spec.service.clone(),
-                family: spec.family.clone(),
-                model_dir: spec.model_dir.clone(),
-                max_memory: spec.max_memory.clone(),
+                service: spec.service,
+                family: spec.family,
+                model_dir: spec.model_dir,
+                max_memory: spec.max_memory,
                 state: probe.state,
                 pinned,
                 inflight,
@@ -888,7 +924,7 @@ impl Arbiter {
     pub async fn health_snapshot(&self, force_refresh: bool) -> HealthSnapshot {
         let snaps = self.model_snapshots(force_refresh).await;
         let skipped = {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.inner.lock();
             guard.skipped.clone()
         };
         let mut models = BTreeMap::new();
@@ -927,6 +963,10 @@ impl Arbiter {
             terminate_process_group(&mut child).await;
         }
     }
+}
+
+fn next_readiness_backoff_ms(current_ms: u64) -> u64 {
+    current_ms.saturating_mul(2).min(SPLASH_POLL_MAX_MS)
 }
 
 pub(crate) async fn terminate_process_group(child: &mut Child) {
@@ -1277,5 +1317,16 @@ mod tests {
         assert!(core.begin_release("org/model-a"));
         core.mark_evicted("org/model-a");
         assert_eq!(core.states["org/model-a"], ResidencyState::Released);
+    }
+
+    #[test]
+    fn readiness_backoff_ramps_from_50ms_to_400ms_cap() {
+        let mut delay = SPLASH_POLL_INITIAL_MS;
+        let mut seq = vec![delay];
+        for _ in 0..5 {
+            delay = next_readiness_backoff_ms(delay);
+            seq.push(delay);
+        }
+        assert_eq!(seq, vec![50, 100, 200, 400, 400, 400]);
     }
 }
