@@ -13,8 +13,27 @@ import urllib.request
 import zlib
 from pathlib import Path
 
+def _resolve_api_key() -> str:
+    env_key = os.environ.get("MIRA_API_KEY")
+    if env_key:
+        return env_key
+    cfg_path = Path.home() / ".config" / "mira" / "mira.toml"
+    if cfg_path.is_file():
+        in_server = False
+        for line in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if s.startswith("["):
+                in_server = s == "[server]"
+            elif in_server and s.startswith("api_key"):
+                _, _, rhs = s.partition("=")
+                val = rhs.split("#", 1)[0].strip().strip("\"'")
+                if val:
+                    return val
+    return "mira"
+
+
 BASE = os.environ.get("MIRA_BASE_URL", "http://127.0.0.1:8003")
-API_KEY = os.environ.get("MIRA_API_KEY", "splash")
+API_KEY = _resolve_api_key()
 
 
 def req_json(method: str, path: str, body: dict | None = None, auth: bool = True, timeout: float = 120.0) -> tuple[int, dict]:

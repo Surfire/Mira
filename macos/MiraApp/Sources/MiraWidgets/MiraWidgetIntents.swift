@@ -12,7 +12,8 @@ struct ReleaseWSLVramIntent: AppIntent {
 
     func perform() async throws -> some IntentResult {
         let client = MiraAPIClient(config: .load())
-        try? await client.unloadWSL()
+        try await client.unloadWSL()
+        WidgetSnapshotLoader.markActionTriggered()
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }
@@ -38,10 +39,11 @@ struct ToggleColabIntent: AppIntent {
     func perform() async throws -> some IntentResult {
         let client = MiraAPIClient(config: .load())
         if shouldStop {
-            try? await client.stopColab()
+            try await client.stopColab()
         } else {
-            try? await client.wakeColab()
+            try await client.wakeColab()
         }
+        WidgetSnapshotLoader.markActionTriggered()
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }
@@ -56,6 +58,7 @@ struct RefreshMiraWidgetsIntent: AppIntent {
     init() {}
 
     func perform() async throws -> some IntentResult {
+        WidgetSnapshotLoader.markActionTriggered()
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }

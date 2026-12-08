@@ -55,13 +55,18 @@ const views = ["overview", "chat", "image", "video", "music", "voice", "models"]
 
 function authHeaders(extra = {}) {
   const h = { ...extra };
-  const k = $("api-key-input")?.value.trim();
+  const inputVal = $("api-key-input")?.value.trim();
+  const k = inputVal || localStorage.getItem("mira.apiKey") || "";
   if (k) h["Authorization"] = `Bearer ${k}`;
   return h;
 }
 
 async function apiJson(url, opts = {}) {
-  const resp = await fetch(url, { ...opts, headers: authHeaders(opts.headers || {}) });
+  const resp = await fetch(url, {
+    credentials: "same-origin",
+    ...opts,
+    headers: authHeaders(opts.headers || {}),
+  });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) throw new Error(data?.error?.message || `HTTP ${resp.status}`);
   return data;
@@ -663,8 +668,9 @@ function renderLlmChart(series) {
   ].filter(Boolean).join("");
 
   const maxY = Math.max(20, Math.ceil((peakTps * 1.18) / 10) * 10);
-  const maxTtft = ttftPts.length ? Math.max(...ttftPts.map((p) => p.ttft), 50) * 1.15 : 100;
-  const W = 340, H = 122, L = 34, R = 332, T = 10, B = 100;
+  const maxTtft = ttftPts.length ? Math.ceil((Math.max(...ttftPts.map((p) => p.ttft), 50) * 1.18) / 10) * 10 : 100;
+  const hasTtft = ttftPts.length > 0;
+  const W = 340, H = 122, L = 34, R = hasTtft ? 302 : 332, T = 10, B = 100;
   const plotW = R - L, plotH = B - T;
 
   const coords = pts.map((p, i) => {
@@ -678,6 +684,11 @@ function renderLlmChart(series) {
   const area = coords.length > 1 ? `${L},${B} ${line} ${coords[coords.length - 1].x.toFixed(1)},${B}` : "";
   const ttftLine = coords.filter((c) => c.ty != null).map((c) => `${c.x.toFixed(1)},${c.ty.toFixed(1)}`).join(" ");
   const dots = coords.map((c) => `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="2.6" fill="var(--amber)" />`).join("");
+  const rightAxis = hasTtft
+    ? `<text class="chart-axis-text is-green" x="${R + 4}" y="${T + 3}" text-anchor="start">${maxTtft}ms</text>
+       <text class="chart-axis-text is-green" x="${R + 4}" y="${(T + B) / 2 + 3}" text-anchor="start">${Math.round(maxTtft / 2)}ms</text>
+       <text class="chart-axis-text is-green" x="${R + 4}" y="${B + 3}" text-anchor="start">0</text>`
+    : "";
 
   el.innerHTML = `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${escapeAttr(t("charts.llm_title", "文本推理性能走势"))}">
     <line class="chart-grid-line" x1="${L}" y1="${T}" x2="${R}" y2="${T}" />
@@ -686,6 +697,7 @@ function renderLlmChart(series) {
     <text class="chart-axis-text" x="${L - 4}" y="${T + 3}" text-anchor="end">${maxY}</text>
     <text class="chart-axis-text" x="${L - 4}" y="${(T + B) / 2 + 3}" text-anchor="end">${Math.round(maxY / 2)}</text>
     <text class="chart-axis-text" x="${L - 4}" y="${B + 3}" text-anchor="end">0</text>
+    ${rightAxis}
     ${area ? `<polygon points="${area}" fill="var(--amber)" fill-opacity="0.14" />` : ""}
     ${ttftLine && coords.filter((c) => c.ty != null).length > 1 ? `<polyline points="${ttftLine}" fill="none" stroke="var(--green)" stroke-width="1.5" stroke-dasharray="3 3" stroke-linecap="round" />` : ""}
     ${coords.length > 1 ? `<polyline points="${line}" fill="none" stroke="var(--amber)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />` : ""}
@@ -695,8 +707,8 @@ function renderLlmChart(series) {
   </svg>
   <div class="chart-legend">
     <div class="chart-legend-items">
-      <span class="chart-legend-item"><span class="chart-legend-dot" style="background:var(--amber)"></span>tok/s</span>
-      <span class="chart-legend-item"><span class="chart-legend-dot" style="background:var(--green)"></span>TTFT ms</span>
+      <span class="chart-legend-item"><span class="chart-legend-dot" style="background:var(--amber)"></span>tok/s (左轴)</span>
+      ${hasTtft ? `<span class="chart-legend-item"><span class="chart-legend-dot" style="background:var(--green)"></span>TTFT ms (右轴)</span>` : ""}
     </div>
     <span>${pts.length} ${state.locale === "zh-CN" ? "次" : "runs"}</span>
   </div>`;
@@ -810,41 +822,44 @@ async function refreshGallery(modality) {
     }
     if (modality === "music") {
       stage.innerHTML = `<div class="music-list">${items
-        .map(
-          (it) => `<div class="music-item">
-            <div class="asset-foot"><strong>${escapeHtml(it.model.split("/").pop())}</strong><span>${it.gen_sec ? `${it.gen_sec}s` : ""}</span></div>
+        .map((it) => {
+          const mediaUrl = safeUrl(it.media_url);
+          const flacUrl = safeUrl(buildAudioDownloadUrl(mediaUrl, "flac"));
+          return `<div class="music-item">
+            <div class="asset-foot"><strong>${escapeHtml((it.model || "").split("/").pop())}</strong><span>${it.gen_sec ? `${escapeHtml(it.gen_sec)}s` : ""}</span></div>
             <div class="asset-prompt">${escapeHtml(it.prompt || it.job_id)}</div>
-            <audio src="${it.media_url}" controls style="width:100%"></audio>
+            <audio src="${escapeAttr(mediaUrl)}" controls style="width:100%"></audio>
             <div class="asset-foot">
               <span class="mono-input">${escapeHtml(it.job_id)}</span>
               <div class="inline-actions">
                 <button class="link-btn" data-meta-job="${escapeAttr(it.job_id)}">${escapeHtml(t("action.details", "详情"))}</button>
                 <div class="format-download-group" data-music-dl-group>
-                  <select class="format-select" data-music-fmt-select data-base-url="${escapeAttr(it.media_url)}" aria-label="Audio format">
+                  <select class="format-select" data-music-fmt-select data-base-url="${escapeAttr(mediaUrl)}" aria-label="Audio format">
                     <option value="flac" selected>${escapeHtml(t("format.flac", "FLAC 无损"))}</option>
                     <option value="m4a">${escapeHtml(t("format.m4a", "M4A 音频"))}</option>
                     <option value="mp3">${escapeHtml(t("format.mp3", "MP3 320k"))}</option>
                     <option value="wav">${escapeHtml(t("format.wav", "WAV 原档"))}</option>
                   </select>
-                  <a class="link-btn" data-music-dl-link href="${escapeAttr(buildAudioDownloadUrl(it.media_url, "flac"))}" download>${escapeHtml(t("action.download", "下载"))}</a>
+                  <a class="link-btn" data-music-dl-link href="${escapeAttr(flacUrl)}" download>${escapeHtml(t("action.download", "下载"))}</a>
                 </div>
                 <button class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="music">${escapeHtml(t("action.delete", "删除"))}</button>
               </div>
             </div>
-          </div>`
-        )
+          </div>`;
+        })
         .join("")}</div>`;
       return;
     }
     stage.innerHTML = `<div class="gallery-grid">${items
       .map((it) => {
         const isVideo = modality === "video";
+        const mediaUrl = safeUrl(it.media_url);
         const isPortrait = isVideo && it.width && it.height && Number(it.height) > Number(it.width);
         const mediaClass = isVideo ? `asset-media is-video ${isPortrait ? "is-portrait" : "is-landscape"}` : "asset-media";
         const media =
           modality === "image"
-            ? `<button type="button" class="img-preview-trigger" data-image-lightbox="${escapeAttr(it.job_id)}" aria-label="${escapeAttr(t("lightbox.image_title", "图片预览"))}"><img src="${it.media_url}" loading="lazy" alt="asset" /></button>`
-            : `<video src="${it.media_url}" controls preload="metadata" playsinline></video>`;
+            ? `<button type="button" class="img-preview-trigger" data-image-lightbox="${escapeAttr(it.job_id)}" aria-label="${escapeAttr(t("lightbox.image_title", "图片预览"))}"><img src="${escapeAttr(mediaUrl)}" loading="lazy" alt="asset" /></button>`
+            : `<video src="${escapeAttr(mediaUrl)}" controls preload="metadata" playsinline></video>`;
         const shortModel = (it.model || "").split("/").pop();
         const dim = it.width && it.height ? `${it.width}×${it.height}` : "";
         const perf = [dim, it.steps ? `${it.steps}步` : "", it.gen_sec ? `${it.gen_sec}s` : ""].filter(Boolean).join(" · ");
@@ -862,8 +877,8 @@ async function refreshGallery(modality) {
               <div class="inline-actions">
                 ${theaterBtn}
                 <button class="link-btn" data-meta-job="${escapeAttr(it.job_id)}">${escapeHtml(t("action.details", "详情"))}</button>
-                <a class="link-btn" href="${it.media_url}" download>${escapeHtml(t("action.download", "下载"))}</a>
-                <button class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="${modality}">${escapeHtml(t("action.delete", "删除"))}</button>
+                <a class="link-btn" href="${escapeAttr(mediaUrl)}" download>${escapeHtml(t("action.download", "下载"))}</a>
+                <button class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="${escapeAttr(modality)}">${escapeHtml(t("action.delete", "删除"))}</button>
               </div>
             </div>
           </div>
@@ -1010,8 +1025,9 @@ function openMetaModal(jobId) {
   const gridHtml = `<div class="meta-grid">${pairs
     .map(([k, v]) => `<div class="meta-kv"><span class="meta-k">${escapeHtml(k)}</span><span class="meta-v">${escapeHtml(v)}</span></div>`)
     .join("")}</div>`;
-  const refHtml = it.ref_image_url
-    ? `<div><div class="meta-k" style="margin-bottom:4px">参考原图</div><img class="meta-ref-thumb" src="${it.ref_image_url}" alt="ref" /></div>`
+  const safeRefUrl = it.ref_image_url ? safeUrl(it.ref_image_url) : "";
+  const refHtml = safeRefUrl
+    ? `<div><div class="meta-k" style="margin-bottom:4px">参考原图</div><img class="meta-ref-thumb" src="${escapeAttr(safeRefUrl)}" alt="ref" /></div>`
     : "";
   const promptHtml = `<div><div class="meta-k" style="margin-bottom:4px">提示词</div><div class="meta-text-block">${escapeHtml(it.prompt || "(空)")}</div></div>`;
   const negHtml = it.negative_prompt
@@ -1533,7 +1549,7 @@ function renderColabWorkbenchHtml(node) {
     </details>
     <div class="node-foot-row" style="padding-top:2px">
       <span class="node-foot">${escapeHtml(workbenchUrl)}</span>
-      <a class="link-btn" href="${escapeAttr(workbenchUrl)}" target="_blank" rel="noopener">${escapeHtml(t("colab.open_workbench", "打开工作台 ↗"))}</a>
+      <a class="link-btn" href="${escapeAttr(safeUrl(workbenchUrl, { allowExternal: true }))}" target="_blank" rel="noopener">${escapeHtml(t("colab.open_workbench", "打开工作台 ↗"))}</a>
     </div>
   </div>`;
 }
@@ -2761,7 +2777,7 @@ function renderAboutModal() {
       : t("about.license", "MIT 开源协议");
   }
   if ($("about-repo-link") && info.repo) {
-    $("about-repo-link").href = info.repo;
+    $("about-repo-link").href = safeUrl(info.repo, { allowExternal: true });
   }
 }
 
@@ -2802,8 +2818,9 @@ function renderUpdateStatus(info, errMsg = null) {
   if (info.update_available) {
     statusEl.classList.add("is-update");
     const latestTag = formatVersionTag(info.latest);
-    const linkHtml = info.release_url
-      ? ` <a class="link-btn" href="${escapeAttr(info.release_url)}" target="_blank" rel="noopener">${escapeHtml(t("about.open_release", "查看 Release ↗"))}</a>`
+    const safeRelease = safeUrl(info.release_url, { allowExternal: true });
+    const linkHtml = safeRelease
+      ? ` <a class="link-btn" href="${escapeAttr(safeRelease)}" target="_blank" rel="noopener">${escapeHtml(t("about.open_release", "查看 Release ↗"))}</a>`
       : "";
     statusEl.innerHTML = `${escapeHtml(t("about.update_available", "发现新版本"))}: <strong class="mono-input">${escapeHtml(latestTag)}</strong>${linkHtml}`;
     if (info.release_notes) {
@@ -2909,14 +2926,19 @@ async function runTts() {
       }),
     });
     $("tts-result").classList.remove("hidden");
-    $("tts-audio").src = res.artifact_url;
-    $("tts-meta").innerHTML = `<span>${res.duration_sec}s · RTF ${res.rtf}</span><a class="link-btn" href="${res.artifact_url}" download>下载 WAV</a>`;
+    const safeAudio = safeUrl(res.artifact_url);
+    $("tts-audio").src = safeAudio;
+    $("tts-meta").innerHTML = `<span>${escapeHtml(res.duration_sec)}s · RTF ${escapeHtml(res.rtf)}</span><a class="link-btn" href="${escapeAttr(safeAudio)}" download>下载 WAV</a>`;
     const diffBox = $("tts-diff-box");
     if (res.verification) {
       diffBox.classList.remove("hidden");
       const v = res.verification;
-      const badge = `<span class="pill ${v.passed ? "pill-green" : "pill-amber"}">复听 ${(v.similarity * 100).toFixed(1)}% (${v.attempts}x)</span>`;
-      const spans = (v.diff || []).map((s) => `<span class="diff-${s.op}">${escapeHtml(s.text)}</span>`).join("");
+      const simPct = Number(v.similarity || 0) * 100;
+      const badge = `<span class="pill ${v.passed ? "pill-green" : "pill-amber"}">复听 ${escapeHtml(simPct.toFixed(1))}% (${escapeHtml(v.attempts)}x)</span>`;
+      const allowedOps = new Set(["equal", "delete", "insert", "replace"]);
+      const spans = (v.diff || [])
+        .map((s) => `<span class="diff-${allowedOps.has(s.op) ? s.op : "equal"}">${escapeHtml(s.text)}</span>`)
+        .join("");
       diffBox.innerHTML = `<div class="node-foot-row"><span>ASR 核字对比</span>${badge}</div><div style="margin-top:6px">${spans}</div>`;
     } else {
       diffBox.classList.add("hidden");
@@ -3018,6 +3040,19 @@ function escapeHtml(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 function escapeAttr(s) { return escapeHtml(s).replace(/'/g, "&#39;"); }
+function safeUrl(raw, { allowExternal = false } = {}) {
+  const s = String(raw ?? "").trim();
+  if (!s) return "";
+  if (s.startsWith("/") && !s.startsWith("//")) return s;
+  if (s.startsWith("blob:") || s.startsWith("data:image/")) return s;
+  if (allowExternal) {
+    try {
+      const u = new URL(s);
+      if (u.protocol === "http:" || u.protocol === "https:") return u.href;
+    } catch {}
+  }
+  return "";
+}
 
 function bindEvents() {
   $("main-nav").addEventListener("click", (e) => {
@@ -3534,6 +3569,16 @@ function bindEvents() {
 
 (async function init() {
   setTheme(state.theme);
+  const apiInput = $("api-key-input");
+  if (apiInput) {
+    const savedKey = localStorage.getItem("mira.apiKey") || "";
+    apiInput.value = savedKey;
+    apiInput.addEventListener("input", () => {
+      const v = apiInput.value.trim();
+      if (v) localStorage.setItem("mira.apiKey", v);
+      else localStorage.removeItem("mira.apiKey");
+    });
+  }
   bindEvents();
   applyLedgerCollapseState();
   await loadLocale(state.locale);

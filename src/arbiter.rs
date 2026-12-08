@@ -20,6 +20,7 @@ use crate::discovery::{ModelSpec, SkippedModel, discover_models};
 #[serde(rename_all = "snake_case")]
 pub enum ResidencyState {
     Loaded,
+    Releasing,
     Released,
     Stopped,
 }
@@ -28,6 +29,7 @@ impl ResidencyState {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Loaded => "loaded",
+            Self::Releasing => "releasing",
             Self::Released => "released",
             Self::Stopped => "stopped",
         }
@@ -180,6 +182,27 @@ impl ArbiterCore {
             .take(need)
             .map(|(m, _)| m.clone())
             .collect()
+    }
+
+    /// Atomically transition a `Loaded`, zero-inflight model to `Releasing` before async HTTP eviction
+    /// so `try_fast_acquire` cannot hand out a handle while weights are being released.
+    pub fn begin_release(&mut self, model: &str) -> bool {
+        if self.states.get(model) == Some(&ResidencyState::Loaded)
+            && self.inflight_count(model) == 0
+        {
+            self.states
+                .insert(model.to_string(), ResidencyState::Releasing);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn abort_release(&mut self, model: &str) {
+        if self.states.get(model) == Some(&ResidencyState::Releasing) {
+            self.states
+                .insert(model.to_string(), ResidencyState::Loaded);
+        }
     }
 
     pub fn mark_evicted(&mut self, model: &str) {
@@ -557,7 +580,14 @@ impl Arbiter {
         if spec.draft_dir.is_some() {
             cmd.env("HF_HUB_OFFLINE", "1");
         }
-        cmd.stdin(Stdio::null()).stdout(stdout_io).stderr(stderr_io);
+        cmd.stdin(Stdio::null())
+            .stdout(stdout_io)
+            .stderr(stderr_io)
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
 
         let child = cmd
             .spawn()
@@ -588,6 +618,12 @@ impl Arbiter {
                 }
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        {
+            let mut children = self.children.lock().await;
+            if let Some(mut timed_out_child) = children.remove(&spec.model_id) {
+                terminate_process_group(&mut timed_out_child).await;
+            }
         }
         Err(anyhow!(
             "timed out waiting for Splash backend {} on port {}",
@@ -639,15 +675,22 @@ impl Arbiter {
             for (m, st) in &live_states {
                 guard.core.set_state(m, *st);
             }
-            guard.core.plan_evictions(model)
+            let planned = guard.core.plan_evictions(model);
+            planned
+                .into_iter()
+                .filter(|v| guard.core.begin_release(v))
+                .collect::<Vec<_>>()
         };
 
         for victim in victims {
-            if let Some(vspec) = specs.get(&victim)
-                && self.release_weights_http(&victim, vspec.port).await
-            {
-                let mut guard = self.inner.lock().unwrap();
-                guard.core.mark_evicted(&victim);
+            if let Some(vspec) = specs.get(&victim) {
+                if self.release_weights_http(&victim, vspec.port).await {
+                    let mut guard = self.inner.lock().unwrap();
+                    guard.core.mark_evicted(&victim);
+                } else {
+                    let mut guard = self.inner.lock().unwrap();
+                    guard.core.abort_release(&victim);
+                }
             }
         }
 
@@ -684,8 +727,8 @@ impl Arbiter {
         let _switch = self.switch_lock.lock().await;
         let (specs, _) = self.current_specs();
         let candidates: Vec<(String, u16)> = {
-            let guard = self.inner.lock().unwrap();
-            specs
+            let mut guard = self.inner.lock().unwrap();
+            let list: Vec<(String, u16)> = specs
                 .iter()
                 .filter(|(m, _)| {
                     guard.core.states.get(*m) == Some(&ResidencyState::Loaded)
@@ -693,6 +736,9 @@ impl Arbiter {
                         && !guard.core.is_pinned(m)
                 })
                 .map(|(m, s)| (m.clone(), s.port))
+                .collect();
+            list.into_iter()
+                .filter(|(m, _)| guard.core.begin_release(m))
                 .collect()
         };
         let mut released = Vec::new();
@@ -701,6 +747,9 @@ impl Arbiter {
                 let mut guard = self.inner.lock().unwrap();
                 guard.core.mark_evicted(&model);
                 released.push(model);
+            } else {
+                let mut guard = self.inner.lock().unwrap();
+                guard.core.abort_release(&model);
             }
         }
         released
@@ -722,12 +771,18 @@ impl Arbiter {
         let _switch = self.switch_lock.lock().await;
         let (specs, _) = self.current_specs();
         let candidates: Vec<(String, u16)> = {
-            let guard = self.inner.lock().unwrap();
-            guard
-                .core
-                .plan_idle_releases(Instant::now(), idle_ttl)
+            let mut guard = self.inner.lock().unwrap();
+            let planned = guard.core.plan_idle_releases(Instant::now(), idle_ttl);
+            planned
                 .into_iter()
-                .filter_map(|m| specs.get(&m).map(|s| (m, s.port)))
+                .filter_map(|m| {
+                    let port = specs.get(&m)?.port;
+                    if guard.core.begin_release(&m) {
+                        Some((m, port))
+                    } else {
+                        None
+                    }
+                })
                 .collect()
         };
         let mut released = Vec::new();
@@ -737,6 +792,9 @@ impl Arbiter {
                 let mut guard = self.inner.lock().unwrap();
                 guard.core.mark_evicted(&model);
                 released.push(model);
+            } else {
+                let mut guard = self.inner.lock().unwrap();
+                guard.core.abort_release(&model);
             }
         }
         released
@@ -747,24 +805,32 @@ impl Arbiter {
         let spec = self
             .resolve_spec(model)
             .ok_or_else(|| anyhow!("unknown model '{model}'"))?;
+        let canonical = spec.model_id.clone();
         {
-            let guard = self.inner.lock().unwrap();
-            if !guard.core.can_manual_release(model) {
+            let mut guard = self.inner.lock().unwrap();
+            if !guard.core.can_manual_release(&canonical) {
                 return Err(anyhow!(
-                    "cannot release model '{model}' while requests are in flight"
+                    "cannot release model '{canonical}' while requests are in flight"
                 ));
             }
+            let _ = guard.core.begin_release(&canonical);
         }
-        let ok = self.release_weights_http(model, spec.port).await;
+        let ok = self.release_weights_http(&canonical, spec.port).await;
+        let mut guard = self.inner.lock().unwrap();
         if ok {
-            let mut guard = self.inner.lock().unwrap();
-            guard.core.mark_evicted(model);
+            guard.core.mark_evicted(&canonical);
+        } else {
+            guard.core.abort_release(&canonical);
         }
         Ok(ok)
     }
 
     pub async fn manual_load(&self, model: &str) -> Result<ModelSpec> {
-        let spec = self.acquire(model, true).await?;
+        let canonical = self
+            .resolve_spec(model)
+            .map(|s| s.model_id)
+            .unwrap_or_else(|| model.to_string());
+        let spec = self.acquire(&canonical, true).await?;
         let probe = self.probe_splash(spec.port, 1500).await;
         if probe.state == ResidencyState::Released {
             // Splash restores released weights on the first completion request; a 1-token warm ping
@@ -783,7 +849,7 @@ impl Arbiter {
                 .send()
                 .await;
         }
-        self.release_inflight(model);
+        self.release_inflight(&spec.model_id);
         Ok(spec)
     }
 
@@ -857,10 +923,40 @@ impl Arbiter {
     pub async fn shutdown_managed_children(&self) {
         let mut children = self.children.lock().await;
         for (model, mut child) in children.drain() {
-            info!(model, "stopping Mira-spawned Splash child");
-            let _ = child.kill().await;
+            info!(model, "stopping Mira-spawned Splash child process group");
+            terminate_process_group(&mut child).await;
         }
     }
+}
+
+pub(crate) async fn terminate_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child.id() {
+            let pgid = format!("-{pid}");
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-TERM", &pgid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if tokio::time::timeout(Duration::from_millis(400), child.wait())
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", &pgid])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+            return;
+        }
+    }
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
 }
 
 fn build_splash_serve_args(spec: &ModelSpec) -> Vec<String> {
@@ -1159,5 +1255,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn releasing_transition_blocks_fast_acquire_until_evicted_or_aborted() {
+        let mut core = ArbiterCore::new(2, Vec::new());
+        core.sync_catalog(&["org/model-a".to_string()]);
+        core.commit_acquire("org/model-a");
+        // Cannot begin release while inflight > 0
+        assert!(!core.begin_release("org/model-a"));
+        core.release_inflight("org/model-a");
+
+        // Transition Loaded -> Releasing must block try_fast_acquire
+        assert!(core.begin_release("org/model-a"));
+        assert_eq!(core.states["org/model-a"], ResidencyState::Releasing);
+        assert!(!core.try_fast_acquire("org/model-a"));
+
+        // Abort restores Loaded; mark_evicted transitions to Released
+        core.abort_release("org/model-a");
+        assert_eq!(core.states["org/model-a"], ResidencyState::Loaded);
+        assert!(core.begin_release("org/model-a"));
+        core.mark_evicted("org/model-a");
+        assert_eq!(core.states["org/model-a"], ResidencyState::Released);
     }
 }

@@ -97,21 +97,30 @@ public final class MiraAPIClient: Sendable {
         try await postAction("/api/colab/stop", body: nil, timeout: 25)
     }
 
+    public static func encodePathPreservingSlashes(_ raw: String) -> String {
+        raw.split(separator: "/", omittingEmptySubsequences: false)
+            .map { seg in
+                String(seg).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#%"))) ?? String(seg)
+            }
+            .joined(separator: "/")
+    }
+
     public func releaseModel(_ modelId: String) async throws {
-        try await postAction("/api/models/\(modelId)/release", body: nil, timeout: 20)
+        try await postAction("/api/models/\(Self.encodePathPreservingSlashes(modelId))/release", body: nil, timeout: 20)
     }
 
     public func loadModel(_ modelId: String) async throws {
-        try await postAction("/api/models/\(modelId)/load", body: nil, timeout: 45)
+        try await postAction("/api/models/\(Self.encodePathPreservingSlashes(modelId))/load", body: nil, timeout: 45)
     }
 
     public func setModelPinned(_ modelId: String, pinned: Bool) async throws {
         let payload = try JSONSerialization.data(withJSONObject: ["pinned": pinned])
-        try await postAction("/api/models/\(modelId)/pin", body: payload, timeout: 10)
+        try await postAction("/api/models/\(Self.encodePathPreservingSlashes(modelId))/pin", body: payload, timeout: 10)
     }
 
     public func cancelJob(_ jobId: String) async throws {
-        try await postAction("/api/jobs/\(jobId)/cancel", body: nil, timeout: 10)
+        let encoded = jobId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#%"))) ?? jobId
+        try await postAction("/api/jobs/\(encoded)/cancel", body: nil, timeout: 10)
     }
 
     /// Streams live `TelemetrySnapshot` events from `GET /api/telemetry/stream`.

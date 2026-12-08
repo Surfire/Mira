@@ -11,7 +11,7 @@ public struct MiraConfig: Sendable, Equatable {
 
     public static let defaultHost = "127.0.0.1"
     public static let defaultPort = 8003
-    public static let defaultAPIKey = "splash"
+    public static let defaultAPIKey = "mira"
     public static let defaultLocaleValue = "zh-CN"
 
     public init(
@@ -30,17 +30,24 @@ public struct MiraConfig: Sendable, Equatable {
         self.configFilePath = configFilePath
     }
 
+    private var urlHost: String {
+        if host.contains(":") && !host.hasPrefix("[") {
+            return "[\(host)]"
+        }
+        return host
+    }
+
     public var displayAddress: String {
-        "\(host):\(port)"
+        "\(urlHost):\(port)"
     }
 
     public var baseURL: URL {
-        URL(string: "http://\(host):\(port)")!
+        URL(string: "http://\(urlHost):\(port)") ?? URL(string: "http://127.0.0.1:8003")!
     }
 
     public func endpointURL(_ path: String) -> URL {
         let normalized = path.hasPrefix("/") ? path : "/\(path)"
-        return URL(string: "http://\(host):\(port)\(normalized)") ?? baseURL
+        return URL(string: "http://\(urlHost):\(port)\(normalized)") ?? baseURL
     }
 
     /// Resolves the real user home directory even when invoked inside a sandboxed WidgetKit extension.
@@ -125,7 +132,10 @@ public struct MiraConfig: Sendable, Equatable {
     }
 
     private static func normalizedClientHost(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") && trimmed.count >= 2 {
+            trimmed = String(trimmed.dropFirst().dropLast())
+        }
         if trimmed.isEmpty || trimmed == "0.0.0.0" || trimmed == "::" {
             return defaultHost
         }

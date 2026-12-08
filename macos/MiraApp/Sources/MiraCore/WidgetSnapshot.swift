@@ -471,18 +471,35 @@ public enum WidgetSnapshotLoader {
         return age >= -120 && age <= maxAgeSeconds
     }
 
+    private static let lastActionKey = "mira.widget.lastActionTimestamp"
+
+    public static func markActionTriggered(at date: Date = .now) {
+        UserDefaults.standard.set(date.timeIntervalSince1970, forKey: lastActionKey)
+    }
+
+    public static func lastActionDate() -> Date? {
+        let ts = UserDefaults.standard.double(forKey: lastActionKey)
+        return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+    }
+
     /// Loads the best available snapshot:
-    /// 1. Fresh `~/.local/share/mira/widget-snapshot.json` (zero network latency).
-    /// 2. Live `GET /api/overview` fallback if snapshot file is missing or stale.
+    /// 1. Fresh `~/.local/share/mira/widget-snapshot.json` (zero network latency) when not bypassed or superseded by a recent widget action.
+    /// 2. Live `GET /api/overview` fallback if snapshot file is missing, stale, or older than the latest user action.
     /// 3. Offline snapshot (retaining last-known telemetry marked offline if file existed).
     public static func loadLive(
         config: MiraConfig = .load(),
         snapshotURL: URL? = nil,
         now: Date = .now,
-        maxLocalAgeSeconds: TimeInterval = 45
+        maxLocalAgeSeconds: TimeInterval = 45,
+        bypassLocalCache: Bool = false
     ) async -> WidgetSnapshot {
         let local = loadLocalFile(from: snapshotURL)
-        if let local, isFresh(local, now: now, maxAgeSeconds: maxLocalAgeSeconds) {
+        let actionDate = lastActionDate()
+        let supersededByAction: Bool = {
+            guard let actionDate, let updated = local?.updatedDate else { return false }
+            return updated < actionDate
+        }()
+        if !bypassLocalCache, !supersededByAction, let local, isFresh(local, now: now, maxAgeSeconds: maxLocalAgeSeconds) {
             return local
         }
 

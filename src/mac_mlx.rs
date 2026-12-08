@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -13,10 +13,11 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::arbiter::Arbiter;
+use crate::arbiter::{Arbiter, terminate_process_group};
 use crate::config::{MiraConfig, expand_tilde};
 use crate::jobs::JobRegistry;
 use crate::ledger::{JobRecord, Ledger};
+use crate::nodes::MAC_LOCAL_ID;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct MusicGenRequest {
@@ -53,40 +54,73 @@ pub struct MacMlxTask {
 }
 
 pub struct MacMlxRunner {
-    workers_dir: PathBuf,
-    outputs_dir: PathBuf,
+    config: Arc<RwLock<MiraConfig>>,
     cache_dir: PathBuf,
-    hf_endpoint: String,
     arbiter: Arc<Arbiter>,
     jobs: Arc<JobRegistry>,
     ledger: Arc<Ledger>,
     /// Serialize heavy Mac MLX generative jobs so unified memory never thrashes.
     mlx_lock: AsyncMutex<()>,
+    /// Active child process group ID for clean SIGTERM teardown.
+    active_pgid: Mutex<Option<u32>>,
 }
 
 impl MacMlxRunner {
     pub fn new(
-        cfg: &MiraConfig,
+        config: Arc<RwLock<MiraConfig>>,
         arbiter: Arc<Arbiter>,
         jobs: Arc<JobRegistry>,
         ledger: Arc<Ledger>,
     ) -> Arc<Self> {
         let cache_dir = expand_tilde("~/.cache/mira/mac-mlx");
-        let hf_endpoint = cfg
-            .nodes
-            .get("wsl_cuda")
-            .and_then(|n| n.hf_endpoint.clone())
-            .unwrap_or_else(|| "https://hf-mirror.com".to_string());
         Arc::new(Self {
-            workers_dir: cfg.resolve_workers_dir(),
-            outputs_dir: expand_tilde(&cfg.storage.outputs_dir),
+            config,
             cache_dir,
-            hf_endpoint,
             arbiter,
             jobs,
             ledger,
             mlx_lock: AsyncMutex::new(()),
+            active_pgid: Mutex::new(None),
         })
+    }
+
+    fn runtime_paths(&self) -> (PathBuf, PathBuf, String) {
+        let guard = self.config.read().unwrap();
+        let workers_dir = guard.resolve_workers_dir();
+        let outputs_dir = expand_tilde(&guard.storage.outputs_dir);
+        let hf_endpoint = guard
+            .nodes
+            .get(MAC_LOCAL_ID)
+            .and_then(|n| n.hf_endpoint.clone())
+            .or_else(|| {
+                guard
+                    .nodes
+                    .get("wsl_cuda")
+                    .and_then(|n| n.hf_endpoint.clone())
+            })
+            .unwrap_or_else(|| "https://hf-mirror.com".to_string());
+        (workers_dir, outputs_dir, hf_endpoint)
+    }
+
+    pub async fn shutdown(&self) {
+        let pgid = self.active_pgid.lock().unwrap().take();
+        #[cfg(unix)]
+        if let Some(pid) = pgid {
+            let neg = format!("-{pid}");
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-TERM", &neg])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", &neg])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        #[cfg(not(unix))]
+        let _ = pgid;
     }
 
     pub fn spawn_music_job(self: &Arc<Self>, req: MusicGenRequest) -> Result<String> {
@@ -252,7 +286,8 @@ impl MacMlxRunner {
 
         let created_at = Utc::now().to_rfc3339();
         let started = Instant::now();
-        let out_dir = self.outputs_dir.join(&job_id);
+        let (workers_dir, outputs_dir, hf_endpoint) = self.runtime_paths();
+        let out_dir = outputs_dir.join(&job_id);
         if let Err(err) = fs::create_dir_all(&out_dir) {
             self.jobs
                 .finish_job(&job_id, "failed", Vec::new(), Some(err.to_string()));
@@ -303,7 +338,7 @@ impl MacMlxRunner {
             })
             .await;
 
-        let script = self.workers_dir.join("mac_mlx_runner.py");
+        let script = workers_dir.join("mac_mlx_runner.py");
         let uv_bin = if PathBuf::from("/opt/homebrew/bin/uv").is_file() {
             PathBuf::from("/opt/homebrew/bin/uv")
         } else {
@@ -320,7 +355,7 @@ impl MacMlxRunner {
             .env("HF_HOME", self.cache_dir.join("hf"))
             .env("MODELSCOPE_CACHE", self.cache_dir.join("modelscope"))
             .env("UV_CACHE_DIR", self.cache_dir.join("uv"))
-            .env("HF_ENDPOINT", &self.hf_endpoint)
+            .env("HF_ENDPOINT", &hf_endpoint)
             .env("MIRA_PREFER_MODELSCOPE", "1")
             .env(
                 "UV_DEFAULT_INDEX",
@@ -329,7 +364,12 @@ impl MacMlxRunner {
             .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
 
         for key in [
             "ALL_PROXY",
@@ -351,6 +391,7 @@ impl MacMlxRunner {
                 return;
             }
         };
+        *self.active_pgid.lock().unwrap() = child.id();
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -393,15 +434,16 @@ impl MacMlxRunner {
             status = child.wait() => status.ok(),
             _ = cancel_rx.changed() => {
                 cancelled = true;
-                let _ = child.kill().await;
+                terminate_process_group(&mut child).await;
                 None
             }
             _ = tokio::time::sleep(Duration::from_secs(task.timeout_secs.max(60))) => {
                 timed_out = true;
-                let _ = child.kill().await;
+                terminate_process_group(&mut child).await;
                 None
             }
         };
+        *self.active_pgid.lock().unwrap() = None;
 
         let _ = t_out.await;
         let _ = t_err.await;

@@ -318,6 +318,13 @@ impl TelemetryHub {
         self.write_widget_snapshot_to(snap, &path)
     }
 
+    /// Immediately collect fresh telemetry and rewrite `widget-snapshot.json` so interactive
+    /// WidgetKit AppIntents never observe stale cached state after a state-changing mutation.
+    pub async fn refresh_widget_snapshot_now(&self) {
+        let snap = self.collect_once().await;
+        let _ = self.write_widget_snapshot(&snap);
+    }
+
     pub fn write_widget_snapshot_to(
         &self,
         snap: &TelemetrySnapshot,

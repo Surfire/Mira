@@ -191,7 +191,12 @@ pub struct WorkflowRunRequest {
 #[derive(Debug, Clone, Deserialize)]
 pub struct WorkflowInputFile {
     pub name: String,
+    #[serde(default)]
     pub path: String,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+    #[serde(skip)]
+    pub inline_bytes: Option<Vec<u8>>,
 }
 
 fn default_workflow_name() -> String {
@@ -332,15 +337,19 @@ impl WslRunner {
     }
 
     pub(crate) fn nvidia_smi_expr(cfg: &NodeConfig) -> String {
-        if let Some(custom) = &cfg.nvidia_smi_bin {
-            return custom.clone();
+        if let Some(custom) = &cfg.nvidia_smi_bin
+            && let Ok(valid) = crate::nodes::validate_remote_path_or_bin("nvidia_smi_bin", custom)
+        {
+            return format!("printf '%s' {}", shell_quote(&valid));
         }
         "if [ -x /usr/lib/wsl/lib/nvidia-smi ]; then echo /usr/lib/wsl/lib/nvidia-smi; else command -v nvidia-smi; fi".to_string()
     }
 
     pub(crate) fn uv_bin_expr(cfg: &NodeConfig) -> String {
-        if let Some(custom) = &cfg.uv_bin {
-            return custom.clone();
+        if let Some(custom) = &cfg.uv_bin
+            && let Ok(valid) = crate::nodes::validate_remote_path_or_bin("uv_bin", custom)
+        {
+            return format!("printf '%s' {}", shell_quote(&valid));
         }
         "if [ -x \"$HOME/.local/bin/uv\" ]; then echo \"$HOME/.local/bin/uv\"; else command -v uv; fi".to_string()
     }
@@ -423,13 +432,21 @@ impl WslRunner {
             .model_cache_dir
             .clone()
             .unwrap_or_else(|| "~/.cache/mira/models".to_string());
+        let cache_dir = crate::nodes::validate_remote_path_or_bin("model_cache_dir", &cache_dir)?;
         let max_gb = cfg.model_cache_max_gb.unwrap_or(80);
-        let py = format!(
-            r#"python3 -c '
-import json, os, shutil
+        let stdin_payload = serde_json::to_vec(&serde_json::json!({
+            "cache_dir": cache_dir,
+            "max_gb": max_gb,
+            "prune": prune,
+        }))?;
+        let py = r#"python3 -c '
+import json, os, shutil, sys
 from pathlib import Path
-root = Path(os.path.expanduser({cache_dir:?}))
-max_bytes = {max_gb} * (1024**3)
+cfg = json.load(sys.stdin)
+root = Path(os.path.expanduser(cfg["cache_dir"]))
+max_gb = int(cfg["max_gb"])
+do_prune = bool(cfg["prune"])
+max_bytes = max_gb * (1024**3)
 entries = []
 seen_inodes = set()
 
@@ -462,14 +479,14 @@ if ms_models.is_dir():
             continue
         for repo in owner.iterdir():
             if repo.is_dir() and not repo.name.startswith("."):
-                mirror_snap = ms_models / f"{{owner.name}}--{{repo.name}}"
+                mirror_snap = ms_models / f"{owner.name}--{repo.name}"
                 extra = [str(mirror_snap)] if mirror_snap.is_dir() else []
-                scan_dir(repo, f"modelscope/{{owner.name}}/{{repo.name}}", extra)
+                scan_dir(repo, f"modelscope/{owner.name}/{repo.name}", extra)
 
 entries.sort(key=lambda e: e["mtime"])
 total = sum(e["size_bytes"] for e in entries)
 pruned = []
-if {prune_flag}:
+if do_prune:
     for e in list(entries):
         if total <= max_bytes:
             break
@@ -482,19 +499,35 @@ if {prune_flag}:
 entries.sort(key=lambda e: e["size_bytes"], reverse=True)
 print(json.dumps(dict(
     cache_dir=str(root),
-    max_gb={max_gb},
+    max_gb=max_gb,
     total_gb=round(total / (1024**3), 2),
     entries=[dict(name=e["name"], size_mb=round(e["size_bytes"] / (1024**2), 1), mtime=e["mtime"]) for e in entries],
     pruned=pruned,
 )))
-'"#,
-            prune_flag = if prune { "True" } else { "False" }
-        );
-        let out = Command::new("ssh")
-            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", &host, &py])
-            .output()
-            .await
+'"#;
+        let mut child = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=8",
+                "--",
+                &host,
+                py,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .context("ssh cache inspection failed")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&stdin_payload).await?;
+            stdin.shutdown().await?;
+        }
+        let out = child
+            .wait_with_output()
+            .await
+            .context("ssh cache inspection wait failed")?;
         if !out.status.success() {
             return Err(anyhow!(
                 "remote cache inspection failed: {}",
@@ -976,8 +1009,7 @@ if not used_ms:
             obj.insert("idle_ttl_secs".to_string(), serde_json::json!(ttl_secs));
         }
 
-        let payload_file = std::env::temp_dir().join(format!("mira_h3_payload_{job_id}.json"));
-        fs::write(&payload_file, serde_json::to_vec(&payload)?)?;
+        let payload_bytes = serde_json::to_vec(&payload)?;
 
         let wf_req = WorkflowRunRequest {
             name: format!("wsl-h3-{modality}"),
@@ -985,7 +1017,9 @@ if not used_ms:
             args: vec!["job_payload.json".to_string()],
             input_files: vec![WorkflowInputFile {
                 name: "job_payload.json".to_string(),
-                path: payload_file.to_string_lossy().into_owned(),
+                path: String::new(),
+                content_base64: None,
+                inline_bytes: Some(payload_bytes),
             }],
             modality: modality.to_string(),
             model: Some(model.clone()),
@@ -1001,7 +1035,6 @@ if not used_ms:
             runner
                 .execute_workflow_inner(jid, wf_req, cancel_rx, false, true)
                 .await;
-            let _ = fs::remove_file(&payload_file);
         });
         Ok(job_id)
     }
@@ -1116,7 +1149,7 @@ if not used_ms:
 
         let start_cmd = format!(
             "export PATH=\"$HOME/.local/bin:/usr/lib/wsl/lib:/usr/local/cuda/bin:$PATH\"; \
-             CACHE_ROOT=$(eval echo {cache_dir}); \
+             CACHE_ROOT={cache_dir}; case \"$CACHE_ROOT\" in \"~\") CACHE_ROOT=\"$HOME\";; \"~/\"*) CACHE_ROOT=\"$HOME/${{CACHE_ROOT#~/}}\";; esac; \
              export MIRA_MODEL_CACHE=\"$CACHE_ROOT\"; \
              export HF_HOME=\"$CACHE_ROOT/hf\"; \
              export MODELSCOPE_CACHE=\"$CACHE_ROOT/modelscope\"; \
@@ -1671,20 +1704,37 @@ if not used_ms:
                     String::from_utf8_lossy(&out.stderr)
                 ));
             }
+            let (allowed_outputs, allowed_voices) = {
+                let guard = self.config.read().unwrap();
+                (
+                    expand_tilde(&guard.storage.outputs_dir),
+                    expand_tilde(&guard.storage.voices_dir),
+                )
+            };
             for input in &req.input_files {
-                let bytes = fs::read(&input.path)
-                    .with_context(|| format!("failed to read input file {}", input.path))?;
-                let safe_name = PathBuf::from(&input.name)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("input.bin")
-                    .to_string();
+                let bytes = if let Some(ref raw) = input.inline_bytes {
+                    raw.clone()
+                } else if let Some(ref b64) = input.content_base64 {
+                    decode_workflow_base64(b64)?
+                } else {
+                    let safe_path = resolve_sandboxed_input_path(
+                        &input.path,
+                        &allowed_outputs,
+                        &allowed_voices,
+                    )?;
+                    fs::read(&safe_path).with_context(|| {
+                        format!("failed to read input file {}", safe_path.display())
+                    })?
+                };
+                let safe_name = sanitize_remote_filename(&input.name)?;
+                let remote_target = format!("{remote_dir}/{safe_name}");
                 let mut fssh = Command::new("ssh")
                     .args([
                         "-o",
                         "BatchMode=yes",
+                        "--",
                         &host,
-                        &format!("cat > {remote_dir}/{safe_name}"),
+                        &format!("cat > {}", shell_quote(&remote_target)),
                     ])
                     .stdin(Stdio::piped())
                     .spawn()?;
@@ -1777,7 +1827,7 @@ if not used_ms:
         let remote_exec = format!(
             "set -euo pipefail; \
              export PATH=\"$HOME/.local/bin:/usr/lib/wsl/lib:/usr/local/cuda/bin:$PATH\"; \
-             CACHE_ROOT=$(eval echo {cache_dir}); \
+             CACHE_ROOT={cache_dir}; case \"$CACHE_ROOT\" in \"~\") CACHE_ROOT=\"$HOME\";; \"~/\"*) CACHE_ROOT=\"$HOME/${{CACHE_ROOT#~/}}\";; esac; \
              export MIRA_MODEL_CACHE=\"$CACHE_ROOT\"; \
              export HF_HOME=\"$CACHE_ROOT/hf\"; \
              export MODELSCOPE_CACHE=\"$CACHE_ROOT/modelscope\"; \
@@ -2093,6 +2143,89 @@ pub fn shell_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\"'\"'"))
 }
 
+pub(crate) fn sanitize_remote_filename(raw: &str) -> Result<String> {
+    let base = PathBuf::from(raw.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    if base.is_empty() || base.len() > 128 {
+        return Err(anyhow!("invalid workflow input filename '{raw}'"));
+    }
+    if base.starts_with('.') || base.starts_with('-') {
+        return Err(anyhow!(
+            "workflow input filename '{raw}' must not start with '.' or '-'"
+        ));
+    }
+    if !base
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(anyhow!(
+            "workflow input filename '{raw}' contains forbidden characters"
+        ));
+    }
+    Ok(base)
+}
+
+pub(crate) fn resolve_sandboxed_input_path(
+    raw: &str,
+    outputs_dir: &std::path::Path,
+    voices_dir: &std::path::Path,
+) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("workflow input path must not be empty"));
+    }
+    let candidate = expand_tilde(trimmed);
+    let canon = fs::canonicalize(&candidate)
+        .with_context(|| format!("workflow input path not found: {trimmed}"))?;
+    let allowed = [outputs_dir, voices_dir]
+        .into_iter()
+        .filter_map(|dir| fs::canonicalize(dir).ok())
+        .any(|root| canon.starts_with(&root));
+    if !allowed {
+        return Err(anyhow!(
+            "workflow input path '{trimmed}' is outside Mira's allowed outputs/voices directories"
+        ));
+    }
+    if !canon.is_file() {
+        return Err(anyhow!("workflow input path '{trimmed}' is not a file"));
+    }
+    Ok(canon)
+}
+
+fn decode_workflow_base64(raw: &str) -> Result<Vec<u8>> {
+    let trimmed = raw.trim();
+    let payload = trimmed
+        .split_once(";base64,")
+        .map(|(_, b)| b)
+        .unwrap_or(trimmed);
+    let mut out = Vec::with_capacity(payload.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in payload.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let val: u32 = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err(anyhow!("invalid base64 byte in workflow input")),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
 pub fn parse_nvidia_smi_csv(line: &str, active_job_id: Option<String>) -> WslGpuTelemetry {
     let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
     if parts.len() < 6 {
@@ -2194,5 +2327,38 @@ mod tests {
         assert_eq!(post_idle_probe_delay_secs(Some("10s"), 300, 60), 75);
         assert_eq!(post_idle_probe_delay_secs(None, 180, 30), 195);
         assert_eq!(post_idle_probe_delay_secs(Some(""), 300, 60), 315);
+    }
+
+    #[test]
+    fn enforces_workflow_input_filename_and_sandbox_boundaries() {
+        assert_eq!(
+            sanitize_remote_filename("frame_01.png").unwrap(),
+            "frame_01.png"
+        );
+        assert!(sanitize_remote_filename("foo;id").is_err());
+        assert!(sanitize_remote_filename(".hidden").is_err());
+        assert!(sanitize_remote_filename("-opt").is_err());
+
+        let root = std::env::temp_dir().join(format!("mira-wsl-sandbox-{}", Uuid::new_v4()));
+        let out_dir = root.join("outputs");
+        let voices_dir = root.join("voices");
+        let secret_dir = root.join("secrets");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&voices_dir).unwrap();
+        fs::create_dir_all(&secret_dir).unwrap();
+
+        let ok_file = out_dir.join("ok.png");
+        let secret_file = secret_dir.join("id_ed25519");
+        fs::write(&ok_file, b"png").unwrap();
+        fs::write(&secret_file, b"PRIVATE").unwrap();
+
+        assert!(
+            resolve_sandboxed_input_path(ok_file.to_str().unwrap(), &out_dir, &voices_dir).is_ok()
+        );
+        assert!(
+            resolve_sandboxed_input_path(secret_file.to_str().unwrap(), &out_dir, &voices_dir)
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

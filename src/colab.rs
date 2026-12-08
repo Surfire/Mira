@@ -103,7 +103,9 @@ pub struct ColabClient {
     cached_usage: Mutex<Option<CachedUsage>>,
     runtime_cache: RwLock<ColabRuntimeCache>,
     wake_lock: tokio::sync::Mutex<()>,
-    media_lock: tokio::sync::Mutex<()>,
+    /// Single-source GPU VRAM lease: shared read guards for concurrent VLM streams,
+    /// exclusive write guard for ComfyUI image/video runs. Strict lock order: gpu_lease -> wake_lock.
+    gpu_lease: Arc<tokio::sync::RwLock<()>>,
     poll_interval: Duration,
 }
 
@@ -147,9 +149,17 @@ impl ColabClient {
             cached_usage: Mutex::new(None),
             runtime_cache: RwLock::new(ColabRuntimeCache::default()),
             wake_lock: tokio::sync::Mutex::new(()),
-            media_lock: tokio::sync::Mutex::new(()),
+            gpu_lease: Arc::new(tokio::sync::RwLock::new(())),
             poll_interval,
         })
+    }
+
+    /// Acquire a shared Colab VLM GPU lease (mutually exclusive with ComfyUI media runs)
+    /// and ensure the Colab VM & VLM are ready before streaming.
+    pub async fn acquire_vlm_lease(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+        let lease = Arc::clone(&self.gpu_lease).read_owned().await;
+        self.ensure_vlm_ready().await?;
+        Ok(lease)
     }
 
     pub fn http_client(&self) -> &reqwest::Client {
@@ -1522,7 +1532,7 @@ impl ColabClient {
         input_bytes: Option<Vec<u8>>,
         mut cancel_rx: watch::Receiver<bool>,
     ) {
-        let _media_guard = self.media_lock.lock().await;
+        let _gpu_guard = Arc::clone(&self.gpu_lease).write_owned().await;
         let created_at = Utc::now().to_rfc3339();
         let total_started = Instant::now();
         let local_out_dir = self.outputs_dir.join(&job_id);
@@ -1687,7 +1697,7 @@ impl ColabClient {
         input_bytes: Option<Vec<u8>>,
         mut cancel_rx: watch::Receiver<bool>,
     ) {
-        let _media_guard = self.media_lock.lock().await;
+        let _gpu_guard = Arc::clone(&self.gpu_lease).write_owned().await;
         let created_at = Utc::now().to_rfc3339();
         let total_started = Instant::now();
         let local_out_dir = self.outputs_dir.join(&job_id);

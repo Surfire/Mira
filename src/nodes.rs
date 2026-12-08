@@ -383,7 +383,31 @@ pub fn validate_ssh_host(raw: &str) -> Result<String> {
     Ok(host.to_string())
 }
 
-/// Strictly validate an HTTP(S) gateway base URL.
+/// Strictly validate a remote POSIX binary name or directory path before passing over SSH.
+/// Rejects whitespace, leading `-`, `..` traversal, and any shell metacharacters.
+pub fn validate_remote_path_or_bin(field: &str, raw: &str) -> Result<String> {
+    let val = raw.trim();
+    if val.is_empty() || val.len() > 512 {
+        return Err(anyhow!("{field} must be non-empty (<= 512 chars)"));
+    }
+    if val.starts_with('-') {
+        return Err(anyhow!("{field} must not start with '-'"));
+    }
+    if val.contains("..") {
+        return Err(anyhow!("{field} must not contain '..'"));
+    }
+    let valid = val.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | '~' | ':' | '@' | '+')
+    });
+    if !valid {
+        return Err(anyhow!(
+            "{field} contains forbidden characters; allowed: [A-Za-z0-9/._~:@+-]"
+        ));
+    }
+    Ok(val.to_string())
+}
+
+/// Strictly validate an HTTP(S) gateway base URL (rejects non-HTTP schemes and cloud metadata endpoints).
 pub fn validate_base_url(raw: &str) -> Result<String> {
     let url = raw.trim().trim_end_matches('/');
     let rest = url
@@ -398,6 +422,20 @@ pub fn validate_base_url(raw: &str) -> Result<String> {
         .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>'))
     {
         return Err(anyhow!("base_url contains forbidden characters"));
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|e| anyhow!("invalid base_url: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow!("base_url must include a valid host"))?
+        .to_ascii_lowercase();
+    if host == "169.254.169.254"
+        || host == "metadata.google.internal"
+        || host == "[fd00:ec2::254]"
+        || host.starts_with("169.254.")
+    {
+        return Err(anyhow!(
+            "base_url must not target link-local or cloud metadata endpoints"
+        ));
     }
     Ok(url.to_string())
 }
@@ -541,6 +579,28 @@ pub fn normalize_upsert(
         return Err(anyhow!("idle_timeout_min must be between 0 and 1440"));
     }
 
+    let model_cache_dir = match clean_opt(req.model_cache_dir) {
+        Some(raw) => Some(validate_remote_path_or_bin("model_cache_dir", &raw)?),
+        None if canonical_kind == KIND_REMOTE_SSH && existing.is_none() => {
+            Some("~/.cache/mira/models".to_string())
+        }
+        None => None,
+    };
+    let uv_bin = match clean_opt(req.uv_bin).or_else(|| existing.and_then(|e| e.uv_bin.clone())) {
+        Some(raw) => Some(validate_remote_path_or_bin("uv_bin", &raw)?),
+        None => None,
+    };
+    let nvidia_smi_bin = match clean_opt(req.nvidia_smi_bin)
+        .or_else(|| existing.and_then(|e| e.nvidia_smi_bin.clone()))
+    {
+        Some(raw) => Some(validate_remote_path_or_bin("nvidia_smi_bin", &raw)?),
+        None => None,
+    };
+    let hf_endpoint = match clean_opt(req.hf_endpoint) {
+        Some(raw) => Some(validate_base_url(&raw)?),
+        None => None,
+    };
+
     let node = NodeConfig {
         enabled: if id == MAC_LOCAL_ID {
             true
@@ -551,13 +611,7 @@ pub fn normalize_upsert(
         label: clean_opt(req.label),
         ssh_host,
         base_url,
-        model_cache_dir: clean_opt(req.model_cache_dir).or_else(|| {
-            if canonical_kind == KIND_REMOTE_SSH && existing.is_none() {
-                Some("~/.cache/mira/models".to_string())
-            } else {
-                None
-            }
-        }),
+        model_cache_dir,
         model_cache_max_gb: req.model_cache_max_gb.or(
             if canonical_kind == KIND_REMOTE_SSH && existing.is_none() {
                 Some(80)
@@ -572,12 +626,11 @@ pub fn normalize_upsert(
                 None
             }
         }),
-        hf_endpoint: clean_opt(req.hf_endpoint),
+        hf_endpoint,
         fallback_node: clean_opt(req.fallback_node)
             .or_else(|| existing.and_then(|e| e.fallback_node.clone())),
-        uv_bin: clean_opt(req.uv_bin).or_else(|| existing.and_then(|e| e.uv_bin.clone())),
-        nvidia_smi_bin: clean_opt(req.nvidia_smi_bin)
-            .or_else(|| existing.and_then(|e| e.nvidia_smi_bin.clone())),
+        uv_bin,
+        nvidia_smi_bin,
         default_image_model: clean_opt(req.default_image_model),
         default_video_model: clean_opt(req.default_video_model),
         accelerator_order,
@@ -836,6 +889,12 @@ pub async fn probe_node(
                 .as_deref()
                 .ok_or_else(|| anyhow!("ssh_host is required for remote_ssh probe"))?;
             let host = validate_ssh_host(raw_host)?;
+            if let Some(ref custom) = node.nvidia_smi_bin {
+                validate_remote_path_or_bin("nvidia_smi_bin", custom)?;
+            }
+            if let Some(ref custom) = node.uv_bin {
+                validate_remote_path_or_bin("uv_bin", custom)?;
+            }
             let nvsmi = WslRunner::nvidia_smi_expr(node);
             let uv = WslRunner::uv_bin_expr(node);
             let remote_cmd = format!(
@@ -1264,5 +1323,22 @@ mod tests {
         assert!(normalize_upsert(Some("colab"), bad_req, None).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_ssh_shell_injection_and_metadata_ssrf() {
+        assert!(validate_remote_path_or_bin("uv_bin", "~/.local/bin/uv").is_ok());
+        assert!(
+            validate_remote_path_or_bin("nvidia_smi_bin", "/usr/lib/wsl/lib/nvidia-smi").is_ok()
+        );
+        assert!(validate_remote_path_or_bin("uv_bin", "$(id)").is_err());
+        assert!(validate_remote_path_or_bin("uv_bin", "uv; rm -rf /").is_err());
+        assert!(validate_remote_path_or_bin("model_cache_dir", "'/tmp/x';id").is_err());
+        assert!(validate_remote_path_or_bin("model_cache_dir", "~/../etc").is_err());
+        assert!(validate_remote_path_or_bin("uv_bin", "-oProxyCommand=id").is_err());
+
+        assert!(validate_base_url("http://127.0.0.1:18788").is_ok());
+        assert!(validate_base_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_base_url("http://metadata.google.internal/computeMetadata").is_err());
     }
 }

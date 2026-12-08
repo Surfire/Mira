@@ -43,6 +43,7 @@ pub const MIRA_RELEASES_API_URL: &str = "https://api.github.com/repos/Surfire/Mi
 pub const MIRA_RELEASES_PAGE_URL: &str = "https://github.com/Surfire/Mira/releases";
 pub const MIRA_SLOGAN_ZH: &str = "用爱与 Gemini 打造";
 pub const MIRA_SLOGAN_EN: &str = "Crafted with ♥ and Gemini";
+pub const SESSION_COOKIE_NAME: &str = "mira_session";
 const UPDATE_CHECK_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,9 +58,9 @@ pub struct UpdateCheckResult {
 }
 
 pub struct AppState {
-    pub cfg: MiraConfig,
     pub config_path: PathBuf,
     pub config: Arc<RwLock<MiraConfig>>,
+    pub session_token: String,
     pub outputs_dir: PathBuf,
     pub arbiter: Arc<Arbiter>,
     pub ledger: Arc<Ledger>,
@@ -71,6 +72,20 @@ pub struct AppState {
     pub colab: Arc<ColabClient>,
     pub catalog: Arc<CatalogStore>,
     pub update_cache: Arc<tokio::sync::RwLock<Option<(Instant, UpdateCheckResult)>>>,
+}
+
+impl AppState {
+    pub fn new_session_token() -> String {
+        format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+    }
+
+    pub fn cfg_snapshot(&self) -> MiraConfig {
+        self.config.read().unwrap().clone()
+    }
+
+    pub fn api_key(&self) -> String {
+        self.config.read().unwrap().server.api_key.clone()
+    }
 }
 
 #[derive(Deserialize)]
@@ -260,7 +275,7 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
     telemetry
         .set_widget_snapshot_path(expand_tilde(&cfg.storage.data_dir).join("widget-snapshot.json"));
     let jobs = JobRegistry::new();
-    let voice = VoiceManager::new(cfg.clone(), Arc::clone(&ledger));
+    let voice = VoiceManager::new(Arc::clone(&live_config), Arc::clone(&ledger));
     let wsl = WslRunner::new(
         Arc::clone(&live_config),
         Arc::clone(&jobs),
@@ -268,7 +283,7 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         Arc::clone(&telemetry),
     );
     let mac_mlx = MacMlxRunner::new(
-        &cfg,
+        Arc::clone(&live_config),
         Arc::clone(&arbiter),
         Arc::clone(&jobs),
         Arc::clone(&ledger),
@@ -330,17 +345,17 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
     }
 
     let state = Arc::new(AppState {
-        cfg: cfg.clone(),
         config_path,
         config: live_config,
+        session_token: AppState::new_session_token(),
         outputs_dir,
         arbiter: Arc::clone(&arbiter),
-        ledger,
+        ledger: Arc::clone(&ledger),
         telemetry,
         jobs,
         voice: Arc::clone(&voice),
         wsl,
-        mac_mlx,
+        mac_mlx: Arc::clone(&mac_mlx),
         colab,
         catalog,
         update_cache: Arc::new(tokio::sync::RwLock::new(None)),
@@ -360,40 +375,149 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
 
     let shutdown_arbiter = Arc::clone(&arbiter);
     let shutdown_voice = Arc::clone(&voice);
+    let shutdown_mac_mlx = Arc::clone(&mac_mlx);
+    let shutdown_ledger = Arc::clone(&ledger);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            info!("shutting down Mira daemon");
+            wait_for_shutdown_signal().await;
+            info!("shutting down Mira daemon cleanly");
+            shutdown_mac_mlx.shutdown().await;
             shutdown_voice.shutdown().await;
             shutdown_arbiter.shutdown_managed_children().await;
+            shutdown_ledger.shutdown().await;
         })
         .await?;
     Ok(())
 }
 
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+pub(crate) fn is_loopback_host(raw: &str) -> bool {
+    let host = raw.trim().to_ascii_lowercase();
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix("[::1]") {
+        return rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
+    }
+    let (name, port_opt) = match host.rsplit_once(':') {
+        Some((n, p)) if !n.contains(':') => (n, Some(p)),
+        _ => (host.as_str(), None),
+    };
+    if let Some(p) = port_opt
+        && !p.parse::<u16>().is_ok_and(|n| n > 0)
+    {
+        return false;
+    }
+    matches!(name, "127.0.0.1" | "localhost")
+}
+
+pub(crate) fn is_valid_loopback_origin(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.path() != "/"
+    {
+        return false;
+    }
+    matches!(
+        parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    )
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn has_valid_session_cookie(headers: &HeaderMap, expected: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    for cookie_hdr in headers.get_all(header::COOKIE) {
+        let Ok(raw) = cookie_hdr.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            if let Some((name, val)) = trimmed.split_once('=')
+                && name.trim() == SESSION_COOKIE_NAME
+                && constant_time_eq(val.trim().as_bytes(), expected.as_bytes())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn cors_headers(req_headers: &HeaderMap, resp_headers: &mut HeaderMap) {
-    let origin = req_headers
+    if let Some(origin) = req_headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("*");
-    if let Ok(hv) = HeaderValue::from_str(origin) {
+        && is_valid_loopback_origin(origin)
+        && let Ok(hv) = HeaderValue::from_str(origin.trim())
+    {
         resp_headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+        resp_headers.insert(
+            header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            HeaderValue::from_static("true"),
+        );
+        resp_headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+        );
+        resp_headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("authorization, content-type"),
+        );
+        resp_headers.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("86400"),
+        );
     }
-    resp_headers.insert(
-        header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
-    );
-    let allow_headers = req_headers
-        .get("access-control-request-headers")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("authorization, content-type");
-    if let Ok(hv) = HeaderValue::from_str(allow_headers) {
-        resp_headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, hv);
-    }
-    resp_headers.insert(
-        header::ACCESS_CONTROL_MAX_AGE,
-        HeaderValue::from_static("86400"),
-    );
     resp_headers.insert(header::VARY, HeaderValue::from_static("Origin"));
 }
 
@@ -422,26 +546,42 @@ fn json_error(req_headers: &HeaderMap, status: StatusCode, msg: impl Into<String
 }
 
 fn check_bearer(headers: &HeaderMap, expected_key: &str) -> bool {
+    if expected_key.is_empty() {
+        return false;
+    }
     let Some(auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     else {
         return false;
     };
-    auth.strip_prefix("Bearer ") == Some(expected_key)
+    auth.strip_prefix("Bearer ")
+        .is_some_and(|token| constant_time_eq(token.as_bytes(), expected_key.as_bytes()))
 }
 
-/// For embedded WebUI `/api/*` routes: allow either Bearer token OR loopback same-origin browser calls.
-fn check_api_access(headers: &HeaderMap, expected_key: &str) -> bool {
-    if check_bearer(headers, expected_key) {
+/// Zero-trust local access guard for `/api/*` and `/v1/*`:
+/// Allows either a valid `Authorization: Bearer <api_key>` token OR an `HttpOnly; SameSite=Strict`
+/// session cookie issued on a validated loopback `Host` with strictly parsed loopback `Origin`.
+fn check_access(state: &AppState, headers: &HeaderMap) -> bool {
+    let expected_key = state.api_key();
+    if check_bearer(headers, &expected_key) {
         return true;
     }
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        return origin.starts_with("http://127.0.0.1")
-            || origin.starts_with("http://localhost")
-            || origin.starts_with("http://[::1]");
+    let host_ok = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(is_loopback_host);
+    if !host_ok {
+        return false;
     }
-    true
+    let origin_ok = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(is_valid_loopback_origin);
+    if !origin_ok {
+        return false;
+    }
+    has_valid_session_cookie(headers, &state.session_token)
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -454,7 +594,7 @@ async fn health_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) 
 }
 
 async fn v1_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_bearer(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
     }
     let (_, ordered_ids) = state.arbiter.refresh_models_sync(true);
@@ -525,6 +665,7 @@ async fn v1_proxy_handler(
 
 struct InflightGuard {
     arbiter: Option<Arc<Arbiter>>,
+    colab_vlm_lease: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     ledger: Arc<Ledger>,
     node: String,
     model: String,
@@ -545,6 +686,7 @@ impl InflightGuard {
             return;
         }
         self.released = true;
+        self.colab_vlm_lease.take();
         if let Some(ref arbiter) = self.arbiter {
             arbiter.release_inflight(&self.model);
         }
@@ -770,7 +912,7 @@ async fn proxy_to_splash(
     req_headers: HeaderMap,
     mut body: Bytes,
 ) -> Response {
-    if !check_bearer(&req_headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &req_headers) {
         return json_error(&req_headers, StatusCode::UNAUTHORIZED, "invalid API key");
     }
 
@@ -980,6 +1122,7 @@ async fn proxy_to_splash(
 
     let guard = InflightGuard {
         arbiter: Some(Arc::clone(&state.arbiter)),
+        colab_vlm_lease: None,
         ledger: Arc::clone(&state.ledger),
         node: MAC_LOCAL_ID.to_string(),
         model: model_id,
@@ -1076,14 +1219,18 @@ async fn proxy_to_colab_vlm(
         }
     };
 
-    // Transparently wake Colab VM & load VLM if sleeping/allocating/unloaded (serialized by wake_lock)
-    if let Err(err) = state.colab.ensure_vlm_ready().await {
-        return json_error(
-            &req_headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("Colab VLM auto-wake/load failed: {err}"),
-        );
-    }
+    // Acquire shared Colab VLM GPU lease (mutually exclusive with ComfyUI media runs)
+    // and transparently wake Colab VM & load VLM if sleeping/allocating/unloaded.
+    let vlm_lease = match state.colab.acquire_vlm_lease().await {
+        Ok(lease) => lease,
+        Err(err) => {
+            return json_error(
+                &req_headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("Colab VLM auto-wake/load failed: {err}"),
+            );
+        }
+    };
 
     let started = Instant::now();
     let created_at = Utc::now().to_rfc3339();
@@ -1133,6 +1280,7 @@ async fn proxy_to_colab_vlm(
 
     let guard = InflightGuard {
         arbiter: None,
+        colab_vlm_lease: Some(vlm_lease),
         ledger: Arc::clone(&state.ledger),
         node: "colab".to_string(),
         model: format!("colab/{upstream_model}"),
@@ -1192,7 +1340,7 @@ async fn v1_audio_speech(
     headers: HeaderMap,
     Json(req): Json<SpeechRequest>,
 ) -> Response {
-    if !check_bearer(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
     }
     match state.voice.synthesize(req).await {
@@ -1218,7 +1366,7 @@ async fn v1_audio_transcriptions(
     headers: HeaderMap,
     multipart: Multipart,
 ) -> Response {
-    if !check_bearer(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
     }
     handle_transcription_multipart(state, headers, multipart).await
@@ -1271,7 +1419,7 @@ async fn v1_audio_music(
     headers: HeaderMap,
     Json(req): Json<MusicGenRequest>,
 ) -> Response {
-    if !check_bearer(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
     }
     match state.mac_mlx.spawn_music_job(req) {
@@ -1293,7 +1441,7 @@ async fn v1_images_generations(
     headers: HeaderMap,
     Json(req): Json<ImageGenRequest>,
 ) -> Response {
-    if !check_bearer(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
     }
     match dispatch_image_job(&state, req) {
@@ -1315,7 +1463,7 @@ async fn v1_videos_generations(
     headers: HeaderMap,
     Json(req): Json<VideoGenRequest>,
 ) -> Response {
-    if !check_bearer(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
     }
     match dispatch_video_job(&state, req) {
@@ -1337,7 +1485,7 @@ async fn v1_workflows_run(
     headers: HeaderMap,
     Json(req): Json<WorkflowRunRequest>,
 ) -> Response {
-    if !check_bearer(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
     }
     match state.wsl.spawn_workflow_job(req) {
@@ -1357,9 +1505,10 @@ async fn v1_workflows_run(
 // --- WebUI & Control-Plane Endpoints (/api/*) ---
 
 async fn api_overview(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    let cfg_snap = state.cfg_snapshot();
     let telemetry = state.telemetry.collect_once().await;
     let summary = state.ledger.summary().ok();
     let recent_jobs = state.ledger.list_jobs(15, None).unwrap_or_default();
@@ -1371,10 +1520,10 @@ async fn api_overview(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
         StatusCode::OK,
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "default_locale": state.cfg.server.default_locale,
+            "default_locale": cfg_snap.server.default_locale,
             "default_model": state.arbiter.default_model(),
-            "max_hot": state.cfg.llm.max_hot,
-            "api_key_configured": !state.cfg.server.api_key.is_empty(),
+            "max_hot": cfg_snap.llm.max_hot,
+            "api_key_configured": !cfg_snap.server.api_key.is_empty(),
             "telemetry": telemetry,
             "summary": summary,
             "active_jobs": active_jobs,
@@ -1385,7 +1534,7 @@ async fn api_overview(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
 }
 
 async fn api_overview_charts(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match state.ledger.overview_charts() {
@@ -1399,7 +1548,7 @@ async fn api_overview_charts(State(state): State<Arc<AppState>>, headers: Header
 }
 
 async fn api_version(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     json_with_cors(
@@ -1421,7 +1570,7 @@ async fn api_update_check(
     Query(q): Query<UpdateCheckQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let force = q.force.unwrap_or(false);
@@ -1449,16 +1598,17 @@ async fn api_update_check(
 }
 
 async fn api_list_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let models = state.arbiter.model_snapshots(true).await;
+    let max_hot = state.cfg_snapshot().llm.max_hot;
     json_with_cors(
         &headers,
         StatusCode::OK,
         serde_json::json!({
             "default_model": state.arbiter.default_model(),
-            "max_hot": state.cfg.llm.max_hot,
+            "max_hot": max_hot,
             "models": models,
         }),
     )
@@ -1470,7 +1620,7 @@ async fn api_model_action(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let Some((model_id, action)) = id_action.rsplit_once('/') else {
@@ -1495,6 +1645,7 @@ async fn api_model_action(
                 {
                     tracing::warn!(error = %err, "failed to persist pinned_models to mira.toml");
                 }
+                state.telemetry.refresh_widget_snapshot_now().await;
                 json_with_cors(
                     &headers,
                     StatusCode::OK,
@@ -1514,19 +1665,25 @@ async fn api_model_action(
             }
         }
         "release" => match state.arbiter.manual_release(model_id).await {
-            Ok(released) => json_with_cors(
-                &headers,
-                StatusCode::OK,
-                serde_json::json!({ "ok": released, "model_id": model_id }),
-            ),
+            Ok(released) => {
+                state.telemetry.refresh_widget_snapshot_now().await;
+                json_with_cors(
+                    &headers,
+                    StatusCode::OK,
+                    serde_json::json!({ "ok": released, "model_id": model_id }),
+                )
+            }
             Err(err) => json_error(&headers, StatusCode::CONFLICT, err.to_string()),
         },
         "load" => match state.arbiter.manual_load(model_id).await {
-            Ok(spec) => json_with_cors(
-                &headers,
-                StatusCode::OK,
-                serde_json::json!({ "ok": true, "model_id": spec.model_id, "port": spec.port }),
-            ),
+            Ok(spec) => {
+                state.telemetry.refresh_widget_snapshot_now().await;
+                json_with_cors(
+                    &headers,
+                    StatusCode::OK,
+                    serde_json::json!({ "ok": true, "model_id": spec.model_id, "port": spec.port }),
+                )
+            }
             Err(err) => json_error(&headers, StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
         },
         _ => json_error(
@@ -1538,16 +1695,17 @@ async fn api_model_action(
 }
 
 async fn api_list_voices(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    let cfg_snap = state.cfg_snapshot();
     let voices = state.voice.list_voices();
     json_with_cors(
         &headers,
         StatusCode::OK,
         serde_json::json!({
-            "tts_enabled": state.cfg.voice.tts.enabled,
-            "asr_enabled": state.cfg.voice.asr.enabled,
+            "tts_enabled": cfg_snap.voice.tts.enabled,
+            "asr_enabled": cfg_snap.voice.asr.enabled,
             "voices": voices,
         }),
     )
@@ -1558,7 +1716,7 @@ async fn api_voice_synthesize(
     headers: HeaderMap,
     Json(req): Json<SpeechRequest>,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match state.voice.synthesize(req).await {
@@ -1576,7 +1734,7 @@ async fn api_voice_transcribe(
     headers: HeaderMap,
     multipart: Multipart,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     handle_transcription_multipart(state, headers, multipart).await
@@ -1634,7 +1792,7 @@ async fn handle_transcription_multipart(
 }
 
 async fn api_voice_unload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     state.voice.unload_all().await;
@@ -1646,7 +1804,7 @@ async fn api_list_jobs(
     Query(q): Query<JobsQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let limit = q.limit.unwrap_or(50);
@@ -1670,7 +1828,7 @@ async fn api_get_job(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     if let Some(job) = state.jobs.get(&id) {
@@ -1692,7 +1850,7 @@ async fn api_cancel_job(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     if state.jobs.cancel_job(&id) {
@@ -1715,7 +1873,7 @@ async fn api_delete_job(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     if id.is_empty()
@@ -1770,7 +1928,7 @@ async fn api_gallery(
     Query(q): Query<JobsQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let limit = q.limit.unwrap_or(24).clamp(1, 100);
@@ -1852,7 +2010,7 @@ async fn api_job_events(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let Some(rx) = state.jobs.subscribe(&id) else {
@@ -1879,7 +2037,7 @@ async fn api_job_events(
 }
 
 async fn api_list_workflows(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let workflows = state.ledger.list_workflows(50).unwrap_or_default();
@@ -1895,7 +2053,7 @@ async fn api_run_workflow(
     headers: HeaderMap,
     Json(req): Json<WorkflowRunRequest>,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match state.wsl.spawn_workflow_job(req) {
@@ -1917,7 +2075,7 @@ async fn api_generate_image(
     headers: HeaderMap,
     Json(req): Json<ImageGenRequest>,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match dispatch_image_job(&state, req) {
@@ -1939,7 +2097,7 @@ async fn api_generate_video(
     headers: HeaderMap,
     Json(req): Json<VideoGenRequest>,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match dispatch_video_job(&state, req) {
@@ -1961,7 +2119,7 @@ async fn api_generate_music(
     headers: HeaderMap,
     Json(req): Json<MusicGenRequest>,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match state.mac_mlx.spawn_music_job(req) {
@@ -1979,7 +2137,7 @@ async fn api_generate_music(
 }
 
 async fn api_colab_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let detail = state.colab.probe(true).await;
@@ -1991,7 +2149,7 @@ async fn api_colab_status(State(state): State<Arc<AppState>>, headers: HeaderMap
 }
 
 async fn api_colab_workflows(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let data = state.colab.workflows_overview().await;
@@ -2003,7 +2161,7 @@ async fn api_colab_vlm_action(
     Path(action): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     if !matches!(
@@ -2029,7 +2187,7 @@ async fn api_colab_vlm_get(
     Path(action): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     if action != "status" {
@@ -2048,7 +2206,7 @@ async fn api_colab_vlm_get(
 // --- Compute Nodes CRUD & Probe Endpoints (/api/nodes*) ---
 
 async fn api_list_nodes(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let cfg_snap = state.config.read().unwrap().clone();
@@ -2065,7 +2223,7 @@ async fn api_create_node(
     headers: HeaderMap,
     Json(req): Json<NodeUpsertRequest>,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     upsert_node_inner(state, headers, None, req).await
@@ -2077,7 +2235,7 @@ async fn api_update_node(
     headers: HeaderMap,
     Json(req): Json<NodeUpsertRequest>,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     upsert_node_inner(state, headers, Some(id), req).await
@@ -2136,7 +2294,7 @@ async fn api_delete_node(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let normalized_id = id.trim().to_ascii_lowercase();
@@ -2188,7 +2346,7 @@ async fn api_probe_draft_node(
     headers: HeaderMap,
     Json(req): Json<NodeProbeRequest>,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let kind_raw = req
@@ -2244,7 +2402,7 @@ async fn api_probe_saved_node(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let (kind, node_cfg, is_active_ssh, is_active_colab) = {
@@ -2345,7 +2503,7 @@ async fn api_enhance_prompt(
     headers: HeaderMap,
     Json(req): Json<PromptEnhanceRequest>,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let raw_prompt = req.prompt.trim();
@@ -2473,7 +2631,7 @@ async fn api_music_prompt(
     headers: HeaderMap,
     Json(req): Json<MusicPromptRequest>,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let idea = req.idea.trim();
@@ -2636,7 +2794,7 @@ async fn api_colab_wake(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let opts: ColabWakeOptions = if body.is_empty() {
@@ -2654,23 +2812,29 @@ async fn api_colab_wake(
         }
     };
     match state.colab.wake(opts).await {
-        Ok(res) => json_with_cors(&headers, StatusCode::OK, res),
+        Ok(res) => {
+            state.telemetry.refresh_widget_snapshot_now().await;
+            json_with_cors(&headers, StatusCode::OK, res)
+        }
         Err(err) => json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
     }
 }
 
 async fn api_colab_stop(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match state.colab.stop().await {
-        Ok(res) => json_with_cors(&headers, StatusCode::OK, res),
+        Ok(res) => {
+            state.telemetry.refresh_widget_snapshot_now().await;
+            json_with_cors(&headers, StatusCode::OK, res)
+        }
         Err(err) => json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
     }
 }
 
 async fn api_colab_prepare(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match state.colab.spawn_prepare_job() {
@@ -2693,7 +2857,7 @@ async fn api_catalog(
     Query(q): Query<CatalogQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let resp = catalog::build_unified_catalog(
@@ -2716,7 +2880,7 @@ async fn api_catalog_add(
     headers: HeaderMap,
     Json(req): Json<CatalogAddRequest>,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let entry = match catalog::validate_add_request(&req) {
@@ -2819,7 +2983,7 @@ async fn api_catalog_delete_item(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
 
@@ -2901,7 +3065,7 @@ async fn api_catalog_delete_item(
 }
 
 async fn api_wsl_probe(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let snap = state.wsl.probe_gpu(None).await;
@@ -2913,15 +3077,18 @@ async fn api_wsl_probe(State(state): State<Arc<AppState>>, headers: HeaderMap) -
 }
 
 async fn api_wsl_unload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match state.wsl.unload_warm_worker().await {
-        Ok(snap) => json_with_cors(
-            &headers,
-            StatusCode::OK,
-            serde_json::to_value(snap).unwrap_or_default(),
-        ),
+        Ok(snap) => {
+            state.telemetry.refresh_widget_snapshot_now().await;
+            json_with_cors(
+                &headers,
+                StatusCode::OK,
+                serde_json::to_value(snap).unwrap_or_default(),
+            )
+        }
         Err(err) => json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
     }
 }
@@ -2931,10 +3098,17 @@ async fn api_wsl_cache(
     Query(q): Query<CacheQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match state.wsl.inspect_cache(q.prune.unwrap_or(false)).await {
+    if q.prune == Some(true) {
+        return json_error(
+            &headers,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "use POST /api/wsl/cache to prune remote cache",
+        );
+    }
+    match state.wsl.inspect_cache(false).await {
         Ok(report) => json_with_cors(
             &headers,
             StatusCode::OK,
@@ -2945,7 +3119,7 @@ async fn api_wsl_cache(
 }
 
 async fn api_wsl_cache_prune(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match state.wsl.inspect_cache(true).await {
@@ -2959,7 +3133,7 @@ async fn api_wsl_cache_prune(State(state): State<Arc<AppState>>, headers: Header
 }
 
 async fn api_telemetry_stream(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let initial = state.telemetry.collect_once().await;
@@ -2987,7 +3161,7 @@ async fn api_telemetry_stream(State(state): State<Arc<AppState>>, headers: Heade
 }
 
 async fn api_ledger_summary(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !check_api_access(&headers, &state.cfg.server.api_key) {
+    if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match state.ledger.summary() {
@@ -3006,6 +3180,9 @@ async fn api_serve_artifact(
     Query(q): Query<ArtifactQuery>,
     headers: HeaderMap,
 ) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
     if job_id.is_empty()
         || filename.is_empty()
         || job_id.contains("..")
@@ -3019,6 +3196,15 @@ async fn api_serve_artifact(
     }
     let job_dir = state.outputs_dir.join(&job_id);
     let src_path = job_dir.join(&filename);
+    let Ok(canon_root) = std::fs::canonicalize(&state.outputs_dir) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(canon_src) = std::fs::canonicalize(&src_path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !canon_src.starts_with(&canon_root) || !canon_src.is_file() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
 
     if let Some(raw_fmt) = q.format.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let Some(fmt) = AudioExportFormat::parse(raw_fmt) else {
@@ -3127,13 +3313,14 @@ async fn api_serve_artifact(
         };
     }
 
-    match tokio::fs::read(&src_path).await {
+    match tokio::fs::read(&canon_src).await {
         Ok(bytes) => {
-            let mime = mime_guess::from_path(&src_path).first_or_octet_stream();
+            let mime = mime_guess::from_path(&canon_src).first_or_octet_stream();
             let mut resp = (StatusCode::OK, bytes).into_response();
             if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
                 resp.headers_mut().insert(header::CONTENT_TYPE, hv);
             }
+            cors_headers(&headers, resp.headers_mut());
             resp
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
@@ -3876,7 +4063,7 @@ mod tests {
         let live_config = Arc::new(RwLock::new(cfg.clone()));
         let telemetry = TelemetryHub::new(Arc::clone(&arbiter), Arc::clone(&ledger), false, false);
         let jobs = JobRegistry::new();
-        let voice = VoiceManager::new(cfg.clone(), Arc::clone(&ledger));
+        let voice = VoiceManager::new(Arc::clone(&live_config), Arc::clone(&ledger));
         let wsl = WslRunner::new(
             Arc::clone(&live_config),
             Arc::clone(&jobs),
@@ -3884,7 +4071,7 @@ mod tests {
             Arc::clone(&telemetry),
         );
         let mac_mlx = MacMlxRunner::new(
-            &cfg,
+            Arc::clone(&live_config),
             Arc::clone(&arbiter),
             Arc::clone(&jobs),
             Arc::clone(&ledger),
@@ -3899,9 +4086,9 @@ mod tests {
         let catalog = CatalogStore::new(dir.join("models.json"), dir.join("mac-mlx"));
 
         let state = Arc::new(AppState {
-            cfg: cfg.clone(),
             config_path: cfg_path.clone(),
             config: live_config,
+            session_token: AppState::new_session_token(),
             outputs_dir: outputs_dir.clone(),
             arbiter,
             ledger,
@@ -4049,6 +4236,7 @@ mod tests {
             .get(format!(
                 "{base}/api/artifacts/mus-test01/track.wav?format=ogg"
             ))
+            .bearer_auth(&cfg.server.api_key)
             .send()
             .await
             .unwrap();
@@ -4062,6 +4250,7 @@ mod tests {
             .get(format!(
                 "{base}/api/artifacts/mus-test01/track.wav?format=flac"
             ))
+            .bearer_auth(&cfg.server.api_key)
             .send()
             .await
             .unwrap();
@@ -4337,7 +4526,7 @@ mod tests {
         let live_config = Arc::new(RwLock::new(cfg.clone()));
         let telemetry = TelemetryHub::new(Arc::clone(&arbiter), Arc::clone(&ledger), false, true);
         let jobs = JobRegistry::new();
-        let voice = VoiceManager::new(cfg.clone(), Arc::clone(&ledger));
+        let voice = VoiceManager::new(Arc::clone(&live_config), Arc::clone(&ledger));
         let wsl = WslRunner::new(
             Arc::clone(&live_config),
             Arc::clone(&jobs),
@@ -4345,7 +4534,7 @@ mod tests {
             Arc::clone(&telemetry),
         );
         let mac_mlx = MacMlxRunner::new(
-            &cfg,
+            Arc::clone(&live_config),
             Arc::clone(&arbiter),
             Arc::clone(&jobs),
             Arc::clone(&ledger),
@@ -4361,9 +4550,9 @@ mod tests {
         let catalog = CatalogStore::new(dir.join("models.json"), dir.join("mac-mlx"));
 
         let state = Arc::new(AppState {
-            cfg: cfg.clone(),
             config_path: cfg_path.clone(),
             config: live_config,
+            session_token: AppState::new_session_token(),
             outputs_dir,
             arbiter,
             ledger,
@@ -4410,6 +4599,7 @@ mod tests {
         // 2. GET /api/version & GET /api/overview/charts respond cleanly
         let ver: serde_json::Value = client
             .get(format!("{base}/api/version"))
+            .bearer_auth(&cfg.server.api_key)
             .send()
             .await
             .unwrap()
@@ -4424,6 +4614,7 @@ mod tests {
 
         let charts: serde_json::Value = client
             .get(format!("{base}/api/overview/charts"))
+            .bearer_auth(&cfg.server.api_key)
             .send()
             .await
             .unwrap()
@@ -4437,6 +4628,7 @@ mod tests {
         // 2b. GET /api/nodes exposes Colab priority, fallback timeout & idle timeout
         let nodes_json: serde_json::Value = client
             .get(format!("{base}/api/nodes"))
+            .bearer_auth(&cfg.server.api_key)
             .send()
             .await
             .unwrap()
@@ -4459,6 +4651,7 @@ mod tests {
         // 2c. POST /api/prompts/music rejects empty brief with 400
         let empty_music = client
             .post(format!("{base}/api/prompts/music"))
+            .bearer_auth(&cfg.server.api_key)
             .json(&serde_json::json!({ "idea": "   " }))
             .send()
             .await
@@ -4735,7 +4928,7 @@ mod tests {
         let live_config = Arc::new(RwLock::new(cfg.clone()));
         let telemetry = TelemetryHub::new(Arc::clone(&arbiter), Arc::clone(&ledger), false, true);
         let jobs = JobRegistry::new();
-        let voice = VoiceManager::new(cfg.clone(), Arc::clone(&ledger));
+        let voice = VoiceManager::new(Arc::clone(&live_config), Arc::clone(&ledger));
         let wsl = WslRunner::new(
             Arc::clone(&live_config),
             Arc::clone(&jobs),
@@ -4743,7 +4936,7 @@ mod tests {
             Arc::clone(&telemetry),
         );
         let mac_mlx = MacMlxRunner::new(
-            &cfg,
+            Arc::clone(&live_config),
             Arc::clone(&arbiter),
             Arc::clone(&jobs),
             Arc::clone(&ledger),
@@ -4758,9 +4951,9 @@ mod tests {
         );
         let catalog = CatalogStore::new(dir.join("models.json"), dir.join("mac-mlx"));
         let state = Arc::new(AppState {
-            cfg: cfg.clone(),
             config_path: cfg_path,
             config: live_config,
+            session_token: AppState::new_session_token(),
             outputs_dir: outputs_dir.clone(),
             arbiter,
             ledger,
@@ -4958,6 +5151,216 @@ mod tests {
 
         server.abort();
         gate_server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn zero_trust_local_boundary_blocks_bypass_cors_csrf_and_symlink_escape() {
+        assert!(is_loopback_host("127.0.0.1:8003"));
+        assert!(is_loopback_host("localhost:8003"));
+        assert!(is_loopback_host("[::1]:8003"));
+        assert!(!is_loopback_host("localhost.evil.com:8003"));
+        assert!(!is_loopback_host("127.0.0.1.evil.com"));
+
+        assert!(is_valid_loopback_origin("http://127.0.0.1:8003"));
+        assert!(is_valid_loopback_origin("http://localhost:8003"));
+        assert!(is_valid_loopback_origin("http://[::1]:8003"));
+        assert!(!is_valid_loopback_origin("http://localhost.evil.com"));
+        assert!(!is_valid_loopback_origin("https://attacker.example"));
+
+        let dir = std::env::temp_dir().join(format!("mira-sec-{}", Uuid::new_v4()));
+        let outputs_dir = dir.join("outputs");
+        let job_dir = outputs_dir.join("job-sec1");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        let ok_file = job_dir.join("ok.txt");
+        std::fs::write(&ok_file, b"hello").unwrap();
+        let outside_secret = dir.join("secret.txt");
+        std::fs::write(&outside_secret, b"TOP_SECRET").unwrap();
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(&outside_secret, job_dir.join("escape.txt"));
+        }
+
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "mira-secret-unit-key".to_string();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let live_config = Arc::new(RwLock::new(cfg.clone()));
+        let telemetry = TelemetryHub::new(Arc::clone(&arbiter), Arc::clone(&ledger), false, false);
+        let jobs = JobRegistry::new();
+        let voice = VoiceManager::new(Arc::clone(&live_config), Arc::clone(&ledger));
+        let wsl = WslRunner::new(
+            Arc::clone(&live_config),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            Arc::clone(&telemetry),
+        );
+        let mac_mlx = MacMlxRunner::new(
+            Arc::clone(&live_config),
+            Arc::clone(&arbiter),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+        );
+        let colab = ColabClient::new(
+            Arc::clone(&live_config),
+            Arc::clone(&telemetry),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            outputs_dir.clone(),
+        );
+        let catalog = CatalogStore::new(dir.join("models.json"), dir.join("mac-mlx"));
+        let state = Arc::new(AppState {
+            config_path: dir.join("mira.toml"),
+            config: live_config,
+            session_token: AppState::new_session_token(),
+            outputs_dir: outputs_dir.clone(),
+            arbiter,
+            ledger,
+            telemetry,
+            jobs,
+            voice,
+            wsl,
+            mac_mlx,
+            colab,
+            catalog,
+            update_cache: Arc::new(tokio::sync::RwLock::new(None)),
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. Unauthenticated /api/*, /api/artifacts/*, /v1/models rejected with 401
+        assert_eq!(
+            client
+                .get(format!("{base}/api/version"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/artifacts/job-sec1/ok.txt"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/models"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 2. Forged localhost.evil.com Origin must NOT be reflected in CORS and must be 401
+        let evil = client
+            .get(format!("{base}/api/nodes"))
+            .header(header::ORIGIN, "http://localhost.evil.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            evil.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+
+        // 3. GET / on loopback sets HttpOnly SameSite=Strict session cookie & CSP header
+        let idx = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(idx.status(), StatusCode::OK);
+        assert!(idx.headers().get(header::CONTENT_SECURITY_POLICY).is_some());
+        let set_cookie = idx
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("GET / on loopback must set session cookie")
+            .to_string();
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // 4. Valid loopback session cookie grants seamless WebUI access to /api/*, /v1/models, /api/artifacts/*
+        let ver_cookie = client
+            .get(format!("{base}/api/version"))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ver_cookie.status(), StatusCode::OK);
+        let models_cookie = client
+            .get(format!("{base}/v1/models"))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(models_cookie.status(), StatusCode::OK);
+        let art_cookie = client
+            .get(format!("{base}/api/artifacts/job-sec1/ok.txt"))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(art_cookie.status(), StatusCode::OK);
+
+        // 5. Session cookie with attacker Origin (CSRF) or Host (DNS Rebinding) is rejected with 401
+        let csrf = client
+            .get(format!("{base}/api/version"))
+            .header(header::COOKIE, &cookie_pair)
+            .header(header::ORIGIN, "http://localhost.evil.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf.status(), StatusCode::UNAUTHORIZED);
+
+        let rebind = client
+            .get(format!("{base}/api/version"))
+            .header(header::COOKIE, &cookie_pair)
+            .header(header::HOST, "attacker.example:8003")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebind.status(), StatusCode::UNAUTHORIZED);
+
+        // 6. GET /api/wsl/cache?prune=true rejected with 405
+        let get_prune = client
+            .get(format!("{base}/api/wsl/cache?prune=true"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_prune.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // 7. Symlink escaping outputs_dir rejected with 403 Forbidden
+        #[cfg(unix)]
+        {
+            let escape = client
+                .get(format!("{base}/api/artifacts/job-sec1/escape.txt"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(escape.status(), StatusCode::FORBIDDEN);
+        }
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -10,17 +10,17 @@ html[data-theme="light"] {
   --nav-active-bg: #1C1917;
   --nav-active-indicator: transparent;
   --nav-active-fg: #FFFFFF;
-  --amber: #C47B29;
-  --amber-soft: rgba(196, 123, 41, 0.12);
-  --cta-bg: #C47619;
-  --cta-hover: #AA6210;
-  --green: #2D8A4E;
-  --green-soft: rgba(45, 138, 78, 0.11);
-  --red: #C93B32;
-  --red-soft: rgba(201, 59, 50, 0.11);
+  --amber: #B46A1A;
+  --amber-soft: rgba(180, 106, 26, 0.12);
+  --cta-bg: #9E5A0E;
+  --cta-hover: #874B0A;
+  --green: #227641;
+  --green-soft: rgba(34, 118, 65, 0.11);
+  --red: #B8322A;
+  --red-soft: rgba(184, 50, 42, 0.11);
   --text-primary: #1C1917;
-  --text-secondary: #57534E;
-  --text-tertiary: #87817B;
+  --text-secondary: #524E49;
+  --text-tertiary: #6B655F;
   --hairline: rgba(28, 25, 23, 0.07);
   --shadow-card: 0 1px 2px rgba(28, 25, 23, 0.03), 0 8px 24px rgba(28, 25, 23, 0.025);
   --shadow-float: 0 4px 20px rgba(28, 25, 23, 0.07);
@@ -38,15 +38,15 @@ html[data-theme="dark"] {
   --nav-active-fg: #FFFFFF;
   --amber: #E09843;
   --amber-soft: rgba(224, 152, 67, 0.16);
-  --cta-bg: #BE6C14;
-  --cta-hover: #D47B1B;
+  --cta-bg: #A85E10;
+  --cta-hover: #BF6D16;
   --green: #52C47B;
   --green-soft: rgba(82, 196, 123, 0.15);
   --red: #EA6A60;
   --red-soft: rgba(234, 106, 96, 0.15);
   --text-primary: #F4F4F6;
-  --text-secondary: #A9A9B4;
-  --text-tertiary: #7B7B86;
+  --text-secondary: #B4B4BF;
+  --text-tertiary: #92929D;
   --hairline: rgba(255, 255, 255, 0.07);
   --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.22), 0 8px 24px rgba(0, 0, 0, 0.14);
   --shadow-float: 0 8px 28px rgba(0, 0, 0, 0.35);
@@ -181,7 +181,8 @@ button:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
 
 .nav-item.active .nav-ico { opacity: 1; }
 .nav-label { flex: 1; }
-.nav-key { font-size: 11px; opacity: 0.45; font-variant-numeric: tabular-nums; }
+.nav-key { font-size: 11px; color: var(--text-tertiary); font-variant-numeric: tabular-nums; }
+.nav-item.active .nav-key { color: rgba(255, 255, 255, 0.78); }
 
 .sidebar-footer {
   position: relative;
@@ -482,10 +483,11 @@ button:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
 
 .chart-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-height: 40px;
 }
 
 .chart-title {
@@ -550,6 +552,9 @@ button:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
   fill: var(--text-tertiary);
   font-size: 9.5px;
   font-variant-numeric: tabular-nums;
+}
+.chart-axis-text.is-green {
+  fill: var(--green);
 }
 
 .chart-bar-label {
@@ -1260,9 +1265,9 @@ th { font-size: 11px; color: var(--text-tertiary); font-weight: 600; }
   font-weight: 600;
 }
 .chip-enhance:hover {
-  background: var(--amber);
+  background: var(--cta-bg);
   color: #fff;
-  border-color: var(--amber);
+  border-color: var(--cta-bg);
 }
 .chip-enhance:disabled {
   opacity: 0.55;

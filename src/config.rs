@@ -385,25 +385,37 @@ impl MiraConfig {
                 }
             }
         }
-        if let Some(exe) = exe {
-            for ancestor in exe.ancestors().skip(1) {
-                let candidate = ancestor.join("workers");
-                if has_bundled_workers(&candidate) {
-                    return candidate;
+        if let Ok(env_dir) = std::env::var("MIRA_WORKERS_DIR") {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                let path = expand_tilde(trimmed);
+                if has_bundled_workers(&path) {
+                    return path;
                 }
-                let resources_candidate = ancestor.join("Resources").join("workers");
+            }
+        }
+        if let Some(exe) = exe {
+            // 1) Bundled macOS app layout: Contents/Helpers/mira -> Contents/Resources/workers
+            if let Some(contents_dir) = exe.parent().and_then(|p| p.parent()) {
+                let resources_candidate = contents_dir.join("Resources").join("workers");
                 if has_bundled_workers(&resources_candidate) {
                     return resources_candidate;
                 }
             }
-        }
-        if let Some(cwd) = cwd {
-            for ancestor in cwd.ancestors() {
+            // 2) Cargo dev checkout only: exe under target/{debug,release}/mira with Cargo.toml at repo root
+            for ancestor in exe.ancestors().skip(1).take(4) {
                 let candidate = ancestor.join("workers");
-                if has_bundled_workers(&candidate) {
+                if ancestor.join("Cargo.toml").is_file() && has_bundled_workers(&candidate) {
                     return candidate;
                 }
             }
+        }
+        // 3) Cargo dev checkout via explicit cwd root only (never walk arbitrary untrusted cwd ancestors)
+        if let Some(cwd) = cwd
+            && cwd.join("Cargo.toml").is_file()
+            && has_bundled_workers(&cwd.join("workers"))
+        {
+            return cwd.join("workers");
         }
         let target = expand_tilde(&self.storage.data_dir).join("workers");
         if let Err(err) = crate::workers_embed::ensure_embedded_workers(&target) {
@@ -654,7 +666,17 @@ mod tests {
         let from_bundle = cfg.resolve_workers_dir_with(Some(&app_helpers_bin), Some(&fake_cwd));
         assert_eq!(from_bundle, app_resources_workers);
 
-        // 3) Explicit [storage].workers_dir takes highest precedence when it exists.
+        // 3) Untrusted cwd ancestor containing workers/ (without Cargo.toml) MUST NOT hijack embedded workers.
+        let untrusted_workers = root.join("workers");
+        fs::create_dir_all(&untrusted_workers).unwrap();
+        fs::write(untrusted_workers.join("tts_worker.py"), "# hijacked\n").unwrap();
+        let nested_cwd = root.join("nested").join("workdir");
+        fs::create_dir_all(&nested_cwd).unwrap();
+        let isolated_against_hijack =
+            cfg.resolve_workers_dir_with(Some(&fake_bin), Some(&nested_cwd));
+        assert_eq!(isolated_against_hijack, data_dir.join("workers"));
+
+        // 4) Explicit [storage].workers_dir takes highest precedence when it exists.
         let custom_dir = root.join("custom-workers");
         fs::create_dir_all(&custom_dir).unwrap();
         cfg.storage.workers_dir = Some(custom_dir.to_string_lossy().into_owned());

@@ -27,13 +27,27 @@ func testParseServerConfig() {
     #expect(cfg.displayAddress == "127.0.0.1:9010")
 }
 
-@Test("Falls back to default 127.0.0.1:8003 and splash token when config is missing or empty")
+@Test("Falls back to default 127.0.0.1:8003 and mira token when config is missing or empty")
 func testDefaultFallbackConfig() {
     let cfg = MiraConfig.parse(toml: "# empty file\n")
     #expect(cfg.host == "127.0.0.1")
     #expect(cfg.port == 8003)
-    #expect(cfg.apiKey == "splash")
+    #expect(cfg.apiKey == "mira")
     #expect(cfg.baseURL.absoluteString == "http://127.0.0.1:8003")
+}
+
+@Test("Constructs valid URLs for IPv6 loopback hosts and percent-encodes model paths safely")
+func testIPv6AndPathEncodingSafety() {
+    let ipv6 = MiraConfig(host: "::1", port: 8003, apiKey: "mira-test")
+    #expect(ipv6.displayAddress == "[::1]:8003")
+    #expect(ipv6.baseURL.absoluteString == "http://[::1]:8003")
+    #expect(ipv6.endpointURL("/api/overview?force=true").absoluteString == "http://[::1]:8003/api/overview?force=true")
+
+    let bracketed = MiraConfig(host: "[::1]", port: 8009, apiKey: "mira-test")
+    #expect(bracketed.baseURL.absoluteString == "http://[::1]:8009")
+
+    let encoded = MiraAPIClient.encodePathPreservingSlashes("org/model #1?v=2")
+    #expect(encoded == "org/model%20%231%3Fv=2")
 }
 
 @Test("Decodes real Mira SSE telemetry snapshot and /api/overview JSON contract")

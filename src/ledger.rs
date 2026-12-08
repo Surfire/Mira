@@ -142,7 +142,8 @@ enum LedgerCmd {
     UpsertJob(Box<JobRecord>),
     UpsertWorkflow(Box<WorkflowRecord>),
     RecordTelemetry(TelemetrySample),
-    DeleteJob(String),
+    DeleteJob(String, Option<tokio::sync::oneshot::Sender<()>>),
+    Flush(tokio::sync::oneshot::Sender<()>),
 }
 
 pub struct Ledger {
@@ -193,7 +194,20 @@ impl Ledger {
                             }
                             r
                         }
-                        LedgerCmd::DeleteJob(id) => delete_job_rows(&write_conn, &id),
+                        LedgerCmd::DeleteJob(id, ack) => {
+                            let r = delete_job_rows(&write_conn, &id);
+                            if let Some(tx) = ack {
+                                let _ = tx.send(());
+                            }
+                            r
+                        }
+                        LedgerCmd::Flush(ack) => {
+                            let r = write_conn
+                                .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+                                .map_err(anyhow::Error::from);
+                            let _ = ack.send(());
+                            r
+                        }
                     };
                     if let Err(err) = res {
                         warn!(%err, "ledger write error");
@@ -229,7 +243,22 @@ impl Ledger {
     }
 
     pub async fn delete_job(&self, job_id: &str) {
-        let _ = self.tx.send(LedgerCmd::DeleteJob(job_id.to_string())).await;
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .send(LedgerCmd::DeleteJob(job_id.to_string(), Some(ack_tx)))
+            .await
+            .is_ok()
+        {
+            let _ = ack_rx.await;
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        if self.tx.send(LedgerCmd::Flush(ack_tx)).await.is_ok() {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), ack_rx).await;
+        }
     }
 
     pub fn record_telemetry_async(&self, sample: TelemetrySample) {

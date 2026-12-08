@@ -2,7 +2,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -13,6 +13,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::arbiter::terminate_process_group;
 use crate::config::{MiraConfig, expand_tilde, parse_duration_secs};
 use crate::ledger::{JobRecord, Ledger};
 
@@ -133,10 +134,7 @@ struct ManagedWorker {
 }
 
 pub struct VoiceManager {
-    cfg: MiraConfig,
-    workers_dir: PathBuf,
-    voices_dir: PathBuf,
-    outputs_dir: PathBuf,
+    config: Arc<RwLock<MiraConfig>>,
     ledger: Arc<Ledger>,
     http: reqwest::Client,
     tts_worker: AsyncMutex<Option<ManagedWorker>>,
@@ -144,19 +142,13 @@ pub struct VoiceManager {
 }
 
 impl VoiceManager {
-    pub fn new(cfg: MiraConfig, ledger: Arc<Ledger>) -> Arc<Self> {
-        let workers_dir = cfg.resolve_workers_dir();
-        let voices_dir = expand_tilde(&cfg.storage.voices_dir);
-        let outputs_dir = expand_tilde(&cfg.storage.outputs_dir);
+    pub fn new(config: Arc<RwLock<MiraConfig>>, ledger: Arc<Ledger>) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .no_proxy()
             .build()
             .expect("failed to build voice reqwest client");
         Arc::new(Self {
-            cfg,
-            workers_dir,
-            voices_dir,
-            outputs_dir,
+            config,
             ledger,
             http,
             tts_worker: AsyncMutex::new(None),
@@ -164,11 +156,17 @@ impl VoiceManager {
         })
     }
 
+    fn cfg_snapshot(&self) -> MiraConfig {
+        self.config.read().unwrap().clone()
+    }
+
     /// Discover cloned voice profiles under `~/.local/share/mira/voices/<id>/` plus built-in CustomVoice presets.
     pub fn list_voices(&self) -> Vec<VoiceProfile> {
+        let cfg = self.cfg_snapshot();
+        let voices_dir = expand_tilde(&cfg.storage.voices_dir);
         let mut out = Vec::new();
-        if self.voices_dir.is_dir()
-            && let Ok(entries) = fs::read_dir(&self.voices_dir)
+        if voices_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&voices_dir)
         {
             let mut dirs: Vec<PathBuf> = entries
                 .filter_map(|e| e.ok().map(|e| e.path()))
@@ -246,7 +244,8 @@ impl VoiceManager {
     }
 
     async fn ensure_tts_worker(&self) -> Result<u16> {
-        if !self.cfg.voice.tts.enabled {
+        let cfg = self.cfg_snapshot();
+        if !cfg.voice.tts.enabled {
             return Err(anyhow!("TTS worker is disabled in mira.toml"));
         }
         let mut slot = self.tts_worker.lock().await;
@@ -257,18 +256,18 @@ impl VoiceManager {
             *slot = None;
         }
 
-        let py = expand_tilde(&self.cfg.voice.tts.python_bin);
+        let py = expand_tilde(&cfg.voice.tts.python_bin);
         if !py.is_file() {
             return Err(anyhow!("TTS python binary not found: {}", py.display()));
         }
-        let script = self.workers_dir.join("tts_worker.py");
+        let script = cfg.resolve_workers_dir().join("tts_worker.py");
         if !script.is_file() {
             return Err(anyhow!("tts_worker.py not found at {}", script.display()));
         }
         let port = Self::alloc_loopback_port()?;
-        let idle_secs = parse_duration_secs(&self.cfg.voice.tts.idle_unload, 600);
-        let clone_dir = expand_tilde(&self.cfg.voice.tts.clone_model_dir);
-        let custom_dir = expand_tilde(&self.cfg.voice.tts.custom_voice_model_dir);
+        let idle_secs = parse_duration_secs(&cfg.voice.tts.idle_unload, 600);
+        let clone_dir = expand_tilde(&cfg.voice.tts.clone_model_dir);
+        let custom_dir = expand_tilde(&cfg.voice.tts.custom_voice_model_dir);
 
         info!(port, script = %script.display(), "starting isolated TTS worker");
         let mut cmd = Command::new(&py);
@@ -283,7 +282,12 @@ impl VoiceManager {
             .arg(idle_secs.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
         for key in [
             "ALL_PROXY",
             "HTTPS_PROXY",
@@ -296,7 +300,7 @@ impl VoiceManager {
         }
         let mut child = cmd.spawn().context("failed to spawn tts_worker.py")?;
         if let Err(err) = self.wait_worker_health(port, &mut child, 45).await {
-            let _ = child.kill().await;
+            terminate_process_group(&mut child).await;
             return Err(err);
         }
         *slot = Some(ManagedWorker { port, child });
@@ -304,7 +308,8 @@ impl VoiceManager {
     }
 
     async fn ensure_asr_worker(&self) -> Result<u16> {
-        if !self.cfg.voice.asr.enabled {
+        let cfg = self.cfg_snapshot();
+        if !cfg.voice.asr.enabled {
             return Err(anyhow!("ASR worker is disabled in mira.toml"));
         }
         let mut slot = self.asr_worker.lock().await;
@@ -315,17 +320,17 @@ impl VoiceManager {
             *slot = None;
         }
 
-        let py = expand_tilde(&self.cfg.voice.asr.python_bin);
+        let py = expand_tilde(&cfg.voice.asr.python_bin);
         if !py.is_file() {
             return Err(anyhow!("ASR python binary not found: {}", py.display()));
         }
-        let script = self.workers_dir.join("asr_worker.py");
+        let script = cfg.resolve_workers_dir().join("asr_worker.py");
         if !script.is_file() {
             return Err(anyhow!("asr_worker.py not found at {}", script.display()));
         }
         let port = Self::alloc_loopback_port()?;
-        let idle_secs = parse_duration_secs(&self.cfg.voice.asr.idle_unload, 600);
-        let model = expand_tilde(&self.cfg.voice.asr.model_id);
+        let idle_secs = parse_duration_secs(&cfg.voice.asr.idle_unload, 600);
+        let model = expand_tilde(&cfg.voice.asr.model_id);
 
         info!(port, script = %script.display(), "starting isolated ASR worker");
         let mut cmd = Command::new(&py);
@@ -338,7 +343,12 @@ impl VoiceManager {
             .arg(idle_secs.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
         for key in [
             "ALL_PROXY",
             "HTTPS_PROXY",
@@ -351,7 +361,7 @@ impl VoiceManager {
         }
         let mut child = cmd.spawn().context("failed to spawn asr_worker.py")?;
         if let Err(err) = self.wait_worker_health(port, &mut child, 45).await {
-            let _ = child.kill().await;
+            terminate_process_group(&mut child).await;
             return Err(err);
         }
         *slot = Some(ManagedWorker { port, child });
@@ -406,10 +416,10 @@ impl VoiceManager {
 
     pub async fn shutdown(&self) {
         if let Some(mut w) = self.tts_worker.lock().await.take() {
-            let _ = w.child.kill().await;
+            terminate_process_group(&mut w.child).await;
         }
         if let Some(mut w) = self.asr_worker.lock().await.take() {
-            let _ = w.child.kill().await;
+            terminate_process_group(&mut w.child).await;
         }
     }
 
@@ -432,9 +442,10 @@ impl VoiceManager {
                 ref_text: None,
             });
 
+        let cfg = self.cfg_snapshot();
         let tts_port = self.ensure_tts_worker().await?;
         let job_id = format!("tts-{}", &Uuid::new_v4().to_string()[..8]);
-        let job_dir = self.outputs_dir.join(&job_id);
+        let job_dir = expand_tilde(&cfg.storage.outputs_dir).join(&job_id);
         fs::create_dir_all(&job_dir)?;
 
         let started = Instant::now();
@@ -445,9 +456,7 @@ impl VoiceManager {
             1
         };
         let base_seed = req.seed.unwrap_or(102515);
-        let temp = req
-            .temperature
-            .unwrap_or(self.cfg.voice.tts.default_temperature);
+        let temp = req.temperature.unwrap_or(cfg.voice.tts.default_temperature);
 
         let mut best_path: Option<PathBuf> = None;
         let mut best_dur = 0.0f64;
@@ -644,7 +653,7 @@ impl VoiceManager {
         language: &str,
     ) -> Result<TranscriptionResult> {
         let job_id = format!("asr-{}", &Uuid::new_v4().to_string()[..8]);
-        let job_dir = self.outputs_dir.join(&job_id);
+        let job_dir = expand_tilde(&self.cfg_snapshot().storage.outputs_dir).join(&job_id);
         fs::create_dir_all(&job_dir)?;
 
         let ext = Path::new(filename)
