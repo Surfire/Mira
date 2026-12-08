@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::{MiraConfig, NodeConfig, expand_tilde};
@@ -39,6 +39,8 @@ pub const SULPHUR3_VIDEO_UNET: &str = "s3.safetensors";
 pub const H3_VIDEO_VAE_INT8: &str = "minimax_h3_video_vae_int8_convrot.safetensors";
 pub const H3_AUDIO_VAE: &str = "minimax_h3_audio_vae_fp32.safetensors";
 pub const H3_VIDEO_TURBO_LORA: &str = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors";
+
+const MAX_CONSECUTIVE_POLL_ERRORS: u32 = 3;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ColabWakeOptions {
@@ -137,6 +139,7 @@ impl ColabClient {
     ) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .no_proxy()
+            .tcp_nodelay(true)
             .build()
             .expect("failed to build colab reqwest client");
         Arc::new(Self {
@@ -269,9 +272,9 @@ impl ColabClient {
         }
     }
 
-    fn read_local_cu_ledger(&self) -> (Option<f64>, Option<f64>) {
+    async fn read_local_cu_ledger(&self) -> (Option<f64>, Option<f64>) {
         let path = self.state_dir().join("cu_ledger.json");
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = tokio::fs::read_to_string(&path).await else {
             return (None, None);
         };
         let Ok(parsed) = serde_json::from_str::<CuLedgerFile>(&raw) else {
@@ -327,48 +330,63 @@ impl ColabClient {
         guard.as_ref().and_then(|c| c.balance)
     }
 
-    fn session_log_len(&self) -> u64 {
-        fs::metadata(self.state_dir().join("session.log"))
+    async fn session_log_len(&self) -> u64 {
+        tokio::fs::metadata(self.state_dir().join("session.log"))
+            .await
             .map(|m| m.len())
             .unwrap_or(0)
     }
 
-    fn read_session_log_since(&self, offset: &mut u64) -> Vec<String> {
+    async fn read_session_log_since(&self, offset: &mut u64) -> Vec<String> {
         let path = self.state_dir().join("session.log");
-        let Ok(mut file) = fs::File::open(&path) else {
-            return Vec::new();
-        };
-        let Ok(meta) = file.metadata() else {
-            return Vec::new();
-        };
-        let len = meta.len();
-        if len < *offset {
-            // Gate truncated session.log at the start of a fresh boot.
-            *offset = 0;
+        let start_offset = *offset;
+        let res = tokio::task::spawn_blocking(move || -> (u64, Vec<String>) {
+            let Ok(mut file) = fs::File::open(&path) else {
+                return (start_offset, Vec::new());
+            };
+            let Ok(meta) = file.metadata() else {
+                return (start_offset, Vec::new());
+            };
+            let len = meta.len();
+            let mut cur = if len < start_offset {
+                // Gate truncated session.log at the start of a fresh boot.
+                0
+            } else {
+                start_offset
+            };
+            if len == cur {
+                return (cur, Vec::new());
+            }
+            if file.seek(SeekFrom::Start(cur)).is_err() {
+                return (cur, Vec::new());
+            }
+            let to_read = (len - cur).min(64 * 1024) as usize;
+            let mut buf = vec![0u8; to_read];
+            let Ok(n) = file.read(&mut buf) else {
+                return (cur, Vec::new());
+            };
+            cur += n as u64;
+            let lines = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            (cur, lines)
+        })
+        .await;
+        match res {
+            Ok((next_offset, lines)) => {
+                *offset = next_offset;
+                lines
+            }
+            Err(_) => Vec::new(),
         }
-        if len == *offset {
-            return Vec::new();
-        }
-        if file.seek(SeekFrom::Start(*offset)).is_err() {
-            return Vec::new();
-        }
-        let to_read = (len - *offset).min(64 * 1024) as usize;
-        let mut buf = vec![0u8; to_read];
-        let Ok(n) = file.read(&mut buf) else {
-            return Vec::new();
-        };
-        *offset += n as u64;
-        String::from_utf8_lossy(&buf[..n])
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(ToString::to_string)
-            .collect()
     }
 
-    fn read_session_log_tail(&self, max_lines: usize) -> Vec<String> {
+    async fn read_session_log_tail(&self, max_lines: usize) -> Vec<String> {
         let path = self.state_dir().join("session.log");
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = tokio::fs::read_to_string(&path).await else {
             return Vec::new();
         };
         let lines: Vec<String> = raw
@@ -381,9 +399,9 @@ impl ColabClient {
         lines[start..].to_vec()
     }
 
-    fn read_local_session_meta(&self) -> (Option<String>, Option<String>) {
+    async fn read_local_session_meta(&self) -> (Option<String>, Option<String>) {
         let path = self.state_dir().join("session.json");
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Ok(raw) = tokio::fs::read_to_string(&path).await else {
             return (None, None);
         };
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -449,17 +467,16 @@ impl ColabClient {
             };
         };
 
-        let (ledger_balance, cu_today) = self.read_local_cu_ledger();
-        let cli_balance = self.query_cli_balance(force_cu).await;
+        let ((ledger_balance, cu_today), cli_balance, (profile, reason), resp) = tokio::join!(
+            self.read_local_cu_ledger(),
+            self.query_cli_balance(force_cu),
+            self.read_local_session_meta(),
+            self.http
+                .get(format!("{base}/_gate/status"))
+                .timeout(Duration::from_millis(1500))
+                .send()
+        );
         let cu_balance = cli_balance.or(ledger_balance);
-        let (profile, reason) = self.read_local_session_meta();
-
-        let resp = self
-            .http
-            .get(format!("{base}/_gate/status"))
-            .timeout(Duration::from_millis(1500))
-            .send()
-            .await;
 
         let (reachable, state, gpu_model, status_json) = match resp {
             Ok(r) if r.status().is_success() => {
@@ -824,12 +841,25 @@ impl ColabClient {
 
         // If a previous stop is still draining, wait briefly before waking.
         let stop_deadline = Instant::now() + Duration::from_secs(60);
+        let mut consecutive_errors: u32 = 0;
         while status.get("state").and_then(|v| v.as_str()) == Some("stopping") {
             if Instant::now() >= stop_deadline {
                 return Err(anyhow!("Colab gate remained in 'stopping' state"));
             }
             tokio::time::sleep(self.poll_interval).await;
-            status = self.fetch_gate_status(&base).await?;
+            match self.fetch_gate_status(&base).await {
+                Ok(s) => {
+                    consecutive_errors = 0;
+                    status = s;
+                }
+                Err(err) => {
+                    consecutive_errors += 1;
+                    if consecutive_errors > MAX_CONSECUTIVE_POLL_ERRORS {
+                        return Err(err);
+                    }
+                    warn!(%err, consecutive_errors, "transient Colab gate status poll error during stopping wait; retrying");
+                }
+            }
         }
 
         let initial_state = status
@@ -847,6 +877,7 @@ impl ColabClient {
 
         // Poll /_gate/status until VM state == ready
         let vm_deadline = Instant::now() + Duration::from_secs(1200);
+        consecutive_errors = 0;
         loop {
             let st = status
                 .get("state")
@@ -860,7 +891,7 @@ impl ColabClient {
                     .get("reason")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
-                let tail = self.read_session_log_tail(12);
+                let tail = self.read_session_log_tail(12).await;
                 return Err(anyhow!("{}", format_colab_boot_failure(st, reason, &tail)));
             }
             if Instant::now() >= vm_deadline {
@@ -869,7 +900,19 @@ impl ColabClient {
                 ));
             }
             tokio::time::sleep(self.poll_interval).await;
-            status = self.fetch_gate_status(&base).await?;
+            match self.fetch_gate_status(&base).await {
+                Ok(s) => {
+                    consecutive_errors = 0;
+                    status = s;
+                }
+                Err(err) => {
+                    consecutive_errors += 1;
+                    if consecutive_errors > MAX_CONSECUTIVE_POLL_ERRORS {
+                        return Err(err);
+                    }
+                    warn!(%err, consecutive_errors, "transient Colab gate status poll error while waiting for VM; retrying");
+                }
+            }
         }
 
         // VM is ready: ensure VLM is loaded/awake
@@ -931,8 +974,26 @@ impl ColabClient {
 
         // Poll /_gate/status until VLM finishes loading
         let vlm_deadline = Instant::now() + Duration::from_secs(900);
+        let mut vlm_poll_errors: u32 = 0;
         loop {
-            status = self.fetch_gate_status(&base).await?;
+            status = match self.fetch_gate_status(&base).await {
+                Ok(s) => {
+                    vlm_poll_errors = 0;
+                    s
+                }
+                Err(err) => {
+                    vlm_poll_errors += 1;
+                    if vlm_poll_errors > MAX_CONSECUTIVE_POLL_ERRORS {
+                        return Err(err);
+                    }
+                    warn!(%err, consecutive_errors = vlm_poll_errors, "transient Colab gate status poll error while loading VLM; retrying");
+                    if Instant::now() >= vlm_deadline {
+                        return Err(anyhow!("timed out waiting for Colab VLM to become ready"));
+                    }
+                    tokio::time::sleep(self.poll_interval).await;
+                    continue;
+                }
+            };
             let st = status
                 .get("state")
                 .and_then(|v| v.as_str())
@@ -1031,14 +1092,16 @@ impl ColabClient {
 
     /// Auto-wake Colab VM if sleeping, free VLM VRAM if occupied, ensure workflow weights are fetched
     /// onto the VM, and verify ComfyUI `/system_stats` responds.
+    /// Returns `(accelerator, initial_observed_cu_used)`.
     async fn ensure_comfy_ready(
         &self,
         base: &str,
         job_id: &str,
         workflow_id: &str,
         cancel_rx: &mut watch::Receiver<bool>,
-    ) -> Result<Option<String>> {
+    ) -> Result<(Option<String>, Option<f64>)> {
         let mut accelerator: Option<String>;
+        let mut initial_cu_used: Option<f64>;
 
         // Hold wake_lock while ensuring VM is awake
         {
@@ -1047,6 +1110,7 @@ impl ColabClient {
 
             // Drain any in-progress stop first
             let stop_deadline = Instant::now() + Duration::from_secs(60);
+            let mut consecutive_errors: u32 = 0;
             while status.get("state").and_then(|v| v.as_str()) == Some("stopping") {
                 if *cancel_rx.borrow() {
                     return Err(anyhow!("cancelled by user"));
@@ -1060,10 +1124,22 @@ impl ColabClient {
                     _ = tokio::time::sleep(self.poll_interval) => {}
                     _ = cancel_rx.changed() => return Err(anyhow!("cancelled by user")),
                 }
-                status = self.fetch_gate_status(base).await?;
+                match self.fetch_gate_status(base).await {
+                    Ok(s) => {
+                        consecutive_errors = 0;
+                        status = s;
+                    }
+                    Err(err) => {
+                        consecutive_errors += 1;
+                        if consecutive_errors > MAX_CONSECUTIVE_POLL_ERRORS {
+                            return Err(err);
+                        }
+                        warn!(job_id, %err, consecutive_errors, "transient Colab status poll error during stopping drain; retrying");
+                    }
+                }
             }
 
-            let mut log_offset = self.session_log_len();
+            let mut log_offset = self.session_log_len().await;
             let mut recent_boot_lines: Vec<String> = Vec::new();
             let initial_state = status
                 .get("state")
@@ -1086,11 +1162,12 @@ impl ColabClient {
 
             let vm_deadline = Instant::now() + Duration::from_secs(1200);
             let mut last_logged_label = String::new();
+            consecutive_errors = 0;
             loop {
                 if *cancel_rx.borrow() {
                     return Err(anyhow!("cancelled by user"));
                 }
-                for line in self.read_session_log_since(&mut log_offset) {
+                for line in self.read_session_log_since(&mut log_offset).await {
                     self.jobs.push_log(job_id, format!("[colab] {line}"));
                     recent_boot_lines.push(line);
                     if recent_boot_lines.len() > 16 {
@@ -1107,6 +1184,7 @@ impl ColabClient {
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string);
                 if st == "ready" {
+                    initial_cu_used = extract_gate_cu_used(&status);
                     self.jobs.set_progress(
                         job_id,
                         30.0,
@@ -1127,7 +1205,7 @@ impl ColabClient {
                         .and_then(|v| v.as_str())
                         .unwrap_or("unknown");
                     let tail = if recent_boot_lines.is_empty() {
-                        self.read_session_log_tail(12)
+                        self.read_session_log_tail(12).await
                     } else {
                         recent_boot_lines.clone()
                     };
@@ -1164,7 +1242,19 @@ impl ColabClient {
                     _ = tokio::time::sleep(self.poll_interval) => {}
                     _ = cancel_rx.changed() => return Err(anyhow!("cancelled by user")),
                 }
-                status = self.fetch_gate_status(base).await?;
+                match self.fetch_gate_status(base).await {
+                    Ok(s) => {
+                        consecutive_errors = 0;
+                        status = s;
+                    }
+                    Err(err) => {
+                        consecutive_errors += 1;
+                        if consecutive_errors > MAX_CONSECUTIVE_POLL_ERRORS {
+                            return Err(err);
+                        }
+                        warn!(job_id, %err, consecutive_errors, "transient Colab status poll error while booting VM; retrying");
+                    }
+                }
             }
 
             // Ensure VLM releases VRAM before ComfyUI runs
@@ -1174,11 +1264,37 @@ impl ColabClient {
         // Ensure workflow weights are present on VM (/_gate/fetch for on-demand workflows like Sulphur-3)
         let fetch_deadline = Instant::now() + Duration::from_secs(900);
         let mut fetch_requested = false;
+        let mut fetch_poll_errors: u32 = 0;
         loop {
             if *cancel_rx.borrow() {
                 return Err(anyhow!("cancelled by user"));
             }
-            let status = self.fetch_gate_status(base).await?;
+            let status = match self.fetch_gate_status(base).await {
+                Ok(s) => {
+                    fetch_poll_errors = 0;
+                    s
+                }
+                Err(err) => {
+                    fetch_poll_errors += 1;
+                    if fetch_poll_errors > MAX_CONSECUTIVE_POLL_ERRORS {
+                        return Err(err);
+                    }
+                    warn!(job_id, %err, consecutive_errors = fetch_poll_errors, "transient Colab status poll error during weight fetch; retrying");
+                    if Instant::now() >= fetch_deadline {
+                        return Err(anyhow!(
+                            "timed out waiting for Colab workflow weights '{workflow_id}'"
+                        ));
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(self.poll_interval) => {}
+                        _ = cancel_rx.changed() => return Err(anyhow!("cancelled by user")),
+                    }
+                    continue;
+                }
+            };
+            if initial_cu_used.is_none() {
+                initial_cu_used = extract_gate_cu_used(&status);
+            }
             if let Some(err_str) = status
                 .pointer("/models/fetch_error")
                 .and_then(|v| v.as_str())
@@ -1270,7 +1386,7 @@ impl ColabClient {
             }
         }
 
-        Ok(accelerator)
+        Ok((accelerator, initial_cu_used))
     }
 
     /// Detect available MiniMax H3 CLIP encoder on the live Colab ComfyUI instance
@@ -1399,6 +1515,7 @@ impl ColabClient {
 
         let deadline = Instant::now() + timeout;
         let mut poll_ticks: u32 = 0;
+        let mut consecutive_errors: u32 = 0;
         let record = loop {
             if *cancel_rx.borrow() {
                 self.interrupt_comfy(base).await;
@@ -1417,20 +1534,44 @@ impl ColabClient {
                 .timeout(Duration::from_secs(15))
                 .send()
                 .await;
-            if let Ok(r) = hist_resp
-                && r.status().is_success()
-                && let Ok(hist) = r.json::<serde_json::Value>().await
-                && let Some(rec) = hist.get(&prompt_id)
-                && !rec.is_null()
-            {
-                if rec.pointer("/status/status_str").and_then(|v| v.as_str()) == Some("error") {
-                    return Err(anyhow!(
-                        "ComfyUI execution error: {}",
-                        rec.get("status").cloned().unwrap_or_default()
-                    ));
+            match hist_resp {
+                Ok(r) if r.status().is_success() => {
+                    consecutive_errors = 0;
+                    if let Ok(hist) = r.json::<serde_json::Value>().await
+                        && let Some(rec) = hist.get(&prompt_id)
+                        && !rec.is_null()
+                    {
+                        if rec.pointer("/status/status_str").and_then(|v| v.as_str())
+                            == Some("error")
+                        {
+                            return Err(anyhow!(
+                                "ComfyUI execution error: {}",
+                                rec.get("status").cloned().unwrap_or_default()
+                            ));
+                        }
+                        if rec.get("outputs").is_some() {
+                            break rec.clone();
+                        }
+                    }
                 }
-                if rec.get("outputs").is_some() {
-                    break rec.clone();
+                Ok(r) => {
+                    let code = r.status();
+                    consecutive_errors += 1;
+                    if consecutive_errors > MAX_CONSECUTIVE_POLL_ERRORS {
+                        return Err(anyhow!(
+                            "Colab ComfyUI /history/{prompt_id} failed {consecutive_errors} consecutive times (last HTTP {code})"
+                        ));
+                    }
+                    warn!(job_id, prompt_id, %code, consecutive_errors, "transient ComfyUI history HTTP error; retrying");
+                }
+                Err(err) => {
+                    consecutive_errors += 1;
+                    if consecutive_errors > MAX_CONSECUTIVE_POLL_ERRORS {
+                        return Err(anyhow!(
+                            "Colab ComfyUI /history/{prompt_id} failed {consecutive_errors} consecutive times: {err}"
+                        ));
+                    }
+                    warn!(job_id, prompt_id, %err, consecutive_errors, "transient ComfyUI history poll error; retrying");
                 }
             }
             poll_ticks = poll_ticks.saturating_add(1);
@@ -1540,10 +1681,11 @@ impl ColabClient {
         let workflow_id = if has_input { "image-edit" } else { "image-t2i" };
 
         let result: Result<(String, serde_json::Value, Vec<String>)> = async {
-            fs::create_dir_all(&local_out_dir)
+            tokio::fs::create_dir_all(&local_out_dir)
+                .await
                 .context("failed to create local job output directory")?;
 
-            let accelerator = self
+            let (accelerator, start_cu_used) = self
                 .ensure_comfy_ready(&base, &job_id, workflow_id, &mut cancel_rx)
                 .await?;
             let load_sec = round2(total_started.elapsed().as_secs_f64());
@@ -1555,7 +1697,8 @@ impl ColabClient {
             );
 
             let remote_input_image = if let Some(ref bytes) = input_bytes {
-                fs::write(local_out_dir.join("ref.png"), bytes)
+                tokio::fs::write(local_out_dir.join("ref.png"), bytes)
+                    .await
                     .context("failed to save ref.png")?;
                 self.jobs
                     .set_progress(&job_id, 40.0, "uploading reference image".to_string());
@@ -1598,9 +1741,10 @@ impl ColabClient {
                 )
                 .await?;
             let gen_sec = round2(gen_started.elapsed().as_secs_f64());
+            let observed_cu_delta = self.observe_cu_delta(&base, start_cu_used).await;
 
             let artifact_name = "output.png";
-            atomic_write_bytes(&local_out_dir.join(artifact_name), &png_bytes)?;
+            atomic_write_bytes_async(local_out_dir.join(artifact_name), png_bytes).await?;
 
             let meta = serde_json::json!({
                 "modality": "image",
@@ -1615,15 +1759,17 @@ impl ColabClient {
                 "seed": seed,
                 "gen_sec": gen_sec,
                 "load_sec": load_sec,
+                "observed_cu_delta": observed_cu_delta,
                 "has_input_image": has_input,
                 "clip_encoder": clip_name,
                 "prompt_id": prompt_id,
                 "artifact": artifact_name,
             });
-            atomic_write_bytes(
-                &local_out_dir.join("metadata.json"),
-                serde_json::to_string_pretty(&meta)?.as_bytes(),
-            )?;
+            atomic_write_bytes_async(
+                local_out_dir.join("metadata.json"),
+                serde_json::to_string_pretty(&meta)?.into_bytes(),
+            )
+            .await?;
 
             let mut artifacts = vec![format!("/api/artifacts/{job_id}/{artifact_name}")];
             if has_input {
@@ -1711,10 +1857,11 @@ impl ColabClient {
         };
 
         let result: Result<(String, serde_json::Value, Vec<String>)> = async {
-            fs::create_dir_all(&local_out_dir)
+            tokio::fs::create_dir_all(&local_out_dir)
+                .await
                 .context("failed to create local job output directory")?;
 
-            let accelerator = self
+            let (accelerator, start_cu_used) = self
                 .ensure_comfy_ready(&base, &job_id, workflow_id, &mut cancel_rx)
                 .await?;
             let load_sec = round2(total_started.elapsed().as_secs_f64());
@@ -1726,7 +1873,8 @@ impl ColabClient {
             );
 
             let remote_first_frame = if let Some(ref bytes) = input_bytes {
-                fs::write(local_out_dir.join("ref.png"), bytes)
+                tokio::fs::write(local_out_dir.join("ref.png"), bytes)
+                    .await
                     .context("failed to save ref.png")?;
                 self.jobs
                     .set_progress(&job_id, 40.0, "uploading first-frame image".to_string());
@@ -1777,9 +1925,10 @@ impl ColabClient {
                 )
                 .await?;
             let gen_sec = round2(gen_started.elapsed().as_secs_f64());
+            let observed_cu_delta = self.observe_cu_delta(&base, start_cu_used).await;
 
             let artifact_name = "output.mp4";
-            atomic_write_bytes(&local_out_dir.join(artifact_name), &mp4_bytes)?;
+            atomic_write_bytes_async(local_out_dir.join(artifact_name), mp4_bytes).await?;
 
             let meta = serde_json::json!({
                 "modality": "video",
@@ -1797,15 +1946,17 @@ impl ColabClient {
                 "seed": seed,
                 "gen_sec": gen_sec,
                 "load_sec": load_sec,
+                "observed_cu_delta": observed_cu_delta,
                 "has_input_image": has_input,
                 "clip_encoder": clip_name,
                 "prompt_id": prompt_id,
                 "artifact": artifact_name,
             });
-            atomic_write_bytes(
-                &local_out_dir.join("metadata.json"),
-                serde_json::to_string_pretty(&meta)?.as_bytes(),
-            )?;
+            atomic_write_bytes_async(
+                local_out_dir.join("metadata.json"),
+                serde_json::to_string_pretty(&meta)?.into_bytes(),
+            )
+            .await?;
 
             let mut artifacts = vec![format!("/api/artifacts/{job_id}/{artifact_name}")];
             if has_input {
@@ -1833,6 +1984,18 @@ impl ColabClient {
         .await;
     }
 
+    async fn observe_cu_delta(&self, base: &str, start_cu_used: Option<f64>) -> Option<f64> {
+        let start = start_cu_used?;
+        let status = self.fetch_gate_status(base).await.ok()?;
+        let end = extract_gate_cu_used(&status)?;
+        let delta = end - start;
+        if delta.is_finite() && delta > 0.0 {
+            Some(delta)
+        } else {
+            None
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn finalize_media_job(
         &self,
@@ -1845,13 +2008,23 @@ impl ColabClient {
         was_cancelled: bool,
     ) {
         let elapsed = started.elapsed().as_secs_f64();
-        let (status, artifacts, summary, error) = match result {
-            Ok((accel, _meta, arts)) => (
-                "succeeded".to_string(),
-                arts,
-                Some(format!("colab/{accel}")),
-                None,
-            ),
+        let gpu_seconds = round2(elapsed);
+        let (status, artifacts, summary, error, estimated_cu) = match result {
+            Ok((accel, meta, arts)) => {
+                let observed_delta = meta.get("observed_cu_delta").and_then(|v| v.as_f64());
+                let accel_ref = meta
+                    .get("accelerator")
+                    .and_then(|v| v.as_str())
+                    .or(Some(accel.as_str()));
+                let est = estimate_colab_cu(accel_ref, gpu_seconds, observed_delta);
+                (
+                    "succeeded".to_string(),
+                    arts,
+                    Some(format!("colab/{accel}")),
+                    None,
+                    Some(est),
+                )
+            }
             Err(err) => {
                 let st = if was_cancelled || err.to_string().contains("cancelled") {
                     "cancelled"
@@ -1859,7 +2032,18 @@ impl ColabClient {
                     "failed"
                 };
                 self.jobs.push_log(&job_id, format!("[colab] {st}: {err}"));
-                (st.to_string(), Vec::new(), None, Some(err.to_string()))
+                let fallback_accel = self
+                    .active_node()
+                    .and_then(|n| n.accelerator_order)
+                    .and_then(|v| v.into_iter().next());
+                let est = estimate_colab_cu(fallback_accel.as_deref(), gpu_seconds, None);
+                (
+                    st.to_string(),
+                    Vec::new(),
+                    None,
+                    Some(err.to_string()),
+                    Some(est),
+                )
             }
         };
 
@@ -1869,6 +2053,7 @@ impl ColabClient {
             model = %model,
             status = %status,
             elapsed_s = elapsed,
+            estimated_cu = ?estimated_cu,
             "Colab ComfyUI media job finished"
         );
         self.jobs
@@ -1896,8 +2081,8 @@ impl ColabClient {
                 rtf: None,
                 peak_vram_mb: None,
                 avg_power_w: None,
-                gpu_seconds: Some(round2(elapsed)),
-                estimated_cu: None,
+                gpu_seconds: Some(gpu_seconds),
+                estimated_cu,
                 artifact_path: primary_art,
                 summary,
                 error,
@@ -1907,7 +2092,17 @@ impl ColabClient {
 
     /// Spawn a tracked 0-CU Colab Google Drive cache preparation job (`minimax_colab.py prepare`).
     pub fn spawn_prepare_job(self: &Arc<Self>) -> Result<String> {
-        let (program, args) = discover_colab_prepare_command().ok_or_else(|| {
+        let discovered = if tokio::runtime::Handle::try_current().is_ok_and(|h| {
+            matches!(
+                h.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            )
+        }) {
+            tokio::task::block_in_place(discover_colab_prepare_command)
+        } else {
+            discover_colab_prepare_command()
+        };
+        let (program, args) = discovered.ok_or_else(|| {
             anyhow!(
                 "Colab cache prepare script is not installed or discoverable on this host; set MIRA_COLAB_PREPARE_SCRIPT or install a compatible Colab HTTP gate bridge"
             )
@@ -2057,6 +2252,15 @@ impl ColabClient {
     }
 }
 
+/// Async wrapper moving `discover_colab_prepare_command` onto a blocking pool thread.
+#[allow(dead_code)]
+pub async fn discover_colab_prepare_command_async() -> Option<(String, Vec<String>)> {
+    tokio::task::spawn_blocking(discover_colab_prepare_command)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Discover `(program, args)` to run `minimax_colab.py prepare` without hardcoding user-specific paths.
 pub fn discover_colab_prepare_command() -> Option<(String, Vec<String>)> {
     if let Ok(raw) = std::env::var("MIRA_COLAB_PREPARE_SCRIPT") {
@@ -2096,19 +2300,72 @@ pub fn discover_colab_prepare_command() -> Option<(String, Vec<String>)> {
         ));
     }
 
-    // Fallback to `minimax-colab` in PATH
-    if let Ok(out) = std::process::Command::new("which")
-        .arg("minimax-colab")
-        .output()
-        && out.status.success()
-    {
-        let bin = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !bin.is_empty() {
-            return Some((bin, vec!["prepare".to_string()]));
+    // Fallback to `minimax-colab` in PATH without spawning a `which` subprocess
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            let candidate = dir.join("minimax-colab");
+            if candidate.is_file() {
+                return Some((
+                    candidate.to_string_lossy().to_string(),
+                    vec!["prepare".to_string()],
+                ));
+            }
         }
     }
 
     None
+}
+
+/// Hourly Compute Unit (CU) rate by Colab GPU tier.
+pub fn colab_gpu_cu_per_hour(accelerator: Option<&str>) -> f64 {
+    let norm = accelerator.unwrap_or("").trim().to_ascii_uppercase();
+    if norm.contains("H100") {
+        13.5
+    } else if norm.contains("A100") {
+        11.8
+    } else if norm.contains("G4") {
+        8.0
+    } else if norm.contains("L4") {
+        4.8
+    } else if norm.contains("T4") {
+        1.96
+    } else {
+        6.0
+    }
+}
+
+/// Estimate real Colab Compute Units consumed by a media job.
+/// Prefers observed CU delta from Gate `/_gate/status` when present and non-negative;
+/// otherwise multiplies GPU tier hourly rate by elapsed `gpu_seconds`.
+pub fn estimate_colab_cu(
+    accelerator: Option<&str>,
+    gpu_seconds: f64,
+    observed_delta_cu: Option<f64>,
+) -> f64 {
+    if let Some(delta) = observed_delta_cu
+        && delta.is_finite()
+        && delta >= 0.0
+    {
+        return (delta * 1000.0).round() / 1000.0;
+    }
+    if !gpu_seconds.is_finite() || gpu_seconds <= 0.0 {
+        return 0.0;
+    }
+    let cu = colab_gpu_cu_per_hour(accelerator) * (gpu_seconds / 3600.0);
+    (cu * 1000.0).round() / 1000.0
+}
+
+fn extract_gate_cu_used(status: &serde_json::Value) -> Option<f64> {
+    ["/cu/session_used", "/cu/used", "/cu/today"]
+        .into_iter()
+        .find_map(|ptr| status.pointer(ptr).and_then(|v| v.as_f64()))
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+async fn atomic_write_bytes_async(dest: PathBuf, bytes: Vec<u8>) -> Result<()> {
+    tokio::task::spawn_blocking(move || atomic_write_bytes(&dest, &bytes))
+        .await
+        .context("atomic write task panicked")?
 }
 
 /// Auto-select an available H3 CLIP encoder from ComfyUI `/object_info/CLIPLoader`.
@@ -3129,5 +3386,25 @@ mod tests {
 
         let fallback = format_colab_boot_failure("failed", "kernel timeout", &[]);
         assert!(fallback.contains("kernel timeout"), "got: {fallback}");
+    }
+
+    #[test]
+    fn estimates_colab_cu_from_gpu_tier_and_prefers_observed_delta() {
+        assert_eq!(colab_gpu_cu_per_hour(Some("H100")), 13.5);
+        assert_eq!(colab_gpu_cu_per_hour(Some("A100")), 11.8);
+        assert_eq!(colab_gpu_cu_per_hour(Some("G4")), 8.0);
+        assert_eq!(colab_gpu_cu_per_hour(Some("L4")), 4.8);
+        assert_eq!(colab_gpu_cu_per_hour(Some("T4")), 1.96);
+        assert_eq!(colab_gpu_cu_per_hour(None), 6.0);
+
+        // 180s = 0.05 hr: G4 (8.0/hr) -> 0.4 CU, A100 (11.8/hr) -> 0.59 CU
+        assert_eq!(estimate_colab_cu(Some("G4"), 180.0, None), 0.4);
+        assert_eq!(estimate_colab_cu(Some("A100"), 180.0, None), 0.59);
+        assert_eq!(estimate_colab_cu(Some("H100"), 3600.0, None), 13.5);
+        // Observed CU delta takes precedence over formula estimate
+        assert_eq!(estimate_colab_cu(Some("A100"), 180.0, Some(0.3219)), 0.322);
+        // Zero / negative elapsed returns 0.0
+        assert_eq!(estimate_colab_cu(Some("T4"), 0.0, None), 0.0);
+        assert_eq!(estimate_colab_cu(Some("T4"), -5.0, None), 0.0);
     }
 }

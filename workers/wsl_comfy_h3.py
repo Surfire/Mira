@@ -832,6 +832,7 @@ class ComfyWsProgressWatcher:
         self.last_phase = ""
         self.sock: socket.socket | None = None
         self.thread: threading.Thread | None = None
+        self._rx_buf = bytearray()
 
     def start(self) -> None:
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -847,6 +848,10 @@ class ComfyWsProgressWatcher:
 
     def _recv_exact(self, n: int) -> bytes:
         buf = bytearray()
+        if self._rx_buf:
+            take = min(n, len(self._rx_buf))
+            buf.extend(self._rx_buf[:take])
+            del self._rx_buf[:take]
         while len(buf) < n and not self.stop_event.is_set():
             assert self.sock is not None
             chunk = self.sock.recv(n - len(buf))
@@ -855,10 +860,11 @@ class ComfyWsProgressWatcher:
             buf.extend(chunk)
         return bytes(buf)
 
-    def _read_frame(self) -> tuple[int, bytes] | None:
+    def _read_frame(self) -> tuple[bool, int, bytes] | None:
         hdr = self._recv_exact(2)
         if len(hdr) < 2:
             return None
+        fin = bool(hdr[0] & 0x80)
         opcode = hdr[0] & 0x0F
         masked = bool(hdr[1] & 0x80)
         length = hdr[1] & 0x7F
@@ -870,7 +876,7 @@ class ComfyWsProgressWatcher:
         payload = self._recv_exact(length)
         if masked:
             payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
-        return opcode, payload
+        return fin, opcode, payload
 
     def _run(self) -> None:
         try:
@@ -893,10 +899,14 @@ class ComfyWsProgressWatcher:
                 if not part:
                     return
                 resp += part
-            if b"101" not in resp.split(b"\r\n", 1)[0]:
+            header_bytes, leftover = resp.split(b"\r\n\r\n", 1)
+            if b"101" not in header_bytes.split(b"\r\n", 1)[0]:
                 return
+            if leftover:
+                self._rx_buf.extend(leftover)
             sock.settimeout(2.0)
 
+            frag_buf: bytearray | None = None
             while not self.stop_event.is_set():
                 try:
                     frame = self._read_frame()
@@ -904,21 +914,40 @@ class ComfyWsProgressWatcher:
                     continue
                 if frame is None:
                     break
-                opcode, data = frame
+                fin, opcode, data = frame
                 if opcode == 0x8:  # close
                     break
-                if opcode == 0x9:  # ping -> pong
+                if opcode == 0x9:  # ping -> pong (control frame; keep frag_buf intact)
                     try:
-                        mask = os.urandom(4)
-                        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
-                        sock.sendall(bytes([0x8A, 0x80 | len(data)]) + mask + masked)
+                        if len(data) < 126:
+                            mask = os.urandom(4)
+                            masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+                            sock.sendall(bytes([0x8A, 0x80 | len(data)]) + mask + masked)
                     except Exception:
                         pass
                     continue
-                if opcode != 0x1:  # text frames only
+                if opcode == 0xA:  # pong (control frame; keep frag_buf intact)
+                    continue
+                if opcode == 0x1:  # text frame (single or start of fragmented text message)
+                    if fin:
+                        frag_buf = None
+                        msg_bytes = data
+                    else:
+                        frag_buf = bytearray(data)
+                        continue
+                elif opcode == 0x0:  # continuation frame
+                    if frag_buf is None:
+                        continue
+                    frag_buf.extend(data)
+                    if not fin:
+                        continue
+                    msg_bytes = bytes(frag_buf)
+                    frag_buf = None
+                else:  # binary or unknown data frame
+                    frag_buf = None
                     continue
                 try:
-                    msg = json.loads(data.decode("utf-8", errors="replace"))
+                    msg = json.loads(msg_bytes.decode("utf-8", errors="replace"))
                 except Exception:
                     continue
                 self._handle_msg(msg)
@@ -1057,8 +1086,10 @@ def main() -> int:
     else:
         graph, target_node, meta, node_labels = build_image_graph(payload, remote_refs)
 
+    prompt_id = str(uuid.uuid4())
     client_id = f"mira-wsl-{uuid.uuid4().hex[:8]}"
     ws_watcher = ComfyWsProgressWatcher(client_id, node_labels)
+    ws_watcher.prompt_id = prompt_id
     ws_watcher.start()
     time.sleep(0.15)
 
@@ -1067,8 +1098,12 @@ def main() -> int:
         flush=True,
     )
     try:
-        resp = http_json(f"{COMFY_BASE}/prompt", {"prompt": graph, "client_id": client_id}, timeout=30.0)
-        prompt_id = resp.get("prompt_id")
+        resp = http_json(
+            f"{COMFY_BASE}/prompt",
+            {"prompt_id": prompt_id, "prompt": graph, "client_id": client_id},
+            timeout=30.0,
+        )
+        prompt_id = resp.get("prompt_id") or prompt_id
         if not prompt_id:
             raise RuntimeError(f"ComfyUI rejected prompt: {resp}")
         ws_watcher.prompt_id = prompt_id

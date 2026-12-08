@@ -908,15 +908,8 @@ pub async fn probe_node(
             let out = tokio::time::timeout(
                 Duration::from_secs(10),
                 Command::new("ssh")
-                    .args([
-                        "-o",
-                        "BatchMode=yes",
-                        "-o",
-                        "ConnectTimeout=5",
-                        "--",
-                        &host,
-                        &remote_cmd,
-                    ])
+                    .args(crate::wsl::ssh_base_args(&host, 5))
+                    .arg(&remote_cmd)
                     .output(),
             )
             .await;

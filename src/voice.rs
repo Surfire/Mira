@@ -145,6 +145,7 @@ impl VoiceManager {
     pub fn new(config: Arc<RwLock<MiraConfig>>, ledger: Arc<Ledger>) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .no_proxy()
+            .tcp_nodelay(true)
             .build()
             .expect("failed to build voice reqwest client");
         Arc::new(Self {
@@ -461,7 +462,10 @@ impl VoiceManager {
         let mut best_path: Option<PathBuf> = None;
         let mut best_dur = 0.0f64;
         let mut best_rtf = 0.0f64;
+        let mut best_sample_rate: u32 = 24000;
         let mut best_verify: Option<AsrVerification> = None;
+        // Skip per-candidate loudnorm during ASR verification retries; normalize only the winner once.
+        let attempt_loudnorm = if req.verify_asr { false } else { req.loudnorm };
 
         for attempt in 0..max_attempts {
             let out_path = job_dir.join(format!("attempt_{attempt}.wav"));
@@ -476,7 +480,7 @@ impl VoiceManager {
                 "temperature": temp,
                 "max_tokens": req.max_tokens.unwrap_or(1400),
                 "seed": base_seed + (attempt as i64) * 37,
-                "loudnorm": req.loudnorm,
+                "loudnorm": attempt_loudnorm,
                 "output_path": out_path.to_string_lossy(),
             });
 
@@ -502,6 +506,11 @@ impl VoiceManager {
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0);
             let rtf = data.get("rtf").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let sample_rate = data
+                .get("sample_rate")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(24000);
 
             if req.verify_asr {
                 let asr_lang = if req.language.to_ascii_lowercase().starts_with("en") {
@@ -529,6 +538,7 @@ impl VoiceManager {
                             best_path = Some(out_path.clone());
                             best_dur = dur;
                             best_rtf = rtf;
+                            best_sample_rate = sample_rate;
                             best_verify = Some(candidate);
                         }
                         if passed {
@@ -540,6 +550,7 @@ impl VoiceManager {
                         best_path = Some(out_path);
                         best_dur = dur;
                         best_rtf = rtf;
+                        best_sample_rate = sample_rate;
                         break;
                     }
                 }
@@ -547,13 +558,21 @@ impl VoiceManager {
                 best_path = Some(out_path);
                 best_dur = dur;
                 best_rtf = rtf;
+                best_sample_rate = sample_rate;
                 break;
             }
         }
 
         let chosen = best_path.ok_or_else(|| anyhow!("no audio generated"))?;
         let final_path = job_dir.join("speech.wav");
-        fs::copy(&chosen, &final_path)?;
+        if req.verify_asr && req.loudnorm {
+            if let Err(err) = apply_ffmpeg_loudnorm(&chosen, &final_path, best_sample_rate).await {
+                warn!(%err, "final ffmpeg loudnorm failed; copying winning candidate audio");
+                fs::copy(&chosen, &final_path)?;
+            }
+        } else {
+            fs::copy(&chosen, &final_path)?;
+        }
 
         let elapsed_sec = started.elapsed().as_secs_f64();
         let artifact_url = format!("/api/artifacts/{job_id}/speech.wav");
@@ -710,6 +729,38 @@ impl VoiceManager {
             rtf,
         })
     }
+}
+
+async fn apply_ffmpeg_loudnorm(input: &Path, output: &Path, sample_rate: u32) -> Result<()> {
+    let ffmpeg_bin = if Path::new("/opt/homebrew/bin/ffmpeg").is_file() {
+        PathBuf::from("/opt/homebrew/bin/ffmpeg")
+    } else {
+        PathBuf::from("ffmpeg")
+    };
+    let status = Command::new(&ffmpeg_bin)
+        .args(["-loglevel", "error", "-y", "-i"])
+        .arg(input)
+        .args([
+            "-af",
+            "loudnorm=I=-18:TP=-2:LRA=9",
+            "-ar",
+            &sample_rate.max(8000).to_string(),
+        ])
+        .arg(output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .context("failed to run ffmpeg loudnorm")?;
+    if !status.status.success() {
+        return Err(anyhow!(
+            "ffmpeg loudnorm failed ({}): {}",
+            status.status,
+            String::from_utf8_lossy(&status.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 fn normalize_chars(s: &str) -> Vec<char> {

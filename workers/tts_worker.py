@@ -117,15 +117,15 @@ class TtsRuntime:
         seed = req.get("seed")
         loudnorm = bool(req.get("loudnorm", True))
 
+        t0 = time.monotonic()
+        parts: list[np.ndarray] = []
+        sample_rate = 24000
+
         with self._lock:
             self._last_used = time.monotonic()
             model = self._get_model_locked(mode)
             if seed is not None:
                 mx.random.seed(int(seed))
-
-            t0 = time.monotonic()
-            parts: list[np.ndarray] = []
-            sample_rate = 24000
 
             if mode == "clone":
                 ref_audio = str(req.get("ref_audio") or "").strip()
@@ -182,59 +182,61 @@ class TtsRuntime:
                 if arr.size > 0:
                     parts.append(arr)
 
-            if not parts:
-                raise RuntimeError("TTS engine produced zero audio samples")
-
-            audio = np.concatenate(parts)
-            duration_sec = float(audio.size) / float(sample_rate)
-            pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
-
-            with tempfile.NamedTemporaryFile(
-                suffix=".wav", dir=str(output_path.parent), delete=False
-            ) as tmp:
-                tmp_path = Path(tmp.name)
-
-            try:
-                with wave.open(str(tmp_path), "wb") as wf:
-                    wf.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
-                    wf.writeframes(pcm)
-
-                ffmpeg_bin = shutil.which("ffmpeg")
-                if loudnorm and ffmpeg_bin:
-                    subprocess.run(
-                        [
-                            ffmpeg_bin,
-                            "-loglevel",
-                            "error",
-                            "-y",
-                            "-i",
-                            str(tmp_path),
-                            "-af",
-                            "loudnorm=I=-18:TP=-2:LRA=9",
-                            "-ar",
-                            str(sample_rate),
-                            str(output_path),
-                        ],
-                        check=True,
-                    )
-                    tmp_path.unlink(missing_ok=True)
-                else:
-                    os.replace(tmp_path, output_path)
-            except Exception:
-                tmp_path.unlink(missing_ok=True)
-                raise
-
-            elapsed_sec = time.monotonic() - t0
             self._last_used = time.monotonic()
-            rtf = elapsed_sec / duration_sec if duration_sec > 0 else 0.0
-            return {
-                "ok": True,
-                "output_path": str(output_path),
-                "duration_sec": round(duration_sec, 3),
-                "elapsed_sec": round(elapsed_sec, 3),
-                "rtf": round(rtf, 3),
-                "sample_rate": sample_rate,
-            }
+
+        # Run WAV encoding & CPU ffmpeg loudnorm OUTSIDE self._lock so MLX GPU is never blocked
+        if not parts:
+            raise RuntimeError("TTS engine produced zero audio samples")
+
+        audio = np.concatenate(parts)
+        duration_sec = float(audio.size) / float(sample_rate)
+        pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+        with tempfile.NamedTemporaryFile(
+            suffix=".wav", dir=str(output_path.parent), delete=False
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+
+        try:
+            with wave.open(str(tmp_path), "wb") as wf:
+                wf.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
+                wf.writeframes(pcm)
+
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if loudnorm and ffmpeg_bin:
+                subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-i",
+                        str(tmp_path),
+                        "-af",
+                        "loudnorm=I=-18:TP=-2:LRA=9",
+                        "-ar",
+                        str(sample_rate),
+                        str(output_path),
+                    ],
+                    check=True,
+                )
+                tmp_path.unlink(missing_ok=True)
+            else:
+                os.replace(tmp_path, output_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+        elapsed_sec = time.monotonic() - t0
+        rtf = elapsed_sec / duration_sec if duration_sec > 0 else 0.0
+        return {
+            "ok": True,
+            "output_path": str(output_path),
+            "duration_sec": round(duration_sec, 3),
+            "elapsed_sec": round(elapsed_sec, 3),
+            "rtf": round(rtf, 3),
+            "sample_rate": sample_rate,
+        }
 
 
 def make_handler(runtime: TtsRuntime) -> type[BaseHTTPRequestHandler]:

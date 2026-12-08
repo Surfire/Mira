@@ -1,20 +1,20 @@
 use std::fs;
-use std::path::PathBuf;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::arbiter::{Arbiter, terminate_process_group};
-use crate::config::{MiraConfig, expand_tilde};
+use crate::config::{MiraConfig, expand_tilde, parse_duration_secs};
 use crate::jobs::JobRegistry;
 use crate::ledger::{JobRecord, Ledger};
 use crate::nodes::MAC_LOCAL_ID;
@@ -53,14 +53,22 @@ pub struct MacMlxTask {
     pub timeout_secs: u64,
 }
 
+struct ManagedMacMlxWorker {
+    port: u16,
+    child: Child,
+}
+
 pub struct MacMlxRunner {
     config: Arc<RwLock<MiraConfig>>,
     cache_dir: PathBuf,
     arbiter: Arc<Arbiter>,
     jobs: Arc<JobRegistry>,
     ledger: Arc<Ledger>,
+    http: reqwest::Client,
     /// Serialize heavy Mac MLX generative jobs so unified memory never thrashes.
     mlx_lock: AsyncMutex<()>,
+    /// Warm loopback `mac_mlx_runner.py --serve` daemon (auto-exits on idle TTL).
+    warm_worker: AsyncMutex<Option<ManagedMacMlxWorker>>,
     /// Active child process group ID for clean SIGTERM teardown.
     active_pgid: Mutex<Option<u32>>,
 }
@@ -73,18 +81,25 @@ impl MacMlxRunner {
         ledger: Arc<Ledger>,
     ) -> Arc<Self> {
         let cache_dir = expand_tilde("~/.cache/mira/mac-mlx");
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .tcp_nodelay(true)
+            .build()
+            .expect("failed to build mac_mlx reqwest client");
         Arc::new(Self {
             config,
             cache_dir,
             arbiter,
             jobs,
             ledger,
+            http,
             mlx_lock: AsyncMutex::new(()),
+            warm_worker: AsyncMutex::new(None),
             active_pgid: Mutex::new(None),
         })
     }
 
-    fn runtime_paths(&self) -> (PathBuf, PathBuf, String) {
+    fn runtime_paths(&self) -> (PathBuf, PathBuf, String, u64) {
         let guard = self.config.read().unwrap();
         let workers_dir = guard.resolve_workers_dir();
         let outputs_dir = expand_tilde(&guard.storage.outputs_dir);
@@ -99,10 +114,37 @@ impl MacMlxRunner {
                     .and_then(|n| n.hf_endpoint.clone())
             })
             .unwrap_or_else(|| "https://hf-mirror.com".to_string());
-        (workers_dir, outputs_dir, hf_endpoint)
+        let idle_ttl = guard
+            .nodes
+            .get(MAC_LOCAL_ID)
+            .and_then(|n| n.idle_ttl.as_deref())
+            .map(|raw| parse_duration_secs(raw, 300))
+            .unwrap_or(300)
+            .max(30);
+        (workers_dir, outputs_dir, hf_endpoint, idle_ttl)
+    }
+
+    fn alloc_loopback_port() -> Result<u16> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        Ok(listener.local_addr()?.port())
+    }
+
+    async fn kill_warm_worker(&self) {
+        let worker = self.warm_worker.lock().await.take();
+        if let Some(mut w) = worker {
+            let _ = self
+                .http
+                .post(format!("http://127.0.0.1:{}/shutdown", w.port))
+                .timeout(Duration::from_secs(1))
+                .send()
+                .await;
+            terminate_process_group(&mut w.child).await;
+        }
+        *self.active_pgid.lock().unwrap() = None;
     }
 
     pub async fn shutdown(&self) {
+        self.kill_warm_worker().await;
         let pgid = self.active_pgid.lock().unwrap().take();
         #[cfg(unix)]
         if let Some(pid) = pgid {
@@ -121,6 +163,148 @@ impl MacMlxRunner {
         }
         #[cfg(not(unix))]
         let _ = pgid;
+    }
+
+    async fn ensure_warm_worker(
+        &self,
+        job_id: &str,
+        workers_dir: &Path,
+        hf_endpoint: &str,
+        idle_ttl: u64,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<u16> {
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("cancelled by user"));
+        }
+
+        let mut slot = self.warm_worker.lock().await;
+        if let Some(worker) = slot.as_mut() {
+            let alive = worker.child.try_wait()?.is_none();
+            if alive
+                && let Ok(resp) = self
+                    .http
+                    .get(format!("http://127.0.0.1:{}/health", worker.port))
+                    .timeout(Duration::from_millis(1500))
+                    .send()
+                    .await
+                && resp.status().is_success()
+            {
+                self.jobs.push_log(
+                    job_id,
+                    "[mac-mlx] warm loopback worker already hot (0s boot)".to_string(),
+                );
+                return Ok(worker.port);
+            }
+            let mut old = slot.take().unwrap();
+            terminate_process_group(&mut old.child).await;
+            *self.active_pgid.lock().unwrap() = None;
+        }
+
+        let script = workers_dir.join("mac_mlx_runner.py");
+        let uv_bin = if PathBuf::from("/opt/homebrew/bin/uv").is_file() {
+            PathBuf::from("/opt/homebrew/bin/uv")
+        } else {
+            PathBuf::from("uv")
+        };
+        let port = Self::alloc_loopback_port()?;
+
+        self.jobs.set_progress(
+            job_id,
+            4.0,
+            "starting warm Apple Silicon MLX daemon".to_string(),
+        );
+        info!(port, idle_ttl, script = %script.display(), "starting warm Mac MLX loopback worker");
+
+        let mut cmd = Command::new(&uv_bin);
+        cmd.arg("run")
+            .arg("--script")
+            .arg(&script)
+            .arg("--serve")
+            .arg("--host")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg(port.to_string())
+            .arg("--idle-ttl")
+            .arg(idle_ttl.to_string())
+            .env("MIRA_MAC_CACHE", &self.cache_dir)
+            .env("HF_HOME", self.cache_dir.join("hf"))
+            .env("MODELSCOPE_CACHE", self.cache_dir.join("modelscope"))
+            .env("UV_CACHE_DIR", self.cache_dir.join("uv"))
+            .env("HF_ENDPOINT", hf_endpoint)
+            .env("MIRA_PREFER_MODELSCOPE", "1")
+            .env(
+                "UV_DEFAULT_INDEX",
+                "https://pypi.tuna.tsinghua.edu.cn/simple",
+            )
+            .env("PYTHONUNBUFFERED", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+        for key in [
+            "ALL_PROXY",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "all_proxy",
+            "https_proxy",
+            "http_proxy",
+        ] {
+            cmd.env_remove(key);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .context("failed to spawn warm mac_mlx_runner.py")?;
+        *self.active_pgid.lock().unwrap() = child.id();
+
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let health_url = format!("http://127.0.0.1:{port}/health");
+        while Instant::now() < deadline {
+            if *cancel_rx.borrow() {
+                terminate_process_group(&mut child).await;
+                *self.active_pgid.lock().unwrap() = None;
+                return Err(anyhow!("cancelled by user"));
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                *self.active_pgid.lock().unwrap() = None;
+                return Err(anyhow!("warm Mac MLX worker exited early with {status}"));
+            }
+            tokio::select! {
+                res = self.http.get(&health_url).timeout(Duration::from_millis(800)).send() => {
+                    if let Ok(resp) = res && resp.status().is_success() {
+                        *slot = Some(ManagedMacMlxWorker { port, child });
+                        self.jobs.push_log(
+                            job_id,
+                            format!("[mac-mlx] warm loopback worker ready on :{port} (idle_ttl={idle_ttl}s)"),
+                        );
+                        return Ok(port);
+                    }
+                }
+                _ = cancel_rx.changed() => {
+                    terminate_process_group(&mut child).await;
+                    *self.active_pgid.lock().unwrap() = None;
+                    return Err(anyhow!("cancelled by user"));
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = cancel_rx.changed() => {
+                    terminate_process_group(&mut child).await;
+                    *self.active_pgid.lock().unwrap() = None;
+                    return Err(anyhow!("cancelled by user"));
+                }
+            }
+        }
+
+        terminate_process_group(&mut child).await;
+        *self.active_pgid.lock().unwrap() = None;
+        Err(anyhow!(
+            "timed out waiting for warm Mac MLX worker on port {port}"
+        ))
     }
 
     pub fn spawn_music_job(self: &Arc<Self>, req: MusicGenRequest) -> Result<String> {
@@ -271,6 +455,31 @@ impl MacMlxRunner {
         Ok(job_id)
     }
 
+    fn process_worker_line(
+        &self,
+        job_id: &str,
+        line: &str,
+        done_ok: &mut bool,
+        run_err: &mut Option<String>,
+    ) {
+        if let Some(rest) = line.strip_prefix("MIRA_PROGRESS ")
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(rest)
+        {
+            let pct = val.get("pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let phase = val
+                .get("phase")
+                .and_then(|v| v.as_str())
+                .unwrap_or("running")
+                .to_string();
+            self.jobs.set_progress(job_id, pct, phase);
+        } else if line.starts_with("MIRA_DONE ") {
+            *done_ok = true;
+        } else if let Some(rest) = line.strip_prefix("MIRA_ERROR ") {
+            *run_err = Some(rest.to_string());
+        }
+        self.jobs.push_log(job_id, line.to_string());
+    }
+
     async fn execute(
         self: Arc<Self>,
         job_id: String,
@@ -282,11 +491,22 @@ impl MacMlxRunner {
             1.0,
             "waiting for Apple Silicon MLX slot".to_string(),
         );
-        let _guard = self.mlx_lock.lock().await;
+        let _guard = tokio::select! {
+            g = self.mlx_lock.lock() => g,
+            _ = cancel_rx.changed() => {
+                self.jobs.finish_job(
+                    &job_id,
+                    "cancelled",
+                    Vec::new(),
+                    Some("cancelled while queued".to_string()),
+                );
+                return;
+            }
+        };
 
         let created_at = Utc::now().to_rfc3339();
         let started = Instant::now();
-        let (workers_dir, outputs_dir, hf_endpoint) = self.runtime_paths();
+        let (workers_dir, outputs_dir, hf_endpoint, idle_ttl) = self.runtime_paths();
         let out_dir = outputs_dir.join(&job_id);
         if let Err(err) = fs::create_dir_all(&out_dir) {
             self.jobs
@@ -338,122 +558,129 @@ impl MacMlxRunner {
             })
             .await;
 
-        let script = workers_dir.join("mac_mlx_runner.py");
-        let uv_bin = if PathBuf::from("/opt/homebrew/bin/uv").is_file() {
-            PathBuf::from("/opt/homebrew/bin/uv")
-        } else {
-            PathBuf::from("uv")
-        };
-
-        let mut cmd = Command::new(&uv_bin);
-        cmd.arg("run")
-            .arg("--script")
-            .arg(&script)
-            .args(&task.args)
-            .env("MIRA_OUT_DIR", &out_dir)
-            .env("MIRA_MAC_CACHE", &self.cache_dir)
-            .env("HF_HOME", self.cache_dir.join("hf"))
-            .env("MODELSCOPE_CACHE", self.cache_dir.join("modelscope"))
-            .env("UV_CACHE_DIR", self.cache_dir.join("uv"))
-            .env("HF_ENDPOINT", &hf_endpoint)
-            .env("MIRA_PREFER_MODELSCOPE", "1")
-            .env(
-                "UV_DEFAULT_INDEX",
-                "https://pypi.tuna.tsinghua.edu.cn/simple",
-            )
-            .env("PYTHONUNBUFFERED", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
-
-        for key in [
-            "ALL_PROXY",
-            "HTTPS_PROXY",
-            "HTTP_PROXY",
-            "all_proxy",
-            "https_proxy",
-            "http_proxy",
-        ] {
-            cmd.env_remove(key);
-        }
-
-        let mut child = match cmd.spawn().context("failed to spawn mac_mlx_runner.py") {
-            Ok(c) => c,
-            Err(err) => {
-                warn!(job_id, %err, "failed to launch Mac MLX runner");
-                self.jobs
-                    .finish_job(&job_id, "failed", Vec::new(), Some(err.to_string()));
-                return;
-            }
-        };
-        *self.active_pgid.lock().unwrap() = child.id();
-
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let j_out = Arc::clone(&self.jobs);
-        let id_out = job_id.clone();
-        let t_out = tokio::spawn(async move {
-            if let Some(s) = stdout {
-                let mut lines = BufReader::new(s).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(rest) = line.strip_prefix("MIRA_PROGRESS ")
-                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(rest)
-                    {
-                        let pct = val.get("pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let phase = val
-                            .get("phase")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("running")
-                            .to_string();
-                        j_out.set_progress(&id_out, pct, phase);
-                    }
-                    j_out.push_log(&id_out, line);
-                }
-            }
-        });
-
-        let j_err = Arc::clone(&self.jobs);
-        let id_err = job_id.clone();
-        let t_err = tokio::spawn(async move {
-            if let Some(s) = stderr {
-                let mut lines = BufReader::new(s).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    j_err.push_log(&id_err, format!("[stderr] {line}"));
-                }
-            }
-        });
+        let payload = build_run_payload(&task, &out_dir);
+        let timeout_dur = Duration::from_secs(task.timeout_secs.max(60));
+        let deadline = tokio::time::Instant::now() + timeout_dur;
 
         let mut cancelled = false;
         let mut timed_out = false;
-        let exit_status = tokio::select! {
-            status = child.wait() => status.ok(),
-            _ = cancel_rx.changed() => {
-                cancelled = true;
-                terminate_process_group(&mut child).await;
-                None
-            }
-            _ = tokio::time::sleep(Duration::from_secs(task.timeout_secs.max(60))) => {
-                timed_out = true;
-                terminate_process_group(&mut child).await;
-                None
-            }
-        };
-        *self.active_pgid.lock().unwrap() = None;
+        let mut done_ok = false;
+        let mut run_err: Option<String> = None;
 
-        let _ = t_out.await;
-        let _ = t_err.await;
+        // Try warm worker, with one automatic restart fallback if worker exited right before POST /run
+        'attempt: for attempt in 0..2 {
+            let port = match self
+                .ensure_warm_worker(
+                    &job_id,
+                    &workers_dir,
+                    &hf_endpoint,
+                    idle_ttl,
+                    &mut cancel_rx,
+                )
+                .await
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    if *cancel_rx.borrow() || err.to_string().contains("cancelled") {
+                        cancelled = true;
+                    } else {
+                        warn!(job_id, %err, "failed to start warm Mac MLX worker");
+                        run_err = Some(err.to_string());
+                    }
+                    break 'attempt;
+                }
+            };
 
+            let url = format!("http://127.0.0.1:{port}/run");
+            let send_res = tokio::select! {
+                res = self.http.post(&url).json(&payload).send() => Some(res),
+                _ = cancel_rx.changed() => {
+                    cancelled = true;
+                    self.kill_warm_worker().await;
+                    None
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    timed_out = true;
+                    self.kill_warm_worker().await;
+                    None
+                }
+            };
+
+            let Some(send_res) = send_res else {
+                break 'attempt;
+            };
+
+            let mut resp = match send_res {
+                Ok(r) => r,
+                Err(err) => {
+                    if attempt == 0 {
+                        warn!(job_id, %err, "warm Mac MLX worker disconnected; restarting once");
+                        self.kill_warm_worker().await;
+                        continue 'attempt;
+                    }
+                    run_err = Some(format!("warm Mac MLX worker request failed: {err}"));
+                    break 'attempt;
+                }
+            };
+
+            if !resp.status().is_success() {
+                let code = resp.status();
+                let txt = resp.text().await.unwrap_or_default();
+                run_err = Some(format!("Mac MLX worker HTTP {code}: {txt}"));
+                break 'attempt;
+            }
+
+            let mut line_buf = Vec::<u8>::new();
+            loop {
+                let chunk_opt = tokio::select! {
+                    c = resp.chunk() => Some(c),
+                    _ = cancel_rx.changed() => {
+                        cancelled = true;
+                        self.kill_warm_worker().await;
+                        None
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        timed_out = true;
+                        self.kill_warm_worker().await;
+                        None
+                    }
+                };
+                let Some(chunk_res) = chunk_opt else {
+                    break 'attempt;
+                };
+                match chunk_res {
+                    Ok(Some(bytes)) => {
+                        line_buf.extend_from_slice(&bytes);
+                        while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                            let raw_line: Vec<u8> = line_buf.drain(..=pos).collect();
+                            let line = String::from_utf8_lossy(&raw_line)
+                                .trim_end_matches(&['\r', '\n'][..])
+                                .to_string();
+                            self.process_worker_line(&job_id, &line, &mut done_ok, &mut run_err);
+                        }
+                    }
+                    Ok(None) => {
+                        if !line_buf.is_empty() {
+                            let line = String::from_utf8_lossy(&line_buf)
+                                .trim_end_matches(&['\r', '\n'][..])
+                                .to_string();
+                            self.process_worker_line(&job_id, &line, &mut done_ok, &mut run_err);
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        run_err = Some(format!("Mac MLX stream error: {err}"));
+                        self.kill_warm_worker().await;
+                        break;
+                    }
+                }
+            }
+            break 'attempt;
+        }
+
+        let succeeded = !cancelled && !timed_out && done_ok && run_err.is_none();
         let mut artifacts = Vec::new();
-        if !cancelled
-            && !timed_out
-            && exit_status.is_some_and(|s| s.success())
-            && let Ok(entries) = fs::read_dir(&out_dir)
-        {
+        if succeeded && let Ok(entries) = fs::read_dir(&out_dir) {
             let mut names: Vec<String> = entries
                 .filter_map(|e| e.ok())
                 .filter(|e| e.path().is_file())
@@ -474,15 +701,12 @@ impl MacMlxRunner {
                 "failed",
                 Some(format!("timed out after {}s", task.timeout_secs)),
             )
-        } else if exit_status.is_some_and(|s| s.success()) {
+        } else if succeeded {
             ("succeeded", None)
         } else {
             (
                 "failed",
-                Some(format!(
-                    "Mac MLX runner exited with {:?}",
-                    exit_status.and_then(|s| s.code())
-                )),
+                run_err.or_else(|| Some("Mac MLX warm runner failed".to_string())),
             )
         };
 
@@ -522,5 +746,125 @@ impl MacMlxRunner {
                 error: err_msg,
             })
             .await;
+    }
+}
+
+fn build_run_payload(task: &MacMlxTask, out_dir: &Path) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "task".to_string(),
+        serde_json::Value::String(task.modality.clone()),
+    );
+    map.insert(
+        "model".to_string(),
+        serde_json::Value::String(task.model.clone()),
+    );
+    map.insert(
+        "out_dir".to_string(),
+        serde_json::Value::String(out_dir.to_string_lossy().into_owned()),
+    );
+
+    let mut i = 0;
+    while i + 1 < task.args.len() {
+        let flag = task.args[i].as_str();
+        let val = &task.args[i + 1];
+        match flag {
+            "--task" => {
+                map.insert("task".to_string(), serde_json::json!(val));
+                i += 2;
+            }
+            "--model" => {
+                map.insert("model".to_string(), serde_json::json!(val));
+                i += 2;
+            }
+            "--prompt" => {
+                map.insert("prompt".to_string(), serde_json::json!(val));
+                i += 2;
+            }
+            "--lyrics" => {
+                map.insert("lyrics".to_string(), serde_json::json!(val));
+                i += 2;
+            }
+            "--duration" => {
+                if let Ok(n) = val.parse::<i64>() {
+                    map.insert("duration".to_string(), serde_json::json!(n));
+                }
+                i += 2;
+            }
+            "--width" => {
+                if let Ok(n) = val.parse::<i64>() {
+                    map.insert("width".to_string(), serde_json::json!(n));
+                }
+                i += 2;
+            }
+            "--height" => {
+                if let Ok(n) = val.parse::<i64>() {
+                    map.insert("height".to_string(), serde_json::json!(n));
+                }
+                i += 2;
+            }
+            "--num-frames" => {
+                if let Ok(n) = val.parse::<i64>() {
+                    map.insert("num_frames".to_string(), serde_json::json!(n));
+                }
+                i += 2;
+            }
+            "--steps" => {
+                if let Ok(n) = val.parse::<i64>() {
+                    map.insert("steps".to_string(), serde_json::json!(n));
+                }
+                i += 2;
+            }
+            "--seed" => {
+                if let Ok(n) = val.parse::<i64>() {
+                    map.insert("seed".to_string(), serde_json::json!(n));
+                }
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    serde_json::Value::Object(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_warm_run_payload_from_cli_args() {
+        let task = MacMlxTask {
+            modality: "music".to_string(),
+            model: "mlx-community/MiniMax-Music3-8bit".to_string(),
+            args: vec![
+                "--task".into(),
+                "music".into(),
+                "--model".into(),
+                "mlx-community/MiniMax-Music3-8bit".into(),
+                "--prompt".into(),
+                "warm lo-fi jazz".into(),
+                "--lyrics".into(),
+                "[Instrumental]".into(),
+                "--duration".into(),
+                "30".into(),
+                "--steps".into(),
+                "25".into(),
+                "--seed".into(),
+                "42".into(),
+            ],
+            release_idle_llm: false,
+            timeout_secs: 1800,
+        };
+        let payload = build_run_payload(&task, Path::new("/tmp/mira-out"));
+        assert_eq!(payload["task"], "music");
+        assert_eq!(payload["model"], "mlx-community/MiniMax-Music3-8bit");
+        assert_eq!(payload["prompt"], "warm lo-fi jazz");
+        assert_eq!(payload["lyrics"], "[Instrumental]");
+        assert_eq!(payload["duration"], 30);
+        assert_eq!(payload["steps"], 25);
+        assert_eq!(payload["seed"], 42);
+        assert_eq!(payload["out_dir"], "/tmp/mira-out");
     }
 }

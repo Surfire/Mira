@@ -250,16 +250,23 @@ class WarmCudaEngine:
         with self._lock:
             self._unload_locked()
 
-    def status(self) -> dict[str, Any]:
+    def status(self, touch: bool = False) -> dict[str, Any]:
         with self._lock:
-            idle_for = round(time.monotonic() - self._last_used, 1)
-            remaining = max(0.0, round(self.idle_ttl - idle_for, 1)) if self.idle_ttl > 0 else 0.0
+            now = time.monotonic()
+            idle_for = round(now - self._last_used, 1)
+            if touch:
+                self._last_used = now
+            remaining = (
+                max(0.0, round(self.idle_ttl - (0.0 if touch else idle_for), 1))
+                if self.idle_ttl > 0
+                else 0.0
+            )
             return {
                 "ok": True,
                 "busy": self._busy,
                 "loaded_task": self._key[0] if self._key else None,
                 "loaded_model": self._key[1] if self._key else None,
-                "idle_secs": idle_for,
+                "idle_secs": 0.0 if touch else idle_for,
                 "ttl_remaining_secs": remaining,
                 "idle_ttl_secs": self.idle_ttl,
             }
@@ -376,56 +383,56 @@ class WarmCudaEngine:
         return base_pipe
 
     def run_job(self, req: dict[str, Any], emit: EmitFn = default_emit) -> dict[str, Any]:
-        task = str(req["task"])
-        model_id = str(req["model"])
-        lower_model = model_id.lower()
-        prompt = str(req["prompt"])
-        neg = str(req.get("negative_prompt") or "").strip()
-        if task == "video" and "wan" in lower_model and not neg:
-            neg = WAN_DEFAULT_NEGATIVE_PROMPT
-        width = int(req.get("width", 1024 if task == "image" else 1280))
-        height = int(req.get("height", 1024 if task == "image" else 704))
-        steps = int(req.get("steps", 8 if task == "image" else 40))
-        guidance = float(req.get("guidance", 0.0 if task == "image" else 5.0))
-        seed_raw = int(req.get("seed", -1))
-        num_frames = int(req.get("num_frames", 49))
-        fps = int(req.get("fps", 24))
-        lora = str(req.get("lora") or "")
-        lora_scale = float(req.get("lora_scale", 1.0))
-        input_image = str(req.get("input_image") or "")
-        input_image_b64 = str(req.get("input_image_base64") or "")
-        strength = float(req.get("strength", 0.65))
-        quant_mode = str(req.get("quant") or "auto")
-        offload = str(req.get("offload") or "auto")
-        out_dir = Path(str(req["out_dir"]))
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        # Snap Wan2.2 dimensions cleanly to VAE 32px spatial stride and 4k+1 temporal stride
-        if task == "video" and "wan" in lower_model:
-            width = max(256, (width // 32) * 32)
-            height = max(256, (height // 32) * 32)
-            num_frames = max(9, ((num_frames - 1) // 4) * 4 + 1)
-
-        ref_path: Path | None = None
-        if input_image_b64:
-            raw_b64 = input_image_b64.split(",", 1)[1] if "," in input_image_b64 else input_image_b64
-            img_bytes = base64.b64decode(raw_b64)
-            ref_path = out_dir / "ref.png"
-            from io import BytesIO
-            from PIL import Image
-
-            Image.open(BytesIO(img_bytes)).convert("RGB").save(ref_path)
-            input_image = str(ref_path)
-        elif input_image and Path(input_image).is_file():
-            ref_path = out_dir / "ref.png"
-            from PIL import Image
-
-            Image.open(input_image).convert("RGB").save(ref_path)
-
         with self._lock:
             self._busy = True
             self._last_used = time.monotonic()
             try:
+                task = str(req["task"])
+                model_id = str(req["model"])
+                lower_model = model_id.lower()
+                prompt = str(req["prompt"])
+                neg = str(req.get("negative_prompt") or "").strip()
+                if task == "video" and "wan" in lower_model and not neg:
+                    neg = WAN_DEFAULT_NEGATIVE_PROMPT
+                width = int(req.get("width", 1024 if task == "image" else 1280))
+                height = int(req.get("height", 1024 if task == "image" else 704))
+                steps = int(req.get("steps", 8 if task == "image" else 40))
+                guidance = float(req.get("guidance", 0.0 if task == "image" else 5.0))
+                seed_raw = int(req.get("seed", -1))
+                num_frames = int(req.get("num_frames", 49))
+                fps = int(req.get("fps", 24))
+                lora = str(req.get("lora") or "")
+                lora_scale = float(req.get("lora_scale", 1.0))
+                input_image = str(req.get("input_image") or "")
+                input_image_b64 = str(req.get("input_image_base64") or "")
+                strength = float(req.get("strength", 0.65))
+                quant_mode = str(req.get("quant") or "auto")
+                offload = str(req.get("offload") or "auto")
+                out_dir = Path(str(req["out_dir"]))
+                out_dir.mkdir(parents=True, exist_ok=True)
+
+                # Snap Wan2.2 dimensions cleanly to VAE 32px spatial stride and 4k+1 temporal stride
+                if task == "video" and "wan" in lower_model:
+                    width = max(256, (width // 32) * 32)
+                    height = max(256, (height // 32) * 32)
+                    num_frames = max(9, ((num_frames - 1) // 4) * 4 + 1)
+
+                ref_path: Path | None = None
+                if input_image_b64:
+                    raw_b64 = input_image_b64.split(",", 1)[1] if "," in input_image_b64 else input_image_b64
+                    img_bytes = base64.b64decode(raw_b64)
+                    ref_path = out_dir / "ref.png"
+                    from io import BytesIO
+                    from PIL import Image
+
+                    Image.open(BytesIO(img_bytes)).convert("RGB").save(ref_path)
+                    input_image = str(ref_path)
+                elif input_image and Path(input_image).is_file():
+                    ref_path = out_dir / "ref.png"
+                    from PIL import Image
+
+                    Image.open(input_image).convert("RGB").save(ref_path)
+
                 if not torch.cuda.is_available():
                     raise RuntimeError("CUDA GPU is not available")
                 gc.collect()
@@ -541,12 +548,18 @@ def serve_warm(host: str, port: int, idle_ttl: int) -> None:
 
         def do_GET(self) -> None:
             if self.path == "/health":
-                self._send_json(200, engine.status())
+                self._send_json(200, engine.status(touch=True))
             else:
                 self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 0:
+                    raise ValueError("negative Content-Length")
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": f"invalid Content-Length: {exc}"})
+                return
             body = self.rfile.read(length) if length > 0 else b"{}"
             if self.path == "/unload":
                 engine.unload()
@@ -558,7 +571,13 @@ def serve_warm(host: str, port: int, idle_ttl: int) -> None:
                 threading.Thread(target=lambda: (time.sleep(0.2), os._exit(0)), daemon=True).start()
                 return
             if self.path == "/run":
-                req = json.loads(body.decode("utf-8"))
+                try:
+                    req = json.loads(body.decode("utf-8"))
+                    if not isinstance(req, dict):
+                        raise ValueError("request body must be a JSON object")
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                    self._send_json(400, {"ok": False, "error": f"invalid JSON payload: {exc}"})
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
                 self.send_header("Connection", "close")

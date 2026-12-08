@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -23,6 +24,129 @@ const WSL_WARM_PORT: u16 = 18091;
 const WSL_COMFY_H3_PORT: u16 = 18189;
 const WSL_POST_IDLE_PROBE_GRACE_SECS: u64 = 15;
 const WSL_WARM_VRAM_THRESHOLD_MB: f64 = 1024.0;
+const WSL_MIN_FREE_DISK_GB: u64 = 20;
+
+/// Build standard OpenSSH CLI arguments with ControlMaster connection pooling
+/// and explicit `-- <host>` option-injection protection.
+pub fn ssh_base_args(host: &str, connect_timeout_secs: u64) -> Vec<String> {
+    let ctrl_dir = expand_tilde("~/.cache/mira");
+    let _ = fs::create_dir_all(&ctrl_dir);
+    let ctrl_path = ctrl_dir.join("ssh-ctrl-%C");
+    vec![
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        format!("ConnectTimeout={}", connect_timeout_secs.max(1)),
+        "-o".to_string(),
+        "ControlMaster=auto".to_string(),
+        "-o".to_string(),
+        "ControlPersist=120".to_string(),
+        "-o".to_string(),
+        format!("ControlPath={}", ctrl_path.to_string_lossy()),
+        "--".to_string(),
+        host.to_string(),
+    ]
+}
+
+pub(crate) fn ssh_command(host: &str, connect_timeout_secs: u64, remote_cmd: &str) -> Command {
+    let mut cmd = Command::new("ssh");
+    cmd.args(ssh_base_args(host, connect_timeout_secs));
+    cmd.arg(remote_cmd);
+    cmd
+}
+
+/// Stream remote artifacts directly from `ssh ... "tar -C <remote_out> -cf - ."`
+/// into local `tar -C <local_out_dir> -xf -` using `tokio::io::copy` (zero full-file RAM buffering).
+async fn stream_remote_artifacts(
+    host: &str,
+    remote_out: &str,
+    local_out_dir: &std::path::Path,
+) -> Result<()> {
+    let remote_tar = format!("tar -C {} -cf - .", shell_quote(remote_out));
+    let mut ssh_child = ssh_command(host, 10, &remote_tar)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("failed to spawn ssh artifact stream")?;
+
+    let mut tar_child = Command::new("tar")
+        .args(["-C", &local_out_dir.to_string_lossy(), "-xf", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("failed to spawn local tar extractor")?;
+
+    let mut ssh_stdout = ssh_child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("missing ssh stdout pipe"))?;
+    let mut tar_stdin = tar_child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("missing tar stdin pipe"))?;
+
+    let copy_res = tokio::io::copy(&mut ssh_stdout, &mut tar_stdin).await;
+    let _ = tar_stdin.shutdown().await;
+    drop(tar_stdin);
+    drop(ssh_stdout);
+
+    let (ssh_out, tar_out) =
+        tokio::join!(ssh_child.wait_with_output(), tar_child.wait_with_output());
+    let ssh_out = ssh_out.context("ssh artifact stream wait failed")?;
+    let tar_out = tar_out.context("local tar wait failed")?;
+
+    if !ssh_out.status.success() {
+        return Err(anyhow!(
+            "remote tar stream failed: {}",
+            String::from_utf8_lossy(&ssh_out.stderr).trim()
+        ));
+    }
+    copy_res.context("failed streaming remote tar into local tar")?;
+    if !tar_out.status.success() {
+        return Err(anyhow!(
+            "local tar extract failed: {}",
+            String::from_utf8_lossy(&tar_out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn parse_df_avail_gb(stdout: &str) -> Option<u64> {
+    stdout.lines().rev().find_map(|line| {
+        let digits: String = line.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            None
+        } else {
+            digits.parse::<u64>().ok()
+        }
+    })
+}
+
+struct GpuTelemetryPoller {
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    handle: JoinHandle<()>,
+    peak_vram: Arc<tokio::sync::Mutex<f64>>,
+    power_samples: Arc<tokio::sync::Mutex<Vec<f64>>>,
+}
+
+impl GpuTelemetryPoller {
+    async fn stop(self) -> (f64, Option<f64>) {
+        let _ = self.stop_tx.send(true);
+        let _ = self.handle.await;
+        let pk = *self.peak_vram.lock().await;
+        let pw_vec = self.power_samples.lock().await;
+        let avg_pw = if pw_vec.is_empty() {
+            None
+        } else {
+            Some((pw_vec.iter().sum::<f64>() / pw_vec.len() as f64 * 10.0).round() / 10.0)
+        };
+        (pk, avg_pw)
+    }
+}
 
 pub fn post_idle_probe_delay_secs(
     idle_ttl_raw: Option<&str>,
@@ -365,17 +489,7 @@ impl WslRunner {
         let remote_cmd = format!(
             "NVSMI=$({nvsmi_resolve}); [ -n \"$NVSMI\" ] && \"$NVSMI\" --query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw --format=csv,noheader,nounits"
         );
-        let out = Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=5",
-                &host,
-                &remote_cmd,
-            ])
-            .output()
-            .await;
+        let out = ssh_command(&host, 5, &remote_cmd).output().await;
 
         let Ok(out) = out else {
             return WslGpuTelemetry {
@@ -418,10 +532,7 @@ impl WslRunner {
                if [ -f \"$f\" ]; then PGID=$(cat \"$f\"); kill -TERM -$PGID 2>/dev/null || true; sleep 0.4; kill -KILL -$PGID 2>/dev/null || true; rm -f \"$f\"; fi; \
              done"
         );
-        let _ = Command::new("ssh")
-            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", &host, &cmd])
-            .output()
-            .await;
+        let _ = ssh_command(&host, 5, &cmd).output().await;
         tokio::time::sleep(Duration::from_millis(400)).await;
         Ok(self.probe_gpu(None).await)
     }
@@ -505,16 +616,7 @@ print(json.dumps(dict(
     pruned=pruned,
 )))
 '"#;
-        let mut child = Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=8",
-                "--",
-                &host,
-                py,
-            ])
+        let mut child = ssh_command(&host, 8, py)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -608,8 +710,7 @@ for c in candidates:
 print(json.dumps({"deleted": deleted}))
 '"#;
 
-        let mut child = Command::new("ssh")
-            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", &host, py])
+        let mut child = ssh_command(&host, 8, py)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -648,6 +749,7 @@ print(json.dumps({"deleted": deleted}))
             .model_cache_dir
             .clone()
             .unwrap_or_else(|| "~/.cache/mira/models".to_string());
+        let cfg_clone = cfg.clone();
         let hf_endpoint = cfg
             .hf_endpoint
             .clone()
@@ -667,6 +769,9 @@ print(json.dumps({"deleted": deleted}))
         tokio::spawn(async move {
             let created_at = Utc::now().to_rfc3339();
             let started = Instant::now();
+            runner
+                .ensure_remote_disk_space(Some(&job_id_bg), &cfg_clone, &host, WSL_MIN_FREE_DISK_GB)
+                .await;
             runner.jobs.set_progress(
                 &job_id_bg,
                 5.0,
@@ -741,15 +846,7 @@ if not used_ms:
                 "UV_BIN={uv_expr}; if [ -x \"$UV_BIN\" ]; then \"$UV_BIN\" run --with modelscope --with huggingface_hub python3 -c {py}; else python3 -c {py}; fi",
                 py = shell_quote(script),
             );
-            let child_res = Command::new("ssh")
-                .args([
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=10",
-                    &host,
-                    &remote_cmd,
-                ])
+            let child_res = ssh_command(&host, 10, &remote_cmd)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1063,19 +1160,119 @@ if not used_ms:
         Ok(job_id)
     }
 
-    async fn ensure_warm_worker(&self, job_id: &str, cfg: &NodeConfig, host: &str) -> Result<()> {
+    fn start_gpu_poller(self: &Arc<Self>, job_id: String) -> GpuTelemetryPoller {
+        let peak_vram = Arc::new(tokio::sync::Mutex::new(0.0f64));
+        let power_samples = Arc::new(tokio::sync::Mutex::new(Vec::<f64>::new()));
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let poll_runner = Arc::clone(self);
+        let poll_peak = Arc::clone(&peak_vram);
+        let poll_power = Arc::clone(&power_samples);
+        let handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    _ = interval.tick() => {
+                        let snap = poll_runner.probe_gpu(Some(job_id.clone())).await;
+                        if snap.reachable {
+                            let mut pk = poll_peak.lock().await;
+                            if snap.vram_used_mb > *pk {
+                                *pk = snap.vram_used_mb;
+                            }
+                            if snap.power_w > 0.0 {
+                                poll_power.lock().await.push(snap.power_w);
+                            }
+                            poll_runner.jobs.emit_telemetry(&job_id, serde_json::json!({
+                                "vram_used_mb": snap.vram_used_mb,
+                                "vram_total_mb": snap.vram_total_mb,
+                                "gpu_util_pct": snap.gpu_util_pct,
+                                "temp_c": snap.temp_c,
+                                "power_w": snap.power_w,
+                            }));
+                        }
+                    }
+                }
+            }
+        });
+        GpuTelemetryPoller {
+            stop_tx,
+            handle,
+            peak_vram,
+            power_samples,
+        }
+    }
+
+    /// Check available remote disk space (`df -BG`) before model downloads or warm runs;
+    /// if below `min_free_gb`, auto-prune the remote LRU model cache before proceeding.
+    async fn ensure_remote_disk_space(
+        &self,
+        job_id: Option<&str>,
+        cfg: &NodeConfig,
+        host: &str,
+        min_free_gb: u64,
+    ) {
+        let raw_cache_dir = cfg
+            .model_cache_dir
+            .clone()
+            .unwrap_or_else(|| "~/.cache/mira/models".to_string());
+        let Ok(cache_dir) =
+            crate::nodes::validate_remote_path_or_bin("model_cache_dir", &raw_cache_dir)
+        else {
+            return;
+        };
+        let df_cmd = format!(
+            "DIR={dir}; case \"$DIR\" in \"~\") DIR=\"$HOME\";; \"~/\"*) DIR=\"$HOME/${{DIR#~/}}\";; esac; \
+             mkdir -p \"$DIR\" 2>/dev/null || true; \
+             df -BG \"$DIR\" 2>/dev/null | awk 'NR==2 {{gsub(/[^0-9]/,\"\",$4); print $4}}'",
+            dir = shell_quote(&cache_dir),
+        );
+        let Ok(out) = ssh_command(host, 5, &df_cmd).output().await else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let Some(avail_gb) = parse_df_avail_gb(&stdout) else {
+            return;
+        };
+        if avail_gb < min_free_gb {
+            let msg = format!(
+                "[mira-wsl] low remote disk space ({avail_gb} GB free < {min_free_gb} GB); auto-pruning LRU model cache before download"
+            );
+            warn!(avail_gb, min_free_gb, "{}", msg);
+            if let Some(jid) = job_id {
+                self.jobs.push_log(jid, msg);
+            }
+            if let Ok(report) = self.inspect_cache(true).await
+                && !report.pruned.is_empty()
+                && let Some(jid) = job_id
+            {
+                self.jobs.push_log(
+                    jid,
+                    format!(
+                        "[mira-wsl] pruned {} cached model(s): {}",
+                        report.pruned.len(),
+                        report.pruned.join(", ")
+                    ),
+                );
+            }
+        }
+    }
+
+    async fn ensure_warm_worker(
+        &self,
+        job_id: &str,
+        cfg: &NodeConfig,
+        host: &str,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("cancelled by user"));
+        }
         // Fast check: is warm worker already alive on WSL?
-        let check = Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=5",
-                host,
-                &format!("curl -fsS --max-time 2 http://127.0.0.1:{WSL_WARM_PORT}/health"),
-            ])
-            .output()
-            .await;
+        let health_cmd = format!("curl -fsS --max-time 2 http://127.0.0.1:{WSL_WARM_PORT}/health");
+        let check = ssh_command(host, 5, &health_cmd).output().await;
         if let Ok(out) = check
             && out.status.success()
         {
@@ -1087,17 +1284,17 @@ if not used_ms:
         }
 
         // Ensure ComfyUI-H3 (:18189) releases VRAM before starting diffusers warm worker (:18091).
-        let _ = Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=5",
-                host,
-                "if [ -f /tmp/mira-comfy-h3/pgid ]; then PGID=$(cat /tmp/mira-comfy-h3/pgid); kill -TERM -$PGID 2>/dev/null || true; sleep 0.4; kill -KILL -$PGID 2>/dev/null || true; rm -f /tmp/mira-comfy-h3/pgid; fi",
-            ])
-            .output()
-            .await;
+        let _ = ssh_command(
+            host,
+            5,
+            "if [ -f /tmp/mira-comfy-h3/pgid ]; then PGID=$(cat /tmp/mira-comfy-h3/pgid); kill -TERM -$PGID 2>/dev/null || true; sleep 0.4; kill -KILL -$PGID 2>/dev/null || true; rm -f /tmp/mira-comfy-h3/pgid; fi",
+        )
+        .output()
+        .await;
+
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("cancelled by user"));
+        }
 
         // Upload latest wsl_cuda_runner.py and launch detached warm server with idle_ttl
         self.jobs
@@ -1106,17 +1303,13 @@ if not used_ms:
         let script = fs::read_to_string(&runner_path)
             .with_context(|| format!("missing {}", runner_path.display()))?;
 
-        let mut up = Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=8",
-                host,
-                "mkdir -p /tmp/mira-warm && cat > /tmp/mira-warm/runner.py",
-            ])
-            .stdin(Stdio::piped())
-            .spawn()?;
+        let mut up = ssh_command(
+            host,
+            8,
+            "mkdir -p /tmp/mira-warm && cat > /tmp/mira-warm/runner.py",
+        )
+        .stdin(Stdio::piped())
+        .spawn()?;
         if let Some(mut stdin) = up.stdin.take() {
             stdin.write_all(script.as_bytes()).await?;
             stdin.shutdown().await?;
@@ -1167,42 +1360,39 @@ if not used_ms:
             hf_ep = shell_quote(&hf_endpoint),
         );
 
-        let _ = Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=8",
-                host,
-                &start_cmd,
-            ])
-            .output()
-            .await?;
+        let _ = ssh_command(host, 8, &start_cmd).output().await?;
 
-        // Wait up to 180s for uv/torchao install & server boot
+        // Wait up to 180s for uv/torchao install & server boot (cancel-aware)
         let deadline = Instant::now() + Duration::from_secs(180);
         while Instant::now() < deadline {
-            let hc = Command::new("ssh")
-                .args([
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=4",
-                    host,
-                    &format!("curl -fsS --max-time 2 http://127.0.0.1:{WSL_WARM_PORT}/health"),
-                ])
-                .output()
-                .await;
-            if let Ok(o) = hc
-                && o.status.success()
-            {
-                self.jobs.push_log(
-                    job_id,
-                    format!("[mira-wsl] warm CUDA worker ready (idle_ttl={idle_ttl}s)"),
-                );
-                return Ok(());
+            if *cancel_rx.borrow() {
+                let _ = self.unload_warm_worker().await;
+                return Err(anyhow!("cancelled by user"));
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::select! {
+                hc = ssh_command(host, 4, &health_cmd).output() => {
+                    if let Ok(o) = hc
+                        && o.status.success()
+                    {
+                        self.jobs.push_log(
+                            job_id,
+                            format!("[mira-wsl] warm CUDA worker ready (idle_ttl={idle_ttl}s)"),
+                        );
+                        return Ok(());
+                    }
+                }
+                _ = cancel_rx.changed() => {
+                    let _ = self.unload_warm_worker().await;
+                    return Err(anyhow!("cancelled by user"));
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = cancel_rx.changed() => {
+                    let _ = self.unload_warm_worker().await;
+                    return Err(anyhow!("cancelled by user"));
+                }
+            }
         }
         Err(anyhow!(
             "timed out waiting for warm WSL CUDA worker to boot"
@@ -1281,9 +1471,20 @@ if not used_ms:
             })
             .await;
 
-        if let Err(err) = self.ensure_warm_worker(&job_id, &cfg, &host).await {
+        self.ensure_remote_disk_space(Some(&job_id), &cfg, &host, WSL_MIN_FREE_DISK_GB)
+            .await;
+
+        if let Err(err) = self
+            .ensure_warm_worker(&job_id, &cfg, &host, &mut cancel_rx)
+            .await
+        {
+            let status = if *cancel_rx.borrow() || err.to_string().contains("cancelled") {
+                "cancelled"
+            } else {
+                "failed"
+            };
             self.jobs
-                .finish_job(&job_id, "failed", Vec::new(), Some(err.to_string()));
+                .finish_job(&job_id, status, Vec::new(), Some(err.to_string()));
             return;
         }
 
@@ -1292,49 +1493,12 @@ if not used_ms:
         let body_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
 
         // Start 2s nvidia-smi telemetry poller
-        let peak_vram = Arc::new(tokio::sync::Mutex::new(0.0f64));
-        let power_samples = Arc::new(tokio::sync::Mutex::new(Vec::<f64>::new()));
-        let (poll_stop_tx, mut poll_stop_rx) = tokio::sync::watch::channel(false);
-        let poll_runner = Arc::clone(&self);
-        let poll_jid = job_id.clone();
-        let poll_peak = Arc::clone(&peak_vram);
-        let poll_power = Arc::clone(&power_samples);
-        let poller = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(2));
-            loop {
-                tokio::select! {
-                    _ = poll_stop_rx.changed() => break,
-                    _ = interval.tick() => {
-                        let snap = poll_runner.probe_gpu(Some(poll_jid.clone())).await;
-                        if snap.reachable {
-                            let mut pk = poll_peak.lock().await;
-                            if snap.vram_used_mb > *pk { *pk = snap.vram_used_mb; }
-                            if snap.power_w > 0.0 { poll_power.lock().await.push(snap.power_w); }
-                            poll_runner.jobs.emit_telemetry(&poll_jid, serde_json::json!({
-                                "vram_used_mb": snap.vram_used_mb,
-                                "vram_total_mb": snap.vram_total_mb,
-                                "gpu_util_pct": snap.gpu_util_pct,
-                                "temp_c": snap.temp_c,
-                                "power_w": snap.power_w,
-                            }));
-                        }
-                    }
-                }
-            }
-        });
+        let poller = self.start_gpu_poller(job_id.clone());
 
         let remote_call = format!(
             "mkdir -p {remote_out} && curl -fsS -N --no-buffer -X POST http://127.0.0.1:{WSL_WARM_PORT}/run -H 'Content-Type: application/json' --data-binary @-"
         );
-        let mut child = match Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=8",
-                &host,
-                &remote_call,
-            ])
+        let mut child = match ssh_command(&host, 8, &remote_call)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1342,8 +1506,7 @@ if not used_ms:
         {
             Ok(c) => c,
             Err(err) => {
-                let _ = poll_stop_tx.send(true);
-                let _ = poller.await;
+                let _ = poller.stop().await;
                 self.jobs
                     .finish_job(&job_id, "failed", Vec::new(), Some(err.to_string()));
                 return;
@@ -1414,34 +1577,13 @@ if not used_ms:
         };
 
         let _ = t_out.await;
-        let _ = poll_stop_tx.send(true);
-        let _ = poller.await;
+        let (pk, avg_pw) = poller.stop().await;
 
         let succeeded = !cancelled && !timed_out && *done_ok.lock().await;
         let mut artifacts = Vec::new();
         if succeeded {
-            let pull = Command::new("ssh")
-                .args([
-                    "-o",
-                    "BatchMode=yes",
-                    &host,
-                    &format!("tar -C {remote_out} -cf - ."),
-                ])
-                .output()
-                .await;
-            if let Ok(out) = pull
-                && out.status.success()
-                && !out.stdout.is_empty()
-                && let Ok(mut untar) = Command::new("tar")
-                    .args(["-C", &local_out_dir.to_string_lossy(), "-xf", "-"])
-                    .stdin(Stdio::piped())
-                    .spawn()
-            {
-                if let Some(mut stdin) = untar.stdin.take() {
-                    let _ = stdin.write_all(&out.stdout).await;
-                    let _ = stdin.shutdown().await;
-                }
-                let _ = untar.wait().await;
+            if let Err(err) = stream_remote_artifacts(&host, &remote_out, &local_out_dir).await {
+                warn!(job_id, %err, "streaming remote warm artifacts failed");
             }
             if let Ok(entries) = fs::read_dir(&local_out_dir) {
                 let mut names: Vec<String> = entries
@@ -1458,15 +1600,7 @@ if not used_ms:
         }
 
         // Clean only temp job dir (keep warm worker hot until idle_ttl!)
-        let _ = Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=5",
-                &host,
-                &format!("rm -rf /tmp/mira-jobs/{job_id}"),
-            ])
+        let _ = ssh_command(&host, 5, &format!("rm -rf /tmp/mira-jobs/{job_id}"))
             .output()
             .await;
 
@@ -1478,13 +1612,6 @@ if not used_ms:
         self.arm_post_idle_probe_if_warm(&post_snap, cfg.idle_ttl.as_deref(), 180, 30);
 
         let elapsed = started.elapsed().as_secs_f64();
-        let pk = *peak_vram.lock().await;
-        let pw_vec = power_samples.lock().await;
-        let avg_pw = if pw_vec.is_empty() {
-            None
-        } else {
-            Some((pw_vec.iter().sum::<f64>() / pw_vec.len() as f64 * 10.0).round() / 10.0)
-        };
         let err_msg = if cancelled {
             Some("cancelled by user".to_string())
         } else if timed_out {
@@ -1680,15 +1807,7 @@ if not used_ms:
             .set_progress(&job_id, 3.0, "syncing workflow to WSL".to_string());
         let setup_cmd = format!("mkdir -p {remote_out} && cat > {remote_dir}/workflow.py");
         let upload_res = async {
-            let mut ssh = Command::new("ssh")
-                .args([
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=8",
-                    &host,
-                    &setup_cmd,
-                ])
+            let mut ssh = ssh_command(&host, 8, &setup_cmd)
                 .stdin(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -1728,16 +1847,10 @@ if not used_ms:
                 };
                 let safe_name = sanitize_remote_filename(&input.name)?;
                 let remote_target = format!("{remote_dir}/{safe_name}");
-                let mut fssh = Command::new("ssh")
-                    .args([
-                        "-o",
-                        "BatchMode=yes",
-                        "--",
-                        &host,
-                        &format!("cat > {}", shell_quote(&remote_target)),
-                    ])
-                    .stdin(Stdio::piped())
-                    .spawn()?;
+                let mut fssh =
+                    ssh_command(&host, 8, &format!("cat > {}", shell_quote(&remote_target)))
+                        .stdin(Stdio::piped())
+                        .spawn()?;
                 if let Some(mut stdin) = fssh.stdin.take() {
                     stdin.write_all(&bytes).await?;
                     stdin.shutdown().await?;
@@ -1765,36 +1878,7 @@ if not used_ms:
             return;
         }
 
-        let peak_vram = Arc::new(tokio::sync::Mutex::new(0.0f64));
-        let power_samples = Arc::new(tokio::sync::Mutex::new(Vec::<f64>::new()));
-        let (poll_stop_tx, mut poll_stop_rx) = tokio::sync::watch::channel(false);
-        let poll_runner = Arc::clone(&self);
-        let poll_jid = job_id.clone();
-        let poll_peak = Arc::clone(&peak_vram);
-        let poll_power = Arc::clone(&power_samples);
-        let poller = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(2));
-            loop {
-                tokio::select! {
-                    _ = poll_stop_rx.changed() => break,
-                    _ = interval.tick() => {
-                        let snap = poll_runner.probe_gpu(Some(poll_jid.clone())).await;
-                        if snap.reachable {
-                            let mut pk = poll_peak.lock().await;
-                            if snap.vram_used_mb > *pk { *pk = snap.vram_used_mb; }
-                            if snap.power_w > 0.0 { poll_power.lock().await.push(snap.power_w); }
-                            poll_runner.jobs.emit_telemetry(&poll_jid, serde_json::json!({
-                                "vram_used_mb": snap.vram_used_mb,
-                                "vram_total_mb": snap.vram_total_mb,
-                                "gpu_util_pct": snap.gpu_util_pct,
-                                "temp_c": snap.temp_c,
-                                "power_w": snap.power_w,
-                            }));
-                        }
-                    }
-                }
-            }
-        });
+        let poller = self.start_gpu_poller(job_id.clone());
 
         self.jobs
             .set_progress(&job_id, 5.0, "running on WSL RTX GPU".to_string());
@@ -1845,15 +1929,7 @@ if not used_ms:
             hf_ep = shell_quote(&hf_endpoint),
         );
 
-        let mut child = match Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=8",
-                &host,
-                &remote_exec,
-            ])
+        let mut child = match ssh_command(&host, 8, &remote_exec)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1861,8 +1937,7 @@ if not used_ms:
         {
             Ok(c) => c,
             Err(err) => {
-                let _ = poll_stop_tx.send(true);
-                let _ = poller.await;
+                let _ = poller.stop().await;
                 self.fail_job(
                     &job_id,
                     &wf_id,
@@ -1923,49 +1998,18 @@ if not used_ms:
         let kill_cmd = format!(
             "if [ -f {remote_pid} ]; then PGID=$(cat {remote_pid}); kill -TERM -$PGID 2>/dev/null || true; sleep 1; kill -KILL -$PGID 2>/dev/null || true; fi"
         );
-        let _ = Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=5",
-                &host,
-                &kill_cmd,
-            ])
-            .output()
-            .await;
+        let _ = ssh_command(&host, 5, &kill_cmd).output().await;
 
         let _ = stdout_task.await;
         let _ = stderr_task.await;
-        let _ = poll_stop_tx.send(true);
-        let _ = poller.await;
+        let (pk, avg_pw) = poller.stop().await;
         let post_snap = self.probe_gpu(None).await;
         self.arm_post_idle_probe_if_warm(&post_snap, cfg.idle_ttl.as_deref(), 300, 60);
 
         let mut artifacts: Vec<String> = Vec::new();
         if !cancelled && !timed_out && exit_status.is_some_and(|s| s.success()) {
-            let pull = Command::new("ssh")
-                .args([
-                    "-o",
-                    "BatchMode=yes",
-                    &host,
-                    &format!("tar -C {remote_out} -cf - ."),
-                ])
-                .output()
-                .await;
-            if let Ok(out) = pull
-                && out.status.success()
-                && !out.stdout.is_empty()
-                && let Ok(mut untar) = Command::new("tar")
-                    .args(["-C", &local_out_dir.to_string_lossy(), "-xf", "-"])
-                    .stdin(Stdio::piped())
-                    .spawn()
-            {
-                if let Some(mut stdin) = untar.stdin.take() {
-                    let _ = stdin.write_all(&out.stdout).await;
-                    let _ = stdin.shutdown().await;
-                }
-                let _ = untar.wait().await;
+            if let Err(err) = stream_remote_artifacts(&host, &remote_out, &local_out_dir).await {
+                warn!(job_id, %err, "streaming remote workflow artifacts failed");
             }
             if let Ok(entries) = fs::read_dir(&local_out_dir) {
                 let mut names: Vec<String> = entries
@@ -1982,27 +2026,12 @@ if not used_ms:
             }
         }
 
-        let _ = Command::new("ssh")
-            .args([
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=5",
-                &host,
-                &format!("rm -rf {remote_dir}"),
-            ])
+        let _ = ssh_command(&host, 5, &format!("rm -rf {remote_dir}"))
             .output()
             .await;
 
         let elapsed = started.elapsed().as_secs_f64();
         let duration_ms = (elapsed * 1000.0) as i64;
-        let pk = *peak_vram.lock().await;
-        let pw_vec = power_samples.lock().await;
-        let avg_pw = if pw_vec.is_empty() {
-            None
-        } else {
-            Some((pw_vec.iter().sum::<f64>() / pw_vec.len() as f64 * 10.0).round() / 10.0)
-        };
         let (final_status, err_msg) = if cancelled {
             ("cancelled", Some("cancelled by user".to_string()))
         } else if timed_out {
@@ -2360,5 +2389,27 @@ mod tests {
                 .is_err()
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ssh_base_args_enables_controlmaster_and_option_separator() {
+        let args = ssh_base_args("my-wsl-gpu", 7);
+        assert!(args.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
+        assert!(args.windows(2).any(|w| w == ["-o", "ConnectTimeout=7"]));
+        assert!(args.windows(2).any(|w| w == ["-o", "ControlMaster=auto"]));
+        assert!(args.windows(2).any(|w| w == ["-o", "ControlPersist=120"]));
+        assert!(
+            args.iter().any(|a| {
+                a.starts_with("ControlPath=") && a.ends_with("/.cache/mira/ssh-ctrl-%C")
+            })
+        );
+        assert_eq!(&args[args.len() - 2..], &["--", "my-wsl-gpu"]);
+    }
+
+    #[test]
+    fn parses_df_available_gb_output() {
+        assert_eq!(parse_df_avail_gb("142\n"), Some(142));
+        assert_eq!(parse_df_avail_gb("15G\n"), Some(15));
+        assert_eq!(parse_df_avail_gb(""), None);
     }
 }
