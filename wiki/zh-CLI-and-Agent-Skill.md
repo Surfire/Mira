@@ -1,0 +1,130 @@
+> [← 返回首页](Home) · [English Version](en-CLI-and-Agent-Skill)
+
+# 多模态 CLI、OpenAI API 与 Agent Skill
+
+Mira 的命令行与 HTTP 协议专为开发者和 AI Coding Agent 设计：进度日志全部输出到 `stderr`，最终产物路径或结构化 `--json` 输出到 `stdout`，天然适配管道脚本与自动化代理编排。
+
+---
+
+## 一、全模态单行 CLI 常用配方
+
+### 1. 对话与识图（本机 Splash）
+```sh
+mira chat "用三句话总结 Rust 所有权的核心约束"
+mira chat --image ./ui-layout.png "检查这张界面的留白与对齐问题"
+mira chat --model incoai/Qwen3.8-27B-Splash --temperature 0.3 "审查这段 SQL 索引设计"
+```
+
+### 2. 生图与多图人物一致性编辑（默认 WSL MiniMax-H3）
+```sh
+# 文生图（6 步 1024×1024）
+mira image "晨光中的陶艺花瓶，温暖纸面质感，35mm 胶片" -o ./vase.png
+
+# 单参考图人物保真编辑
+mira image "换上深蓝色牛仔夹克，置身雨夜东京街头，严格保持人物五官一致" --ref ./portrait.jpg -o ./edited.png
+
+# 多参考图双人场景合成（使用 <Picture 1>、<Picture 2> 标签）
+mira image "<Picture 1> 男士与 <Picture 2> 女士在阳光咖啡馆交谈，自然景深" \
+  --ref ./person_a.jpg --ref ./person_b.jpg -o ./cafe_scene.png
+```
+
+### 3. 音画同步视频生成、续镜与 Ref2V
+```sh
+# 8 步 Turbo 带原生 32 kHz 立体声环境音
+mira video "雨滴打在霓虹玻璃窗上，远处传来轻雷与柔和车流声" -o ./shot1.mp4
+
+# 图生视频（首帧图 I2V）
+mira video "微风轻拂发丝，人物自然微笑，海港傍晚环境音" --ref ./keyframe.png -o ./shot_i2v.mp4
+
+# 无缝镜头延续（自动用 ffmpeg 提取上一镜头尾帧作为新首帧）
+mira video "镜头缓慢后拉，主角沿湿润雨巷向前走去，清晰脚步声与雨声" \
+  --from-last-frame ./shot1.mp4 -o ./shot2.mp4
+
+# 4 步多参考角色一致视频（Ref2V，可选 --ref-audio 锚定声线）
+mira video "<Picture 1> 女主角与 <Picture 2> 男主角在河畔散步，自然风声与笑声" \
+  --model wsl/minimax-h3-ref2v --ref ./char1.png --ref ./char2.png -o ./ref2v.mp4
+```
+
+### 4. 本地音乐、声音克隆与转写
+```sh
+# Apple Silicon 本地 MLX 作曲并导出无损 FLAC
+mira music "warm lo-fi acoustic guitar, gentle rain, cozy night" --instrumental --duration 30 -o ./lofi.flac
+mira music "温柔民谣女声，傍晚微风与木吉他" --lyrics-file ./lyrics.txt --duration 60 -o ./song.flac
+
+# 声音克隆配音 + Qwen3-ASR 自动复听核字
+mira tts --list-voices
+mira tts "欢迎使用 Mira 多节点本地算力中枢" --voice narrator --verify-asr -o ./hello.wav
+
+# 本地音视频转写与 SRT 字幕导出
+mira asr ./recording.mp3 --language Chinese -o ./transcript.txt
+mira asr ./video.mp4 --srt -o ./video.srt
+```
+
+### 5. 提示词扩写、异步队列与模型管理
+```sh
+mira enhance "雨夜东京街头" --modality video --target-model wsl/minimax-h3-video
+mira image "minimalist architectural study" --no-wait --json
+mira models list
+mira models add --node mac_local --modality music mlx-community/MiniMax-Music3-4bit --download
+```
+
+---
+
+## 二、Agent 可编程 PEP 723 CUDA 工作流沙箱
+
+当你希望运行任意自定义 PyTorch / Diffusers / 图像处理脚本时，无需手动配置远端虚拟环境，直接提交包含 PEP 723 依赖头的 Python 文件：
+
+```python
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["torch", "pillow"]
+# ///
+import json, os
+from pathlib import Path
+
+out = Path(os.environ["MIRA_OUT_DIR"])
+print("MIRA_PROGRESS " + json.dumps({"step": 1, "total": 1, "pct": 100, "phase": "done"}))
+(out / "result.json").write_text(json.dumps({"ok": True}))
+```
+
+执行并自动拉回产物：
+```sh
+mira run --node wsl --input ./source.png ./my_pipeline.py -- --scale 2
+```
+Mira 会自动注入 `MIRA_OUT_DIR`、`MIRA_MODEL_CACHE`、`HF_HOME`、`MODELSCOPE_CACHE`、`HF_ENDPOINT` 与 `UV_CACHE_DIR`，在任务完成、超时或取消后自动按进程组释放全部 GPU 显存。
+
+---
+
+## 三、OpenAI 兼容 HTTP API 速查
+
+默认监听 `http://127.0.0.1:8003`，所有 `/v1/*` 接口要求 `Authorization: Bearer <api_key>`：
+
+| 端点 | 用途 |
+| :--- | :--- |
+| `GET /v1/models` | 列出所有自动发现的本机 Splash 模型（及启用的远端模型） |
+| `POST /v1/chat/completions` | 流式/非流式文本与多模态识图补全（兼容 OpenAI SDK） |
+| `POST /v1/images/generations` | 异步生图与参考编辑任务 |
+| `POST /v1/videos/generations` | 异步视频生成任务 |
+| `POST /v1/audio/speech` | OpenAI 兼容语音合成（支持 `verify_asr` 与 `loudnorm`） |
+| `POST /v1/audio/transcriptions` | Multipart 音视频转写与 SRT 输出 |
+| `POST /v1/audio/music` | 本地 MLX 音乐生成 |
+| `POST /v1/workflows/run` | 提交 PEP 723 Python CUDA 工作流 |
+| `GET /api/overview` / `/api/overview/charts` | 三节点实时遥测与趋势图表数据 |
+| `GET/POST/DELETE /api/catalog` | 统一模型目录查询、添加与安全删除 |
+
+---
+
+## 四、一键安装 Agent Skill
+
+执行以下命令即可将内置的 `skills/mira/SKILL.md` 安装到你的 Coding Agent 环境：
+
+```sh
+mira skill install --target auto   # 自动探测 Pi / Agents / Claude / Codex
+mira skill show                    # 在终端预览内置 SKILL.md 内容
+```
+
+安装后，Agent 即可直接调用 `mira` CLI 完成「写剧本 → 生成角色参考图 → 续镜视频 → 配音核字 → 作曲配乐」的端到端自动化工作流。
+
+---
+
+**下一步推荐阅读**：[5. 常见问题排查与安全隐私边界 →](zh-FAQ-and-Troubleshooting)

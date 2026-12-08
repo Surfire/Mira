@@ -1,0 +1,132 @@
+> [← Back to Home](Home) · [简体中文版](zh-CLI-and-Agent-Skill)
+
+# Multimodal CLI, OpenAI API & Agent Skill
+
+Mira's CLI and HTTP API are built for developers and AI coding agents alike: live progress streams to `stderr`, while final artifact paths or structured `--json` print cleanly to `stdout`.
+
+---
+
+## 1. Everyday Multimodal CLI Recipes
+
+### 1. Chat & Vision (Local Apple Silicon Splash)
+```sh
+mira chat "Summarize Rust ownership rules in 3 bullet points"
+mira chat --image ./ui-layout.png "Review spacing and alignment in this layout"
+mira chat --model incoai/Qwen3.8-27B-Splash --temperature 0.3 "Audit this SQL index plan"
+```
+
+### 2. Image Generation & Multi-Reference Editing (Defaults to WSL MiniMax-H3)
+```sh
+# Text-to-image (6-step 1024x1024)
+mira image "warm editorial ceramic vase in morning sunlight, 35mm film" -o ./vase.png
+
+# Single-reference high-fidelity portrait edit
+mira image "change outfit to navy denim jacket on a rainy Tokyo street, keep face identical" \
+  --ref ./portrait.jpg -o ./edited.png
+
+# Multi-reference two-person scene (<Picture 1>, <Picture 2> tags)
+mira image "<Picture 1> man and <Picture 2> woman talking in a sunlit cafe, shallow depth of field" \
+  --ref ./person_a.jpg --ref ./person_b.jpg -o ./cafe_scene.png
+```
+
+### 3. Synced Audio+Video Generation, Shot Continuation & Ref2V
+```sh
+# 8-step Turbo with native 32 kHz stereo audio
+mira video "raindrops on neon window at night, gentle thunder and distant traffic" -o ./shot1.mp4
+
+# Image-to-video opening frame (I2V)
+mira video "gentle breeze through hair, natural smile, evening harbor ambience" \
+  --ref ./keyframe.png -o ./shot_i2v.mp4
+
+# Seamless shot continuation (auto-extracts last frame via ffmpeg)
+mira video "camera pulls back slowly as character walks down the wet neon alley, footsteps and rain" \
+  --from-last-frame ./shot1.mp4 -o ./shot2.mp4
+
+# 4-step character-consistent Ref2V (optional --ref-audio voice anchor)
+mira video "<Picture 1> woman and <Picture 2> man strolling along a sunlit river, laughter and breeze" \
+  --model wsl/minimax-h3-ref2v --ref ./char1.png --ref ./char2.png -o ./ref2v.mp4
+```
+
+### 4. Local Music, Voice Cloning & Transcription
+```sh
+# Native Apple Silicon MLX music exported as lossless FLAC
+mira music "warm lo-fi acoustic guitar, gentle rain, cozy evening" --instrumental --duration 30 -o ./lofi.flac
+mira music "soft indie folk female vocal, acoustic guitar" --lyrics-file ./lyrics.txt --duration 60 -o ./song.flac
+
+# Voice cloning / preset TTS with Qwen3-ASR auto-verification
+mira tts --list-voices
+mira tts "Welcome to Mira local multimodal AI hub" --voice narrator --verify-asr -o ./hello.wav
+
+# Offline audio/video transcription & SRT subtitles
+mira asr ./recording.mp3 --language English -o ./transcript.txt
+mira asr ./video.mp4 --srt -o ./video.srt
+```
+
+### 5. Prompt Enhancement, Async Queue & Model Catalog
+```sh
+mira enhance "rainy Tokyo alley at midnight" --modality video --target-model wsl/minimax-h3-video
+mira image "minimalist architectural study" --no-wait --json
+mira models list
+mira models add --node mac_local --modality music mlx-community/MiniMax-Music3-4bit --download
+```
+
+---
+
+## 2. Programmable PEP 723 CUDA Workflow Sandbox
+
+Run custom PyTorch, Diffusers, or media scripts on your remote WSL GPU without managing permanent virtual environments—just include a PEP 723 inline script header:
+
+```python
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["torch", "pillow"]
+# ///
+import json, os
+from pathlib import Path
+
+out = Path(os.environ["MIRA_OUT_DIR"])
+print("MIRA_PROGRESS " + json.dumps({"step": 1, "total": 1, "pct": 100, "phase": "done"}))
+(out / "result.json").write_text(json.dumps({"ok": True}))
+```
+
+Execute and retrieve outputs automatically:
+```sh
+mira run --node wsl --input ./source.png ./my_pipeline.py -- --scale 2
+```
+Mira automatically injects `MIRA_OUT_DIR`, `MIRA_MODEL_CACHE`, `HF_HOME`, `MODELSCOPE_CACHE`, `HF_ENDPOINT`, and `UV_CACHE_DIR`, and tears down the entire remote process group on completion, timeout, or cancellation.
+
+---
+
+## 3. OpenAI-Compatible HTTP API Reference
+
+Default base URL: `http://127.0.0.1:8003`. All `/v1/*` routes require `Authorization: Bearer <api_key>`:
+
+| Endpoint | Purpose |
+| :--- | :--- |
+| `GET /v1/models` | List discovered local Splash models (and enabled remote models) |
+| `POST /v1/chat/completions` | Streaming & non-streaming chat/vision completions (OpenAI SDK compatible) |
+| `POST /v1/images/generations` | Async image generation and multi-reference editing |
+| `POST /v1/videos/generations` | Async video generation (T2V, I2V, Ref2V) |
+| `POST /v1/audio/speech` | OpenAI-compatible speech synthesis (`verify_asr`, `loudnorm`) |
+| `POST /v1/audio/transcriptions` | Multipart audio/video transcription with SRT export |
+| `POST /v1/audio/music` | Local Apple Silicon MLX music synthesis |
+| `POST /v1/workflows/run` | Submit PEP 723 Python CUDA workflows |
+| `GET /api/overview` / `/api/overview/charts` | Live multi-node telemetry and chart series |
+| `GET/POST/DELETE /api/catalog` | Unified model catalog inspection, registration, and safe deletion |
+
+---
+
+## 4. One-Click Agent Skill Installation
+
+Install Mira's embedded `SKILL.md` into your coding agent workspace with a single command:
+
+```sh
+mira skill install --target auto   # Auto-detects Pi, Agents, Claude Code, and Codex
+mira skill show                    # Print embedded SKILL.md to stdout
+```
+
+Once installed, agents can orchestrate end-to-end multimodal pipelines—scripting, reference keyframes, chained video shots, verified voiceovers, and lossless soundtracks—strictly on your local hardware.
+
+---
+
+**Next Recommended Guide**: [5. FAQ, Troubleshooting & Security →](en-FAQ-and-Troubleshooting)

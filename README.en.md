@@ -1,47 +1,262 @@
-<p align="left">
-  <img src="docs/brand/mira-favicon.svg" alt="Mira" width="56" height="56" />
+<p align="center">
+  <img src="docs/brand/mira-logo.svg" width="72" height="72" alt="Mira Logo">
 </p>
 
-# Mira
+<h1 align="center">Mira</h1>
 
-> **Personal Multi-Node, Multimodal Local AI Hub (MIT Open Source)** — A lightweight Rust control plane orchestrating Apple Silicon (LLM / VLM / voice-clone TTS / ASR), ephemeral on-demand CUDA runners (WSL / Linux GPU), and elastic cloud GPUs (Colab), with a built-in workbench and compute ledger.
+<p align="center">
+  <strong>Personal Multi-Node, Multimodal Local AI Hub — a thin Rust control plane unifying Apple Silicon and ephemeral zero-resident CUDA GPUs.</strong><br>
+  Never reimplement inference engines; orchestrate the best ones with zero hot-path tax. Unify local <code>Splash 1.7.8</code> 250+ tok/s 1M-context chat, <code>Qwen3-TTS/ASR</code> voice cloning with auto-verification, <code>MiniMax-Music3</code> lossless FLAC music, ephemeral WSL/Linux <code>MiniMax-H3</code> image/video generation, and PEP 723 CUDA workflows inside one native <code>Mira.app</code>, Web Studio, and multimodal CLI.
+</p>
 
-[简体中文](README.md) · [Architecture Design](docs/design.md) · [Releasing & RC Guide](docs/RELEASING.md) · [Engineering Guidelines](AGENTS.md) · [Security](SECURITY.md)
+<p align="center">
+  <a href="https://github.com/Surfire/Mira/releases/latest"><img src="https://img.shields.io/github/v/release/Surfire/Mira?style=flat-square&color=c47b29&label=Release" alt="Latest Release"></a>
+  <a href="https://github.com/Surfire/Mira/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Surfire/Mira/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
+  <img src="https://img.shields.io/badge/Platform-macOS_14%2B_Apple_Silicon-1e293b?style=flat-square" alt="Platform">
+  <img src="https://img.shields.io/badge/Stack-Rust_%2B_SwiftUI_%2B_Splash%2FMLX%2FCUDA-0f172a?style=flat-square" alt="Stack">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981?style=flat-square" alt="MIT License"></a>
+</p>
+
+<p align="center">
+  <strong>English</strong> ·
+  <a href="README.md">简体中文</a> ·
+  <a href="https://github.com/Surfire/Mira/wiki">Wiki Docs</a> ·
+  <a href="docs/design.md">Architecture</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="https://github.com/Surfire/Mira/discussions">Discussions</a>
+</p>
+
+<p align="center">
+  <a href="#30-second-quick-start">30-Second Start</a> ·
+  <a href="#five-core-capabilities">Capabilities</a> ·
+  <a href="#studio-gallery">Gallery</a> ·
+  <a href="#multi-node-architecture">Architecture</a> ·
+  <a href="#measured-benchmarks">Benchmarks</a> ·
+  <a href="#four-hard-privacy-and-security-red-lines">Privacy</a> ·
+  <a href="#build-from-source-and-verification">Build &amp; Docs</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/studio-overview-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/studio-overview-light.png">
+    <img src="assets/readme/studio-overview-light.png" width="98%" alt="Mira Studio Compute Overview showing Apple Silicon unified memory, ephemeral WSL CUDA, and SQLite telemetry charts">
+  </picture>
+</p>
+
+| **234–285 tok/s** · Native 1M Context | **298 MiB** · Zero-Resident WSL VRAM | **RTF 0.52** · Voice Clone + ASR Diff | **100% Local-First** · MIT Open Source |
+| :---: | :---: | :---: | :---: |
+| Splash 1.7.8 + DFlash2, p50 TTFT 31–72 ms | Idle-TTL teardown keeps desktop/gaming GPU free | Qwen3-TTS + Qwen3-ASR + MiniMax-Music3 FLAC | Loopback `127.0.0.1` default, zero telemetry |
 
 ---
 
-## Philosophy
+## 30-Second Quick Start
 
-* **Thin control plane, never reimplement inference engines**: Reuse best-in-class engines (`Splash`, `MLX-Audio`, `Qwen3-ASR`, ephemeral `uv` CUDA runners, and `comfy-colab-kit`) across clean process/HTTP/SSH boundaries.
-* **Single-binary Rust core**: Shares the `Rust 2024 + rusqlite (bundled) + clap` engineering DNA of [Lumen](https://github.com/Surfire/Lumen) — low resident footprint, zero Python dependency tangles, zero hot-path tax.
-* **Multi-node on-demand orchestration & memory arbitration**:
-  * **Local Mac**: Adaptive disk model discovery, `max_hot` LRU residency, instant `POST /v1/memory/release` eviction, and idle weight release;
-  * **Ephemeral WSL / CUDA Runner**: Zero permanent server footprint, zero ComfyUI plugin rot — SSH + `uv run` with LRU-capped model cache and an **agent-programmable Python workflow runner** for image and video pipelines;
-  * **Elastic Cloud GPU**: On-demand Colab wake, Compute Unit (CU) ledger tracking, and graceful fallback routing.
-* **Built-in Multimodal Workbench & Telemetry Ledger**: Chat/VLM tuning, Image & Video Studio, Voice Cloning (with automatic ASR verification), and live cross-node VRAM/power/CU monitoring.
+### 1. Get Mira
 
-## Quick Start
+- **Direct macOS App Download (Recommended · macOS 14+ Apple Silicon)**: Download **`Mira-macos-arm64.dmg`** from [GitHub Releases](https://github.com/Surfire/Mira/releases/latest) (optionally verify via `SHA256SUMS.txt`), then drag **`Mira.app`** (bundled with the MenuBar app, `WidgetKit` desktop widgets, and embedded `mira` core binary) into `/Applications`.
+  > If macOS Gatekeeper blocks first launch on a community build, run once in Terminal:
+  > ```sh
+  > xattr -dr com.apple.quarantine /Applications/Mira.app
+  > ```
+- **Standalone CLI & Daemon Tarball**: Download **`mira-cli-macos-arm64.tar.gz`** from [GitHub Releases](https://github.com/Surfire/Mira/releases/latest) (contains the `mira` single binary + `skills/mira/SKILL.md`) and extract it into `~/.local/bin` for headless or terminal-first usage.
+- **Homebrew (Planned Tap)**: Official GA releases are designed to sync with `Surfire/homebrew-tap` (`brew install --cask surfire/tap/mira`); use the DMG or CLI tarball in the meantime.
+
+### 2. Three-Step First Run
 
 ```sh
-cargo build --release --locked
+# 1. Install Splash for Apple Silicon LLM/VLM acceleration
+brew install incoai/tap/splash
+
+# 2. Generate default configuration (binds strictly to 127.0.0.1:8003)
 mkdir -p ~/.config/mira
-./target/release/mira init-config > ~/.config/mira/mira.toml
-./target/release/mira diagnose
-./target/release/mira serve              # Open http://127.0.0.1:8003/ for the built-in Workbench
-./target/release/mira status             # Live three-node telemetry & model residency
-./target/release/mira image "warm ceramic vase in sunlight" -o ./vase.png
-./target/release/mira tts "Hello Mira" --verify-asr -o ./hello.wav
-./target/release/mira skill install      # Install Mira SKILL.md for Pi / Agents / Claude / Codex
-./target/release/mira run --node wsl workflow.py   # Run ephemeral PEP 723 CUDA workflow on WSL
+mira init-config > ~/.config/mira/mira.toml
+
+# 3. Verify readiness and start the daemon (open http://127.0.0.1:8003/ or launch Mira.app)
+mira diagnose && mira serve
 ```
 
-## Roadmap
+### 3. One-Line Multimodal Tour
 
-- [x] **Phase 0**: MIT repository scaffold, Rust crate, CI & sanitization gates
-- [x] **Phase 1**: Rust daemon (`axum + tokio + rusqlite`), adaptive Splash gateway + Arbiter property tests, isolated Qwen3-TTS / Qwen3-ASR workers (`verify_asr`), embedded Lumen Editorial Web Workbench
-- [x] **Phase 2**: Ephemeral WSL CUDA runner (`uv run --script`, ModelScope/HF mirror resolution, LRU cache, Agent workflow sandbox), live `nvidia-smi` telemetry, Image & Video Studio
-- [x] **Phase 3**: Elastic Colab ComfyUI/VLM gate & CU ledger, Unified Model Center, native SwiftUI `Mira.app` + `WidgetKit` desktop widgets, multimodal CLI & Agent Skill (`mira image/video/music/tts/asr/chat/skill`), GitHub Actions CI/Release/RC pipeline
+| Try this command | What Mira executes |
+| :--- | :--- |
+| `mira status` | Live telemetry across Apple Silicon unified memory, hot Splash models, and remote CUDA VRAM |
+| `mira chat "Explain Apple Silicon unified memory in 3 bullets"` | Streams directly from local Splash (`Qwen4-35B-A3B-Splash`); add `--image` for vision |
+| `mira image "warm ceramic vase in morning light" -o ./vase.png` | Ephemeral WSL `MiniMax-H3-Image` (6-step 1024×1024, supports `--ref` multi-reference edits) |
+| `mira video "rain on neon window with soft thunder" -o ./rain.mp4` | 8-step video with **native 32 kHz stereo audio**; chain shots via `--from-last-frame` |
+| `mira music "cozy acoustic guitar lo-fi" --instrumental -o ./lofi.flac` | Native Apple Silicon `MiniMax-Music3` MLX synthesis exported as lossless FLAC |
+| `mira tts "Welcome to Mira" --verify-asr -o ./hello.wav` | Local `Qwen3-TTS` synthesis/cloning with automatic `Qwen3-ASR` transcript verification |
+| `mira skill install --target auto` | Installs Mira's `SKILL.md` into Pi, Agents, Claude Code, and Codex |
 
-## License
+<details>
+<summary>Expand Full CLI Cheat Sheet</summary>
 
-[MIT](LICENSE) © 2026 Surfire
+```sh
+mira serve [--host 127.0.0.1] [--port 8003]              # Start Rust control plane & embedded Web Studio
+mira diagnose [--json]                                   # Check toolchain, Splash, config & node health
+mira status [--json]                                     # Live multi-node telemetry & model residency
+mira chat "<prompt>" [--model ...] [--image FILE]        # Local Splash or optional cloud VLM chat/vision
+mira image "<prompt>" [--ref A.png --ref B.png] [-o OUT] # T2I and high-fidelity multi-ref editing (<Picture 1..9>)
+mira video "<prompt>" [--ref IMG] [--from-last-frame MP4]# Synced stereo A/V video, I2V continuation & Ref2V
+mira music "<style>" [--lyrics-file ...] [-o OUT.flac]   # Local MLX music + FLAC/MP3/M4A/WAV export
+mira tts "<text>" [--voice NAME] [--verify-asr] [-o OUT] # Voice clone / preset TTS + ASR verification
+mira asr <media_file> [--srt] [-o OUT]                   # Local audio/video transcription & SRT export
+mira enhance "<prompt>" [--modality image|video]         # Expand image/video prompts via warm local LLM
+mira nodes [list | probe <id>]                           # Manage and probe local/SSH/cloud compute nodes
+mira models [list | add | delete]                        # Unified model catalog & ModelScope-first pulls
+mira run --node wsl [--input FILE] script.py [-- args]   # Execute PEP 723 Python CUDA workflow on WSL
+mira cache [--prune]                                     # Inspect or LRU-prune remote model cache
+mira skill [show | install --target auto|pi|agents|all]  # Print or install Agent SKILL.md
+mira update [--json]                                     # Check GitHub Releases for newer versions
+```
+
+</details>
+
+---
+
+## Five Core Capabilities
+
+### 01 · Thin Rust Control Plane + Adaptive Apple Silicon Arbiter
+- **Zero-Hot-Path-Tax Single Binary**: Built on `Rust 2024 + axum + tokio + rusqlite (bundled)` with the same engineering discipline as [Lumen](https://github.com/Surfire/Lumen). The 95% streaming LLM/VLM proxy hot path never runs per-request disk walks or synchronous subprocesses; telemetry and ledger writes stay strictly asynchronous.
+- **Native Splash 1.7.8 Acceleration**: Automatically discovers quantized weights in `~/models` and HuggingFace caches, pairs matching `DFlash2` speculative draft models, enables native **1M context**, M5 adaptive `--activations/--weights auto`, and **persistent SSD KV cache** (achieving **96.7%** multi-turn cache reuse).
+- **Deterministic `Arbiter` State Machine**: Enforces `max_hot` LRU residency limits, persistent `pinned_models` protection, strict in-flight request safety (never evicting an active stream), instant `POST /v1/memory/release` weight unloading, and configurable idle reclamation.
+
+### 02 · Ephemeral Zero-Resident Remote WSL / Linux CUDA Node
+- **Zero Permanent VRAM Hold**: For Windows WSL2 or Linux hosts with NVIDIA GPUs, Mira launches isolated `uv` PEP 723 CUDA scripts or an **on-demand Idle-TTL ComfyUI-GGUF runtime** over SSH. Once jobs finish and `idle_ttl` expires, process-group teardown guarantees clean release—dropping an RTX 4070 Ti SUPER straight back to **298 MiB** idle VRAM without disturbing desktop or gaming workloads.
+- **MiniMax-H3 Image, Video & Ref2V on 16 GB VRAM**: Supports `MiniMax-H3-Image` (`Q4_K_M` + SageAttention + Plato's Key fast encoder, 6-step `1024×1024` & `<Picture 1..9>` multi-reference face preservation), `MiniMax-H3-Video` (8-step Turbo with native 32 kHz stereo audio and `--from-last-frame` shot continuation), `MiniMax-H3-Ref2V` (4-step character-consistent multi-ref video), plus `Z-Image-Turbo` and `Wan2.2-TI2V-5B`.
+- **Programmable Workflows & Optional Elastic Cloud Gate**: Submit any custom PEP 723 Python CUDA pipeline via `mira run --node wsl script.py` with LRU-capped model caching, ModelScope/HF-Mirror resolution, and live `MIRA_PROGRESS` updates. Need temporary high-VRAM capacity? Optionally connect a generic local Colab HTTP Gate (explicit opt-in only, automatic idle shutdown, never triggered implicitly).
+
+### 03 · Local Apple Silicon Voice Cloning, ASR Verification & Lossless Music
+- **Voice Cloning + Automatic ASR Diff**: Runs isolated `Qwen3-TTS` (custom personal voice cloning + built-in CustomVoice presets at **RTF ~0.52**) paired with `Qwen3-ASR`. Enabling `--verify-asr` transcribes the generated speech automatically, highlights character-level diffs, and applies EBU R128 loudness normalization.
+- **Offline Audio/Video Transcription**: Drop in `wav / mp3 / m4a / mp4 / mov` files for fast local transcription and timestamped `.srt` subtitle export.
+- **Native MLX Music Studio**: Runs `MiniMax-Music3` natively on Apple Silicon with an integrated local-LLM AI Songwriter (`[Intro]/[Verse]/[Chorus]/[Bridge]/[Outro]` lyrics + style prompts), instrumental or vocal tracks, and lazy-cached **lossless FLAC**, `MP3 320k`, `M4A 256k`, or original `WAV` export.
+
+### 04 · Unified OpenAI-Compatible API + Multimodal CLI + Agent Skill
+- **Drop-In OpenAI Protocol Compatibility**: Exposes `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/images/generations`, `POST /v1/videos/generations`, `POST /v1/audio/speech`, and `POST /v1/audio/transcriptions` alongside control-plane APIs (`/v1/workflows/run`, `/api/catalog`, `/api/nodes`).
+- **Built for Coding Agents**: Every generation subcommand follows a clean machine contract (live progress on `stderr`, final artifact path or `--json` on `stdout`, optional `--no-wait`). Running `mira skill install` equips Pi, Claude Code, Codex, and Agents to orchestrate full multimodal pipelines end to end.
+
+### 05 · Native macOS MenuBar App, WidgetKit Widgets & Editorial Web Studio
+- **Native SwiftUI `Mira.app` + `WidgetKit`**: Check cross-node memory, VRAM, thermals, loaded models, and daily job counts right from the macOS menu bar or desktop widgets powered by an atomic 5-second snapshot (`~/.local/share/mira/widget-snapshot.json`).
+- **Lumen Editorial Web Studio**: Embedded directly inside the Rust binary (zero external frontend hosting), crafted with Editorial Warm-Paper Light (`#F5F2ED` / `#C47B29`) and Warm-Dark (`#161618` / `#E09843`) tokens, instant `zh-CN` / `en-US` switching, side-by-side model comparison, image lightbox, and video theater.
+- **SQLite Compute Telemetry Ledger (`mira.db`)**: Persists latency, TTFT, tok/s, peak VRAM, and power metrics with automatic 72-hour high-frequency sample pruning and periodic WAL checkpoints.
+
+---
+
+## Studio Gallery
+
+### Compute Overview & Live Telemetry Charts (Light & Dark Adaptive)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/studio-overview-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme/studio-overview-light.png">
+    <img src="assets/readme/studio-overview-light.png" width="96%" alt="Mira Studio Compute Overview with three node cards, KPI ribbon, resource curves, modality breakdown, and LLM performance chart">
+  </picture>
+</p>
+
+### Chat & Vision Workbench (Warm-Dark Theme)
+
+<p align="center">
+  <img src="assets/readme/studio-chat-dark.png" width="96%" alt="Mira Studio Chat & Vision showing local Splash 278+ tok/s throughput, TTFT, and KV cache reuse badges">
+</p>
+
+### Unified Model Center & Residency Arbiter (Warm-Paper Light Theme)
+
+<p align="center">
+  <img src="assets/readme/studio-models-light.png" width="96%" alt="Mira Studio Model Center managing Apple Silicon Splash, Mac MLX, and remote WSL CUDA models with pin/load/release controls">
+</p>
+
+---
+
+## Multi-Node Architecture
+
+```mermaid
+flowchart LR
+    subgraph Clients["Clients & Agent Entrypoints"]
+        App["Mira.app (SwiftUI + WidgetKit)"]
+        Web["Embedded Web Studio (Lumen Editorial)"]
+        CLI["mira CLI & Agent Skill"]
+        SDK["OpenAI-Compatible SDKs"]
+    end
+
+    subgraph Core["Mira Rust Control Plane (127.0.0.1:8003)"]
+        GW["axum Gateway & Bearer Auth"]
+        Arb["Arbiter Residency Manager (max_hot LRU / Pinned)"]
+        DB["SQLite Ledger (mira.db · WAL)"]
+    end
+
+    subgraph Nodes["Isolated Execution Nodes"]
+        Mac["Node A: Apple Silicon Mac (Splash 1.7.8 / Qwen3-TTS & ASR / MiniMax-Music3 MLX)"]
+        WSL["Node B: WSL / Linux CUDA (SSH + uv PEP 723 + Idle-TTL ComfyUI-GGUF)"]
+        Cloud["Node C: Optional Elastic Cloud GPU (Generic Colab HTTP Gate)"]
+    end
+
+    App & Web & CLI & SDK --> GW
+    GW --> Arb
+    GW -.async write.-> DB
+    Arb --> Mac
+    GW --> WSL
+    GW -.explicit opt-in.-> Cloud
+```
+
+---
+
+## Measured Benchmarks
+
+> **Test Hardware**: All figures below were measured end-to-end on real hardware — **Apple M5 Max (40-core GPU · 128 GB unified memory)** paired with **WSL2 NVIDIA RTX 4070 Ti SUPER (16 GB VRAM)** — with zero mocks or skipped decoding steps.
+
+| Workload | Model & Runtime | Measured Throughput / Latency | Memory & Cache Behavior |
+| :--- | :--- | :--- | :--- |
+| **Local LLM Streaming** | `Qwen4-35B-A3B-4bit` (`Splash 1.7.8` + `DFlash2`) | **~234–285 tok/s** avg decode · **~2,238–3,264 tok/s** prefill · p50 TTFT **31–72 ms** | Native **1M context** · **96.7%** multi-turn SSD KV cache reuse |
+| **WSL Image Gen & Edit** | `MiniMax-H3-Image` (16 GB `Q4_K_M` + SageAttention + Plato's Key) | `1024×1024` 6-step **~27–30s** warm (**~70–85s** cold) | Auto-releases to **298 MiB** idle VRAM after Idle-TTL |
+| **WSL Synced A/V Video** | `MiniMax-H3-Video` (16 GB `Q4_K_M` + 8-step Turbo LoRA) | `832×480` 24fps 3s w/ **32 kHz stereo audio** in **~81–100s** | Process-group teardown guarantees zero orphan GPU memory |
+| **Local Voice Cloning TTS** | `Qwen3-TTS` 1.7B 8-bit (Apple M5 Max MLX) | **RTF ~0.52** (~2× faster than real time) | Auto-unloads when idle; supports live `Qwen3-ASR` verification |
+
+---
+
+## Four Hard Privacy and Security Red Lines
+
+Mira enforces privacy and operational safety as real engineering boundaries and CI gates:
+
+1. **Loopback-Only by Default (`127.0.0.1:8003`)**: Never binds to public interfaces out of the box; remote access requires explicit user configuration (e.g., over a private Tailscale tunnel).
+2. **Mandatory Bearer Token Auth**: Every `/v1/*` inference and workflow route requires `Authorization: Bearer <api_key>`, while `/api/*` control routes enforce strict loopback same-origin or valid Bearer auth.
+3. **Zero Telemetry & Zero Silent Cloud Escalation**: Zero analytics or phone-home traffic. Prompts, cloned voice samples, and transcripts stay strictly on your local Apple Silicon machine unless you explicitly target a remote node.
+4. **Automated Sanitization CI Gate (`scripts/check-sanitized.py`)**: Every PR and release runs a static privacy scanner blocking personal absolute paths, RFC1918/Tailscale IPs, private hostnames, or personal configs/voice assets from ever entering the repository. See [SECURITY.md](SECURITY.md).
+
+---
+
+## Build from Source and Verification
+
+### Build Locally (Rust Core + macOS SwiftUI App)
+
+```sh
+# 1. Build the Rust control-plane binary
+cargo build --release --locked
+
+# 2. Bundle the native macOS MenuBar app & WidgetKit widgets (outputs target/Mira.app)
+bash scripts/build-macos-app.sh
+open target/Mira.app
+```
+
+### Verification Gates
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+python3 -B scripts/check-i18n.py
+python3 -B scripts/check-sanitized.py
+swift test --package-path macos/MiraApp --scratch-path target/swift-macos
+```
+
+### Documentation Index
+
+- **User Wiki**: [Wiki Home](wiki/Home.md) · [Getting Started](wiki/en-Getting-Started.md) · [Mac Splash & Models](wiki/en-Mac-Splash-and-Models.md) · [WSL & Cloud Nodes](wiki/en-WSL-and-Cloud-Nodes.md) · [CLI & Agent Skill](wiki/en-CLI-and-Agent-Skill.md) · [FAQ & Troubleshooting](wiki/en-FAQ-and-Troubleshooting.md)
+- **Engineering & Releases**: [Architecture Design](docs/design.md) · [Releasing & RC Guide](docs/RELEASING.md) · [Engineering Guidelines](AGENTS.md) · [Contributing Guide](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
+
+---
+
+## License & Trademark Notice
+
+- **Source Code**: Licensed under the [MIT License](LICENSE).
+- **Name & Official Branding**: The MIT License applies to the source code and does not grant trademark or branding rights. The **Mira** name and official logo/icon assets (`docs/brand/`) are reserved for official releases published from `Surfire/Mira`. Third-party forks or redistributions must use a distinct name and icon.
