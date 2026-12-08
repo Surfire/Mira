@@ -55,7 +55,7 @@ ln -s /Applications "$dmg_stage/Applications"
 
 # Package standalone CLI/daemon tarball (for headless / SSH / CLI-only users).
 cli_stage="$work/mira-cli"
-mkdir -p "$cli_stage/skills/mira"
+mkdir -p "$cli_stage/skills/mira" "$cli_stage/workers"
 cp "$daemon_bin" "$cli_stage/mira"
 chmod +x "$cli_stage/mira"
 if [ "$ALLOW_UNSIGNED" != "1" ] && [ -n "${MIRA_SIGN_IDENTITY:-}" ]; then
@@ -67,6 +67,8 @@ if [ "$ALLOW_UNSIGNED" != "1" ] && [ -n "${MIRA_SIGN_IDENTITY:-}" ]; then
 else
     /usr/bin/codesign --force --sign - "$cli_stage/mira"
 fi
+cp workers/*.py "$cli_stage/workers/"
+chmod +x "$cli_stage"/workers/*.py
 cp skills/mira/SKILL.md "$cli_stage/skills/mira/SKILL.md"
 cp README.md LICENSE "$cli_stage/"
 COPYFILE_DISABLE=1 tar -czf "$work/mira-cli-macos-arm64.tar.gz" -C "$cli_stage" .

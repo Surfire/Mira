@@ -1174,7 +1174,8 @@ mod tests {
         assert_eq!(reloaded.server.port, 8003);
         assert_eq!(reloaded.server.api_key, "change-me-local-token");
         assert_eq!(reloaded.llm.max_hot, 2);
-        assert!(reloaded.voice.tts.enabled);
+        assert!(!reloaded.voice.tts.enabled);
+        assert_eq!(reloaded.voice.tts.idle_unload, "10m");
         assert!(reloaded.nodes.contains_key("gpu_studio"));
         assert_eq!(
             reloaded.nodes["gpu_studio"].ssh_host.as_deref(),

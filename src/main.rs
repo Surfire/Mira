@@ -6,7 +6,9 @@ use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
-use mira::config::{MiraConfig, default_config_path, expand_tilde};
+use mira::config::{
+    MiraConfig, default_config_path, expand_tilde, generate_local_api_key, render_init_config,
+};
 use mira::diagnose::run_diagnose;
 use mira::gateway;
 
@@ -50,7 +52,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Print the built-in example configuration (mira.example.toml)
+    /// Print a starter mira.toml configuration with a fresh local API key
     InitConfig,
     /// Execute a PEP 723 Python workflow script on the ephemeral WSL CUDA runner
     Run {
@@ -554,15 +556,26 @@ async fn main() -> Result<()> {
                 println!("Config: {} ({})", report.config_path, report.config_status);
                 println!("Bind:   http://{}:{}", report.bind_host, report.bind_port);
                 println!("SQLite: {}", report.sqlite_version);
-                println!("Models: {}", report.discovered_models.join(", "));
+                if report.discovered_models.is_empty() {
+                    println!("Models: (none found)");
+                } else {
+                    println!("Models: {}", report.discovered_models.join(", "));
+                }
                 for check in &report.checks {
                     let badge = if check.ok { "OK  " } else { "WARN" };
                     println!("  [{badge}] {:16} {}", check.name, check.detail);
                 }
+                if report.discovered_models.is_empty() {
+                    println!(
+                        "Tip:    No local LLM models found yet. Place MLX/Splash models in {} (or {}), or pull one from the Web Workbench after `mira serve`.",
+                        cfg.llm.models_root, cfg.llm.hf_cache
+                    );
+                }
             }
         }
         Commands::InitConfig => {
-            print!("{}", include_str!("../mira.example.toml"));
+            let api_key = generate_local_api_key();
+            print!("{}", render_init_config(&api_key));
         }
         Commands::Run {
             node,

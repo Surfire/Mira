@@ -222,7 +222,7 @@ fn default_models_root() -> String {
 }
 
 fn default_hf_cache() -> String {
-    "~/models/huggingface/hub".to_string()
+    "~/.cache/huggingface/hub".to_string()
 }
 
 fn default_max_hot() -> usize {
@@ -278,6 +278,26 @@ impl Default for LlmConfig {
             scan_ttl_secs: default_scan_ttl_secs(),
         }
     }
+}
+
+/// Generate a random local Bearer API key (`mira-<24 hex chars>`).
+pub fn generate_local_api_key() -> String {
+    let hex = Uuid::new_v4().simple().to_string();
+    format!("mira-{}", &hex[..24])
+}
+
+/// Render a newcomer-ready starter `mira.toml` with the provided local API key.
+pub fn render_init_config(api_key: &str) -> String {
+    let template = include_str!("../mira.example.toml");
+    template.replacen(
+        "api_key = \"change-me-local-token\"",
+        &format!("api_key = \"{api_key}\""),
+        1,
+    )
+}
+
+fn has_bundled_workers(dir: &Path) -> bool {
+    dir.is_dir() && dir.join("tts_worker.py").is_file()
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -346,24 +366,54 @@ impl MiraConfig {
     }
 
     pub fn resolve_workers_dir(&self) -> PathBuf {
+        let exe = std::env::current_exe().ok();
+        let cwd = std::env::current_dir().ok();
+        self.resolve_workers_dir_with(exe.as_deref(), cwd.as_deref())
+    }
+
+    pub(crate) fn resolve_workers_dir_with(
+        &self,
+        exe: Option<&Path>,
+        cwd: Option<&Path>,
+    ) -> PathBuf {
         if let Some(custom) = &self.storage.workers_dir {
-            return expand_tilde(custom);
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                let path = expand_tilde(trimmed);
+                if path.is_dir() {
+                    return path;
+                }
+            }
         }
-        if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe) = exe {
             for ancestor in exe.ancestors().skip(1) {
                 let candidate = ancestor.join("workers");
-                if candidate.is_dir() {
+                if has_bundled_workers(&candidate) {
+                    return candidate;
+                }
+                let resources_candidate = ancestor.join("Resources").join("workers");
+                if has_bundled_workers(&resources_candidate) {
+                    return resources_candidate;
+                }
+            }
+        }
+        if let Some(cwd) = cwd {
+            for ancestor in cwd.ancestors() {
+                let candidate = ancestor.join("workers");
+                if has_bundled_workers(&candidate) {
                     return candidate;
                 }
             }
         }
-        if let Ok(cwd) = std::env::current_dir() {
-            let candidate = cwd.join("workers");
-            if candidate.is_dir() {
-                return candidate;
-            }
+        let target = expand_tilde(&self.storage.data_dir).join("workers");
+        if let Err(err) = crate::workers_embed::ensure_embedded_workers(&target) {
+            tracing::warn!(
+                target = %target.display(),
+                error = %err,
+                "failed to materialize embedded Python workers"
+            );
         }
-        expand_tilde(&self.storage.data_dir).join("workers")
+        target
     }
 
     pub fn ensure_storage_dirs(&self) -> Result<()> {
@@ -377,6 +427,8 @@ impl MiraConfig {
         if let Some(parent) = expand_tilde(&self.storage.ledger_db).parent() {
             fs::create_dir_all(parent)?;
         }
+        let workers_target = expand_tilde(&self.storage.data_dir).join("workers");
+        crate::workers_embed::ensure_embedded_workers(&workers_target)?;
         Ok(())
     }
 
@@ -511,10 +563,16 @@ mod tests {
     #[test]
     fn parses_example_config_cleanly() {
         let example = include_str!("../mira.example.toml");
+        assert!(!example.contains("voice-transcribe-runtime"));
+        assert!(!example.contains("tts-venv"));
         let cfg = MiraConfig::from_toml_str(example).expect("example config must parse");
         assert_eq!(cfg.server.host, "127.0.0.1");
         assert_eq!(cfg.server.port, 8003);
+        assert_eq!(cfg.llm.models_root, "~/models");
+        assert_eq!(cfg.llm.hf_cache, "~/.cache/huggingface/hub");
         assert_eq!(cfg.llm.max_hot, 2);
+        assert!(!cfg.voice.tts.enabled);
+        assert!(!cfg.voice.asr.enabled);
         assert!(cfg.nodes.contains_key("wsl_cuda"));
         assert!(cfg.nodes.contains_key("colab"));
     }
@@ -525,6 +583,85 @@ mod tests {
         assert_eq!(cfg.server.host, "127.0.0.1");
         assert_eq!(cfg.server.port, 8003);
         assert_eq!(cfg.llm.engine, "splash");
+        assert_eq!(cfg.llm.hf_cache, "~/.cache/huggingface/hub");
+    }
+
+    #[test]
+    fn generates_random_local_api_key_and_init_config() {
+        let k1 = generate_local_api_key();
+        let k2 = generate_local_api_key();
+        assert_ne!(k1, k2);
+        for key in [&k1, &k2] {
+            assert!(key.starts_with("mira-"), "unexpected prefix: {key}");
+            let suffix = key.strip_prefix("mira-").unwrap();
+            assert_eq!(suffix.len(), 24, "expected 24 hex chars: {key}");
+            assert!(
+                suffix
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "expected lowercase hex: {key}"
+            );
+        }
+
+        let rendered = render_init_config(&k1);
+        assert!(!rendered.contains("change-me-local-token"));
+        assert!(!rendered.contains("voice-transcribe-runtime"));
+        assert!(!rendered.contains("tts-venv"));
+        let cfg = MiraConfig::from_toml_str(&rendered).expect("rendered init-config must parse");
+        assert_eq!(cfg.server.api_key, k1);
+        assert!(!cfg.voice.tts.enabled);
+        assert!(!cfg.voice.asr.enabled);
+        assert_eq!(cfg.llm.models_root, "~/models");
+        assert_eq!(cfg.llm.hf_cache, "~/.cache/huggingface/hub");
+    }
+
+    #[test]
+    fn resolve_workers_dir_extracts_embedded_workers_in_isolated_dir() {
+        let root = std::env::temp_dir().join(format!("mira-cfg-workers-{}", Uuid::new_v4()));
+        let fake_bin = root.join("bin").join("mira");
+        let fake_cwd = root.join("workdir");
+        let data_dir = root.join("data");
+        fs::create_dir_all(fake_bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(&fake_cwd).unwrap();
+
+        let mut cfg = MiraConfig::default();
+        cfg.storage.data_dir = data_dir.to_string_lossy().into_owned();
+
+        // 1) Isolated standalone binary with no sibling workers -> extracts embedded workers into data_dir/workers.
+        let resolved = cfg.resolve_workers_dir_with(Some(&fake_bin), Some(&fake_cwd));
+        assert_eq!(resolved, data_dir.join("workers"));
+        assert!(resolved.join("tts_worker.py").is_file());
+        assert!(resolved.join("asr_worker.py").is_file());
+        assert!(resolved.join("mac_mlx_runner.py").is_file());
+        assert!(resolved.join("wsl_comfy_h3.py").is_file());
+        assert!(resolved.join("wsl_cuda_runner.py").is_file());
+
+        // 2) Bundled macOS app layout (Contents/Helpers/mira -> Contents/Resources/workers).
+        let app_helpers_bin = root
+            .join("Mira.app")
+            .join("Contents")
+            .join("Helpers")
+            .join("mira");
+        let app_resources_workers = root
+            .join("Mira.app")
+            .join("Contents")
+            .join("Resources")
+            .join("workers");
+        fs::create_dir_all(app_helpers_bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(&app_resources_workers).unwrap();
+        fs::write(app_resources_workers.join("tts_worker.py"), "# bundled\n").unwrap();
+
+        let from_bundle = cfg.resolve_workers_dir_with(Some(&app_helpers_bin), Some(&fake_cwd));
+        assert_eq!(from_bundle, app_resources_workers);
+
+        // 3) Explicit [storage].workers_dir takes highest precedence when it exists.
+        let custom_dir = root.join("custom-workers");
+        fs::create_dir_all(&custom_dir).unwrap();
+        cfg.storage.workers_dir = Some(custom_dir.to_string_lossy().into_owned());
+        let from_custom = cfg.resolve_workers_dir_with(Some(&app_helpers_bin), Some(&fake_cwd));
+        assert_eq!(from_custom, custom_dir);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

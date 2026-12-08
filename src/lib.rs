@@ -12,4 +12,5 @@ pub mod nodes;
 pub mod telemetry;
 pub mod voice;
 pub mod web;
+pub mod workers_embed;
 pub mod wsl;

@@ -109,6 +109,12 @@ if [[ ! -f "$BRAND_DIR/Mira.icns" ]]; then
 fi
 cp "$BRAND_DIR/Mira.icns" "$APP_DIR/Contents/Resources/Mira.icns"
 
+if [[ -d "$ROOT/workers" ]]; then
+  mkdir -p "$APP_DIR/Contents/Resources/workers"
+  cp "$ROOT"/workers/*.py "$APP_DIR/Contents/Resources/workers/"
+  chmod +x "$APP_DIR"/Contents/Resources/workers/*.py
+fi
+
 SVG_MENUBAR="$BRAND_DIR/mira-menubar-template.svg"
 if [[ ! -f "$SVG_MENUBAR" ]]; then
   echo "error: missing menu bar template SVG at $SVG_MENUBAR" >&2

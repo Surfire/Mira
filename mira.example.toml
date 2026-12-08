@@ -1,4 +1,4 @@
-# Mira Example Configuration (copy to ~/.config/mira/mira.toml)
+# Mira Configuration (save to ~/.config/mira/mira.toml)
 # Never commit personal paths, hostnames, API keys, or voice assets to Git.
 
 [server]
@@ -17,26 +17,31 @@ ledger_db = "~/.local/share/mira/mira.db"
 engine = "splash"
 splash_bin = "splash"
 models_root = "~/models"
-hf_cache = "~/models/huggingface/hub"
-default_model = "incoai/Qwen4-35B-A3B-Splash"
+hf_cache = "~/.cache/huggingface/hub"
+# default_model = "mlx-community/Qwen3-8B-4bit"
 max_hot = 2
 idle_release = "10m"
 pinned_models = []
 
+# Optional: local MLX Qwen3-TTS voice synthesis / cloning.
+# To enable, set enabled = true and configure python_bin and local model directories.
 [voice.tts]
-enabled = true
-python_bin = "~/models/tts-venv/bin/python"
-clone_model_dir = "~/models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit"
-custom_voice_model_dir = "~/models/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit"
+enabled = false
+python_bin = ""
+clone_model_dir = ""
+custom_voice_model_dir = ""
 idle_unload = "10m"
 default_temperature = 0.55
 
+# Optional: local MLX Qwen3-ASR speech transcription.
+# To enable, set enabled = true and configure python_bin and model_id (local path or HF repo ID).
 [voice.asr]
-enabled = true
-python_bin = "~/voice-transcribe-runtime/.venv/bin/python"
-model_id = "~/voice-transcribe-runtime/models/Qwen3-ASR-1.7B-4bit"
+enabled = false
+python_bin = ""
+model_id = ""
 idle_unload = "10m"
 
+# Optional: ephemeral remote CUDA workstation over SSH (configured in ~/.ssh/config).
 [nodes.wsl_cuda]
 enabled = false
 kind = "ssh-ephemeral-cuda"
@@ -48,6 +53,7 @@ hf_endpoint = "https://hf-mirror.com"
 default_image_model = "Tongyi-MAI/Z-Image-Turbo"
 default_video_model = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
 
+# Optional: elastic Google Colab GPU gateway.
 [nodes.colab]
 enabled = false
 kind = "colab-gate"
