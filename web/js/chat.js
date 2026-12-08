@@ -174,9 +174,16 @@ function renderEmptyFeed() {
   const feed = $("chat-feed");
   if (!feed) return;
   feed.innerHTML = `<div class="empty-canvas">
-    <div class="empty-title">${escapeHtml(t("chat.empty_title", "本地 Splash 200+ tok/s 极速直连"))}</div>
-    <div class="empty-sub">${escapeHtml(t("chat.empty_sub", "输入问题、粘贴或拖入图片开始对话，也可在右上角选择第二个模型并行测速对比。"))}</div>
+    <div class="empty-title" data-i18n="chat.empty_title">${escapeHtml(t("chat.empty_title", "本地 Splash 200+ tok/s 极速直连"))}</div>
+    <div class="empty-sub" data-i18n="chat.empty_sub">${escapeHtml(t("chat.empty_sub", "输入问题、粘贴或拖入图片开始对话，也可在右上角选择第二个模型并行测速对比。"))}</div>
   </div>`;
+}
+
+export function refreshChatLocale() {
+  renderSessionSelect();
+  if (!state.chatHistory.length && !activeAbortControllers.length) {
+    renderEmptyFeed();
+  }
 }
 
 function createAssistantMessageCard(modelId, { turnIndex = -1, showRegenerate = true } = {}) {

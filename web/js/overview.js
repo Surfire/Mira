@@ -191,6 +191,57 @@ export function markOverviewDirty() {
   }
 }
 
+export function renderOverviewSummary(summary) {
+  if (!summary) return;
+  const s = summary;
+  const byMod = {};
+  for (const row of s.by_modality || []) byMod[row.modality] = row;
+  const chatCnt = (byMod.chat?.total_jobs || 0) + (byMod.vision?.total_jobs || 0);
+  const imgCnt = byMod.image?.succeeded_jobs || 0;
+  const vidCnt = byMod.video?.succeeded_jobs || 0;
+  const musCnt = byMod.music?.succeeded_jobs || 0;
+  const mediaTotal = imgCnt + vidCnt + musCnt;
+
+  if ($("kpi-total-jobs")) $("kpi-total-jobs").textContent = String(s.total_jobs ?? 0);
+  if ($("kpi-24h-sub")) {
+    $("kpi-24h-sub").textContent = t(
+      "kpi.sub_24h",
+      { count: s.last_24h_jobs ?? 0 },
+      `近 24 小时 ${s.last_24h_jobs ?? 0} 次`
+    );
+  }
+  if ($("kpi-tokens")) $("kpi-tokens").textContent = (s.total_completion_tokens ?? 0).toLocaleString();
+  if ($("kpi-speed-sub")) {
+    $("kpi-speed-sub").textContent = s.avg_tok_per_sec
+      ? t("kpi.sub_speed", { speed: s.avg_tok_per_sec.toFixed(1) }, `均速 ${s.avg_tok_per_sec.toFixed(1)} tok/s`)
+      : t("kpi.sub_no_speed", "暂无速率样本");
+  }
+  if ($("kpi-ttft")) $("kpi-ttft").textContent = s.avg_ttft_ms ? `${Math.round(s.avg_ttft_ms)} ms` : "--";
+  if ($("kpi-text-jobs-sub")) {
+    $("kpi-text-jobs-sub").textContent = t(
+      "kpi.sub_chat_count",
+      { count: chatCnt },
+      `对话与识图 ${chatCnt} 次`
+    );
+  }
+  if ($("kpi-gpu-sec")) $("kpi-gpu-sec").textContent = `${(s.total_gpu_seconds ?? 0).toFixed(1)}s`;
+  if ($("kpi-media-sub")) {
+    $("kpi-media-sub").textContent = t(
+      "kpi.sub_media_count",
+      { count: mediaTotal },
+      `媒体产出 ${mediaTotal} 件`
+    );
+  }
+}
+
+export function renderOverviewLocaleRefresh() {
+  if (state.lastTelemetrySnap) renderTelemetry(state.lastTelemetrySnap);
+  if (state.lastOverviewSummary) renderOverviewSummary(state.lastOverviewSummary);
+  renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
+  applyLedgerCollapseState();
+  if (lastRenderedJobs.length) renderLedgerRows(lastRenderedJobs);
+}
+
 export async function refreshOverview(force = false) {
   if (!force && (document.hidden || state.activeView !== "overview")) {
     state.overviewDirty = true;
@@ -210,28 +261,7 @@ export async function refreshOverview(force = false) {
     }
 
     renderTelemetry(data.telemetry);
-    if (data.summary) {
-      const s = data.summary;
-      const byMod = {};
-      for (const row of s.by_modality || []) byMod[row.modality] = row;
-      const chatCnt = (byMod.chat?.total_jobs || 0) + (byMod.vision?.total_jobs || 0);
-      const imgCnt = byMod.image?.succeeded_jobs || 0;
-      const vidCnt = byMod.video?.succeeded_jobs || 0;
-      const musCnt = byMod.music?.succeeded_jobs || 0;
-      const mediaTotal = imgCnt + vidCnt + musCnt;
-
-      $("kpi-total-jobs").textContent = String(s.total_jobs ?? 0);
-      $("kpi-24h-sub").textContent = t("kpi.sub_24h", { count: s.last_24h_jobs ?? 0 }, `近 24 小时 ${s.last_24h_jobs ?? 0} 次`);
-      $("kpi-tokens").textContent = (s.total_completion_tokens ?? 0).toLocaleString();
-      $("kpi-speed-sub").textContent = s.avg_tok_per_sec
-        ? t("kpi.sub_speed", { speed: s.avg_tok_per_sec.toFixed(1) }, `均速 ${s.avg_tok_per_sec.toFixed(1)} tok/s`)
-        : t("kpi.sub_no_speed", "暂无速率样本");
-      $("kpi-ttft").textContent = s.avg_ttft_ms ? `${Math.round(s.avg_ttft_ms)} ms` : "--";
-      $("kpi-text-jobs-sub").textContent = t("kpi.sub_chat_count", { count: chatCnt }, `对话与识图 ${chatCnt} 次`);
-      $("kpi-gpu-sec").textContent = `${(s.total_gpu_seconds ?? 0).toFixed(1)}s`;
-      $("kpi-media-sub").textContent = t("kpi.sub_media_count", { count: mediaTotal }, `媒体产出 ${mediaTotal} 件`);
-    }
-
+    if (data.summary) renderOverviewSummary(data.summary);
     renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
 
     const jobs = data.recent_jobs || [];

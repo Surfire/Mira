@@ -709,8 +709,22 @@ html, body {
 .chart-svg {
   width: 100%;
   height: auto;
+  max-height: 170px;
   display: block;
   overflow: visible;
+}
+
+.version-pill-ico {
+  display: none;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.node-foot-row .inline-actions {
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  gap: 8px;
 }
 
 .chart-grid-line {
@@ -2448,9 +2462,11 @@ html.mira-macos-app .page-head .kicker {
   .live-status { padding-left: 0; }
   .icon-bar { flex-direction: column; align-items: center; }
   .version-pill { width: 34px; height: 28px; padding: 0; justify-content: center; }
+  .version-pill-ico { display: block; }
   .settings-popover { left: 56px; right: auto; width: 240px; bottom: 12px; }
   .canvas { padding: 24px 24px 40px; }
-  .charts-grid { grid-template-columns: 1fr; }
+  .charts-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .charts-grid > :last-child { grid-column: 1 / -1; }
 }
 
 /* --- Responsive: Mobile Single Column (<=780px) --- */

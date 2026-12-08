@@ -53,7 +53,7 @@ export const state = {
   pendingDeletedJobIds: new Set(),
   versionInfo: {
     name: "Mira",
-    version: "0.1.0-rc.1",
+    version: "0.1.0",
     slogan_zh: "用爱与 Gemini 打造",
     slogan_en: "Crafted with ♥ and Gemini",
     repo: "https://github.com/Surfire/Mira",
@@ -112,7 +112,7 @@ export function canonicalNodeKind(raw) {
 
 export function formatVersionTag(ver) {
   const s = String(ver || "").trim();
-  if (!s) return "v0.1.0-rc.1";
+  if (!s) return "v0.1.0";
   return s.startsWith("v") ? s : `v${s}`;
 }
 

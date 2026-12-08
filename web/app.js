@@ -5,13 +5,14 @@ import { initModalManager, openModal, closeModal, isModalOpen } from "./js/modal
 import { renderOverviewCharts } from "./js/charts.js";
 import {
   refreshOverview,
+  renderOverviewLocaleRefresh,
   markOverviewDirty,
   applyLedgerCollapseState,
   softDeleteJobAsset,
   connectTelemetrySse,
   bindOverviewEvents,
 } from "./js/overview.js";
-import { bindChatEvents, hasActiveStream, setAttachedImage, renderSessionSelect } from "./js/chat.js";
+import { bindChatEvents, hasActiveStream, setAttachedImage, renderSessionSelect, refreshChatLocale } from "./js/chat.js";
 import {
   refreshGallery,
   openMetaModal,
@@ -324,10 +325,9 @@ function bindShellEvents() {
 
 onLocaleChange(() => {
   populateModelSelects();
-  applyLedgerCollapseState();
-  renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
+  renderOverviewLocaleRefresh();
   renderAboutModal();
-  renderSessionSelect();
+  refreshChatLocale();
   if (state.updateInfo) renderUpdateStatus(state.updateInfo);
   if (state.models.length || state.catalog.length) renderModelsTable();
   if (state.catalog.length) renderCustomStudioChips();
