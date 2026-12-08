@@ -38,7 +38,37 @@ if [[ -z "$VERSION" ]]; then
   VERSION="0.1.0"
 fi
 
-echo "==> Building Mira.app v${VERSION} (release)..."
+compute_bundle_version() {
+  python3 - "$1" <<'PY'
+import re, sys
+ver = sys.argv[1].strip().lstrip("vV")
+m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$", ver)
+if not m:
+    print("10000")
+    raise SystemExit(0)
+major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+pre = (m.group(4) or "").lower()
+if not pre:
+    stage = 99
+else:
+    pm = re.match(r"^(alpha|beta|rc)[.-]?(\d+)?", pre)
+    if pm:
+        base = {"alpha": 10, "beta": 30, "rc": 50}[pm.group(1)]
+        num = min(int(pm.group(2) or 0), 19)
+        stage = base + num
+    else:
+        stage = 1
+print(major * 1_000_000 + minor * 10_000 + patch * 100 + stage)
+PY
+}
+
+if [[ -n "${MIRA_BUILD_NUMBER:-}" && "${MIRA_BUILD_NUMBER}" =~ ^[0-9]+$ ]]; then
+  BUILD_VERSION="$MIRA_BUILD_NUMBER"
+else
+  BUILD_VERSION="$(compute_bundle_version "$VERSION")"
+fi
+
+echo "==> Building Mira.app v${VERSION} (build ${BUILD_VERSION}, release)..."
 mkdir -p "$SCRATCH_DIR" "$(dirname "$APP_DIR")"
 
 swift build \
@@ -65,7 +95,7 @@ if command -v xcodebuild >/dev/null 2>&1 && [[ -d "$WIDGET_PROJECT" ]]; then
     SYMROOT="$WIDGET_BUILD_DIR" \
     OBJROOT="$WIDGET_BUILD_DIR/Intermediates" \
     MARKETING_VERSION="$VERSION" \
-    CURRENT_PROJECT_VERSION=1 \
+    CURRENT_PROJECT_VERSION="$BUILD_VERSION" \
     CODE_SIGN_IDENTITY="-" \
     CODE_SIGNING_ALLOWED=YES \
     CODE_SIGNING_REQUIRED=NO \
@@ -161,7 +191,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key>
   <string>${VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>${BUILD_VERSION}</string>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.developer-tools</string>
   <key>LSMinimumSystemVersion</key>

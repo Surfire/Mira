@@ -482,6 +482,17 @@ public enum WidgetSnapshotLoader {
         return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
     }
 
+    public static func clearActionTimestamp() {
+        UserDefaults.standard.removeObject(forKey: lastActionKey)
+    }
+
+    /// Returns true when a user-triggered interactive widget action happened after `snapshot.updatedDate`,
+    /// requiring a live `/api/overview` fetch instead of serving the older local cache file.
+    public static func isSupersededByAction(_ snapshot: WidgetSnapshot?, actionDate: Date?) -> Bool {
+        guard let actionDate, let updated = snapshot?.updatedDate else { return false }
+        return updated < actionDate
+    }
+
     /// Loads the best available snapshot:
     /// 1. Fresh `~/.local/share/mira/widget-snapshot.json` (zero network latency) when not bypassed or superseded by a recent widget action.
     /// 2. Live `GET /api/overview` fallback if snapshot file is missing, stale, or older than the latest user action.
@@ -491,14 +502,12 @@ public enum WidgetSnapshotLoader {
         snapshotURL: URL? = nil,
         now: Date = .now,
         maxLocalAgeSeconds: TimeInterval = 45,
-        bypassLocalCache: Bool = false
+        bypassLocalCache: Bool = false,
+        actionDateOverride: Date? = nil
     ) async -> WidgetSnapshot {
         let local = loadLocalFile(from: snapshotURL)
-        let actionDate = lastActionDate()
-        let supersededByAction: Bool = {
-            guard let actionDate, let updated = local?.updatedDate else { return false }
-            return updated < actionDate
-        }()
+        let actionDate = actionDateOverride ?? lastActionDate()
+        let supersededByAction = isSupersededByAction(local, actionDate: actionDate)
         if !bypassLocalCache, !supersededByAction, let local, isFresh(local, now: now, maxAgeSeconds: maxLocalAgeSeconds) {
             return local
         }

@@ -52,7 +52,15 @@ jobs:
 
       - name: Run macOS SwiftUI client tests
         run: |
-          swift test --package-path macos/MiraApp --scratch-path target/swift-macos
+          set -o pipefail
+          SWIFT_TEST_LOG="$(mktemp)"
+          swift test --package-path macos/MiraApp --scratch-path target/swift-macos 2>&1 | tee "$SWIFT_TEST_LOG"
+          if ! grep -Eq 'Test run with [1-9][0-9]* tests?' "$SWIFT_TEST_LOG"; then
+            echo "error: Swift Testing did not execute any tests (guarding against silent 0-test pass)" >&2
+            rm -f "$SWIFT_TEST_LOG"
+            exit 1
+          fi
+          rm -f "$SWIFT_TEST_LOG"
 
       - name: Verify community DMG/ZIP/CLI/SHA256 packaging pipeline
         run: |

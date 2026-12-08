@@ -2,23 +2,31 @@ import AppKit
 import MiraCore
 import SwiftUI
 
-struct SettingsView: View {
+public struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Bindable var store: MiraStore
+    @Bindable public var store: MiraStore
+
+    public init(store: MiraStore) {
+        self.store = store
+    }
 
     private var palette: MiraPalette {
         MiraPalette(scheme: colorScheme)
     }
 
-    var body: some View {
+    private var strings: MiraStrings {
+        store.strings
+    }
+
+    public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
                 MiraEmblemView(size: 28)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Mira 偏好设置")
+                    Text(strings.text(.settingsTitle))
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(palette.inkPrimary)
-                    Text("客户端只读消费 ~/.config/mira/mira.toml")
+                    Text(strings.text(.settingsSubtitle))
                         .font(.system(size: 11))
                         .foregroundStyle(palette.inkTertiary)
                 }
@@ -26,13 +34,13 @@ struct SettingsView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                rowItem(label: "网关地址", value: store.config.baseURL.absoluteString, monospaced: true)
+                rowItem(label: strings.text(.settingsGatewayAddress), value: store.config.baseURL.absoluteString, monospaced: true)
                 rowItem(
-                    label: "网关状态",
-                    value: store.gatewayOnline ? "在线 (\(store.sseConnected ? "SSE 实时" : "轮询"))" : "离线",
+                    label: strings.text(.settingsGatewayStatus),
+                    value: store.gatewayOnline ? strings.onlineWithTransport(store.sseConnected) : strings.text(.statusOffline),
                     valueColor: store.gatewayOnline ? palette.green : palette.red
                 )
-                rowItem(label: "配置文件", value: "~/.config/mira/mira.toml", monospaced: true)
+                rowItem(label: strings.text(.settingsConfigFile), value: "~/.config/mira/mira.toml", monospaced: true)
             }
             .padding(11)
             .background(palette.surfaceBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -41,17 +49,43 @@ struct SettingsView: View {
                     .strokeBorder(palette.surfaceBorder, lineWidth: 1)
             )
 
-            Toggle(isOn: $store.showMemoryInMenuBar) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("在菜单栏显示 Mac 内存占比")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(palette.inkPrimary)
-                    Text("关闭时仅显示极简星标，避免刘海屏拥挤")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(palette.inkTertiary)
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle(isOn: $store.showMemoryInMenuBar) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(strings.text(.settingsShowMemoryTitle))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.inkPrimary)
+                        Text(strings.text(.settingsShowMemorySubtitle))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.inkTertiary)
+                    }
                 }
+                .toggleStyle(.switch)
+
+                Toggle(isOn: $store.globalHotkeyEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(strings.text(.settingsGlobalHotkeyTitle))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.inkPrimary)
+                        Text(strings.text(.settingsGlobalHotkeySubtitle))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.inkTertiary)
+                    }
+                }
+                .toggleStyle(.switch)
+
+                Toggle(isOn: $store.jobNotificationsEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(strings.text(.settingsNotificationsTitle))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.inkPrimary)
+                        Text(strings.text(.settingsNotificationsSubtitle))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.inkTertiary)
+                    }
+                }
+                .toggleStyle(.switch)
             }
-            .toggleStyle(.switch)
 
             HStack(spacing: 8) {
                 Button {
@@ -62,7 +96,7 @@ struct SettingsView: View {
                         NSWorkspace.shared.open(url.deletingLastPathComponent())
                     }
                 } label: {
-                    Label("打开配置文件", systemImage: "doc.text")
+                    Label(strings.text(.settingsOpenConfig), systemImage: "doc.text")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(palette.inkPrimary)
                         .padding(.horizontal, 10)
@@ -78,7 +112,7 @@ struct SettingsView: View {
                 Button {
                     store.reloadConfig()
                 } label: {
-                    Label("重新加载配置", systemImage: "arrow.clockwise")
+                    Label(strings.text(.settingsReloadConfig), systemImage: "arrow.clockwise")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 10)
@@ -92,13 +126,13 @@ struct SettingsView: View {
 
             Spacer(minLength: 0)
 
-            Text("提示：关闭桌面工坊窗口将立即销毁 WebView 以回收内存；退出 Mira 客户端不会停止后台网关 mira serve。")
+            Text(strings.text(.settingsFooterHint))
                 .font(.system(size: 10.5))
                 .foregroundStyle(palette.inkTertiary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(18)
-        .frame(width: 400, height: 300)
+        .frame(width: 420, height: 396)
         .background(palette.canvasBg)
     }
 

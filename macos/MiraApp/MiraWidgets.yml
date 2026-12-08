@@ -27,6 +27,8 @@ targets:
       - path: Sources/MiraCore/MiraConfig.swift
       - path: Sources/MiraCore/MiraModels.swift
       - path: Sources/MiraCore/MiraAPIClient.swift
+      - path: Sources/MiraCore/MiraTheme.swift
+      - path: Sources/MiraCore/MiraStrings.swift
       - path: Sources/MiraCore/WidgetSnapshot.swift
     settings:
       base:
@@ -38,7 +40,7 @@ targets:
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
         MARKETING_VERSION: "0.1.0-rc.1"
-        CURRENT_PROJECT_VERSION: "1"
+        CURRENT_PROJECT_VERSION: "10051"
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/../Frameworks"

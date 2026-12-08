@@ -9,20 +9,26 @@ let package = Package(
     products: [
         .executable(name: "Mira", targets: ["MiraApp"]),
         .library(name: "MiraCore", targets: ["MiraCore"]),
+        .library(name: "MiraAppKit", targets: ["MiraAppKit"]),
     ],
     targets: [
         .target(
             name: "MiraCore",
             path: "Sources/MiraCore"
         ),
+        .target(
+            name: "MiraAppKit",
+            dependencies: ["MiraCore"],
+            path: "Sources/MiraAppKit"
+        ),
         .executableTarget(
             name: "MiraApp",
-            dependencies: ["MiraCore"],
+            dependencies: ["MiraCore", "MiraAppKit"],
             path: "Sources/MiraApp"
         ),
         .testTarget(
             name: "MiraAppTests",
-            dependencies: ["MiraCore"],
+            dependencies: ["MiraCore", "MiraAppKit"],
             path: "Tests/MiraAppTests"
         ),
     ]

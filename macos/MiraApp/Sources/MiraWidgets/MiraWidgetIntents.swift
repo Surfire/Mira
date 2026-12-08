@@ -4,8 +4,8 @@ import WidgetKit
 
 /// Interactive widget intent: releases remote WSL CUDA VRAM via `POST /api/wsl/unload`.
 struct ReleaseWSLVramIntent: AppIntent {
-    static let title: LocalizedStringResource = "释放 WSL 显存"
-    static let description = IntentDescription("卸载远端 WSL CUDA 节点上的模型并释放显存。")
+    static let title: LocalizedStringResource = "Release WSL VRAM / 释放 WSL 显存"
+    static let description = IntentDescription("Unload remote WSL CUDA models and free GPU VRAM.")
     static let openAppWhenRun: Bool = false
 
     init() {}
@@ -21,11 +21,11 @@ struct ReleaseWSLVramIntent: AppIntent {
 
 /// Interactive widget intent: wakes or stops the Colab GPU node via `/api/colab/wake` or `/api/colab/stop`.
 struct ToggleColabIntent: AppIntent {
-    static let title: LocalizedStringResource = "唤醒或休眠 Colab"
-    static let description = IntentDescription("按需唤醒或休眠云端 Colab 弹性 GPU 节点。")
+    static let title: LocalizedStringResource = "Wake or Sleep Colab / 唤醒或休眠 Colab"
+    static let description = IntentDescription("Wake or put the elastic Colab cloud GPU node to sleep on demand.")
     static let openAppWhenRun: Bool = false
 
-    @Parameter(title: "休眠节点")
+    @Parameter(title: "Sleep Node")
     var shouldStop: Bool
 
     init() {
@@ -51,8 +51,8 @@ struct ToggleColabIntent: AppIntent {
 
 /// Interactive widget intent: forces an immediate WidgetKit timeline refresh.
 struct RefreshMiraWidgetsIntent: AppIntent {
-    static let title: LocalizedStringResource = "刷新 Mira 桌面组件"
-    static let description = IntentDescription("立即同步最新的 Mira 多节点遥测与作业状态。")
+    static let title: LocalizedStringResource = "Refresh Mira Widgets / 刷新桌面组件"
+    static let description = IntentDescription("Sync the latest Mira multi-node telemetry and job status immediately.")
     static let openAppWhenRun: Bool = false
 
     init() {}

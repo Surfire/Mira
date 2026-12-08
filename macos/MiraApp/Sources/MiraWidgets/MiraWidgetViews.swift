@@ -6,10 +6,13 @@ import WidgetKit
 
 struct MiraPulseWidgetView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.widgetRenderingMode) private var renderingMode
     let entry: MiraWidgetEntry
 
-    private var palette: WidgetPalette { WidgetPalette(scheme: colorScheme) }
+    private var palette: MiraPalette { MiraPalette(scheme: colorScheme) }
+    private var strings: MiraStrings { MiraStrings(locale: entry.locale) }
     private var snap: WidgetSnapshot { entry.snapshot }
+    private var isTinted: Bool { renderingMode != .fullColor }
 
     private var macTint: Color {
         if !snap.isOnline { return palette.inkTertiary }
@@ -23,7 +26,8 @@ struct MiraPulseWidgetView: View {
         VStack(alignment: .leading, spacing: 8) {
             // Header: Concept A emblem + brand + live dot
             HStack(spacing: 6) {
-                WidgetEmblemView(size: 18)
+                MiraEmblemView(size: 18)
+                    .widgetAccentable()
                 Text("Mira")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(palette.inkPrimary)
@@ -31,18 +35,20 @@ struct MiraPulseWidgetView: View {
                 Circle()
                     .fill(snap.isOnline ? palette.green : palette.inkTertiary)
                     .frame(width: 6, height: 6)
+                    .widgetAccentable(snap.isOnline)
             }
 
             // Center: Unified Memory ring + Hot Splash model count
             HStack(spacing: 10) {
                 ZStack {
-                    WidgetRingGauge(
+                    MiraRingGauge(
                         ratio: snap.isOnline ? snap.mac.usedRatio : 0,
                         tint: macTint,
-                        track: palette.wellBg,
+                        track: isTinted ? Color.primary.opacity(0.14) : palette.wellBg,
                         lineWidth: 6
                     )
                     .frame(width: 50, height: 50)
+                    .widgetAccentable()
 
                     VStack(spacing: 0) {
                         Text(snap.isOnline ? "\(snap.mac.usedPercentage)%" : "--")
@@ -64,7 +70,7 @@ struct MiraPulseWidgetView: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.85)
                     } else {
-                        Text("网关已停止")
+                        Text(strings.text(.widgetGatewayStopped))
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(palette.inkSecondary)
                     }
@@ -73,14 +79,19 @@ struct MiraPulseWidgetView: View {
                         Image(systemName: "flame.fill")
                             .font(.system(size: 9))
                             .foregroundStyle(snap.loadedModels.isEmpty ? palette.inkTertiary : palette.amber)
-                        Text("\(snap.loadedModels.count) 热驻")
+                            .widgetAccentable(!snap.loadedModels.isEmpty)
+                        Text(strings.widgetHotCount(snap.loadedModels.count))
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(palette.inkSecondary)
                             .monospacedDigit()
                     }
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(palette.wellBg, in: Capsule())
+                    .background(isTinted ? Color.clear : palette.wellBg, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(isTinted ? Color.primary.opacity(0.18) : Color.clear, lineWidth: 0.75)
+                    )
                 }
             }
 
@@ -88,22 +99,27 @@ struct MiraPulseWidgetView: View {
 
             // Footer: WSL & Colab node status dots
             HStack(spacing: 6) {
-                nodeDotChip(label: "WSL", color: wslDotColor(snap: snap, palette: palette))
-                nodeDotChip(label: "Colab", color: colabDotColor(snap: snap, palette: palette))
+                nodeDotChip(label: "WSL", color: wslDotColor(snap: snap, palette: palette), active: snap.isOnline && snap.wsl.reachable)
+                nodeDotChip(label: "Colab", color: colabDotColor(snap: snap, palette: palette), active: snap.isOnline && snap.colab.isAwakeOrWaking)
             }
         }
         .padding(2)
         .widgetURL(URL(string: "mira://overview"))
         .containerBackground(for: .widget) {
-            palette.canvasBg
+            if isTinted {
+                Color.clear
+            } else {
+                palette.canvasBg
+            }
         }
     }
 
-    private func nodeDotChip(label: String, color: Color) -> some View {
+    private func nodeDotChip(label: String, color: Color, active: Bool) -> some View {
         HStack(spacing: 4) {
             Circle()
                 .fill(color)
                 .frame(width: 6, height: 6)
+                .widgetAccentable(active)
             Text(label)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(palette.inkSecondary)
@@ -112,10 +128,10 @@ struct MiraPulseWidgetView: View {
         .frame(maxWidth: .infinity)
         .padding(.vertical, 4)
         .padding(.horizontal, 6)
-        .background(palette.surfaceBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .background(isTinted ? Color.clear : palette.surfaceBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(palette.surfaceBorder, lineWidth: 1)
+                .strokeBorder(isTinted ? Color.primary.opacity(0.16) : palette.surfaceBorder, lineWidth: 1)
         )
     }
 }
@@ -124,21 +140,25 @@ struct MiraPulseWidgetView: View {
 
 struct MiraNodesWidgetView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.widgetRenderingMode) private var renderingMode
     let entry: MiraWidgetEntry
 
-    private var palette: WidgetPalette { WidgetPalette(scheme: colorScheme) }
+    private var palette: MiraPalette { MiraPalette(scheme: colorScheme) }
+    private var strings: MiraStrings { MiraStrings(locale: entry.locale) }
     private var snap: WidgetSnapshot { entry.snapshot }
+    private var isTinted: Bool { renderingMode != .fullColor }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             // Header: Emblem + title + today's Tokens & Media counts
             HStack(spacing: 6) {
-                WidgetEmblemView(size: 18)
+                MiraEmblemView(size: 18)
+                    .widgetAccentable()
                 Text("Mira")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(palette.inkPrimary)
 
-                Text(snap.isOnline ? "三节点算力" : "离线")
+                Text(snap.isOnline ? strings.text(.widgetNodesTitle) : strings.text(.statusOffline))
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(snap.isOnline ? palette.inkSecondary : palette.red)
 
@@ -155,35 +175,51 @@ struct MiraNodesWidgetView: View {
                 .foregroundStyle(palette.inkSecondary)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
-                .background(palette.wellBg, in: Capsule())
+                .background(isTinted ? Color.clear : palette.wellBg, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(isTinted ? Color.primary.opacity(0.16) : Color.clear, lineWidth: 0.75)
+                )
             }
 
             // 3 Compute Node Cards
-            ThreeNodesRow(snapshot: snap, palette: palette, compact: false)
+            ThreeNodesRow(snapshot: snap, palette: palette, strings: strings, compact: false, isTinted: isTinted)
 
             // Footer micro-summary
             HStack(spacing: 8) {
-                Text("今日 \(snap.todayJobs) 作业")
+                Text(strings.widgetTodayJobs(snap.todayJobs))
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(palette.inkSecondary)
 
-                Text("图 \(snap.mediaCounts.image) · 视 \(snap.mediaCounts.video) · 乐 \(snap.mediaCounts.music) · 声 \(snap.mediaCounts.voice)")
-                    .font(.system(size: 9.5, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(palette.inkTertiary)
-                    .lineLimit(1)
+                Text(
+                    strings.widgetMediaBreakdown(
+                        image: snap.mediaCounts.image,
+                        video: snap.mediaCounts.video,
+                        music: snap.mediaCounts.music,
+                        voice: snap.mediaCounts.voice
+                    )
+                )
+                .font(.system(size: 9.5, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(palette.inkTertiary)
+                .lineLimit(1)
 
                 Spacer(minLength: 4)
 
-                Text(formattedTime(entry.date))
+                Text(entry.date, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
                     .font(.system(size: 9.5, design: .monospaced))
+                    .monospacedDigit()
                     .foregroundStyle(palette.inkTertiary)
             }
         }
         .padding(2)
         .widgetURL(URL(string: "mira://models"))
         .containerBackground(for: .widget) {
-            palette.canvasBg
+            if isTinted {
+                Color.clear
+            } else {
+                palette.canvasBg
+            }
         }
     }
 }
@@ -192,16 +228,20 @@ struct MiraNodesWidgetView: View {
 
 struct MiraHubWidgetView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.widgetRenderingMode) private var renderingMode
     let entry: MiraWidgetEntry
 
-    private var palette: WidgetPalette { WidgetPalette(scheme: colorScheme) }
+    private var palette: MiraPalette { MiraPalette(scheme: colorScheme) }
+    private var strings: MiraStrings { MiraStrings(locale: entry.locale) }
     private var snap: WidgetSnapshot { entry.snapshot }
+    private var isTinted: Bool { renderingMode != .fullColor }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Header
             HStack(spacing: 7) {
-                WidgetEmblemView(size: 20)
+                MiraEmblemView(size: 20)
+                    .widgetAccentable()
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 5) {
                         Text("Mira Hub")
@@ -210,11 +250,12 @@ struct MiraHubWidgetView: View {
                         Circle()
                             .fill(snap.isOnline ? palette.green : palette.red)
                             .frame(width: 6, height: 6)
+                            .widgetAccentable(snap.isOnline)
                     }
                     Text(
                         snap.isOnline
-                            ? "今日 \(snap.todayJobs) 作业 · \(snap.formattedTokens) tok · \(snap.mediaCounts.total) 媒体"
-                            : "后台网关未运行 · 点击下方打开工坊"
+                            ? strings.widgetHubSummary(jobs: snap.todayJobs, tokens: snap.formattedTokens, media: snap.mediaCounts.total)
+                            : strings.text(.widgetHubOfflineSubtitle)
                     )
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(palette.inkSecondary)
@@ -228,22 +269,26 @@ struct MiraHubWidgetView: View {
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(palette.inkSecondary)
                         .frame(width: 24, height: 24)
-                        .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .background(isTinted ? Color.clear : palette.wellBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(isTinted ? Color.primary.opacity(0.16) : Color.clear, lineWidth: 0.75)
+                        )
                 }
                 .buttonStyle(.plain)
             }
 
             // 3 Compute Nodes
-            ThreeNodesRow(snapshot: snap, palette: palette, compact: true)
+            ThreeNodesRow(snapshot: snap, palette: palette, strings: strings, compact: true, isTinted: isTinted)
 
             // Recent Jobs list
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
-                    Text("最近作业")
+                    Text(strings.text(.widgetRecentJobs))
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(palette.inkSecondary)
                     Spacer()
-                    Text("\(snap.loadedModels.count) 热驻模型")
+                    Text(strings.widgetHotModels(snap.loadedModels.count))
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(palette.inkTertiary)
                 }
@@ -253,15 +298,15 @@ struct MiraHubWidgetView: View {
                         Image(systemName: "tray")
                             .font(.system(size: 11))
                             .foregroundStyle(palette.inkTertiary)
-                        Text(snap.isOnline ? "暂无近期作业记录" : "启动 mira serve 后自动同步作业")
+                        Text(snap.isOnline ? strings.text(.widgetNoRecentJobs) : strings.text(.widgetStartDaemonHint))
                             .font(.system(size: 11))
                             .foregroundStyle(palette.inkTertiary)
                     }
                     .frame(maxWidth: .infinity, minHeight: 72, alignment: .center)
-                    .background(palette.surfaceBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(isTinted ? Color.clear : palette.surfaceBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(palette.surfaceBorder, lineWidth: 1)
+                            .strokeBorder(isTinted ? Color.primary.opacity(0.16) : palette.surfaceBorder, lineWidth: 1)
                     )
                 } else {
                     VStack(spacing: 4) {
@@ -270,10 +315,10 @@ struct MiraHubWidgetView: View {
                         }
                     }
                     .padding(7)
-                    .background(palette.surfaceBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(isTinted ? Color.clear : palette.surfaceBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(palette.surfaceBorder, lineWidth: 1)
+                            .strokeBorder(isTinted ? Color.primary.opacity(0.16) : palette.surfaceBorder, lineWidth: 1)
                     )
                 }
             }
@@ -286,7 +331,7 @@ struct MiraHubWidgetView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "memorychip")
                             .font(.system(size: 10))
-                        Text("释放 WSL 显存")
+                        Text(strings.text(.widgetReleaseWSL))
                             .font(.system(size: 10.5, weight: .semibold))
                             .lineLimit(1)
                     }
@@ -294,10 +339,10 @@ struct MiraHubWidgetView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
                     .padding(.horizontal, 6)
-                    .background(palette.surfaceBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(isTinted ? Color.clear : palette.surfaceBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(palette.surfaceBorder, lineWidth: 1)
+                            .strokeBorder(isTinted ? Color.primary.opacity(0.18) : palette.surfaceBorder, lineWidth: 1)
                     )
                 }
                 .buttonStyle(.plain)
@@ -308,7 +353,8 @@ struct MiraHubWidgetView: View {
                         Image(systemName: isColabActive ? "moon.zzz.fill" : "bolt.fill")
                             .font(.system(size: 10))
                             .foregroundStyle(isColabActive ? palette.inkSecondary : palette.amber)
-                        Text(isColabActive ? "休眠 Colab" : "唤醒 Colab")
+                            .widgetAccentable(!isColabActive)
+                        Text(isColabActive ? strings.text(.widgetSleepColab) : strings.text(.widgetWakeColab))
                             .font(.system(size: 10.5, weight: .semibold))
                             .lineLimit(1)
                     }
@@ -316,10 +362,10 @@ struct MiraHubWidgetView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
                     .padding(.horizontal, 6)
-                    .background(palette.surfaceBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(isTinted ? Color.clear : palette.surfaceBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(palette.surfaceBorder, lineWidth: 1)
+                            .strokeBorder(isTinted ? Color.primary.opacity(0.18) : palette.surfaceBorder, lineWidth: 1)
                     )
                 }
                 .buttonStyle(.plain)
@@ -328,21 +374,30 @@ struct MiraHubWidgetView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.up.right.square")
                             .font(.system(size: 10))
-                        Text("打开工坊")
+                        Text(strings.text(.widgetOpenStudio))
                             .font(.system(size: 10.5, weight: .semibold))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(isTinted ? palette.inkPrimary : .white)
                     .padding(.vertical, 6)
                     .padding(.horizontal, 10)
-                    .background(palette.ctaBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(isTinted ? Color.clear : palette.ctaBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(isTinted ? Color.primary.opacity(0.28) : Color.clear, lineWidth: 1)
+                    )
+                    .widgetAccentable()
                 }
             }
         }
         .padding(2)
         .widgetURL(URL(string: "mira://overview"))
         .containerBackground(for: .widget) {
-            palette.canvasBg
+            if isTinted {
+                Color.clear
+            } else {
+                palette.canvasBg
+            }
         }
     }
 
@@ -352,6 +407,7 @@ struct MiraHubWidgetView: View {
                 .font(.system(size: 10))
                 .foregroundStyle(palette.amber)
                 .frame(width: 14)
+                .widgetAccentable()
 
             Text(job.shortModelName)
                 .font(.system(size: 10.5, weight: .medium))
@@ -366,7 +422,11 @@ struct MiraHubWidgetView: View {
                 .foregroundStyle(palette.inkSecondary)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 1.5)
-                .background(palette.wellBg, in: Capsule())
+                .background(isTinted ? Color.clear : palette.wellBg, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(isTinted ? Color.primary.opacity(0.14) : Color.clear, lineWidth: 0.5)
+                )
 
             if let dur = job.formattedDuration {
                 Text(dur)
@@ -408,8 +468,22 @@ struct MiraHubWidgetView: View {
 
 private struct ThreeNodesRow: View {
     let snapshot: WidgetSnapshot
-    let palette: WidgetPalette
+    let palette: MiraPalette
+    let strings: MiraStrings
     let compact: Bool
+    let isTinted: Bool
+
+    private var trackColor: Color {
+        isTinted ? Color.primary.opacity(0.14) : palette.wellBg
+    }
+
+    private var cardBg: Color {
+        isTinted ? Color.clear : palette.surfaceBg
+    }
+
+    private var cardBorder: Color {
+        isTinted ? Color.primary.opacity(0.16) : palette.surfaceBorder
+    }
 
     var body: some View {
         HStack(spacing: 7) {
@@ -426,7 +500,8 @@ private struct ThreeNodesRow: View {
                 Circle()
                     .fill(snapshot.isOnline ? palette.green : palette.inkTertiary)
                     .frame(width: 6, height: 6)
-                Text("Mac 本地")
+                    .widgetAccentable(snapshot.isOnline)
+                Text(strings.text(.widgetMacLocal))
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(palette.inkPrimary)
                     .lineLimit(1)
@@ -435,13 +510,14 @@ private struct ThreeNodesRow: View {
                     Text("\(mac.usedPercentage)%")
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(palette.amber)
+                        .widgetAccentable()
                 }
             }
 
             Text(
                 snapshot.isOnline && mac.totalGb > 0
                     ? String(format: "%.1f / %.0f GB", mac.usedGb, mac.totalGb)
-                    : "离线"
+                    : strings.text(.statusOffline)
             )
             .font(.system(size: 11, weight: .semibold, design: .monospaced))
             .monospacedDigit()
@@ -449,24 +525,25 @@ private struct ThreeNodesRow: View {
             .lineLimit(1)
             .minimumScaleFactor(0.8)
 
-            WidgetProgressBar(
+            MiraProgressBar(
                 ratio: snapshot.isOnline ? mac.usedRatio : 0,
                 tint: mac.usedRatio >= 0.85 ? palette.red : palette.amber,
-                track: palette.wellBg,
+                track: trackColor,
                 height: 4.5
             )
+            .widgetAccentable()
 
-            Text("\(snapshot.loadedModels.count) 热驻 · \(macPressureLabel(mac.memoryPressure))")
+            Text("\(strings.widgetHotCount(snapshot.loadedModels.count)) · \(macPressureLabel(mac.memoryPressure, strings: strings))")
                 .font(.system(size: 9.5))
                 .foregroundStyle(palette.inkSecondary)
                 .lineLimit(1)
         }
         .padding(compact ? 7 : 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.surfaceBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(palette.surfaceBorder, lineWidth: 1)
+                .strokeBorder(cardBorder, lineWidth: 1)
         )
     }
 
@@ -481,6 +558,7 @@ private struct ThreeNodesRow: View {
                 Circle()
                     .fill(wslDotColor(snap: snapshot, palette: palette))
                     .frame(width: 6, height: 6)
+                    .widgetAccentable(online)
                 Text("WSL CUDA")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(palette.inkPrimary)
@@ -493,21 +571,26 @@ private struct ThreeNodesRow: View {
                 }
             }
 
-            Text(online && totalGb > 0 ? String(format: "%.1f / %.0f GB", usedGb, totalGb) : (wsl.enabled ? "未连通" : "未启用"))
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(palette.inkPrimary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+            Text(
+                online && totalGb > 0
+                    ? String(format: "%.1f / %.0f GB", usedGb, totalGb)
+                    : (wsl.enabled ? strings.text(.widgetWslUnreachable) : strings.text(.wslDisabled))
+            )
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .monospacedDigit()
+            .foregroundStyle(palette.inkPrimary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
 
-            WidgetProgressBar(
+            MiraProgressBar(
                 ratio: online ? wsl.vramRatio : 0,
                 tint: wsl.activeJobId != nil ? palette.amber : palette.green,
-                track: palette.wellBg,
+                track: trackColor,
                 height: 4.5
             )
+            .widgetAccentable(online)
 
-            Text(online ? wsl.shortGpuName : "RTX 算力待机")
+            Text(online ? wsl.shortGpuName : strings.text(.widgetWslStandby))
                 .font(.system(size: 9.5))
                 .foregroundStyle(palette.inkSecondary)
                 .lineLimit(1)
@@ -515,21 +598,21 @@ private struct ThreeNodesRow: View {
         }
         .padding(compact ? 7 : 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.surfaceBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(palette.surfaceBorder, lineWidth: 1)
+                .strokeBorder(cardBorder, lineWidth: 1)
         )
     }
 
     private var colabCard: some View {
         let colab = snapshot.colab
-        let stateText = colabStateLabel(colab.state, enabled: colab.enabled, online: snapshot.isOnline)
+        let stateText = colabStateLabel(colab.state, enabled: colab.enabled, online: snapshot.isOnline, strings: strings)
         let cuText: String = {
             if let bal = colab.cuBalance {
                 return String(format: "%.1f CU", bal)
             }
-            return snapshot.isOnline ? "-- CU" : "离线"
+            return snapshot.isOnline ? "-- CU" : strings.text(.statusOffline)
         }()
 
         return VStack(alignment: .leading, spacing: compact ? 4 : 5) {
@@ -537,6 +620,7 @@ private struct ThreeNodesRow: View {
                 Circle()
                     .fill(colabDotColor(snap: snapshot, palette: palette))
                     .frame(width: 6, height: 6)
+                    .widgetAccentable(colab.isAwakeOrWaking)
                 Text("Colab")
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(palette.inkPrimary)
@@ -554,14 +638,15 @@ private struct ThreeNodesRow: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
 
-            WidgetProgressBar(
+            MiraProgressBar(
                 ratio: colab.isAwakeOrWaking ? 1.0 : 0.0,
                 tint: colab.state.lowercased() == "ready" ? palette.green : palette.amber,
-                track: palette.wellBg,
+                track: trackColor,
                 height: 4.5
             )
+            .widgetAccentable(colab.isAwakeOrWaking)
 
-            Text((colab.gpuModel?.isEmpty == false ? colab.gpuModel! : "弹性云端 GPU"))
+            Text((colab.gpuModel?.isEmpty == false ? colab.gpuModel! : strings.text(.widgetColabCloudGPU)))
                 .font(.system(size: 9.5))
                 .foregroundStyle(palette.inkSecondary)
                 .lineLimit(1)
@@ -569,24 +654,24 @@ private struct ThreeNodesRow: View {
         }
         .padding(compact ? 7 : 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.surfaceBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(palette.surfaceBorder, lineWidth: 1)
+                .strokeBorder(cardBorder, lineWidth: 1)
         )
     }
 }
 
 // MARK: - Formatting Helpers
 
-private func wslDotColor(snap: WidgetSnapshot, palette: WidgetPalette) -> Color {
+private func wslDotColor(snap: WidgetSnapshot, palette: MiraPalette) -> Color {
     guard snap.isOnline && snap.wsl.enabled && snap.wsl.reachable else {
         return palette.inkTertiary
     }
     return snap.wsl.activeJobId != nil ? palette.amber : palette.green
 }
 
-private func colabDotColor(snap: WidgetSnapshot, palette: WidgetPalette) -> Color {
+private func colabDotColor(snap: WidgetSnapshot, palette: MiraPalette) -> Color {
     guard snap.isOnline && snap.colab.enabled else {
         return palette.inkTertiary
     }
@@ -600,29 +685,23 @@ private func colabDotColor(snap: WidgetSnapshot, palette: WidgetPalette) -> Colo
     }
 }
 
-private func macPressureLabel(_ raw: String) -> String {
+private func macPressureLabel(_ raw: String, strings: MiraStrings) -> String {
     switch raw.lowercased() {
-    case "normal": return "平稳"
-    case "warn", "warning": return "偏高"
-    case "critical": return "紧张"
-    default: return "待机"
+    case "normal": return strings.text(.pressureNormal)
+    case "warn", "warning": return strings.text(.pressureElevated)
+    case "critical": return strings.text(.pressureCritical)
+    default: return strings.text(.pressureIdle)
     }
 }
 
-private func colabStateLabel(_ state: String, enabled: Bool, online: Bool) -> String {
-    guard online else { return "离线" }
-    guard enabled else { return "关闭" }
+private func colabStateLabel(_ state: String, enabled: Bool, online: Bool, strings: MiraStrings) -> String {
+    guard online else { return strings.text(.statusOffline) }
+    guard enabled else { return strings.text(.widgetColabClosed) }
     switch state.lowercased() {
-    case "ready": return "就绪"
-    case "waking", "starting": return "唤醒中"
-    case "busy": return "运行中"
-    case "sleeping", "stopped", "idle": return "休眠"
+    case "ready": return strings.text(.colabReady)
+    case "waking", "starting": return strings.text(.colabWaking)
+    case "busy": return strings.text(.colabRunning)
+    case "sleeping", "stopped", "idle": return strings.text(.colabSleeping)
     default: return state
     }
-}
-
-private func formattedTime(_ date: Date) -> String {
-    let f = DateFormatter()
-    f.dateFormat = "HH:mm"
-    return f.string(from: date)
 }

@@ -1,22 +1,49 @@
 import AppKit
 import MiraCore
 import SwiftUI
+import UniformTypeIdentifiers
 
-struct MenuBarPopoverView: View {
+public struct MenuBarPopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
-    var store: MiraStore
-    var onOpenStudio: () -> Void
-    var onOpenAbout: () -> Void
-    var onOpenSettings: () -> Void
-    var onQuitApp: () -> Void
+    public var store: MiraStore
+    public var onOpenStudio: () -> Void
+    public var onOpenAbout: () -> Void
+    public var onOpenSettings: () -> Void
+    public var onQuitApp: () -> Void
+    public var onDropFiles: (@MainActor @Sendable ([URL]) -> Void)?
+
+    public init(
+        store: MiraStore,
+        onOpenStudio: @escaping () -> Void,
+        onOpenAbout: @escaping () -> Void,
+        onOpenSettings: @escaping () -> Void,
+        onQuitApp: @escaping () -> Void,
+        onDropFiles: (@MainActor @Sendable ([URL]) -> Void)? = nil
+    ) {
+        self.store = store
+        self.onOpenStudio = onOpenStudio
+        self.onOpenAbout = onOpenAbout
+        self.onOpenSettings = onOpenSettings
+        self.onQuitApp = onQuitApp
+        self.onDropFiles = onDropFiles
+    }
 
     private var palette: MiraPalette {
         MiraPalette(scheme: colorScheme)
     }
 
-    @State private var measuredHeight: CGFloat = 0
+    private var strings: MiraStrings {
+        store.strings
+    }
 
-    var body: some View {
+    private var isOnline: Bool {
+        store.gatewayOnline
+    }
+
+    @State private var measuredHeight: CGFloat = 0
+    @State private var isDropTargeted: Bool = false
+
+    public var body: some View {
         VStack(spacing: 0) {
             headerSection
 
@@ -24,7 +51,7 @@ struct MenuBarPopoverView: View {
                 .overlay(palette.hairline)
 
             VStack(spacing: 10) {
-                if store.hasCompletedInitialProbe && !store.gatewayOnline {
+                if store.hasCompletedInitialProbe && !isOnline {
                     offlineBanner
                 }
 
@@ -33,8 +60,12 @@ struct MenuBarPopoverView: View {
                 }
 
                 computeNodesSection
+                    .opacity(isOnline ? 1.0 : 0.55)
+                    .disabled(!isOnline)
 
                 hotModelsSection
+                    .opacity(isOnline ? 1.0 : 0.55)
+                    .disabled(!isOnline)
 
                 if !store.activeJobs.isEmpty {
                     activeJobsSection
@@ -50,6 +81,25 @@ struct MenuBarPopoverView: View {
         }
         .frame(width: 340)
         .fixedSize(horizontal: false, vertical: true)
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(palette.amber, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                    .background(palette.amberSoft.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        Label(strings.text(.dropFileHint), systemImage: "tray.and.arrow.down.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(palette.inkPrimary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(palette.surfaceBg, in: Capsule())
+                    )
+                    .padding(6)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDroppedProviders(providers)
+        }
         .background(
             GeometryReader { proxy in
                 Color.clear
@@ -61,7 +111,7 @@ struct MenuBarPopoverView: View {
                     }
             }
         )
-        .background(MenuBarWindowFitter(targetWidth: 340, targetHeight: measuredHeight, colorScheme: colorScheme))
+        .background(MenuBarWindowFitter(targetWidth: 340, targetHeight: measuredHeight))
         .background(palette.sidebarBg.ignoresSafeArea())
         .onAppear {
             store.onPopoverVisibilityChanged(true)
@@ -69,6 +119,32 @@ struct MenuBarPopoverView: View {
         .onDisappear {
             store.onPopoverVisibilityChanged(false)
         }
+    }
+
+    private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
+        guard let onDropFiles, !providers.isEmpty else { return false }
+        let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !fileProviders.isEmpty else { return false }
+
+        for provider in fileProviders {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let resolvedURL: URL? = {
+                    if let data = item as? Data {
+                        return URL(dataRepresentation: data, relativeTo: nil)
+                    }
+                    if let url = item as? URL {
+                        return url
+                    }
+                    return nil
+                }()
+                if let url = resolvedURL {
+                    Task { @MainActor in
+                        onDropFiles([url])
+                    }
+                }
+            }
+        }
+        return true
     }
 
     // MARK: - Header
@@ -93,7 +169,7 @@ struct MenuBarPopoverView: View {
 
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(store.gatewayOnline ? palette.green : palette.red)
+                        .fill(isOnline ? palette.green : palette.red)
                         .frame(width: 6, height: 6)
 
                     Text(store.config.displayAddress)
@@ -103,9 +179,9 @@ struct MenuBarPopoverView: View {
                     Text("·")
                         .foregroundStyle(palette.inkTertiary)
 
-                    Text(store.gatewayOnline ? (store.sseConnected ? "实时" : "在线") : "离线")
+                    Text(isOnline ? (store.sseConnected ? strings.text(.statusLive) : strings.text(.statusOnline)) : strings.text(.statusOffline))
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(store.gatewayOnline ? palette.green : palette.red)
+                        .foregroundStyle(isOnline ? palette.green : palette.red)
                 }
             }
 
@@ -122,7 +198,7 @@ struct MenuBarPopoverView: View {
             }
             .buttonStyle(.plain)
             .disabled(store.isRefreshing)
-            .help("刷新状态")
+            .help(strings.text(.refreshTooltip))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -136,10 +212,10 @@ struct MenuBarPopoverView: View {
                 .foregroundStyle(palette.amber)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text("后台网关未运行")
+                Text(strings.text(.gatewayStoppedTitle))
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(palette.inkPrimary)
-                Text("监听地址 \(store.config.displayAddress)")
+                Text(strings.listeningAddress(store.config.displayAddress))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(palette.inkTertiary)
             }
@@ -154,7 +230,7 @@ struct MenuBarPopoverView: View {
                         .controlSize(.small)
                         .frame(width: 78, height: 22)
                 } else {
-                    Text("启动后台网关")
+                    Text(strings.text(.startGatewayButton))
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 9)
@@ -231,7 +307,7 @@ struct MenuBarPopoverView: View {
 
     private var computeNodesSection: some View {
         VStack(alignment: .leading, spacing: 7) {
-            sectionHeader(title: "算力节点", trailing: nil)
+            sectionHeader(title: strings.text(.sectionComputeNodes), trailing: nil)
 
             macNodeCard
             wslNodeCard
@@ -243,16 +319,18 @@ struct MenuBarPopoverView: View {
         let mac = store.telemetry?.mac
         let used = mac?.usedGb ?? 0
         let total = mac?.totalGb ?? 0
-        let ratio = mac?.usedRatio ?? 0
-        let thermal = thermalLabel(mac?.thermalState ?? "nominal")
-        let barColor = ratio > 0.88 ? palette.red : palette.amber
+        let ratio = isOnline ? (mac?.usedRatio ?? 0) : 0
+        let thermal: (text: String, color: Color, bg: Color) = isOnline
+            ? thermalLabel(mac?.thermalState ?? "nominal")
+            : (text: strings.text(.statusOffline), color: palette.inkTertiary, bg: palette.wellBg)
+        let barColor = !isOnline ? palette.inkTertiary : (ratio > 0.88 ? palette.red : palette.amber)
 
         return nodeCardContainer {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Image(systemName: "laptopcomputer")
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(palette.amber)
+                        .foregroundStyle(isOnline ? palette.amber : palette.inkTertiary)
 
                     Text("Apple Silicon Mac")
                         .font(.system(size: 12, weight: .semibold))
@@ -267,18 +345,18 @@ struct MenuBarPopoverView: View {
                     )
                 }
 
-                metricBar(ratio: ratio, fill: barColor)
+                MiraProgressBar(ratio: ratio, tint: barColor, track: palette.wellBg, height: 5)
 
                 HStack {
-                    Text(total > 0 ? String(format: "%.1f / %.0f GB", used, total) : "等待遥测…")
+                    Text(isOnline && total > 0 ? String(format: "%.1f / %.0f GB", used, total) : strings.text(.waitingTelemetry))
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(palette.inkPrimary)
 
                     Spacer()
 
-                    if let mac, total > 0 {
-                        Text(String(format: "空闲 %.1f GB · 联动 %.1fG", mac.freeGb, mac.wiredGb))
+                    if isOnline, let mac, total > 0 {
+                        Text(strings.macFreeWired(freeGb: mac.freeGb, wiredGb: mac.wiredGb))
                             .font(.system(size: 10, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(palette.inkTertiary)
@@ -291,7 +369,7 @@ struct MenuBarPopoverView: View {
     private var wslNodeCard: some View {
         let wsl = store.telemetry?.wsl
         let enabled = wsl?.enabled ?? false
-        let reachable = wsl?.reachable ?? false
+        let reachable = isOnline && (wsl?.reachable ?? false)
         let busy = store.busyActions.contains("wsl-unload")
 
         return nodeCardContainer {
@@ -308,9 +386,9 @@ struct MenuBarPopoverView: View {
 
                     Spacer(minLength: 4)
 
-                    if enabled && reachable {
+                    if isOnline && enabled && reachable {
                         compactActionButton(
-                            title: "释放显存",
+                            title: strings.text(.wslReleaseVRAM),
                             isBusy: busy,
                             accent: false
                         ) {
@@ -318,17 +396,19 @@ struct MenuBarPopoverView: View {
                         }
                     } else {
                         statusPill(
-                            text: enabled ? "离线" : "未启用",
+                            text: enabled ? strings.text(.statusOffline) : strings.text(.wslDisabled),
                             fg: palette.inkTertiary,
                             bg: palette.wellBg
                         )
                     }
                 }
 
-                if let wsl, enabled && reachable && wsl.vramTotalMb > 0 {
-                    metricBar(
+                if let wsl, isOnline && enabled && reachable && wsl.vramTotalMb > 0 {
+                    MiraProgressBar(
                         ratio: wsl.vramRatio,
-                        fill: wsl.vramRatio > 0.88 ? palette.red : palette.green
+                        tint: wsl.vramRatio > 0.88 ? palette.red : palette.green,
+                        track: palette.wellBg,
+                        height: 5
                     )
 
                     HStack {
@@ -345,7 +425,7 @@ struct MenuBarPopoverView: View {
                             .foregroundStyle(palette.inkTertiary)
                     }
                 } else {
-                    Text(enabled ? "待机 · 按需通过 SSH 拉起" : "未在 mira.toml 中启用")
+                    Text(enabled ? strings.text(.wslStandbyHint) : strings.text(.wslNotEnabledHint))
                         .font(.system(size: 10.5))
                         .foregroundStyle(palette.inkTertiary)
                 }
@@ -356,8 +436,8 @@ struct MenuBarPopoverView: View {
     private var colabNodeCard: some View {
         let colab = store.telemetry?.colab
         let enabled = colab?.enabled ?? false
-        let state = colab?.state ?? (enabled ? "sleeping" : "disabled")
-        let isAwake = colab?.isAwakeOrWaking ?? false
+        let state = isOnline ? (colab?.state ?? (enabled ? "sleeping" : "disabled")) : "offline"
+        let isAwake = isOnline && (colab?.isAwakeOrWaking ?? false)
         let busy = store.busyActions.contains("colab")
         let badge = colabStateLabel(state)
 
@@ -376,9 +456,9 @@ struct MenuBarPopoverView: View {
 
                     Spacer(minLength: 4)
 
-                    if enabled {
+                    if isOnline && enabled {
                         compactActionButton(
-                            title: isAwake ? "休眠" : "唤醒",
+                            title: isAwake ? strings.text(.colabSleep) : strings.text(.colabWake),
                             isBusy: busy,
                             accent: !isAwake
                         ) {
@@ -394,7 +474,7 @@ struct MenuBarPopoverView: View {
                             .foregroundStyle(palette.inkSecondary)
                             .lineLimit(1)
                     } else {
-                        Text(enabled ? "按需弹性算力" : "未启用")
+                        Text(enabled ? strings.text(.colabElasticHint) : strings.text(.colabNotEnabled))
                             .font(.system(size: 10.5))
                             .foregroundStyle(palette.inkTertiary)
                     }
@@ -406,10 +486,10 @@ struct MenuBarPopoverView: View {
                             Text(String(format: "%.1f CU", balance))
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                 .monospacedDigit()
-                                .foregroundStyle(palette.amber)
+                                .foregroundStyle(isOnline ? palette.amber : palette.inkTertiary)
 
                             if let today = colab?.cuToday, today > 0.01 {
-                                Text(String(format: "今日 %.1f", today))
+                                Text(strings.colabToday(today))
                                     .font(.system(size: 9.5, design: .monospaced))
                                     .monospacedDigit()
                                     .foregroundStyle(palette.inkTertiary)
@@ -421,24 +501,33 @@ struct MenuBarPopoverView: View {
         }
     }
 
-    // MARK: - Hot Splash Models
+    // MARK: - Hot Splash Models (Scroll-capped so many models never overflow notched screens)
 
     private var hotModelsSection: some View {
         let models = store.telemetry?.models ?? []
 
         return VStack(alignment: .leading, spacing: 6) {
             sectionHeader(
-                title: "本地热驻模型",
-                trailing: "\(store.hotModelsCount) / \(store.maxHot) 热驻"
+                title: strings.text(.sectionHotModels),
+                trailing: strings.hotCount(isOnline ? store.hotModelsCount : 0, maxHot: store.maxHot)
             )
 
             if models.isEmpty {
                 nodeCardContainer {
-                    Text(store.gatewayOnline ? "未发现本地 Splash 模型" : "网关离线")
+                    Text(isOnline ? strings.text(.noLocalModels) : strings.text(.gatewayOfflineLabel))
                         .font(.system(size: 11))
                         .foregroundStyle(palette.inkTertiary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+            } else if models.count > 3 {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(spacing: 5) {
+                        ForEach(models) { model in
+                            modelRow(model)
+                        }
+                    }
+                }
+                .frame(maxHeight: 168)
             } else {
                 VStack(spacing: 5) {
                     ForEach(models) { model in
@@ -455,7 +544,7 @@ struct MenuBarPopoverView: View {
 
         return HStack(spacing: 6) {
             Circle()
-                .fill(model.isLoaded ? palette.green : palette.inkTertiary.opacity(0.45))
+                .fill((isOnline && model.isLoaded) ? palette.green : palette.inkTertiary.opacity(0.45))
                 .frame(width: 6.5, height: 6.5)
 
             VStack(alignment: .leading, spacing: 1) {
@@ -469,7 +558,7 @@ struct MenuBarPopoverView: View {
                     if model.pinned {
                         Image(systemName: "pin.fill")
                             .font(.system(size: 8.5))
-                            .foregroundStyle(palette.amber)
+                            .foregroundStyle(isOnline ? palette.amber : palette.inkTertiary)
                     }
                 }
 
@@ -482,23 +571,24 @@ struct MenuBarPopoverView: View {
             Spacer(minLength: 4)
 
             compactActionButton(
-                title: model.isLoaded ? "释放" : "加载",
+                title: model.isLoaded ? strings.text(.modelRelease) : strings.text(.modelLoad),
                 isBusy: isActionBusy,
                 accent: false
             ) {
                 Task { await store.releaseOrLoadModel(model) }
             }
-            .disabled(model.inflight > 0)
-            .help(model.inflight > 0 ? "存在进行中请求，暂不可释放" : (model.isLoaded ? "释放显存" : "预加载到统一内存"))
+            .disabled(!isOnline || model.inflight > 0)
+            .help(model.inflight > 0 ? strings.text(.modelInflightHelp) : (model.isLoaded ? strings.text(.modelReleaseHelp) : strings.text(.modelLoadHelp)))
 
             compactActionButton(
-                title: model.pinned ? "已常驻" : "常驻",
+                title: model.pinned ? strings.text(.modelPinned) : strings.text(.modelPin),
                 isBusy: isPinBusy,
-                accent: model.pinned
+                accent: isOnline && model.pinned
             ) {
                 Task { await store.togglePinModel(model) }
             }
-            .help(model.pinned ? "点击取消常驻" : "固定在热驻槽位，避免 LRU 自动淘汰")
+            .disabled(!isOnline)
+            .help(model.pinned ? strings.text(.modelUnpinHelp) : strings.text(.modelPinHelp))
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 6.5)
@@ -513,7 +603,10 @@ struct MenuBarPopoverView: View {
 
     private var activeJobsSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            sectionHeader(title: "运行中作业", trailing: "\(store.activeJobs.count) 进行中")
+            sectionHeader(
+                title: strings.text(.sectionActiveJobs),
+                trailing: strings.activeJobsCount(store.activeJobs.count)
+            )
 
             VStack(spacing: 6) {
                 ForEach(store.activeJobs) { job in
@@ -547,12 +640,12 @@ struct MenuBarPopoverView: View {
                             .foregroundStyle(palette.amber)
                     }
 
-                    compactActionButton(title: "取消", isBusy: busy, accent: false) {
+                    compactActionButton(title: strings.text(.jobCancel), isBusy: busy, accent: false) {
                         Task { await store.cancelJob(job) }
                     }
                 }
 
-                metricBar(ratio: job.normalizedProgress, fill: palette.amber)
+                MiraProgressBar(ratio: job.normalizedProgress, tint: palette.amber, track: palette.wellBg, height: 5)
 
                 if let step = job.stepInfo, !step.isEmpty {
                     Text(step)
@@ -572,7 +665,7 @@ struct MenuBarPopoverView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "macwindow")
                         .font(.system(size: 12, weight: .semibold))
-                    Text("打开 Mira 桌面工坊")
+                    Text(strings.text(.openDesktopStudio))
                         .font(.system(size: 12.5, weight: .semibold))
                 }
                 .foregroundStyle(.white)
@@ -583,19 +676,19 @@ struct MenuBarPopoverView: View {
             .buttonStyle(.plain)
 
             HStack(spacing: 6) {
-                secondaryFooterButton(title: "在浏览器打开", icon: "safari") {
+                secondaryFooterButton(title: strings.text(.openInBrowser), icon: "safari") {
                     NSWorkspace.shared.open(store.config.baseURL)
                 }
 
                 secondaryFooterButton(
-                    title: store.isCheckingUpdate ? "检查中…" : "检查更新",
+                    title: store.isCheckingUpdate ? strings.text(.checkingUpdates) : strings.text(.checkForUpdates),
                     icon: "arrow.triangle.2.circlepath"
                 ) {
                     Task { await store.checkForUpdates(force: true) }
                 }
                 .disabled(store.isCheckingUpdate)
 
-                secondaryFooterButton(title: "关于 Mira", icon: "info.circle") {
+                secondaryFooterButton(title: strings.text(.aboutMira), icon: "info.circle") {
                     onOpenAbout()
                 }
             }
@@ -605,7 +698,7 @@ struct MenuBarPopoverView: View {
 
             HStack {
                 Button(action: onOpenSettings) {
-                    Label("偏好设置", systemImage: "gearshape")
+                    Label(strings.text(.settings), systemImage: "gearshape")
                         .font(.system(size: 11))
                         .foregroundStyle(palette.inkSecondary)
                 }
@@ -614,12 +707,12 @@ struct MenuBarPopoverView: View {
                 Spacer()
 
                 Button(action: onQuitApp) {
-                    Label("退出 Mira", systemImage: "power")
+                    Label(strings.text(.quitMira), systemImage: "power")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(palette.inkSecondary)
                 }
                 .buttonStyle(.plain)
-                .help("退出桌面客户端（后台网关 mira serve 保持运行）")
+                .help(strings.text(.quitMiraHelp))
             }
             .padding(.top, 1)
         }
@@ -654,19 +747,6 @@ struct MenuBarPopoverView: View {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .strokeBorder(palette.surfaceBorder, lineWidth: 1)
             )
-    }
-
-    private func metricBar(ratio: Double, fill: Color) -> some View {
-        GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(palette.wellBg)
-                Capsule()
-                    .fill(fill)
-                    .frame(width: max(ratio > 0 ? 4 : 0, geo.size.width * min(max(ratio, 0), 1)))
-            }
-        }
-        .frame(height: 5)
     }
 
     private func statusPill(text: String, fg: Color, bg: Color) -> some View {
@@ -737,11 +817,11 @@ struct MenuBarPopoverView: View {
     private func thermalLabel(_ raw: String) -> (text: String, color: Color, bg: Color) {
         switch raw.lowercased() {
         case "nominal", "normal":
-            return ("正常", palette.green, palette.greenSoft)
+            return (strings.text(.thermalNominal), palette.green, palette.greenSoft)
         case "fair", "warning", "warn":
-            return ("温热", palette.amber, palette.amberSoft)
+            return (strings.text(.thermalWarm), palette.amber, palette.amberSoft)
         case "serious", "critical":
-            return ("高温", palette.red, palette.redSoft)
+            return (strings.text(.thermalHot), palette.red, palette.redSoft)
         default:
             return (raw, palette.inkSecondary, palette.wellBg)
         }
@@ -750,13 +830,17 @@ struct MenuBarPopoverView: View {
     private func colabStateLabel(_ raw: String) -> (text: String, color: Color, bg: Color) {
         switch raw.lowercased() {
         case "ready":
-            return ("就绪", palette.green, palette.greenSoft)
+            return (strings.text(.colabReady), palette.green, palette.greenSoft)
         case "waking", "starting":
-            return ("唤醒中", palette.amber, palette.amberSoft)
+            return (strings.text(.colabWaking), palette.amber, palette.amberSoft)
+        case "busy":
+            return (strings.text(.colabRunning), palette.amber, palette.amberSoft)
         case "sleeping", "stopped", "idle":
-            return ("休眠", palette.inkSecondary, palette.wellBg)
+            return (strings.text(.colabSleeping), palette.inkSecondary, palette.wellBg)
         case "disabled":
-            return ("未启用", palette.inkTertiary, palette.wellBg)
+            return (strings.text(.colabNotEnabled), palette.inkTertiary, palette.wellBg)
+        case "offline":
+            return (strings.text(.statusOffline), palette.inkTertiary, palette.wellBg)
         default:
             return (raw, palette.amber, palette.amberSoft)
         }
@@ -772,9 +856,9 @@ struct MenuBarPopoverView: View {
 
     private func modelSubtitle(_ model: ModelStatusSnapshot) -> String {
         let stateText = switch model.state.lowercased() {
-        case "loaded": "已加载"
-        case "loading": "加载中"
-        case "released": "已释放"
+        case "loaded": strings.text(.modelLoaded)
+        case "loading": strings.text(.modelLoading)
+        case "released": strings.text(.modelReleased)
         default: model.state
         }
         var parts = [stateText, ":\(model.port)"]
@@ -782,7 +866,7 @@ struct MenuBarPopoverView: View {
             parts.append(maxMem)
         }
         if model.inflight > 0 {
-            parts.append("请求 \(model.inflight)")
+            parts.append(strings.modelInflight(model.inflight))
         }
         return parts.joined(separator: " · ")
     }
@@ -804,7 +888,6 @@ struct MenuBarPopoverView: View {
 private struct MenuBarWindowFitter: NSViewRepresentable {
     var targetWidth: CGFloat
     var targetHeight: CGFloat
-    var colorScheme: ColorScheme
 
     func makeNSView(context: Context) -> FittingHostView {
         let view = FittingHostView()

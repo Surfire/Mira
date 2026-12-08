@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		3563C746256DEA1597F6EDD9 /* MiraWidgetIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9B3332D7E3ED48E23F553B6 /* MiraWidgetIntents.swift */; };
+		5A79827A48276FBD59B0C0A4 /* MiraStrings.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7EEE063591BC528D7E5ACBB /* MiraStrings.swift */; };
 		6B05876C64BD9ED8F13F46B7 /* AppIntents.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8D2296462CD938CF027B7DC1 /* AppIntents.framework */; };
 		6CFADF6845BCB62B0E4D2A5B /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0CD13B6EB4D3C6173B12A4AF /* SwiftUI.framework */; };
 		78140DAEB3BDCB031B1A9EAA /* WidgetSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8000C4EFB0355B2DD937119 /* WidgetSnapshot.swift */; };
@@ -17,8 +18,8 @@
 		CF7FB5CD4F53E2FABBF58555 /* MiraWidgetProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2834250CC1CBA3143B087B2E /* MiraWidgetProvider.swift */; };
 		D01AEC9AF1177B090CDF8620 /* MiraModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39610E89ED550D15BBE47A4C /* MiraModels.swift */; };
 		D5664D7099284B8C78A8E37A /* WidgetKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AE23E42AD7F75025423912DE /* WidgetKit.framework */; };
-		DDAB86AB14C4F51FD9F47FC8 /* WidgetTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49B377F053636FE437376A8E /* WidgetTheme.swift */; };
 		F93F8C81B706B98B8610CC68 /* MiraAPIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A6A1A7347DF6026F43206D5 /* MiraAPIClient.swift */; };
+		FFE55CAEE7F5E451BFE167E6 /* MiraTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = B14E5515F02AB0CF03999F8D /* MiraTheme.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -27,14 +28,15 @@
 		2834250CC1CBA3143B087B2E /* MiraWidgetProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiraWidgetProvider.swift; sourceTree = "<group>"; };
 		39610E89ED550D15BBE47A4C /* MiraModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiraModels.swift; sourceTree = "<group>"; };
 		3A6A1A7347DF6026F43206D5 /* MiraAPIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiraAPIClient.swift; sourceTree = "<group>"; };
-		49B377F053636FE437376A8E /* WidgetTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetTheme.swift; sourceTree = "<group>"; };
 		5F063484FD585C8638535830 /* MiraWidgetViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiraWidgetViews.swift; sourceTree = "<group>"; };
 		8D2296462CD938CF027B7DC1 /* AppIntents.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AppIntents.framework; path = System/Library/Frameworks/AppIntents.framework; sourceTree = SDKROOT; };
 		99C3476A9B8DEE01B71B442A /* MiraWidgetBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiraWidgetBundle.swift; sourceTree = "<group>"; };
 		AE23E42AD7F75025423912DE /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
+		B14E5515F02AB0CF03999F8D /* MiraTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiraTheme.swift; sourceTree = "<group>"; };
 		C8000C4EFB0355B2DD937119 /* WidgetSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetSnapshot.swift; sourceTree = "<group>"; };
 		C9B3332D7E3ED48E23F553B6 /* MiraWidgetIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiraWidgetIntents.swift; sourceTree = "<group>"; };
 		DD4F9709A4E207E211C6FAA5 /* MiraConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiraConfig.swift; sourceTree = "<group>"; };
+		F7EEE063591BC528D7E5ACBB /* MiraStrings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiraStrings.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -67,7 +69,6 @@
 				C9B3332D7E3ED48E23F553B6 /* MiraWidgetIntents.swift */,
 				2834250CC1CBA3143B087B2E /* MiraWidgetProvider.swift */,
 				5F063484FD585C8638535830 /* MiraWidgetViews.swift */,
-				49B377F053636FE437376A8E /* WidgetTheme.swift */,
 			);
 			path = MiraWidgets;
 			sourceTree = "<group>";
@@ -97,6 +98,8 @@
 				3A6A1A7347DF6026F43206D5 /* MiraAPIClient.swift */,
 				DD4F9709A4E207E211C6FAA5 /* MiraConfig.swift */,
 				39610E89ED550D15BBE47A4C /* MiraModels.swift */,
+				F7EEE063591BC528D7E5ACBB /* MiraStrings.swift */,
+				B14E5515F02AB0CF03999F8D /* MiraTheme.swift */,
 				C8000C4EFB0355B2DD937119 /* WidgetSnapshot.swift */,
 			);
 			path = MiraCore;
@@ -173,12 +176,13 @@
 				F93F8C81B706B98B8610CC68 /* MiraAPIClient.swift in Sources */,
 				B40E0474F45AA7443E00D337 /* MiraConfig.swift in Sources */,
 				D01AEC9AF1177B090CDF8620 /* MiraModels.swift in Sources */,
+				5A79827A48276FBD59B0C0A4 /* MiraStrings.swift in Sources */,
+				FFE55CAEE7F5E451BFE167E6 /* MiraTheme.swift in Sources */,
 				B06954B944CD91821476E91B /* MiraWidgetBundle.swift in Sources */,
 				3563C746256DEA1597F6EDD9 /* MiraWidgetIntents.swift in Sources */,
 				CF7FB5CD4F53E2FABBF58555 /* MiraWidgetProvider.swift in Sources */,
 				8B3FD3738D11BDA7E567BD3C /* MiraWidgetViews.swift in Sources */,
 				78140DAEB3BDCB031B1A9EAA /* WidgetSnapshot.swift in Sources */,
-				DDAB86AB14C4F51FD9F47FC8 /* WidgetTheme.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -260,7 +264,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = Sources/MiraWidgets/MiraWidgets.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 10051;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Sources/MiraWidgets/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -345,7 +349,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = Sources/MiraWidgets/MiraWidgets.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 10051;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Sources/MiraWidgets/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (

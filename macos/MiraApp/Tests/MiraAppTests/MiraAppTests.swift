@@ -1,348 +1,938 @@
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 import WebKit
+@testable import MiraAppKit
 @testable import MiraCore
 
-@Test("Parses [server] section cleanly from mira.toml with inline comments and quotes")
-func testParseServerConfig() {
-    let sample = """
-    # Mira config
-    [server]
-    host = "0.0.0.0" # bind all interfaces
-    port = 9010
-    api_key = "local-secret-token" # bearer
-    default_locale = 'en-US'
+// MARK: - Test Fixtures
 
-    [nodes.wsl_cuda]
-    host = "ignored-other-section"
-    port = 1234
-    """
-    let cfg = MiraConfig.parse(toml: sample, configFilePath: "/tmp/mira.toml")
-    // 0.0.0.0 must normalize to loopback 127.0.0.1 for client connections
-    #expect(cfg.host == "127.0.0.1")
-    #expect(cfg.port == 9010)
-    #expect(cfg.apiKey == "local-secret-token")
-    #expect(cfg.defaultLocale == "en-US")
-    #expect(cfg.displayAddress == "127.0.0.1:9010")
-}
-
-@Test("Falls back to default 127.0.0.1:8003 and mira token when config is missing or empty")
-func testDefaultFallbackConfig() {
-    let cfg = MiraConfig.parse(toml: "# empty file\n")
-    #expect(cfg.host == "127.0.0.1")
-    #expect(cfg.port == 8003)
-    #expect(cfg.apiKey == "mira")
-    #expect(cfg.baseURL.absoluteString == "http://127.0.0.1:8003")
-}
-
-@Test("Constructs valid URLs for IPv6 loopback hosts and percent-encodes model paths safely")
-func testIPv6AndPathEncodingSafety() {
-    let ipv6 = MiraConfig(host: "::1", port: 8003, apiKey: "mira-test")
-    #expect(ipv6.displayAddress == "[::1]:8003")
-    #expect(ipv6.baseURL.absoluteString == "http://[::1]:8003")
-    #expect(ipv6.endpointURL("/api/overview?force=true").absoluteString == "http://[::1]:8003/api/overview?force=true")
-
-    let bracketed = MiraConfig(host: "[::1]", port: 8009, apiKey: "mira-test")
-    #expect(bracketed.baseURL.absoluteString == "http://[::1]:8009")
-
-    let encoded = MiraAPIClient.encodePathPreservingSlashes("org/model #1?v=2")
-    #expect(encoded == "org/model%20%231%3Fv=2")
-}
-
-@Test("Decodes real Mira SSE telemetry snapshot and /api/overview JSON contract")
-func testDecodeTelemetryAndOverview() throws {
-    let sseLine = """
-    data: {"ts":"2026-12-06T04:48:10Z","mac":{"total_gb":128.0,"used_gb":54.5,"wired_gb":22.1,"compressed_gb":4.0,"free_gb":73.5,"thermal_state":"nominal","memory_pressure":"normal"},"models":[{"model_id":"incoai/Qwen4-35B-A3B-Splash","port":8007,"service":"qwen4","family":"Qwen4-35B-A3B","max_memory":"52G","state":"loaded","pinned":true,"inflight":0,"thermal_state":"nominal","memory_pressure":"normal","active_requests":0}],"wsl":{"enabled":true,"reachable":true,"active_job_id":null,"gpu_name":"NVIDIA GeForce RTX 4070 Ti SUPER","vram_used_mb":416.0,"vram_total_mb":16376.0,"gpu_util_pct":2.0,"temp_c":34.0,"power_w":9.0,"updated_at":"2026-12-06T04:46:50Z"},"colab":{"enabled":true,"state":"sleeping","gpu_model":"G4 → H100 → A100","cu_balance":2496.5,"cu_today":4.6,"profile":"minimax-h3-studio","detail":"stopped"}}
-    """
-    let snap = try #require(MiraSSEParser.decodeTelemetryLine(sseLine))
-    #expect(snap.mac.usedGb == 54.5)
-    #expect(snap.mac.totalGb == 128.0)
-    #expect(snap.models.count == 1)
-    #expect(snap.models[0].displayName == "Qwen4-35B-A3B-Splash")
-    #expect(snap.models[0].isLoaded)
-    #expect(snap.models[0].pinned)
-    #expect(snap.wsl.shortGpuName == "RTX 4070 Ti SUPER")
-    #expect(snap.colab.cuBalance == 2496.5)
-    #expect(!snap.colab.isAwakeOrWaking)
-
-    // Non-data SSE lines should be ignored cleanly
-    #expect(MiraSSEParser.decodeTelemetryLine("event: telemetry") == nil)
-    #expect(MiraSSEParser.decodeTelemetryLine(": keepalive") == nil)
-}
-
-@Test("Decodes /api/version and /api/update/check payloads")
-func testDecodeVersionAndUpdate() throws {
-    let versionJSON = """
-    {"name":"Mira","version":"0.1.0-alpha.2","slogan_zh":"用爱与 Gemini 打造","slogan_en":"Crafted with ♥ and Gemini","repo":"https://github.com/Surfire/Mira","license":"MIT"}
-    """
-    let v = try JSONDecoder().decode(VersionInfo.self, from: Data(versionJSON.utf8))
-    #expect(v.version == "0.1.0-alpha.2")
-    #expect(v.sloganZh == "用爱与 Gemini 打造")
-    #expect(v.sloganEn == "Crafted with ♥ and Gemini")
-
-    let updateJSON = """
-    {"current":"0.1.0-alpha.2","latest":"0.2.0","update_available":true,"up_to_date":false,"release_url":"https://github.com/Surfire/Mira/releases","release_notes":"notes","status":"update_available"}
-    """
-    let u = try JSONDecoder().decode(UpdateCheckResult.self, from: Data(updateJSON.utf8))
-    #expect(u.updateAvailable)
-    #expect(u.latest == "0.2.0")
-}
-
-@Test("WindowDragStripView pins to top 32pt clearing traffic lights and never intercepts content below y=32pt")
-@MainActor
-func testWindowDragStripViewGeometryAndHitTesting() {
-    let expectedNonFlipped = WindowDragStripView.expectedFrame(inContainerSize: CGSize(width: 1280, height: 840))
-    #expect(expectedNonFlipped == CGRect(x: 76, y: 808, width: 1204, height: 32))
-
-    let expectedFlipped = WindowDragStripView.expectedFrame(
-        inContainerSize: CGSize(width: 1280, height: 840),
-        isFlipped: true
-    )
-    #expect(expectedFlipped == CGRect(x: 76, y: 0, width: 1204, height: 32))
-
-    let container = NSView(frame: NSRect(x: 0, y: 0, width: 1280, height: 840))
-    let webPlaceholder = NSView(frame: container.bounds)
-    webPlaceholder.autoresizingMask = [.width, .height]
-    container.addSubview(webPlaceholder)
-
-    let strip = WindowDragStripView.install(in: container)
-    container.layoutSubtreeIfNeeded()
-
-    #expect(strip.mouseDownCanMoveWindow)
-    #expect(strip.acceptsFirstMouse(for: nil))
-    #expect(strip.frame == NSRect(x: 76, y: 808, width: 1204, height: 32))
-
-    // Top-left traffic light zone (x < 76pt) must NOT hit the drag strip.
-    #expect(container.hitTest(NSPoint(x: 24, y: 824)) === webPlaceholder)
-    // Top drag strip zone (x >= 76pt, within top 32pt) MUST hit the drag strip.
-    #expect(container.hitTest(NSPoint(x: 320, y: 824)) === strip)
-    // Content below y = 32pt from top (y < 808) MUST pass straight through to the web content.
-    #expect(container.hitTest(NSPoint(x: 320, y: 800)) === webPlaceholder)
-    #expect(container.hitTest(NSPoint(x: 120, y: 400)) === webPlaceholder)
-
-    // Resizing the window updates strip frame cleanly via Auto Layout.
-    container.setFrameSize(NSSize(width: 960, height: 640))
-    container.layoutSubtreeIfNeeded()
-    #expect(strip.frame == NSRect(x: 76, y: 608, width: 884, height: 32))
-}
-
-@Test("Injects mira-macos-app class onto documentElement at .atDocumentStart in real WKWebView")
-@MainActor
-func testMacOSClassInjectionInWKWebView() async throws {
-    final class LoadDelegate: NSObject, WKNavigationDelegate {
-        var continuation: CheckedContinuation<Void, Never>?
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            continuation?.resume()
-            continuation = nil
-        }
-    }
-
-    let config = WKWebViewConfiguration()
-    config.userContentController.addUserScript(
-        WKUserScript(
-            source: WindowDragStripView.macOSClassInjectionScript,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: true
+private func sampleTelemetry(usedGb: Double = 54.5, ts: String = "2026-12-08T12:00:00Z") -> TelemetrySnapshot {
+    TelemetrySnapshot(
+        ts: ts,
+        mac: MacMemoryTelemetry(
+            totalGb: 128.0,
+            usedGb: usedGb,
+            wiredGb: 22.0,
+            compressedGb: 4.0,
+            freeGb: 128.0 - usedGb,
+            thermalState: "nominal",
+            memoryPressure: "normal"
+        ),
+        models: [
+            ModelStatusSnapshot(
+                modelId: "incoai/Qwen4-35B-A3B-Splash",
+                port: 8007,
+                service: "qwen4",
+                family: "Qwen4-35B-A3B",
+                maxMemory: "52G",
+                state: "loaded",
+                pinned: true,
+                inflight: 0
+            ),
+        ],
+        wsl: WslGpuTelemetry(
+            enabled: true,
+            reachable: true,
+            activeJobId: nil,
+            gpuName: "NVIDIA GeForce RTX 4070 Ti SUPER",
+            vramUsedMb: 512,
+            vramTotalMb: 16376,
+            gpuUtilPct: 2,
+            tempC: 35,
+            powerW: 10,
+            updatedAt: ts
+        ),
+        colab: ColabTelemetry(
+            enabled: true,
+            state: "sleeping",
+            gpuModel: "G4 → H100 → A100",
+            cuBalance: 2496.5,
+            cuToday: 4.6,
+            profile: "minimax-h3-studio",
+            detail: "stopped"
         )
     )
-    let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 640, height: 480), configuration: config)
-    let delegate = LoadDelegate()
-    webView.navigationDelegate = delegate
-
-    await withCheckedContinuation { cont in
-        delegate.continuation = cont
-        webView.loadHTMLString("<!doctype html><html><head></head><body><main>Mira</main></body></html>", baseURL: nil)
-    }
-
-    let hasClass = try await webView.evaluateJavaScript("document.documentElement.classList.contains('mira-macos-app')") as? Bool
-    #expect(hasClass == true)
 }
 
-@Test("Decodes ~/.local/share/mira/widget-snapshot.json 1:1 schema and checks freshness")
-func testDecodeWidgetSnapshotJSON() throws {
-    let json = """
-    {
-      "updated_at": "2026-12-06T05:15:13.809627+00:00",
-      "mac": {
-        "total_gb": 128.0,
-        "used_gb": 69.85,
-        "wired_gb": 40.65,
-        "compressed_gb": 10.31,
-        "free_gb": 58.15,
-        "thermal_state": "nominal",
-        "memory_pressure": "normal"
-      },
-      "wsl": {
-        "enabled": true,
-        "reachable": true,
-        "active_job_id": null,
-        "gpu_name": "NVIDIA GeForce RTX 4070 Ti SUPER",
-        "vram_used_mb": 416.0,
-        "vram_total_mb": 16376.0,
-        "gpu_util_pct": 2.0,
-        "temp_c": 34.0,
-        "power_w": 8.99,
-        "updated_at": "2026-12-06T04:46:50.124839+00:00"
-      },
-      "colab": {
-        "enabled": true,
-        "state": "sleeping",
-        "gpu_model": "G4 → H100 → A100",
-        "cu_balance": 2496.5,
-        "cu_today": 4.6074,
-        "profile": "minimax-h3-studio",
-        "detail": "stopped"
-      },
-      "loaded_models": [
-        {
-          "model_id": "incoai/Qwen4-35B-A3B-Splash",
-          "state": "loaded",
-          "pinned": true,
-          "inflight": 0
+// MARK: - 1. MiraConfig Suite
+
+@Suite("MiraConfig")
+struct MiraConfigTests {
+    @Test("Parses [server] section cleanly from mira.toml with inline comments and quotes")
+    func parseServerConfig() {
+        let sample = """
+        # Mira config
+        [server]
+        host = "0.0.0.0" # bind all interfaces
+        port = 9010
+        api_key = "local-secret-token" # bearer
+        default_locale = 'en-US'
+
+        [nodes.wsl_cuda]
+        host = "ignored-other-section"
+        port = 1234
+        """
+        let cfg = MiraConfig.parse(toml: sample, configFilePath: "/tmp/mira.toml")
+        #expect(cfg.host == "127.0.0.1")
+        #expect(cfg.port == 9010)
+        #expect(cfg.apiKey == "local-secret-token")
+        #expect(cfg.defaultLocale == "en-US")
+        #expect(cfg.displayAddress == "127.0.0.1:9010")
+    }
+
+    @Test("Falls back to default 127.0.0.1:8003, mira token, and zh-CN locale when config is empty")
+    func defaultFallbackConfig() {
+        let cfg = MiraConfig.parse(toml: "# empty file\n")
+        #expect(cfg.host == "127.0.0.1")
+        #expect(cfg.port == 8003)
+        #expect(cfg.apiKey == "mira")
+        #expect(cfg.defaultLocale == "zh-CN")
+        #expect(cfg.baseURL.absoluteString == "http://127.0.0.1:8003")
+    }
+
+    @Test("Constructs valid URLs for IPv6 loopback hosts and normalizes bracketed addresses")
+    func ipv6LoopbackNormalization() {
+        let ipv6 = MiraConfig(host: "::1", port: 8003, apiKey: "mira-test")
+        #expect(ipv6.displayAddress == "[::1]:8003")
+        #expect(ipv6.baseURL.absoluteString == "http://[::1]:8003")
+        #expect(ipv6.endpointURL("/api/overview?force=true").absoluteString == "http://[::1]:8003/api/overview?force=true")
+
+        let bracketed = MiraConfig(host: "[::1]", port: 8009, apiKey: "mira-test")
+        #expect(bracketed.baseURL.absoluteString == "http://[::1]:8009")
+
+        let wildcard = MiraConfig(host: "::", port: 8003)
+        #expect(wildcard.host == "127.0.0.1")
+    }
+}
+
+// MARK: - 2. MiraAPIClient Suite
+
+@Suite("MiraAPIClient")
+struct MiraAPIClientTests {
+    @Test("Percent-encodes model paths safely while preserving slashes")
+    func pathEncodingSafety() {
+        let encoded = MiraAPIClient.encodePathPreservingSlashes("org/model #1?v=2")
+        #expect(encoded == "org/model%20%231%3Fv=2")
+    }
+
+    @Test("Decodes real Mira SSE telemetry snapshot and ignores non-data lines")
+    func decodeSSETelemetryLine() throws {
+        let sseLine = """
+        data: {"ts":"2026-12-06T04:48:10Z","mac":{"total_gb":128.0,"used_gb":54.5,"wired_gb":22.1,"compressed_gb":4.0,"free_gb":73.5,"thermal_state":"nominal","memory_pressure":"normal"},"models":[{"model_id":"incoai/Qwen4-35B-A3B-Splash","port":8007,"service":"qwen4","family":"Qwen4-35B-A3B","max_memory":"52G","state":"loaded","pinned":true,"inflight":0,"thermal_state":"nominal","memory_pressure":"normal","active_requests":0}],"wsl":{"enabled":true,"reachable":true,"active_job_id":null,"gpu_name":"NVIDIA GeForce RTX 4070 Ti SUPER","vram_used_mb":416.0,"vram_total_mb":16376.0,"gpu_util_pct":2.0,"temp_c":34.0,"power_w":9.0,"updated_at":"2026-12-06T04:46:50Z"},"colab":{"enabled":true,"state":"sleeping","gpu_model":"G4 → H100 → A100","cu_balance":2496.5,"cu_today":4.6,"profile":"minimax-h3-studio","detail":"stopped"}}
+        """
+        let snap = try #require(MiraSSEParser.decodeTelemetryLine(sseLine))
+        #expect(snap.mac.usedGb == 54.5)
+        #expect(snap.mac.totalGb == 128.0)
+        #expect(snap.models.count == 1)
+        #expect(snap.models[0].displayName == "Qwen4-35B-A3B-Splash")
+        #expect(snap.models[0].isLoaded)
+        #expect(snap.models[0].pinned)
+        #expect(snap.wsl.shortGpuName == "RTX 4070 Ti SUPER")
+        #expect(snap.colab.cuBalance == 2496.5)
+        #expect(!snap.colab.isAwakeOrWaking)
+
+        #expect(MiraSSEParser.decodeTelemetryLine("event: telemetry") == nil)
+        #expect(MiraSSEParser.decodeTelemetryLine(": keepalive") == nil)
+    }
+
+    @Test("Decodes /api/version and /api/update/check payloads")
+    func decodeVersionAndUpdatePayloads() throws {
+        let versionJSON = """
+        {"name":"Mira","version":"0.1.0-alpha.2","slogan_zh":"用爱与 Gemini 打造","slogan_en":"Crafted with ♥ and Gemini","repo":"https://github.com/Surfire/Mira","license":"MIT"}
+        """
+        let v = try JSONDecoder().decode(VersionInfo.self, from: Data(versionJSON.utf8))
+        #expect(v.version == "0.1.0-alpha.2")
+        #expect(v.sloganZh == "用爱与 Gemini 打造")
+        #expect(v.sloganEn == "Crafted with ♥ and Gemini")
+
+        let updateJSON = """
+        {"current":"0.1.0-alpha.2","latest":"0.2.0","update_available":true,"up_to_date":false,"release_url":"https://github.com/Surfire/Mira/releases","release_notes":"notes","status":"update_available"}
+        """
+        let u = try JSONDecoder().decode(UpdateCheckResult.self, from: Data(updateJSON.utf8))
+        #expect(u.updateAvailable)
+        #expect(u.latest == "0.2.0")
+    }
+
+    @Test("Decodes direct GitHub Releases payload and compares SemVer + prerelease versions")
+    func directGitHubReleaseParsingAndSemver() throws {
+        let ghJSON = """
+        {"tag_name":"v0.2.0","html_url":"https://github.com/Surfire/Mira/releases/tag/v0.2.0","body":"Release notes"}
+        """
+        let available = try MiraAPIClient.decodeGitHubReleaseUpdate(
+            data: Data(ghJSON.utf8),
+            currentVersion: "0.1.0-rc.1"
+        )
+        #expect(available.updateAvailable)
+        #expect(!available.upToDate)
+        #expect(available.latest == "0.2.0")
+        #expect(available.current == "0.1.0-rc.1")
+        #expect(available.status == "update_available")
+
+        let upToDate = try MiraAPIClient.decodeGitHubReleaseUpdate(
+            data: Data(ghJSON.utf8),
+            currentVersion: "0.2.0"
+        )
+        #expect(!upToDate.updateAvailable)
+        #expect(upToDate.upToDate)
+
+        #expect(MiraAPIClient.isNewerVersion("0.1.0", than: "0.1.0-rc.1"))
+        #expect(MiraAPIClient.isNewerVersion("0.1.0-rc.2", than: "0.1.0-rc.1"))
+        #expect(MiraAPIClient.isNewerVersion("0.1.0-rc.1", than: "0.1.0-alpha.2"))
+        #expect(!MiraAPIClient.isNewerVersion("0.1.0-rc.1", than: "0.1.0"))
+        #expect(!MiraAPIClient.isNewerVersion("0.1.0", than: "0.1.0"))
+    }
+}
+
+// MARK: - 3. MiraTheme Suite (Lumen Editorial 2.0 Bit-for-Bit Parity)
+
+@Suite("MiraTheme")
+struct MiraThemeTests {
+    @Test("Matches canonical Lumen Editorial 2.0 Light and Dark hex tokens bit-for-bit")
+    func canonicalLumenTokenParity() {
+        // Light (Warm-Paper)
+        #expect(MiraTokens.Light.sidebarBg == 0xF5F2ED)
+        #expect(MiraTokens.Light.canvasBg == 0xFAF8F5)
+        #expect(MiraTokens.Light.surfaceBg == 0xFFFFFF)
+        #expect(MiraTokens.Light.wellBg == 0xF1EEE8)
+        #expect(MiraTokens.Light.amber == 0xB46A1A)
+        #expect(MiraTokens.Light.ctaBg == 0x9E5A0E)
+        #expect(MiraTokens.Light.amberSoftAlpha == 0.12)
+        #expect(MiraTokens.Light.green == 0x227641)
+        #expect(MiraTokens.Light.red == 0xB8322A)
+        #expect(MiraTokens.Light.textPrimary == 0x1C1917)
+        #expect(MiraTokens.Light.textSecondary == 0x524E49)
+        #expect(MiraTokens.Light.textTertiary == 0x6B655F)
+
+        // Dark (Warm-Charcoal)
+        #expect(MiraTokens.Dark.sidebarBg == 0x161618)
+        #expect(MiraTokens.Dark.canvasBg == 0x1C1C1F)
+        #expect(MiraTokens.Dark.surfaceBg == 0x232327)
+        #expect(MiraTokens.Dark.wellBg == 0x2B2B30)
+        #expect(MiraTokens.Dark.amber == 0xE09843)
+        #expect(MiraTokens.Dark.ctaBg == 0xA85E10)
+        #expect(MiraTokens.Dark.amberSoftAlpha == 0.16)
+        #expect(MiraTokens.Dark.green == 0x52C47B)
+        #expect(MiraTokens.Dark.red == 0xEA6A60)
+        #expect(MiraTokens.Dark.textPrimary == 0xF4F4F6)
+        #expect(MiraTokens.Dark.textSecondary == 0xB4B4BF)
+        #expect(MiraTokens.Dark.textTertiary == 0x92929D)
+    }
+
+    @Test("Resolves dynamicWindowNSColor dark to #1C1C1F and light to #FAF8F5 with zero 1-bit seam")
+    @MainActor
+    func dynamicWindowNSColorZeroSeam() throws {
+        func rgbHex(for color: NSColor, appearanceName: NSAppearance.Name) throws -> UInt32 {
+            let appearance = try #require(NSAppearance(named: appearanceName))
+            var resolved: NSColor?
+            appearance.performAsCurrentDrawingAppearance {
+                resolved = color.usingColorSpace(.sRGB)
+            }
+            let srgb = try #require(resolved)
+            let r = UInt32((srgb.redComponent * 255.0).rounded())
+            let g = UInt32((srgb.greenComponent * 255.0).rounded())
+            let b = UInt32((srgb.blueComponent * 255.0).rounded())
+            return (r << 16) | (g << 8) | b
         }
-      ],
-      "today_jobs": 108,
-      "today_tokens": 7661,
-      "media_counts": {
-        "image": 3,
-        "video": 1,
-        "music": 2,
-        "voice": 1
-      },
-      "recent_jobs": [
-        {
-          "id": "llm-2df31161",
-          "modality": "chat",
-          "node": "mac_local",
-          "model": "incoai/Qwen4-35B-A3B-Splash",
-          "status": "succeeded",
-          "created_at": "2026-12-06T05:12:31.214271+00:00",
-          "duration_ms": 1014
-        },
-        {
-          "id": "mus-3f93805c",
-          "modality": "music",
-          "node": "mac_local",
-          "model": "mlx-community/MiniMax-Music3-8bit",
-          "status": "succeeded",
-          "created_at": "2026-12-06T05:06:40.604111+00:00",
-          "duration_ms": 81643
+
+        let winColor = MiraPalette.dynamicWindowNSColor()
+        #expect(try rgbHex(for: winColor, appearanceName: .darkAqua) == 0x1C1C1F)
+        #expect(try rgbHex(for: winColor, appearanceName: .aqua) == 0xFAF8F5)
+
+        let sidebarColor = MiraPalette.dynamicSidebarNSColor()
+        #expect(try rgbHex(for: sidebarColor, appearanceName: .darkAqua) == 0x161618)
+        #expect(try rgbHex(for: sidebarColor, appearanceName: .aqua) == 0xF5F2ED)
+    }
+}
+
+// MARK: - 4. MiraStrings Bilingual Suite
+
+@Suite("MiraStrings")
+struct MiraStringsTests {
+    @Test("All MiraStrings keys exist and are non-empty in both zh-CN and en-US")
+    func allKeysPresentAndNonEmpty() {
+        let zh = MiraStrings(locale: .zhCN)
+        let en = MiraStrings(locale: .enUS)
+
+        for key in MiraStrings.Key.allCases {
+            #expect(!zh.text(key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Missing zh-CN for \(key)")
+            #expect(!en.text(key).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Missing en-US for \(key)")
         }
-      ]
     }
-    """
 
-    let snap = try WidgetSnapshotLoader.decodeSnapshot(from: Data(json.utf8))
-    #expect(snap.isOnline)
-    #expect(snap.mac.usedPercentage == 55)
-    #expect(snap.wsl.shortGpuName == "RTX 4070 Ti SUPER")
-    #expect(snap.colab.cuBalance == 2496.5)
-    #expect(snap.loadedModels.count == 1)
-    #expect(snap.loadedModels[0].displayName == "Qwen4-35B-A3B-Splash")
-    #expect(snap.todayJobs == 108)
-    #expect(snap.todayTokens == 7661)
-    #expect(snap.formattedTokens == "7.7k")
-    #expect(snap.mediaCounts.total == 7)
-    #expect(snap.recentJobs.count == 2)
-    #expect(snap.recentJobs[0].nodeLabel == "Mac")
-    #expect(snap.recentJobs[0].formattedDuration == "1.0s")
-    #expect(snap.recentJobs[1].formattedDuration == "1m21s")
+    @Test("English (en-US) static table contains zero stray CJK characters")
+    func englishTableContainsNoCJK() {
+        let en = MiraStrings(locale: .enUS)
+        for key in MiraStrings.Key.allCases {
+            let value = en.text(key)
+            let hasCJK = value.unicodeScalars.contains { scalar in
+                (0x4E00...0x9FFF).contains(scalar.value)
+            }
+            #expect(!hasCJK, "Found stray CJK in en-US key \(key): \(value)")
+        }
+    }
 
-    let updatedDate = try #require(snap.updatedDate)
-    #expect(WidgetSnapshotLoader.isFresh(snap, now: updatedDate.addingTimeInterval(10), maxAgeSeconds: 45))
-    #expect(!WidgetSnapshotLoader.isFresh(snap, now: updatedDate.addingTimeInterval(120), maxAgeSeconds: 45))
-    #expect(!snap.markedOffline().isOnline)
+    @Test("Resolves locale variants cleanly and formats parameterized bilingual strings")
+    func localeResolutionAndFormatters() {
+        #expect(MiraLocale.resolve("en-US") == .enUS)
+        #expect(MiraLocale.resolve("en_US") == .enUS)
+        #expect(MiraLocale.resolve("en") == .enUS)
+        #expect(MiraLocale.resolve("zh-CN") == .zhCN)
+        #expect(MiraLocale.resolve(nil) == .zhCN)
+
+        let en = MiraStrings(locale: .enUS)
+        let zh = MiraStrings(locale: .zhCN)
+        #expect(en.hotCount(1, maxHot: 2) == "1 / 2 hot")
+        #expect(zh.hotCount(1, maxHot: 2) == "1 / 2 热驻")
+        #expect(en.bannerUpdateAvailable(latestTag: "v0.2.0", current: "0.1.0").contains("brew upgrade --cask mira"))
+        #expect(zh.bannerUpdateAvailable(latestTag: "v0.2.0", current: "0.1.0").contains("brew upgrade --cask mira"))
+    }
 }
 
-@Test("Converts /api/overview fallback response cleanly into WidgetSnapshot")
-func testWidgetSnapshotFromOverviewFallback() throws {
-    let overviewJSON = """
-    {
-      "version": "0.1.0-alpha.2",
-      "default_locale": "zh-CN",
-      "default_model": "incoai/Qwen4-35B-A3B-Splash",
-      "max_hot": 2,
-      "telemetry": {
-        "ts": "2026-12-06T05:15:13Z",
-        "mac": {"total_gb":128.0,"used_gb":64.0,"wired_gb":30.0,"compressed_gb":5.0,"free_gb":64.0,"thermal_state":"nominal","memory_pressure":"normal"},
-        "models": [
-          {"model_id":"incoai/Qwen4-35B-A3B-Splash","port":8007,"service":"qwen4","family":"Qwen4","max_memory":"52G","state":"loaded","pinned":false,"inflight":0,"thermal_state":"nominal","memory_pressure":"normal","active_requests":0},
-          {"model_id":"incoai/Qwen3.8-27B-Splash","port":8001,"service":"qwen38","family":"Qwen3.8","max_memory":"44G","state":"released","pinned":false,"inflight":0,"thermal_state":"nominal","memory_pressure":"normal","active_requests":0}
-        ],
-        "wsl": {"enabled":true,"reachable":true,"active_job_id":null,"gpu_name":"NVIDIA GeForce RTX 4070 Ti SUPER","vram_used_mb":512.0,"vram_total_mb":16376.0,"gpu_util_pct":2.0,"temp_c":35.0,"power_w":9.0,"updated_at":"2026-12-06T05:15:00Z"},
-        "colab": {"enabled":true,"state":"ready","gpu_model":"A100","cu_balance":2490.0,"cu_today":6.5,"profile":"minimax-h3-studio","detail":"running"}
-      },
-      "active_jobs": [],
-      "summary": {
-        "total_jobs": 42,
-        "last_24h_jobs": 19,
-        "total_completion_tokens": 12500,
-        "by_modality": [
-          {"modality":"image","total_jobs":4,"succeeded_jobs":4},
-          {"modality":"video","total_jobs":2,"succeeded_jobs":1},
-          {"modality":"music","total_jobs":3,"succeeded_jobs":3},
-          {"modality":"tts","total_jobs":2,"succeeded_jobs":2},
-          {"modality":"asr","total_jobs":1,"succeeded_jobs":1}
-        ]
-      },
-      "recent_jobs": [
-        {"id":"vid-1","modality":"video","node":"colab","model":"colab/minimax-h3-video","status":"succeeded","created_at":"2026-12-06T05:10:00Z","duration_ms":45200}
-      ]
+// MARK: - 5. GatewayLauncher Suite
+
+@Suite("GatewayLauncher")
+struct GatewayLauncherTests {
+    @Test("Prioritizes bundle-matched Contents/Helpers/mira ahead of external binaries")
+    func bundleHelperHasHighestPriority() {
+        let bundleURL = URL(fileURLWithPath: "/Applications/Mira.app", isDirectory: true)
+        let homeURL = URL(fileURLWithPath: "/tmp/mira-test-home", isDirectory: true)
+        let bundled = "/Applications/Mira.app/Contents/Helpers/mira"
+        let external = "/tmp/mira-test-home/.local/bin/mira"
+
+        let chosen = GatewayLauncher.locateMiraBinary(
+            bundleURL: bundleURL,
+            homeDirectory: homeURL,
+            pathEnv: "/opt/homebrew/bin",
+            isExecutable: { $0 == bundled || $0 == external || $0 == "/opt/homebrew/bin/mira" }
+        )
+        #expect(chosen == bundled)
     }
-    """
 
-    let overview = try JSONDecoder().decode(OverviewResponse.self, from: Data(overviewJSON.utf8))
-    let snap = WidgetSnapshot.from(overview: overview)
+    @Test("Falls back to ~/.local/bin/mira and PATH when bundled helper is absent")
+    func fallbackBinarySearchOrder() {
+        let bundleURL = URL(fileURLWithPath: "/Applications/Mira.app", isDirectory: true)
+        let homeURL = URL(fileURLWithPath: "/tmp/mira-test-home", isDirectory: true)
 
-    #expect(snap.isOnline)
-    #expect(snap.loadedModels.count == 1)
-    #expect(snap.loadedModels[0].modelId == "incoai/Qwen4-35B-A3B-Splash")
-    #expect(snap.todayJobs == 19)
-    #expect(snap.todayTokens == 12500)
-    #expect(snap.formattedTokens == "12.5k")
-    #expect(snap.mediaCounts == WidgetMediaCounts(image: 4, video: 1, music: 3, voice: 3))
-    #expect(snap.colab.isAwakeOrWaking)
-    #expect(snap.recentJobs.count == 1)
-    #expect(snap.recentJobs[0].nodeLabel == "Colab")
-    #expect(snap.recentJobs[0].formattedDuration == "45.2s")
+        let fromLocal = GatewayLauncher.locateMiraBinary(
+            bundleURL: bundleURL,
+            homeDirectory: homeURL,
+            pathEnv: "/custom/bin",
+            isExecutable: { $0 == "/tmp/mira-test-home/.local/bin/mira" || $0 == "/custom/bin/mira" }
+        )
+        #expect(fromLocal == "/tmp/mira-test-home/.local/bin/mira")
+
+        let fromPath = GatewayLauncher.locateMiraBinary(
+            bundleURL: bundleURL,
+            homeDirectory: homeURL,
+            pathEnv: "/custom/bin",
+            isExecutable: { $0 == "/custom/bin/mira" }
+        )
+        #expect(fromPath == "/custom/bin/mira")
+    }
+
+    @Test("Reads newly appended mira.log tail after offset and detects fatal startup errors")
+    func logTailAndFatalCrashDetection() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let logURL = tempDir.appendingPathComponent("mira.log")
+        let initial = "2026-12-08 old startup ok\n"
+        try initial.write(to: logURL, atomically: true, encoding: .utf8)
+        let offset = UInt64(initial.utf8.count)
+
+        let appended = "starting mira serve...\nError: Address already in use (os error 48)\n"
+        let handle = try FileHandle(forWritingTo: logURL)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(appended.utf8))
+        try handle.close()
+
+        let tail = try #require(GatewayLauncher.readRecentLogTail(from: logURL, afterOffset: offset))
+        #expect(!tail.contains("old startup ok"))
+        #expect(tail.contains("Address already in use"))
+
+        let fatal = try #require(GatewayLauncher.detectFatalStartupError(in: tail))
+        #expect(fatal.contains("Address already in use"))
+    }
 }
 
-@Test("Loads fresh local widget-snapshot.json file without touching network")
-func testWidgetSnapshotLocalFileLoad() async throws {
-    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: tempDir) }
+// MARK: - 6. MiraStore Suite
 
-    let now = Date()
-    let iso = ISO8601DateFormatter()
-    iso.formatOptions = [.withInternetDateTime]
+@Suite("MiraStore")
+struct MiraStoreTests {
+    @Test("Separates appVersion from daemonVersion and detects version mismatch")
+    @MainActor
+    func versionSeparationAndOfflineDefault() {
+        let store = MiraStore(config: MiraConfig(host: "127.0.0.1", port: 8003, defaultLocale: "en-US"), appVersion: "0.2.0")
+        #expect(!store.gatewayOnline)
+        #expect(!store.sseConnected)
+        #expect(store.displayAppVersion == "v0.2.0")
+        #expect(store.displayDaemonVersion == nil)
+        #expect(!store.hasVersionMismatch)
+        #expect(store.locale == .enUS)
 
-    let fixture = WidgetSnapshot(
-        updatedAt: iso.string(from: now),
-        mac: WidgetSnapshot.placeholder.mac,
-        wsl: WidgetSnapshot.placeholder.wsl,
-        colab: WidgetSnapshot.placeholder.colab,
-        loadedModels: WidgetSnapshot.placeholder.loadedModels,
-        todayJobs: 12,
-        todayTokens: 3450,
-        mediaCounts: WidgetMediaCounts(image: 2, video: 0, music: 1, voice: 0),
-        recentJobs: WidgetSnapshot.placeholder.recentJobs,
-        isOnline: true
-    )
+        store.daemonVersion = "0.1.0-rc.1"
+        #expect(store.displayDaemonVersion == "v0.1.0-rc.1")
+        #expect(store.hasVersionMismatch)
+    }
 
-    let fileURL = tempDir.appendingPathComponent("widget-snapshot.json")
-    try JSONEncoder().encode(fixture).write(to: fileURL)
+    @Test("Resets sseConnected = false unconditionally when SSE stream exits normally via EOF")
+    @MainActor
+    func sseNormalEOFResetsConnectedFlag() async {
+        let store = MiraStore(config: MiraConfig(host: "127.0.0.1", port: 8003))
+        let snap = sampleTelemetry()
 
-    // Point HTTP config to an unreachable port to prove local file path makes zero network calls.
-    let deadConfig = MiraConfig(host: "127.0.0.1", port: 1)
-    let loaded = await WidgetSnapshotLoader.loadLive(
-        config: deadConfig,
-        snapshotURL: fileURL,
-        now: now.addingTimeInterval(5)
-    )
-    #expect(loaded.isOnline)
-    #expect(loaded.todayJobs == 12)
-    #expect(loaded.todayTokens == 3450)
-    #expect(loaded.mediaCounts.total == 3)
+        let eofStream = AsyncThrowingStream<TelemetrySnapshot, Error> { continuation in
+            continuation.yield(snap)
+            continuation.finish() // Normal EOF (no error thrown, e.g. daemon restart)
+        }
+
+        let received = await store.consumeTelemetryStreamOnce(eofStream)
+        #expect(received)
+        #expect(store.gatewayOnline)
+        #expect(!store.sseConnected)
+        #expect(store.telemetry == snap)
+    }
+
+    @Test("handleSystemWake clears sseConnected and increments wake reconnect counter")
+    @MainActor
+    func wakeFromSleepResetsConnection() {
+        let store = MiraStore(config: MiraConfig(host: "127.0.0.1", port: 8003))
+        store.sseConnected = true
+        let before = store.wakeReconnectCount
+
+        store.handleSystemWake()
+        #expect(!store.sseConnected)
+        #expect(store.wakeReconnectCount == before + 1)
+    }
+
+    @Test("Defers background SSE telemetry when popover is hidden and showMemoryInMenuBar is false, flushing on open")
+    @MainActor
+    func defersTelemetryWhenHiddenAndFlushesOnPopoverOpen() {
+        let store = MiraStore(config: MiraConfig(host: "127.0.0.1", port: 8003))
+        store.showMemoryInMenuBar = false
+        store.isPopoverVisible = false
+
+        let initial = sampleTelemetry(usedGb: 40.0, ts: "2026-12-08T12:00:00Z")
+        store.applyTelemetrySnapshot(initial)
+        // First snapshot populates baseline telemetry.
+        #expect(store.telemetry?.mac.usedGb == 40.0)
+        #expect(!store.hasDeferredTelemetry)
+
+        // Subsequent SSE snapshots while hidden & memory-% disabled are deferred (zero SwiftUI churn).
+        let backgroundUpdate = sampleTelemetry(usedGb: 62.5, ts: "2026-12-08T12:00:03Z")
+        store.applyTelemetrySnapshot(backgroundUpdate)
+        #expect(store.telemetry?.mac.usedGb == 40.0)
+        #expect(store.hasDeferredTelemetry)
+
+        // Opening popover flushes deferred snapshot immediately.
+        store.flushDeferredTelemetryIfNeeded()
+        #expect(store.telemetry?.mac.usedGb == 62.5)
+        #expect(!store.hasDeferredTelemetry)
+
+        // Enabling showMemoryInMenuBar disables deferral so live updates flow immediately.
+        store.showMemoryInMenuBar = true
+        let liveUpdate = sampleTelemetry(usedGb: 71.0, ts: "2026-12-08T12:00:06Z")
+        store.applyTelemetrySnapshot(liveUpdate)
+        #expect(store.telemetry?.mac.usedGb == 71.0)
+        #expect(!store.hasDeferredTelemetry)
+    }
+
+    @Test("JobTransitionTracker emits deduplicated CompletedJobEvent with mira://jobs/<id> on active -> terminal transition")
+    func jobTransitionTrackingAndDeduplication() throws {
+        var tracker = JobTransitionTracker()
+        let running = ActiveJob(
+            id: "img-abc123",
+            modality: "image",
+            node: "wsl_cuda",
+            model: "black-forest-labs/FLUX.2-dev",
+            status: "running"
+        )
+
+        let step1 = tracker.observe(activeJobs: [running], recentJobs: [])
+        #expect(step1.completed.isEmpty)
+        #expect(step1.disappearedIds.isEmpty)
+        #expect(tracker.trackedActive["img-abc123"] != nil)
+
+        let finishedRecent = OverviewRecentJob(
+            id: "img-abc123",
+            modality: "image",
+            node: "wsl_cuda",
+            model: "black-forest-labs/FLUX.2-dev",
+            status: "succeeded",
+            durationMs: 4200
+        )
+        let step2 = tracker.observe(activeJobs: [], recentJobs: [finishedRecent])
+        #expect(step2.completed.count == 1)
+        let event = try #require(step2.completed.first)
+        #expect(event.id == "img-abc123")
+        #expect(event.succeeded)
+        #expect(event.modelName == "FLUX.2-dev")
+        #expect(event.deepLinkURL.absoluteString == "mira://jobs/img-abc123")
+
+        // Repeating the same recent job never duplicates notifications.
+        let step3 = tracker.observe(activeJobs: [], recentJobs: [finishedRecent])
+        #expect(step3.completed.isEmpty)
+    }
+
+    @Test("JobTransitionTracker detects disappeared active jobs and resolves failed status on detail fetch")
+    func jobTransitionDisappearedFetchResolution() throws {
+        var tracker = JobTransitionTracker()
+        let queued = ActiveJob(
+            id: "vid-999",
+            modality: "video",
+            node: "colab",
+            model: "colab/minimax-h3-video",
+            status: "queued"
+        )
+        _ = tracker.observe(activeJobs: [queued], recentJobs: [])
+
+        let gone = tracker.observe(activeJobs: [], recentJobs: [])
+        #expect(gone.completed.isEmpty)
+        #expect(gone.disappearedIds == ["vid-999"])
+
+        let failedDetail = ActiveJob(
+            id: "vid-999",
+            modality: "video",
+            node: "colab",
+            model: "colab/minimax-h3-video",
+            status: "failed",
+            error: "CUDA OOM"
+        )
+        let maybeResolved = tracker.resolveFetchedJob(failedDetail)
+        let resolved = try #require(maybeResolved)
+        #expect(!resolved.succeeded)
+        #expect(resolved.error == "CUDA OOM")
+        let duplicate = tracker.resolveFetchedJob(failedDetail)
+        #expect(duplicate == nil)
+    }
+}
+
+// MARK: - 7. StudioWindowController Suite
+
+@Suite("StudioWindowController")
+struct StudioWindowControllerTests {
+    @Test("Normalizes view tabs and parses mira:// deep links including mira://jobs/<id>")
+    func tabNormalizationAndDeepLinks() throws {
+        #expect(AppWindowManager.normalizedTabName("nodes") == "models")
+        #expect(AppWindowManager.normalizedTabName("workflows") == "models")
+        #expect(AppWindowManager.normalizedTabName("jobs") == "models")
+        #expect(AppWindowManager.normalizedTabName("CHAT") == "chat")
+        #expect(AppWindowManager.normalizedTabName("voice") == "voice")
+        #expect(AppWindowManager.normalizedTabName("unknown-tab") == "overview")
+
+        let jobLink = try #require(AppWindowManager.parseDeepLink(URL(string: "mira://jobs/mus-42")!))
+        #expect(jobLink.jobId == "mus-42")
+        #expect(jobLink.tab == nil)
+
+        let tabLink = try #require(AppWindowManager.parseDeepLink(URL(string: "mira://studio/image")!))
+        #expect(tabLink.tab == "image")
+        #expect(tabLink.jobId == nil)
+
+        let directLink = try #require(AppWindowManager.parseDeepLink(URL(string: "mira://models")!))
+        #expect(directLink.tab == "models")
+        #expect(directLink.jobId == nil)
+
+        #expect(AppWindowManager.parseDeepLink(URL(string: "https://example.com")!) == nil)
+    }
+
+    @Test("Preserves pendingViewTab on inline offline error page and consumes only on real Studio URL")
+    @MainActor
+    func pendingViewTabPreservedOnOfflineErrorPage() {
+        let store = MiraStore(config: MiraConfig(host: "127.0.0.1", port: 8003))
+        let manager = AppWindowManager(store: store, teardownGraceInterval: 0.05)
+
+        let base = store.config.baseURL
+        #expect(AppWindowManager.isStudioURL(URL(string: "http://127.0.0.1:8003/"), matching: base))
+        #expect(AppWindowManager.isStudioURL(URL(string: "http://127.0.0.1:8003/?tab=chat"), matching: base))
+        #expect(!AppWindowManager.isStudioURL(nil, matching: base))
+        #expect(!AppWindowManager.isStudioURL(URL(string: "about:blank"), matching: base))
+        #expect(!AppWindowManager.isStudioURL(URL(string: "file:///tmp/error.html"), matching: base))
+        #expect(!AppWindowManager.isStudioURL(URL(string: "http://127.0.0.1:9999/"), matching: base))
+
+        manager.openStudio(viewTab: "music")
+        #expect(manager.pendingViewTab == "music")
+
+        // Inline offline error page finishes at `about:blank` -> must NOT clear `pendingViewTab`.
+        manager.handleDidFinishNavigation(url: URL(string: "about:blank"))
+        #expect(manager.pendingViewTab == "music")
+        #expect(!manager.isStudioURLReady)
+
+        // Real Studio URL finishes -> consumes and clears `pendingViewTab`.
+        manager.handleDidFinishNavigation(url: URL(string: "http://127.0.0.1:8003/"))
+        #expect(manager.pendingViewTab == nil)
+        #expect(manager.isStudioURLReady)
+
+        manager.shutdownForTermination()
+    }
+
+    @Test("Grace timer cancels on warm reopen and destroys Studio WebView after expiry when idle")
+    @MainActor
+    func teardownGraceTimerWarmReopenAndExpiry() async {
+        let store = MiraStore(config: MiraConfig(host: "127.0.0.1", port: 8003))
+        let manager = AppWindowManager(store: store, teardownGraceInterval: 0.08)
+        manager.activeStreamCheckOverride = { false }
+
+        manager.openStudio()
+        #expect(manager.hasStudioWindowInstance)
+
+        // Simulate closing Studio: schedules grace timer while keeping window warm.
+        manager.scheduleStudioTeardownGraceTimer()
+        #expect(manager.hasScheduledTeardown)
+        #expect(manager.hasStudioWindowInstance)
+
+        // Reopening within grace period cancels timer cleanly (0ms warm reopen).
+        manager.openStudio()
+        #expect(!manager.hasScheduledTeardown)
+        #expect(manager.hasStudioWindowInstance)
+
+        // Now close window and wait past grace period -> destroys Studio window & WebView.
+        var tornDown = false
+        manager.onStudioTeardownCompleted = { tornDown = true }
+        // Hide window so grace check sees it's closed.
+        for win in NSApp.windows where win.title == "Mira Studio" {
+            win.orderOut(nil)
+        }
+        manager.scheduleStudioTeardownGraceTimer()
+        try? await Task.sleep(for: .milliseconds(160))
+
+        #expect(tornDown)
+        #expect(!manager.hasStudioWindowInstance)
+    }
+
+    @Test("Grace timer keeps WebView alive when window.__miraHasActiveStream reports active stream")
+    @MainActor
+    func teardownGraceTimerProtectsActiveStream() async {
+        let store = MiraStore(config: MiraConfig(host: "127.0.0.1", port: 8003))
+        let manager = AppWindowManager(store: store, teardownGraceInterval: 0.06)
+        manager.activeStreamCheckOverride = { true }
+
+        manager.openStudio()
+        for win in NSApp.windows where win.title == "Mira Studio" {
+            win.orderOut(nil)
+        }
+        manager.scheduleStudioTeardownGraceTimer()
+
+        try? await Task.sleep(for: .milliseconds(110))
+        // Still alive and rescheduled because active stream is running!
+        #expect(manager.hasStudioWindowInstance)
+        #expect(manager.hasScheduledTeardown)
+
+        manager.shutdownForTermination()
+        #expect(!manager.hasStudioWindowInstance)
+    }
+
+    @Test("FileDropRouter classifies image/audio files and builds safe window.__miraReceiveDrop script")
+    func fileDropRouterClassificationAndEncoding() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let imgURL = tempDir.appendingPathComponent("ref.png")
+        let audURL = tempDir.appendingPathComponent("clip.wav")
+        let txtURL = tempDir.appendingPathComponent("notes.txt")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: imgURL)
+        try Data("RIFF".utf8).write(to: audURL)
+        try Data("plain".utf8).write(to: txtURL)
+
+        #expect(FileDropRouter.classify(url: imgURL)?.kind == .image)
+        #expect(FileDropRouter.classify(url: audURL)?.kind == .audio)
+        #expect(FileDropRouter.classify(url: txtURL) == nil)
+        #expect(!FileDropRouter.isSupportedFileURL(txtURL))
+
+        let imgPayload = try #require(try FileDropRouter.encodeFile(at: imgURL))
+        #expect(imgPayload.kind == .image)
+        #expect(imgPayload.filename == "ref.png")
+        #expect(imgPayload.dataURL.hasPrefix("data:image/png;base64,"))
+
+        let js = FileDropRouter.jsDispatchScript(for: imgPayload)
+        #expect(js.contains("window.__miraReceiveDrop"))
+        #expect(js.contains("\"image\""))
+        #expect(js.contains("\"ref.png\""))
+    }
+
+    @Test("WindowDragStripView pins to top 32pt clearing traffic lights and injects mira-macos-app into WKWebView")
+    @MainActor
+    func windowDragStripAndWKWebViewClassInjection() async throws {
+        let expectedNonFlipped = WindowDragStripView.expectedFrame(inContainerSize: CGSize(width: 1280, height: 840))
+        #expect(expectedNonFlipped == CGRect(x: 76, y: 808, width: 1204, height: 32))
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 1280, height: 840))
+        let webPlaceholder = NSView(frame: container.bounds)
+        webPlaceholder.autoresizingMask = [.width, .height]
+        container.addSubview(webPlaceholder)
+
+        let strip = WindowDragStripView.install(in: container)
+        container.layoutSubtreeIfNeeded()
+        #expect(strip.mouseDownCanMoveWindow)
+        #expect(container.hitTest(NSPoint(x: 24, y: 824)) === webPlaceholder)
+        #expect(container.hitTest(NSPoint(x: 320, y: 824)) === strip)
+        #expect(container.hitTest(NSPoint(x: 320, y: 800)) === webPlaceholder)
+
+        final class LoadDelegate: NSObject, WKNavigationDelegate {
+            var continuation: CheckedContinuation<Void, Never>?
+            func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                continuation?.resume()
+                continuation = nil
+            }
+        }
+
+        let config = WKWebViewConfiguration()
+        config.userContentController.addUserScript(
+            WKUserScript(
+                source: WindowDragStripView.macOSClassInjectionScript,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 640, height: 480), configuration: config)
+        let delegate = LoadDelegate()
+        webView.navigationDelegate = delegate
+
+        await withCheckedContinuation { cont in
+            delegate.continuation = cont
+            webView.loadHTMLString("<!doctype html><html><head></head><body><main>Mira</main></body></html>", baseURL: nil)
+        }
+
+        let hasClass = try await webView.evaluateJavaScript("document.documentElement.classList.contains('mira-macos-app')") as? Bool
+        #expect(hasClass == true)
+    }
+}
+
+// MARK: - 8. WidgetSnapshot Suite
+
+@Suite("WidgetSnapshot")
+struct WidgetSnapshotTests {
+    @Test("Decodes ~/.local/share/mira/widget-snapshot.json 1:1 schema and checks freshness")
+    func decodeWidgetSnapshotJSON() throws {
+        let json = """
+        {
+          "updated_at": "2026-12-06T05:15:13.809627+00:00",
+          "mac": {
+            "total_gb": 128.0,
+            "used_gb": 69.85,
+            "wired_gb": 40.65,
+            "compressed_gb": 10.31,
+            "free_gb": 58.15,
+            "thermal_state": "nominal",
+            "memory_pressure": "normal"
+          },
+          "wsl": {
+            "enabled": true,
+            "reachable": true,
+            "active_job_id": null,
+            "gpu_name": "NVIDIA GeForce RTX 4070 Ti SUPER",
+            "vram_used_mb": 416.0,
+            "vram_total_mb": 16376.0,
+            "gpu_util_pct": 2.0,
+            "temp_c": 34.0,
+            "power_w": 8.99,
+            "updated_at": "2026-12-06T04:46:50.124839+00:00"
+          },
+          "colab": {
+            "enabled": true,
+            "state": "sleeping",
+            "gpu_model": "G4 → H100 → A100",
+            "cu_balance": 2496.5,
+            "cu_today": 4.6074,
+            "profile": "minimax-h3-studio",
+            "detail": "stopped"
+          },
+          "loaded_models": [
+            {
+              "model_id": "incoai/Qwen4-35B-A3B-Splash",
+              "state": "loaded",
+              "pinned": true,
+              "inflight": 0
+            }
+          ],
+          "today_jobs": 108,
+          "today_tokens": 7661,
+          "media_counts": {
+            "image": 3,
+            "video": 1,
+            "music": 2,
+            "voice": 1
+          },
+          "recent_jobs": [
+            {
+              "id": "llm-2df31161",
+              "modality": "chat",
+              "node": "mac_local",
+              "model": "incoai/Qwen4-35B-A3B-Splash",
+              "status": "succeeded",
+              "created_at": "2026-12-06T05:12:31.214271+00:00",
+              "duration_ms": 1014
+            },
+            {
+              "id": "mus-3f93805c",
+              "modality": "music",
+              "node": "mac_local",
+              "model": "mlx-community/MiniMax-Music3-8bit",
+              "status": "succeeded",
+              "created_at": "2026-12-06T05:06:40.604111+00:00",
+              "duration_ms": 81643
+            }
+          ]
+        }
+        """
+
+        let snap = try WidgetSnapshotLoader.decodeSnapshot(from: Data(json.utf8))
+        #expect(snap.isOnline)
+        #expect(snap.mac.usedPercentage == 55)
+        #expect(snap.wsl.shortGpuName == "RTX 4070 Ti SUPER")
+        #expect(snap.colab.cuBalance == 2496.5)
+        #expect(snap.loadedModels.count == 1)
+        #expect(snap.loadedModels[0].displayName == "Qwen4-35B-A3B-Splash")
+        #expect(snap.todayJobs == 108)
+        #expect(snap.todayTokens == 7661)
+        #expect(snap.formattedTokens == "7.7k")
+        #expect(snap.mediaCounts.total == 7)
+        #expect(snap.recentJobs.count == 2)
+        #expect(snap.recentJobs[0].nodeLabel == "Mac")
+        #expect(snap.recentJobs[0].formattedDuration == "1.0s")
+        #expect(snap.recentJobs[1].formattedDuration == "1m21s")
+
+        let updatedDate = try #require(snap.updatedDate)
+        #expect(WidgetSnapshotLoader.isFresh(snap, now: updatedDate.addingTimeInterval(10), maxAgeSeconds: 45))
+        #expect(!WidgetSnapshotLoader.isFresh(snap, now: updatedDate.addingTimeInterval(120), maxAgeSeconds: 45))
+        #expect(!snap.markedOffline().isOnline)
+    }
+
+    @Test("Converts /api/overview fallback response cleanly into WidgetSnapshot")
+    func convertOverviewToWidgetSnapshot() throws {
+        let overviewJSON = """
+        {
+          "version": "0.1.0-alpha.2",
+          "default_locale": "zh-CN",
+          "default_model": "incoai/Qwen4-35B-A3B-Splash",
+          "max_hot": 2,
+          "telemetry": {
+            "ts": "2026-12-06T05:15:13Z",
+            "mac": {"total_gb":128.0,"used_gb":64.0,"wired_gb":30.0,"compressed_gb":5.0,"free_gb":64.0,"thermal_state":"nominal","memory_pressure":"normal"},
+            "models": [
+              {"model_id":"incoai/Qwen4-35B-A3B-Splash","port":8007,"service":"qwen4","family":"Qwen4","max_memory":"52G","state":"loaded","pinned":false,"inflight":0,"thermal_state":"nominal","memory_pressure":"normal","active_requests":0},
+              {"model_id":"incoai/Qwen3.8-27B-Splash","port":8001,"service":"qwen38","family":"Qwen3.8","max_memory":"44G","state":"released","pinned":false,"inflight":0,"thermal_state":"nominal","memory_pressure":"normal","active_requests":0}
+            ],
+            "wsl": {"enabled":true,"reachable":true,"active_job_id":null,"gpu_name":"NVIDIA GeForce RTX 4070 Ti SUPER","vram_used_mb":512.0,"vram_total_mb":16376.0,"gpu_util_pct":2.0,"temp_c":35.0,"power_w":9.0,"updated_at":"2026-12-06T05:15:00Z"},
+            "colab": {"enabled":true,"state":"ready","gpu_model":"A100","cu_balance":2490.0,"cu_today":6.5,"profile":"minimax-h3-studio","detail":"running"}
+          },
+          "active_jobs": [],
+          "summary": {
+            "total_jobs": 42,
+            "last_24h_jobs": 19,
+            "total_completion_tokens": 12500,
+            "by_modality": [
+              {"modality":"image","total_jobs":4,"succeeded_jobs":4},
+              {"modality":"video","total_jobs":2,"succeeded_jobs":1},
+              {"modality":"music","total_jobs":3,"succeeded_jobs":3},
+              {"modality":"tts","total_jobs":2,"succeeded_jobs":2},
+              {"modality":"asr","total_jobs":1,"succeeded_jobs":1}
+            ]
+          },
+          "recent_jobs": [
+            {"id":"vid-1","modality":"video","node":"colab","model":"colab/minimax-h3-video","status":"succeeded","created_at":"2026-12-06T05:10:00Z","duration_ms":45200}
+          ]
+        }
+        """
+
+        let overview = try JSONDecoder().decode(OverviewResponse.self, from: Data(overviewJSON.utf8))
+        let snap = WidgetSnapshot.from(overview: overview)
+
+        #expect(snap.isOnline)
+        #expect(snap.loadedModels.count == 1)
+        #expect(snap.loadedModels[0].modelId == "incoai/Qwen4-35B-A3B-Splash")
+        #expect(snap.todayJobs == 19)
+        #expect(snap.todayTokens == 12500)
+        #expect(snap.formattedTokens == "12.5k")
+        #expect(snap.mediaCounts == WidgetMediaCounts(image: 4, video: 1, music: 3, voice: 3))
+        #expect(snap.colab.isAwakeOrWaking)
+        #expect(snap.recentJobs.count == 1)
+        #expect(snap.recentJobs[0].nodeLabel == "Colab")
+        #expect(snap.recentJobs[0].formattedDuration == "45.2s")
+    }
+
+    @Test("Loads fresh local widget-snapshot.json file without touching network")
+    func localFileZeroNetworkLoad() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let now = Date()
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+
+        let fixture = WidgetSnapshot(
+            updatedAt: iso.string(from: now),
+            mac: WidgetSnapshot.placeholder.mac,
+            wsl: WidgetSnapshot.placeholder.wsl,
+            colab: WidgetSnapshot.placeholder.colab,
+            loadedModels: WidgetSnapshot.placeholder.loadedModels,
+            todayJobs: 12,
+            todayTokens: 3450,
+            mediaCounts: WidgetMediaCounts(image: 2, video: 0, music: 1, voice: 0),
+            recentJobs: WidgetSnapshot.placeholder.recentJobs,
+            isOnline: true
+        )
+
+        let fileURL = tempDir.appendingPathComponent("widget-snapshot.json")
+        try JSONEncoder().encode(fixture).write(to: fileURL)
+
+        let deadConfig = MiraConfig(host: "127.0.0.1", port: 1)
+        let loaded = await WidgetSnapshotLoader.loadLive(
+            config: deadConfig,
+            snapshotURL: fileURL,
+            now: now.addingTimeInterval(5),
+            actionDateOverride: now.addingTimeInterval(-60)
+        )
+        #expect(loaded.isOnline)
+        #expect(loaded.todayJobs == 12)
+        #expect(loaded.todayTokens == 3450)
+        #expect(loaded.mediaCounts.total == 3)
+    }
+
+    @Test("Bypasses fresh local widget-snapshot.json cache when user action timestamp is newer")
+    func actionTimestampCacheBypass() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let baseTime = Date(timeIntervalSince1970: 1_796_500_000)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+
+        let fixture = WidgetSnapshot(
+            updatedAt: iso.string(from: baseTime),
+            mac: WidgetSnapshot.placeholder.mac,
+            wsl: WidgetSnapshot.placeholder.wsl,
+            colab: WidgetSnapshot.placeholder.colab,
+            loadedModels: WidgetSnapshot.placeholder.loadedModels,
+            todayJobs: 7,
+            todayTokens: 900,
+            mediaCounts: WidgetMediaCounts(),
+            recentJobs: [],
+            isOnline: true
+        )
+
+        let fileURL = tempDir.appendingPathComponent("widget-snapshot.json")
+        try JSONEncoder().encode(fixture).write(to: fileURL)
+
+        let newerActionDate = baseTime.addingTimeInterval(5)
+        #expect(WidgetSnapshotLoader.isSupersededByAction(fixture, actionDate: newerActionDate))
+        #expect(!WidgetSnapshotLoader.isSupersededByAction(fixture, actionDate: baseTime.addingTimeInterval(-5)))
+
+        // With dead HTTP port + action newer than file timestamp, loader MUST bypass fresh file cache,
+        // attempt live HTTP fetch, and gracefully return the cached snapshot marked offline.
+        let deadConfig = MiraConfig(host: "127.0.0.1", port: 1)
+        let loaded = await WidgetSnapshotLoader.loadLive(
+            config: deadConfig,
+            snapshotURL: fileURL,
+            now: baseTime.addingTimeInterval(10),
+            actionDateOverride: newerActionDate
+        )
+        #expect(!loaded.isOnline)
+        #expect(loaded.todayJobs == 7)
+    }
 }

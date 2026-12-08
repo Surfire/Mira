@@ -2,44 +2,63 @@ import AppKit
 import MiraCore
 import SwiftUI
 
-struct AboutView: View {
+public struct AboutView: View {
     @Environment(\.colorScheme) private var colorScheme
-    var store: MiraStore
+    public var store: MiraStore
+
+    public init(store: MiraStore) {
+        self.store = store
+    }
 
     private var palette: MiraPalette {
         MiraPalette(scheme: colorScheme)
     }
 
-    var body: some View {
-        VStack(spacing: 14) {
+    private var strings: MiraStrings {
+        store.strings
+    }
+
+    public var body: some View {
+        VStack(spacing: 13) {
             MiraEmblemView(size: 72)
                 .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 10, y: 4)
                 .padding(.top, 12)
 
-            VStack(spacing: 4) {
+            VStack(spacing: 5) {
                 Text(store.versionInfo.name)
                     .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(palette.inkPrimary)
 
-                Text(store.displayVersion)
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(palette.amber)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3)
-                    .background(palette.amberSoft, in: Capsule())
+                HStack(spacing: 6) {
+                    Text("\(strings.text(.aboutAppVersion)) \(store.displayAppVersion)")
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(palette.amber)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(palette.amberSoft, in: Capsule())
+
+                    if let daemonVer = store.displayDaemonVersion {
+                        Text("\(strings.text(.aboutDaemonVersion)) \(daemonVer)")
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(store.hasVersionMismatch ? palette.amber : palette.inkSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(palette.wellBg, in: Capsule())
+                    }
+                }
             }
 
             VStack(spacing: 3) {
-                Text("多节点、多模态个人本地 AI 算力中枢")
+                Text(strings.text(.aboutTagline))
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(palette.inkSecondary)
 
-                Text(store.versionInfo.sloganZh)
+                Text(strings.isEnglish ? store.versionInfo.sloganEn : store.versionInfo.sloganZh)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(palette.inkPrimary)
                     .padding(.top, 4)
 
-                Text(store.versionInfo.sloganEn)
+                Text(strings.isEnglish ? store.versionInfo.sloganZh : store.versionInfo.sloganEn)
                     .font(.system(size: 11.5))
                     .foregroundStyle(palette.inkTertiary)
             }
@@ -60,7 +79,7 @@ struct AboutView: View {
                             Image(systemName: "arrow.triangle.2.circlepath")
                                 .font(.system(size: 11))
                         }
-                        Text(store.isCheckingUpdate ? "检查中…" : "检查更新")
+                        Text(store.isCheckingUpdate ? strings.text(.checkingUpdates) : strings.text(.checkForUpdates))
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .foregroundStyle(.white)
@@ -103,28 +122,28 @@ struct AboutView: View {
                     .foregroundStyle(palette.inkTertiary)
                 Text("·")
                     .foregroundStyle(palette.inkTertiary)
-                Text("Native macOS Client")
+                Text(strings.text(.aboutNativeClient))
                     .font(.system(size: 10.5))
                     .foregroundStyle(palette.inkTertiary)
             }
             .padding(.bottom, 12)
         }
         .padding(.horizontal, 24)
-        .frame(width: 340, height: 356)
+        .frame(width: 356, height: 386)
         .background(palette.canvasBg)
     }
 
     private func updateBadge(_ result: UpdateCheckResult) -> some View {
-        Group {
+        VStack(spacing: 4) {
             if result.updateAvailable, let latest = result.latest {
                 HStack(spacing: 6) {
                     Image(systemName: "sparkles")
                         .foregroundStyle(palette.amber)
-                    Text("发现新版本 v\(latest)")
+                    Text(strings.aboutNewVersionBadge(latest))
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(palette.inkPrimary)
                     if let url = URL(string: result.releaseUrl) {
-                        Button("下载") {
+                        Button(strings.text(.aboutDownload)) {
                             NSWorkspace.shared.open(url)
                         }
                         .buttonStyle(.plain)
@@ -135,11 +154,16 @@ struct AboutView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(palette.amberSoft, in: Capsule())
+
+                Text(strings.text(.aboutBrewUpgradeHint))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(palette.inkTertiary)
+                    .textSelection(.enabled)
             } else if result.upToDate || result.status == "no_releases" || result.status == "up_to_date" {
                 HStack(spacing: 5) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(palette.green)
-                    Text("已是最新版本 v\(result.current)")
+                    Text(strings.bannerUpToDate(current: result.current))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(palette.inkSecondary)
                 }
@@ -147,7 +171,7 @@ struct AboutView: View {
                 .padding(.vertical, 5)
                 .background(palette.greenSoft, in: Capsule())
             } else {
-                Text("暂时无法连接 GitHub Releases")
+                Text(strings.text(.aboutCannotReachReleases))
                     .font(.system(size: 11))
                     .foregroundStyle(palette.inkTertiary)
             }

@@ -30,6 +30,7 @@ public final class MiraAPIClient: Sendable {
     public let config: MiraConfig
     private let restSession: URLSession
     private let sseSession: URLSession
+    private let externalSession: URLSession
 
     public init(config: MiraConfig) {
         self.config = config
@@ -49,11 +50,19 @@ public final class MiraAPIClient: Sendable {
         sseConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
         sseConfig.urlCache = nil
         self.sseSession = URLSession(configuration: sseConfig)
+
+        let extConfig = URLSessionConfiguration.ephemeral
+        extConfig.timeoutIntervalForRequest = 12
+        extConfig.timeoutIntervalForResource = 20
+        extConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        extConfig.urlCache = nil
+        self.externalSession = URLSession(configuration: extConfig)
     }
 
     deinit {
         restSession.invalidateAndCancel()
         sseSession.invalidateAndCancel()
+        externalSession.invalidateAndCancel()
     }
 
     public func isHealthy() async -> Bool {
@@ -76,6 +85,11 @@ public final class MiraAPIClient: Sendable {
         return list.active.filter(\.isActive)
     }
 
+    public func fetchJob(id: String) async throws -> ActiveJob {
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#%"))) ?? id
+        return try await getJSON("/api/jobs/\(encoded)", timeout: 5)
+    }
+
     public func fetchVersion() async throws -> VersionInfo {
         try await getJSON("/api/version", timeout: 5)
     }
@@ -83,6 +97,130 @@ public final class MiraAPIClient: Sendable {
     public func checkForUpdates(force: Bool = true) async throws -> UpdateCheckResult {
         let path = force ? "/api/update/check?force=true" : "/api/update/check"
         return try await getJSON(path, timeout: 15)
+    }
+
+    /// Queries GitHub Releases API directly so "Check for Updates" works even when local `mira serve` is offline.
+    public func checkGitHubReleaseDirect(
+        currentVersion: String,
+        repoSlug: String = "Surfire/Mira"
+    ) async throws -> UpdateCheckResult {
+        let fallbackURL = "https://github.com/\(repoSlug)/releases"
+        guard let apiURL = URL(string: "https://api.github.com/repos/\(repoSlug)/releases/latest") else {
+            throw MiraAPIError.invalidURL(repoSlug)
+        }
+        var req = URLRequest(url: apiURL)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 12
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("Mira-macOS/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await externalSession.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw MiraAPIError.invalidResponse
+        }
+        if http.statusCode == 404 {
+            return UpdateCheckResult(
+                current: currentVersion.trimmingCharacters(in: CharacterSet(charactersIn: "vV")),
+                latest: nil,
+                updateAvailable: false,
+                upToDate: true,
+                releaseUrl: fallbackURL,
+                releaseNotes: nil,
+                status: "no_releases"
+            )
+        }
+        try validateHTTP(response: response, data: data)
+        return try Self.decodeGitHubReleaseUpdate(
+            data: data,
+            currentVersion: currentVersion,
+            fallbackReleaseURL: fallbackURL
+        )
+    }
+
+    public static func decodeGitHubReleaseUpdate(
+        data: Data,
+        currentVersion: String,
+        fallbackReleaseURL: String = "https://github.com/Surfire/Mira/releases"
+    ) throws -> UpdateCheckResult {
+        struct GitHubRelease: Decodable {
+            let tagName: String
+            let htmlUrl: String?
+            let body: String?
+
+            enum CodingKeys: String, CodingKey {
+                case tagName = "tag_name"
+                case htmlUrl = "html_url"
+                case body
+            }
+        }
+
+        let release = try JSONDecoder().decode(GitHubRelease.self, from: data)
+        let cleanCurrent = stripLeadingV(currentVersion)
+        let cleanLatest = stripLeadingV(release.tagName)
+        let hasUpdate = isNewerVersion(cleanLatest, than: cleanCurrent)
+        return UpdateCheckResult(
+            current: cleanCurrent,
+            latest: cleanLatest,
+            updateAvailable: hasUpdate,
+            upToDate: !hasUpdate,
+            releaseUrl: release.htmlUrl ?? fallbackReleaseURL,
+            releaseNotes: release.body,
+            status: hasUpdate ? "update_available" : "up_to_date"
+        )
+    }
+
+    /// SemVer comparator supporting optional prerelease suffixes (`alpha`, `beta`, `rc`).
+    public static func isNewerVersion(_ candidate: String, than current: String) -> Bool {
+        let lhs = parseSemver(candidate)
+        let rhs = parseSemver(current)
+        if lhs.core != rhs.core {
+            return lhs.core.lexicographicallyPrecedes(rhs.core) == false && lhs.core != rhs.core
+        }
+        // Equal core: GA (nil prerelease) is newer than any prerelease.
+        switch (lhs.prerelease, rhs.prerelease) {
+        case (nil, nil):
+            return false
+        case (nil, .some):
+            return true
+        case (.some, nil):
+            return false
+        case let (.some(lPre), .some(rPre)):
+            let lParts = lPre.split(separator: ".")
+            let rParts = rPre.split(separator: ".")
+            for idx in 0..<max(lParts.count, rParts.count) {
+                if idx >= lParts.count { return false }
+                if idx >= rParts.count { return true }
+                let lp = String(lParts[idx])
+                let rp = String(rParts[idx])
+                if lp == rp { continue }
+                if let li = Int(lp), let ri = Int(rp) {
+                    return li > ri
+                }
+                return lp > rp
+            }
+            return false
+        }
+    }
+
+    private static func stripLeadingV(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            return String(trimmed.dropFirst())
+        }
+        return trimmed
+    }
+
+    private static func parseSemver(_ raw: String) -> (core: [Int], prerelease: String?) {
+        let cleaned = stripLeadingV(raw)
+        let parts = cleaned.split(separator: "-", maxSplits: 1)
+        let coreParts = parts.first?.split(separator: ".").map { Int($0) ?? 0 } ?? [0, 0, 0]
+        let padded = [
+            coreParts.count > 0 ? coreParts[0] : 0,
+            coreParts.count > 1 ? coreParts[1] : 0,
+            coreParts.count > 2 ? coreParts[2] : 0,
+        ]
+        let prerelease = parts.count > 1 ? String(parts[1]).lowercased() : nil
+        return (padded, prerelease)
     }
 
     public func unloadWSL() async throws {

@@ -169,6 +169,32 @@ public struct ModelStatusSnapshot: Codable, Sendable, Equatable, Identifiable {
 
     public var id: String { modelId }
 
+    public init(
+        modelId: String,
+        port: Int = 8007,
+        service: String = "splash",
+        family: String = "",
+        maxMemory: String? = nil,
+        state: String = "loaded",
+        pinned: Bool = false,
+        inflight: Int = 0,
+        thermalState: String? = nil,
+        memoryPressure: String? = nil,
+        activeRequests: Int? = nil
+    ) {
+        self.modelId = modelId
+        self.port = port
+        self.service = service
+        self.family = family
+        self.maxMemory = maxMemory
+        self.state = state
+        self.pinned = pinned
+        self.inflight = inflight
+        self.thermalState = thermalState
+        self.memoryPressure = memoryPressure
+        self.activeRequests = activeRequests
+    }
+
     enum CodingKeys: String, CodingKey {
         case modelId = "model_id"
         case port
@@ -202,6 +228,20 @@ public struct TelemetrySnapshot: Codable, Sendable, Equatable {
     public let models: [ModelStatusSnapshot]
     public let wsl: WslGpuTelemetry
     public let colab: ColabTelemetry
+
+    public init(
+        ts: String,
+        mac: MacMemoryTelemetry,
+        models: [ModelStatusSnapshot],
+        wsl: WslGpuTelemetry,
+        colab: ColabTelemetry
+    ) {
+        self.ts = ts
+        self.mac = mac
+        self.models = models
+        self.wsl = wsl
+        self.colab = colab
+    }
 }
 
 public struct ActiveJob: Codable, Sendable, Equatable, Identifiable {
@@ -215,6 +255,30 @@ public struct ActiveJob: Codable, Sendable, Equatable, Identifiable {
     public let progressPct: Double?
     public let stepInfo: String?
     public let error: String?
+
+    public init(
+        id: String,
+        modality: String,
+        node: String,
+        model: String,
+        status: String,
+        createdAt: String = "",
+        finishedAt: String? = nil,
+        progressPct: Double? = nil,
+        stepInfo: String? = nil,
+        error: String? = nil
+    ) {
+        self.id = id
+        self.modality = modality
+        self.node = node
+        self.model = model
+        self.status = status
+        self.createdAt = createdAt
+        self.finishedAt = finishedAt
+        self.progressPct = progressPct
+        self.stepInfo = stepInfo
+        self.error = error
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -293,6 +357,24 @@ public struct OverviewRecentJob: Codable, Sendable, Equatable, Identifiable {
     public let createdAt: String
     public let durationMs: Int?
 
+    public init(
+        id: String,
+        modality: String,
+        node: String,
+        model: String,
+        status: String,
+        createdAt: String = "",
+        durationMs: Int? = nil
+    ) {
+        self.id = id
+        self.modality = modality
+        self.node = node
+        self.model = model
+        self.status = status
+        self.createdAt = createdAt
+        self.durationMs = durationMs
+    }
+
     enum CodingKeys: String, CodingKey {
         case id
         case modality
@@ -363,14 +445,24 @@ public struct VersionInfo: Codable, Sendable, Equatable {
         self.license = license
     }
 
+    public static var bundleAppVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nonEmpty ?? "0.1.0-rc.1"
+    }
+
     public static let fallback = VersionInfo(
         name: "Mira",
-        version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0-rc.1",
+        version: bundleAppVersion,
         sloganZh: "用爱与 Gemini 打造",
         sloganEn: "Crafted with ♥ and Gemini",
         repo: "https://github.com/Surfire/Mira",
         license: "MIT"
     )
+}
+
+private extension String {
+    var nonEmpty: String? { isEmpty ? nil : self }
 }
 
 public struct UpdateCheckResult: Codable, Sendable, Equatable {
@@ -381,6 +473,24 @@ public struct UpdateCheckResult: Codable, Sendable, Equatable {
     public let releaseUrl: String
     public let releaseNotes: String?
     public let status: String
+
+    public init(
+        current: String,
+        latest: String?,
+        updateAvailable: Bool,
+        upToDate: Bool,
+        releaseUrl: String,
+        releaseNotes: String?,
+        status: String
+    ) {
+        self.current = current
+        self.latest = latest
+        self.updateAvailable = updateAvailable
+        self.upToDate = upToDate
+        self.releaseUrl = releaseUrl
+        self.releaseNotes = releaseNotes
+        self.status = status
+    }
 
     enum CodingKeys: String, CodingKey {
         case current
