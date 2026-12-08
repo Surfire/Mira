@@ -4,7 +4,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const COLAB_OVERVIEW_CACHE_TTL: Duration = Duration::from_secs(15);
 
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
@@ -297,6 +299,7 @@ pub struct CatalogStore {
     path: PathBuf,
     mac_mlx_cache_dir: PathBuf,
     lock: Mutex<()>,
+    colab_overview_cache: Mutex<Option<(String, Instant, serde_json::Value)>>,
 }
 
 impl CatalogStore {
@@ -305,7 +308,24 @@ impl CatalogStore {
             path,
             mac_mlx_cache_dir,
             lock: Mutex::new(()),
+            colab_overview_cache: Mutex::new(None),
         })
+    }
+
+    pub fn cached_colab_overview(&self, base_url: &str) -> Option<serde_json::Value> {
+        let guard = self.colab_overview_cache.lock().unwrap();
+        if let Some((cached_url, fetched_at, val)) = guard.as_ref()
+            && cached_url == base_url
+            && fetched_at.elapsed() < COLAB_OVERVIEW_CACHE_TTL
+        {
+            return Some(val.clone());
+        }
+        None
+    }
+
+    pub fn set_cached_colab_overview(&self, base_url: String, val: serde_json::Value) {
+        let mut guard = self.colab_overview_cache.lock().unwrap();
+        *guard = Some((base_url, Instant::now(), val));
     }
 
     pub fn path(&self) -> &Path {
@@ -965,6 +985,7 @@ fn wsl_report_to_catalog(report: &WslCacheReport) -> Vec<CatalogModel> {
 }
 
 /// Build the unified live model inventory across `mac_local`, `wsl_cuda`, `colab`, and user `custom` models.
+/// Multi-node collection runs concurrently via `tokio::join!` with brief TTL caching for Colab overview.
 pub async fn build_unified_catalog(
     store: &CatalogStore,
     arbiter: &Arbiter,
@@ -972,114 +993,147 @@ pub async fn build_unified_catalog(
     colab: &ColabClient,
     refresh_wsl: bool,
 ) -> CatalogResponse {
-    let mut models: Vec<CatalogModel> = Vec::new();
-
-    // 1. mac_local Splash discovered models
-    let splash_snaps = arbiter.model_snapshots(false).await;
-    for snap in splash_snaps {
-        let dir_path = PathBuf::from(&snap.model_dir);
-        let size_gb = if dir_path.is_dir() {
-            let bytes = dir_size_bytes(&dir_path, 2);
-            if bytes > 0 {
-                Some(round2(bytes as f64 / (1024.0 * 1024.0 * 1024.0)))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        models.push(CatalogModel {
-            id: snap.model_id.clone(),
-            name: snap.model_id.clone(),
-            node: "mac_local".to_string(),
-            modality: "chat".to_string(),
-            source: "discovered".to_string(),
-            repo_or_url: snap.model_dir,
-            size_gb,
-            status: snap.state.as_str().to_string(),
-            pinned: snap.pinned,
-            deletable: false,
-            default_steps: None,
-            default_guidance: None,
-            detail: format!("Splash · {} · max {}", snap.family, snap.max_memory),
-        });
-    }
-
-    // 2. mac_local MLX cached models
-    models.extend(scan_mac_mlx_cache(store.mac_mlx_cache_dir()));
-
-    // 3. wsl_cuda cached models (snappy: only SSH when refresh_wsl == true)
-    let wsl_report = if refresh_wsl && wsl.is_enabled() {
-        wsl.inspect_cache(false)
-            .await
-            .ok()
-            .or_else(|| wsl.cached_cache_report())
-    } else {
-        wsl.cached_cache_report()
-    };
-    if let Some(ref report) = wsl_report {
-        models.extend(wsl_report_to_catalog(report));
-    }
-    if wsl.is_enabled() {
-        for (id, name, modality, size_gb, steps, detail) in [
-            (
-                "wsl/minimax-h3-image",
-                "MiniMax-H3-Image Q4_K_M (WSL)",
-                "image",
-                10.78,
-                6,
-                "WSL RTX GGUF · 6步 · 参考人像编辑推荐",
-            ),
-            (
-                "wsl/minimax-h3-video",
-                "MiniMax-H3-Video Q4_K (WSL)",
-                "video",
-                10.64,
-                8,
-                "WSL RTX GGUF · 8步 Turbo 音画同步 (T2V/I2V)",
-            ),
-            (
-                "wsl/minimax-h3-ref2v",
-                "MiniMax-H3-Ref2VA Q4_K (WSL)",
-                "video",
-                10.64,
-                4,
-                "WSL RTX GGUF · 4步 Turbo 多参考图角色一致有声视频",
-            ),
-        ] {
-            if !models.iter().any(|m| m.node == "wsl_cuda" && m.id == id) {
-                models.push(CatalogModel {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                    node: "wsl_cuda".to_string(),
-                    modality: modality.to_string(),
-                    source: "builtin".to_string(),
-                    repo_or_url: id.to_string(),
-                    size_gb: Some(size_gb),
-                    status: "available".to_string(),
-                    pinned: false,
+    let mac_cache_dir = store.mac_mlx_cache_dir().to_path_buf();
+    let mac_fut = async move {
+        let splash_snaps = arbiter.model_snapshots(false).await;
+        tokio::task::spawn_blocking(move || {
+            let mut local_models: Vec<CatalogModel> = Vec::with_capacity(splash_snaps.len() + 8);
+            for snap in splash_snaps {
+                let dir_path = PathBuf::from(&snap.model_dir);
+                let size_gb = if dir_path.is_dir() {
+                    let bytes = dir_size_bytes(&dir_path, 2);
+                    if bytes > 0 {
+                        Some(round2(bytes as f64 / (1024.0 * 1024.0 * 1024.0)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                local_models.push(CatalogModel {
+                    id: snap.model_id.clone(),
+                    name: snap.model_id.clone(),
+                    node: "mac_local".to_string(),
+                    modality: "chat".to_string(),
+                    source: "discovered".to_string(),
+                    repo_or_url: snap.model_dir,
+                    size_gb,
+                    status: snap.state.as_str().to_string(),
+                    pinned: snap.pinned,
                     deletable: false,
-                    default_steps: Some(steps),
-                    default_guidance: Some(1.0),
-                    detail: detail.to_string(),
+                    default_steps: None,
+                    default_guidance: None,
+                    detail: format!("Splash · {} · max {}", snap.family, snap.max_memory),
                 });
             }
-        }
-    }
+            local_models.extend(scan_mac_mlx_cache(&mac_cache_dir));
+            local_models
+        })
+        .await
+        .unwrap_or_default()
+    };
 
-    // 4. colab Drive receipt + gate profiles
-    if colab.is_enabled() {
+    let wsl_enabled = wsl.is_enabled();
+    let wsl_fut = async move {
+        let report = if refresh_wsl && wsl_enabled {
+            wsl.inspect_cache(false)
+                .await
+                .ok()
+                .or_else(|| wsl.cached_cache_report())
+        } else {
+            wsl.cached_cache_report()
+        };
+        let mut wsl_models: Vec<CatalogModel> = report
+            .as_ref()
+            .map(wsl_report_to_catalog)
+            .unwrap_or_default();
+        if wsl_enabled {
+            for (id, name, modality, size_gb, steps, detail) in [
+                (
+                    "wsl/minimax-h3-image",
+                    "MiniMax-H3-Image Q4_K_M (WSL)",
+                    "image",
+                    10.78,
+                    6,
+                    "WSL RTX GGUF · 6步 · 参考人像编辑推荐",
+                ),
+                (
+                    "wsl/minimax-h3-video",
+                    "MiniMax-H3-Video Q4_K (WSL)",
+                    "video",
+                    10.64,
+                    8,
+                    "WSL RTX GGUF · 8步 Turbo 音画同步 (T2V/I2V)",
+                ),
+                (
+                    "wsl/minimax-h3-ref2v",
+                    "MiniMax-H3-Ref2VA Q4_K (WSL)",
+                    "video",
+                    10.64,
+                    4,
+                    "WSL RTX GGUF · 4步 Turbo 多参考图角色一致有声视频",
+                ),
+            ] {
+                if !wsl_models
+                    .iter()
+                    .any(|m| m.node == "wsl_cuda" && m.id == id)
+                {
+                    wsl_models.push(CatalogModel {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        node: "wsl_cuda".to_string(),
+                        modality: modality.to_string(),
+                        source: "builtin".to_string(),
+                        repo_or_url: id.to_string(),
+                        size_gb: Some(size_gb),
+                        status: "available".to_string(),
+                        pinned: false,
+                        deletable: false,
+                        default_steps: Some(steps),
+                        default_guidance: Some(1.0),
+                        detail: detail.to_string(),
+                    });
+                }
+            }
+        }
+        wsl_models
+    };
+
+    let colab_fut = async move {
+        if !colab.is_enabled() {
+            return Vec::new();
+        }
         let rt = colab.runtime_snapshot();
         let vlm_ready = rt.state == "ready" && rt.vlm_state.as_deref() == Some("ready");
-        let overview = colab.workflows_overview().await;
-        models.extend(build_colab_catalog_items(
-            &colab.state_dir(),
-            Some(&overview),
-            vlm_ready,
-        ));
-    }
+        let base_url = colab.base_url().unwrap_or_default();
+        let overview = if !base_url.is_empty()
+            && let Some(cached) = store.cached_colab_overview(&base_url)
+        {
+            cached
+        } else {
+            let fresh = colab.workflows_overview().await;
+            if !base_url.is_empty() {
+                store.set_cached_colab_overview(base_url, fresh.clone());
+            }
+            fresh
+        };
+        let state_dir = colab.state_dir();
+        tokio::task::spawn_blocking(move || {
+            build_colab_catalog_items(&state_dir, Some(&overview), vlm_ready)
+        })
+        .await
+        .unwrap_or_default()
+    };
 
-    // 5. Merge user-added custom models from ~/.config/mira/models.json
+    let (mac_models, wsl_models, colab_models) = tokio::join!(mac_fut, wsl_fut, colab_fut);
+
+    let mut models: Vec<CatalogModel> =
+        Vec::with_capacity(mac_models.len() + wsl_models.len() + colab_models.len());
+    models.extend(mac_models);
+    models.extend(wsl_models);
+    models.extend(colab_models);
+
+    // Merge user-added custom models from ~/.config/mira/models.json
     let custom_entries = store.list_custom().unwrap_or_default();
     let mut index_by_key: HashMap<(String, String), usize> = HashMap::new();
     for (idx, m) in models.iter().enumerate() {

@@ -35,6 +35,8 @@ pub struct NodeView {
     pub default_image_model: Option<String>,
     pub default_video_model: Option<String>,
     pub hf_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_node: Option<String>,
     pub accelerator_order: Option<Vec<String>>,
     pub fallback_timeout_secs: Option<u64>,
     pub idle_timeout_min: Option<u32>,
@@ -440,6 +442,39 @@ pub fn validate_base_url(raw: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
+pub fn remote_ssh_node_by_id(cfg: &MiraConfig, node_id: &str) -> Option<(String, NodeConfig)> {
+    let trimmed = node_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(n) = cfg.nodes.get(trimmed)
+        && n.enabled
+        && canonical_node_kind(&n.kind) == Some(KIND_REMOTE_SSH)
+    {
+        return Some((trimmed.to_string(), n.clone()));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some((id, n)) = cfg.nodes.iter().find(|(id, n)| {
+        id.eq_ignore_ascii_case(&lower)
+            && n.enabled
+            && canonical_node_kind(&n.kind) == Some(KIND_REMOTE_SSH)
+    }) {
+        return Some((id.clone(), n.clone()));
+    }
+    if matches!(lower.as_str(), "wsl" | "wsl_cuda" | "remote_ssh") {
+        return active_remote_ssh_node(cfg);
+    }
+    None
+}
+
+pub fn enabled_remote_ssh_nodes(cfg: &MiraConfig) -> Vec<(String, NodeConfig)> {
+    cfg.nodes
+        .iter()
+        .filter(|(_, n)| n.enabled && canonical_node_kind(&n.kind) == Some(KIND_REMOTE_SSH))
+        .map(|(id, n)| (id.clone(), n.clone()))
+        .collect()
+}
+
 pub fn active_remote_ssh_node(cfg: &MiraConfig) -> Option<(String, NodeConfig)> {
     if let Some(n) = cfg.nodes.get("wsl_cuda")
         && n.enabled
@@ -700,6 +735,7 @@ pub fn build_node_views(
         default_image_model: mac_override.and_then(|n| n.default_image_model.clone()),
         default_video_model: mac_override.and_then(|n| n.default_video_model.clone()),
         hf_endpoint: mac_override.and_then(|n| n.hf_endpoint.clone()),
+        fallback_node: mac_override.and_then(|n| n.fallback_node.clone()),
         accelerator_order: None,
         fallback_timeout_secs: None,
         idle_timeout_min: None,
@@ -817,6 +853,7 @@ pub fn build_node_views(
             default_image_model: node.default_image_model.clone(),
             default_video_model: node.default_video_model.clone(),
             hf_endpoint: node.hf_endpoint.clone(),
+            fallback_node: node.fallback_node.clone(),
             accelerator_order,
             fallback_timeout_secs,
             idle_timeout_min,

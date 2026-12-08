@@ -111,7 +111,7 @@ impl JobRegistry {
         };
         let mut map = self.jobs.write();
         // Keep in-memory registry bounded to latest 100 jobs
-        if map.len() > 100
+        if map.len() >= 100
             && let Some(oldest_done) = map
                 .values()
                 .filter(|e| e.info.status != "running" && e.info.status != "queued")
@@ -349,5 +349,112 @@ mod tests {
             Some(2),
             "ActiveJob JSON must preserve logs array"
         );
+    }
+
+    #[test]
+    fn evicts_oldest_finished_job_at_100_cap_while_preserving_running_jobs() {
+        let reg = JobRegistry::new();
+        // Create 1 running job that must NEVER be evicted
+        let _active_rx = reg.create_job(
+            "job-still-running".into(),
+            "video".into(),
+            "wsl_cuda".into(),
+            "h3".into(),
+        );
+        // Create 105 finished jobs with deterministic monotonic timestamps
+        for i in 0..105 {
+            let id = format!("job-done-{i:03}");
+            let _rx = reg.create_job(id.clone(), "image".into(), "wsl_cuda".into(), "z".into());
+            {
+                let mut map = reg.jobs.write();
+                if let Some(entry) = map.get_mut(&id) {
+                    entry.info.created_at = format!("2026-01-01T00:{:02}:{:02}Z", i / 60, i % 60);
+                }
+            }
+            reg.finish_job(&id, "succeeded", vec![], None);
+        }
+
+        assert_eq!(
+            reg.list().len(),
+            100,
+            "registry must stay capped at 100 jobs"
+        );
+        assert!(
+            reg.get("job-still-running").is_some(),
+            "running job must never be evicted"
+        );
+        // Oldest 6 finished jobs (000..=005) evicted to keep 1 running + 99 newest finished
+        for i in 0..6 {
+            assert!(
+                reg.get(&format!("job-done-{i:03}")).is_none(),
+                "expected old finished job-{i:03} to be evicted"
+            );
+        }
+        assert!(reg.get("job-done-104").is_some());
+    }
+
+    #[tokio::test]
+    async fn cancel_propagates_watch_signal_and_broadcasts_status_event() {
+        let reg = JobRegistry::new();
+        let mut cancel_rx = reg.create_job(
+            "job-cancel".into(),
+            "image".into(),
+            "colab".into(),
+            "h3".into(),
+        );
+        let mut ev_rx = reg.subscribe("job-cancel").expect("must subscribe");
+        assert!(!*cancel_rx.borrow());
+
+        assert!(reg.cancel_job("job-cancel"));
+        assert!(!reg.cancel_job("does-not-exist"));
+
+        cancel_rx.changed().await.unwrap();
+        assert!(*cancel_rx.borrow());
+
+        let ev = ev_rx.recv().await.unwrap();
+        assert_eq!(ev.kind, "status");
+        assert_eq!(ev.message, "cancellation requested");
+
+        let job = reg.get("job-cancel").unwrap();
+        assert_eq!(job.status, "cancelled");
+        assert!(job.finished_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn progress_clamping_finish_broadcast_and_remove_work_cleanly() {
+        let reg = JobRegistry::new();
+        let _rx = reg.create_job(
+            "job-life".into(),
+            "music".into(),
+            "mac_local".into(),
+            "ace-step".into(),
+        );
+        let mut ev_rx = reg.subscribe("job-life").unwrap();
+
+        reg.set_progress("job-life", 150.0, "clamped high".into());
+        assert_eq!(reg.get("job-life").unwrap().progress_pct, Some(100.0));
+        reg.set_progress("job-life", -12.0, "clamped low".into());
+        assert_eq!(reg.get("job-life").unwrap().progress_pct, Some(0.0));
+
+        reg.finish_job(
+            "job-life",
+            "succeeded",
+            vec!["/api/artifacts/job-life/out.wav".into()],
+            None,
+        );
+        let done_job = reg.get("job-life").unwrap();
+        assert_eq!(done_job.status, "succeeded");
+        assert_eq!(done_job.progress_pct, Some(100.0));
+        assert_eq!(done_job.artifacts.len(), 1);
+
+        // Drain the two progress events and verify final "done" event
+        let _ = ev_rx.recv().await.unwrap();
+        let _ = ev_rx.recv().await.unwrap();
+        let done_ev = ev_rx.recv().await.unwrap();
+        assert_eq!(done_ev.kind, "done");
+
+        assert!(reg.remove("job-life"));
+        assert!(!reg.remove("job-life"));
+        assert!(reg.get("job-life").is_none());
     }
 }

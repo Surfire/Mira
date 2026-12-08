@@ -1,0 +1,2343 @@
+mod api_catalog;
+mod api_media;
+mod api_models;
+mod api_nodes;
+mod api_prompts;
+mod api_system;
+mod artifacts;
+mod auth;
+mod error;
+mod proxy_llm;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::routing::{delete, get, post, put};
+use tracing::info;
+use uuid::Uuid;
+
+use crate::arbiter::Arbiter;
+use crate::catalog::{self, CatalogStore};
+use crate::colab::ColabClient;
+use crate::config::{MiraConfig, expand_tilde};
+use crate::jobs::JobRegistry;
+use crate::ledger::Ledger;
+use crate::mac_mlx::MacMlxRunner;
+use crate::nodes;
+use crate::telemetry::TelemetryHub;
+use crate::voice::VoiceManager;
+use crate::web;
+use crate::wsl::WslRunner;
+
+pub use api_system::{
+    MIRA_RELEASES_API_URL, MIRA_RELEASES_PAGE_URL, MIRA_REPO_URL, MIRA_SLOGAN_EN, MIRA_SLOGAN_ZH,
+    UpdateCheckResult, check_github_release, is_newer_version,
+};
+pub use auth::{SESSION_COOKIE_NAME, is_loopback_host, is_valid_loopback_origin};
+pub use error::MiraError;
+
+const DEFAULT_CONTROL_BODY_LIMIT: usize = 16 * 1024 * 1024;
+const LARGE_MEDIA_BODY_LIMIT: usize = 160 * 1024 * 1024;
+
+pub type TranscodeLockMap =
+    Arc<parking_lot::Mutex<HashMap<(String, String, &'static str), Arc<tokio::sync::Mutex<()>>>>>;
+
+pub struct AppState {
+    pub config_path: PathBuf,
+    pub config: Arc<RwLock<MiraConfig>>,
+    /// Serializes all `mira.toml` read-modify-write persistence (`persist_pinned_models` & `persist_nodes`)
+    /// so concurrent `pin` + `nodes` mutations can never lose updates.
+    pub config_write_lock: Arc<tokio::sync::Mutex<()>>,
+    pub session_token: String,
+    pub outputs_dir: PathBuf,
+    pub arbiter: Arc<Arbiter>,
+    pub ledger: Arc<Ledger>,
+    pub telemetry: Arc<TelemetryHub>,
+    pub jobs: Arc<JobRegistry>,
+    pub voice: Arc<VoiceManager>,
+    pub wsl: Arc<WslRunner>,
+    pub mac_mlx: Arc<MacMlxRunner>,
+    pub colab: Arc<ColabClient>,
+    pub catalog: Arc<CatalogStore>,
+    pub update_cache: Arc<tokio::sync::RwLock<Option<(Instant, UpdateCheckResult)>>>,
+    pub transcode_locks: TranscodeLockMap,
+}
+
+impl AppState {
+    pub fn new_session_token() -> String {
+        format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+    }
+
+    pub fn cfg_snapshot(&self) -> MiraConfig {
+        self.config.read().unwrap().clone()
+    }
+
+    pub fn api_key(&self) -> String {
+        self.config.read().unwrap().server.api_key.clone()
+    }
+
+    pub async fn persist_pinned_models_serialized(
+        &self,
+        pinned_list: Vec<String>,
+    ) -> anyhow::Result<()> {
+        let _guard = self.config_write_lock.lock().await;
+        let cfg_snapshot = {
+            let mut cfg_guard = self.config.write().unwrap();
+            cfg_guard.llm.pinned_models = pinned_list.clone();
+            cfg_guard.clone()
+        };
+        let path = self.config_path.clone();
+        tokio::task::spawn_blocking(move || {
+            cfg_snapshot.persist_pinned_models(&path, &pinned_list)
+        })
+        .await??;
+        Ok(())
+    }
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let api_router = Router::new()
+        .route("/overview", get(api_system::api_overview))
+        .route("/overview/charts", get(api_system::api_overview_charts))
+        .route("/version", get(api_system::api_version))
+        .route("/update/check", get(api_system::api_update_check))
+        .route(
+            "/nodes",
+            get(api_nodes::api_list_nodes).post(api_nodes::api_create_node),
+        )
+        .route("/nodes/probe", post(api_nodes::api_probe_draft_node))
+        .route(
+            "/nodes/{id}",
+            put(api_nodes::api_update_node).delete(api_nodes::api_delete_node),
+        )
+        .route("/nodes/{id}/probe", post(api_nodes::api_probe_saved_node))
+        .route("/models", get(api_models::api_list_models))
+        .route("/models/{*id_action}", post(api_models::api_model_action))
+        .route("/catalog", get(api_catalog::api_catalog))
+        .route("/catalog/add", post(api_catalog::api_catalog_add))
+        .route(
+            "/catalog/item",
+            delete(api_catalog::api_catalog_delete_item),
+        )
+        .route("/voices", get(api_media::api_list_voices))
+        .route("/voice/synthesize", post(api_media::api_voice_synthesize))
+        .route(
+            "/voice/transcribe",
+            post(api_media::api_voice_transcribe)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route("/voice/unload", post(api_media::api_voice_unload))
+        .route("/jobs", get(api_media::api_list_jobs))
+        .route(
+            "/jobs/{id}",
+            get(api_media::api_get_job).delete(api_media::api_delete_job),
+        )
+        .route("/jobs/{id}/events", get(api_media::api_job_events))
+        .route("/jobs/{id}/cancel", post(api_media::api_cancel_job))
+        .route("/gallery", get(api_media::api_gallery))
+        .route(
+            "/workflows",
+            get(api_media::api_list_workflows)
+                .post(api_media::api_run_workflow)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/images/generate",
+            post(api_media::api_generate_image)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/videos/generate",
+            post(api_media::api_generate_video)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route("/music/generate", post(api_media::api_generate_music))
+        .route("/prompts/enhance", post(api_prompts::api_enhance_prompt))
+        .route("/prompts/music", post(api_prompts::api_music_prompt))
+        .route("/colab/status", get(api_nodes::api_colab_status))
+        .route("/colab/workflows", get(api_nodes::api_colab_workflows))
+        .route(
+            "/colab/vlm/{action}",
+            post(api_nodes::api_colab_vlm_action).get(api_nodes::api_colab_vlm_get),
+        )
+        .route("/colab/wake", post(api_nodes::api_colab_wake))
+        .route("/colab/stop", post(api_nodes::api_colab_stop))
+        .route("/colab/prepare", post(api_nodes::api_colab_prepare))
+        .route("/wsl/probe", get(api_nodes::api_wsl_probe))
+        .route("/wsl/unload", post(api_nodes::api_wsl_unload))
+        .route(
+            "/wsl/cache",
+            get(api_nodes::api_wsl_cache).post(api_nodes::api_wsl_cache_prune),
+        )
+        .route("/telemetry/stream", get(api_system::api_telemetry_stream))
+        .route("/ledger/summary", get(api_system::api_ledger_summary))
+        .route(
+            "/artifacts/{job_id}/{filename}",
+            get(artifacts::api_serve_artifact),
+        )
+        .route("/i18n/{locale}", get(web::serve_locale));
+
+    Router::new()
+        .route("/", get(web::serve_index))
+        .route("/assets/{*path}", get(web::serve_asset))
+        .route("/health", get(api_system::health_handler))
+        .route(
+            "/v1",
+            post(proxy_llm::v1_chat_alias)
+                .options(auth::cors_preflight)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/",
+            post(proxy_llm::v1_chat_alias)
+                .options(auth::cors_preflight)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(proxy_llm::v1_proxy_handler)
+                .get(proxy_llm::v1_proxy_handler)
+                .options(auth::cors_preflight)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/models",
+            get(api_models::v1_models).options(auth::cors_preflight),
+        )
+        .route(
+            "/v1/models/{*id}",
+            get(api_models::v1_get_model).options(auth::cors_preflight),
+        )
+        .route(
+            "/v1/audio/speech",
+            post(api_media::v1_audio_speech).options(auth::cors_preflight),
+        )
+        .route(
+            "/v1/audio/transcriptions",
+            post(api_media::v1_audio_transcriptions)
+                .options(auth::cors_preflight)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/audio/music",
+            post(api_media::v1_audio_music).options(auth::cors_preflight),
+        )
+        .route(
+            "/v1/images/generations",
+            post(api_media::v1_images_generations)
+                .options(auth::cors_preflight)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/videos/generations",
+            post(api_media::v1_videos_generations)
+                .options(auth::cors_preflight)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/workflows/run",
+            post(api_media::v1_workflows_run)
+                .options(auth::cors_preflight)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/{*rest}",
+            post(proxy_llm::v1_proxy_handler)
+                .get(proxy_llm::v1_proxy_handler)
+                .options(auth::cors_preflight)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .nest("/api", api_router)
+        .layer(DefaultBodyLimit::max(DEFAULT_CONTROL_BODY_LIMIT))
+        .with_state(state)
+}
+
+pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result<()> {
+    cfg.ensure_storage_dirs()?;
+    let outputs_dir = expand_tilde(&cfg.storage.outputs_dir);
+    let ledger = Ledger::open(expand_tilde(&cfg.storage.ledger_db))?;
+    let arbiter = Arbiter::new(cfg.llm.clone());
+    arbiter.set_logs_dir(expand_tilde(&cfg.storage.data_dir).join("logs"));
+    let wsl_enabled = nodes::has_enabled_remote_ssh(&cfg);
+    let colab_enabled = nodes::has_enabled_colab_gate(&cfg);
+    let live_config = Arc::new(RwLock::new(cfg.clone()));
+    let telemetry = TelemetryHub::new(
+        Arc::clone(&arbiter),
+        Arc::clone(&ledger),
+        wsl_enabled,
+        colab_enabled,
+    );
+    telemetry
+        .set_widget_snapshot_path(expand_tilde(&cfg.storage.data_dir).join("widget-snapshot.json"));
+    let jobs = JobRegistry::new();
+    let voice = VoiceManager::new(Arc::clone(&live_config), Arc::clone(&ledger));
+    let wsl = WslRunner::new(
+        Arc::clone(&live_config),
+        Arc::clone(&jobs),
+        Arc::clone(&ledger),
+        Arc::clone(&telemetry),
+    );
+    let mac_mlx = MacMlxRunner::new(
+        Arc::clone(&live_config),
+        Arc::clone(&arbiter),
+        Arc::clone(&jobs),
+        Arc::clone(&ledger),
+    );
+    let colab = ColabClient::new(
+        Arc::clone(&live_config),
+        Arc::clone(&telemetry),
+        Arc::clone(&jobs),
+        Arc::clone(&ledger),
+        outputs_dir.clone(),
+    );
+    let catalog = CatalogStore::new(
+        catalog::default_custom_models_path(),
+        catalog::default_mac_mlx_cache_dir(),
+    );
+
+    telemetry.spawn_background();
+
+    if wsl.is_enabled() {
+        let wsl_init = Arc::clone(&wsl);
+        tokio::spawn(async move {
+            let snap = wsl_init.probe_gpu(None).await;
+            let ttl = wsl_init.configured_idle_ttl();
+            wsl_init.arm_post_idle_probe_if_warm(&snap, ttl.as_deref(), 300, 60);
+        });
+    }
+    if colab.is_enabled() {
+        let colab_init = Arc::clone(&colab);
+        tokio::spawn(async move {
+            let _ = colab_init.probe(true).await;
+        });
+    }
+    {
+        let colab_bg = Arc::clone(&colab);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if colab_bg.is_enabled() {
+                    let _ = colab_bg.probe(false).await;
+                }
+            }
+        });
+    }
+    {
+        let arbiter_bg = Arc::clone(&arbiter);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let _ = arbiter_bg.reap_idle_models().await;
+            }
+        });
+    }
+
+    let state = Arc::new(AppState {
+        config_path,
+        config: live_config,
+        config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+        session_token: AppState::new_session_token(),
+        outputs_dir,
+        arbiter: Arc::clone(&arbiter),
+        ledger: Arc::clone(&ledger),
+        telemetry,
+        jobs,
+        voice: Arc::clone(&voice),
+        wsl,
+        mac_mlx: Arc::clone(&mac_mlx),
+        colab,
+        catalog,
+        update_cache: Arc::new(tokio::sync::RwLock::new(None)),
+        transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+    });
+
+    let app = build_router(state);
+    let addr = format!("{}:{}", cfg.server.host, cfg.server.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let (specs, _) = arbiter.current_specs();
+    info!(
+        bind = %addr,
+        models = specs.len(),
+        max_hot = cfg.llm.max_hot,
+        wsl_enabled,
+        "Mira server ready"
+    );
+
+    let shutdown_arbiter = Arc::clone(&arbiter);
+    let shutdown_voice = Arc::clone(&voice);
+    let shutdown_mac_mlx = Arc::clone(&mac_mlx);
+    let shutdown_ledger = Arc::clone(&ledger);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            wait_for_shutdown_signal().await;
+            info!("shutting down Mira daemon cleanly");
+            shutdown_mac_mlx.shutdown().await;
+            shutdown_voice.shutdown().await;
+            shutdown_arbiter.shutdown_managed_children().await;
+            shutdown_ledger.shutdown().await;
+        })
+        .await?;
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path as StdPath;
+
+    use axum::Json;
+    use axum::extract::Path;
+    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+    use bytes::Bytes;
+    use chrono::Utc;
+    use futures_util::StreamExt;
+
+    use super::api_media::is_colab_dispatch;
+    use super::api_prompts::{
+        build_prompt_enhancer_system, is_instrumental_hint, parse_enhanced_prompt_response,
+        parse_music_prompt_response,
+    };
+    use super::artifacts::{AudioExportFormat, pick_primary_media_file};
+    use super::proxy_llm::{
+        InflightGuard, InstrumentedStream, ModelField, ProxyBodyParsed, sse_line_has_content_delta,
+    };
+    use super::*;
+    use crate::config::NodeConfig;
+    use crate::nodes::{KIND_COLAB_GATE, MAC_LOCAL_ID};
+
+    fn make_test_state(
+        dir: &StdPath,
+        cfg: MiraConfig,
+        cfg_path: PathBuf,
+        poll_interval: Option<Duration>,
+    ) -> Arc<AppState> {
+        let outputs_dir = expand_tilde(&cfg.storage.outputs_dir);
+        let _ = std::fs::create_dir_all(&outputs_dir);
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let live_config = Arc::new(RwLock::new(cfg.clone()));
+        let colab_enabled = nodes::has_enabled_colab_gate(&cfg);
+        let wsl_enabled = nodes::has_enabled_remote_ssh(&cfg);
+        let telemetry = TelemetryHub::new(
+            Arc::clone(&arbiter),
+            Arc::clone(&ledger),
+            wsl_enabled,
+            colab_enabled,
+        );
+        let jobs = JobRegistry::new();
+        let voice = VoiceManager::new(Arc::clone(&live_config), Arc::clone(&ledger));
+        let wsl = WslRunner::new(
+            Arc::clone(&live_config),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            Arc::clone(&telemetry),
+        );
+        let mac_mlx = MacMlxRunner::new(
+            Arc::clone(&live_config),
+            Arc::clone(&arbiter),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+        );
+        let colab = match poll_interval {
+            Some(iv) => ColabClient::new_with_poll_interval(
+                Arc::clone(&live_config),
+                Arc::clone(&telemetry),
+                Arc::clone(&jobs),
+                Arc::clone(&ledger),
+                outputs_dir.clone(),
+                iv,
+            ),
+            None => ColabClient::new(
+                Arc::clone(&live_config),
+                Arc::clone(&telemetry),
+                Arc::clone(&jobs),
+                Arc::clone(&ledger),
+                outputs_dir.clone(),
+            ),
+        };
+        let catalog = CatalogStore::new(dir.join("models.json"), dir.join("mac-mlx"));
+        Arc::new(AppState {
+            config_path: cfg_path,
+            config: live_config,
+            config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            session_token: AppState::new_session_token(),
+            outputs_dir,
+            arbiter,
+            ledger,
+            telemetry,
+            jobs,
+            voice,
+            wsl,
+            mac_mlx,
+            colab,
+            catalog,
+            update_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        })
+    }
+
+    #[test]
+    fn audio_export_format_enforces_strict_allowlist() {
+        assert_eq!(
+            AudioExportFormat::parse("flac"),
+            Some(AudioExportFormat::Flac)
+        );
+        assert_eq!(
+            AudioExportFormat::parse("MP3"),
+            Some(AudioExportFormat::Mp3)
+        );
+        assert_eq!(
+            AudioExportFormat::parse("m4a"),
+            Some(AudioExportFormat::M4a)
+        );
+        assert_eq!(
+            AudioExportFormat::parse("wav"),
+            Some(AudioExportFormat::Wav)
+        );
+        assert_eq!(AudioExportFormat::parse("ogg"), None);
+        assert_eq!(AudioExportFormat::parse("flac; rm -rf /"), None);
+        assert_eq!(AudioExportFormat::parse("../wav"), None);
+        assert_eq!(AudioExportFormat::Flac.mime(), "audio/flac");
+        assert_eq!(AudioExportFormat::Mp3.mime(), "audio/mpeg");
+        assert_eq!(AudioExportFormat::M4a.mime(), "audio/mp4");
+    }
+
+    #[test]
+    fn gallery_picks_primary_audio_without_duplicating_transcodes() {
+        let files = vec![
+            "metadata.json".to_string(),
+            ".transcode-abc.flac".to_string(),
+            "music.mp3".to_string(),
+            "music.flac".to_string(),
+            "music.m4a".to_string(),
+            "music.wav".to_string(),
+        ];
+        assert_eq!(
+            pick_primary_media_file(&files).as_deref(),
+            Some("music.wav")
+        );
+
+        let flac_only = vec![
+            "music.mp3".to_string(),
+            "music.flac".to_string(),
+            "ref.png".to_string(),
+        ];
+        assert_eq!(
+            pick_primary_media_file(&flac_only).as_deref(),
+            Some("music.flac")
+        );
+    }
+
+    #[test]
+    fn parses_enhanced_prompt_from_json_fences_and_fallback() {
+        let direct = r#"{"enhanced_prompt":"Warm morning sunlight across tatami","negative_prompt":"blur, watermark"}"#;
+        assert_eq!(
+            parse_enhanced_prompt_response(direct, "sunlight"),
+            (
+                "Warm morning sunlight across tatami".to_string(),
+                "blur, watermark".to_string()
+            )
+        );
+
+        let fenced = "<think>drafting</think>\n```json\n{\"enhanced_prompt\":\"Tracking shot through misty pine forest with distant rain\",\"negative_prompt\":\"flicker\"}\n```";
+        assert_eq!(
+            parse_enhanced_prompt_response(fenced, "forest"),
+            (
+                "Tracking shot through misty pine forest with distant rain".to_string(),
+                "flicker".to_string()
+            )
+        );
+
+        let plain = "A golden hour street portrait shot on 50mm lens";
+        assert_eq!(
+            parse_enhanced_prompt_response(plain, "portrait"),
+            (plain.to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn enhancer_system_prompt_adapts_by_target_model() {
+        let z = build_prompt_enhancer_system(
+            "image",
+            Some("Tongyi-MAI/Z-Image-Turbo"),
+            false,
+            Some("zh-CN"),
+        );
+        assert!(z.contains("Z-Image-Turbo"));
+
+        let wan = build_prompt_enhancer_system(
+            "video",
+            Some("Wan-AI/Wan2.2-TI2V-5B-Diffusers"),
+            true,
+            Some("en-US"),
+        );
+        assert!(wan.contains("Wan2.2"));
+        assert!(wan.contains("reference first-frame"));
+
+        let s3 = build_prompt_enhancer_system("video", Some("MiniMax-H3 / Sulphur-3"), false, None);
+        assert!(s3.contains("audio+visual"));
+    }
+
+    #[test]
+    fn colab_dispatch_requires_explicit_node_or_prefix() {
+        assert!(!is_colab_dispatch(None, None));
+        assert!(!is_colab_dispatch(None, Some("wsl/minimax-h3-image")));
+        assert!(!is_colab_dispatch(None, Some("wsl/minimax-h3-video")));
+        assert!(!is_colab_dispatch(
+            Some("wsl_cuda"),
+            Some("colab/minimax-h3-image")
+        ));
+        assert!(is_colab_dispatch(Some("colab"), None));
+        assert!(is_colab_dispatch(Some("colab_gate"), None));
+        assert!(is_colab_dispatch(None, Some("colab/minimax-h3-video")));
+    }
+
+    #[test]
+    fn mira_error_formats_openai_compatible_structured_envelope() {
+        let err = MiraError::not_found("model 'ghost' not found")
+            .with_code("model_not_found")
+            .with_hint("Use GET /v1/models");
+        let val = err.to_json_value();
+        assert_eq!(val["error"]["message"], "model 'ghost' not found");
+        assert_eq!(val["error"]["type"], "not_found_error");
+        assert_eq!(val["error"]["code"], "model_not_found");
+        assert_eq!(val["error"]["retryable"], false);
+        assert_eq!(val["error"]["hint"], "Use GET /v1/models");
+
+        let transient = MiraError::service_unavailable("engine cold");
+        let tv = transient.to_json_value();
+        assert_eq!(tv["error"]["retryable"], true);
+        assert_eq!(tv["error"]["type"], "service_unavailable");
+        assert_eq!(tv["error"]["code"], "service_unavailable");
+        assert!(tv["error"]["hint"].is_string());
+    }
+
+    fn write_tiny_wav(path: &StdPath) {
+        let num_samples: u32 = 1600;
+        let data_size = num_samples * 2;
+        let riff_size = 36 + data_size;
+        let mut buf = Vec::with_capacity(44 + data_size as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&riff_size.to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&16000u32.to_le_bytes());
+        buf.extend_from_slice(&32000u32.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_size.to_le_bytes());
+        for i in 0..num_samples {
+            let sample = (((i as f32 * 0.1).sin()) * 8000.0) as i16;
+            buf.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[tokio::test]
+    async fn nodes_crud_probe_and_flac_export_work_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("mira-gw-test-{}", Uuid::new_v4()));
+        let outputs_dir = dir.join("outputs");
+        std::fs::create_dir_all(&outputs_dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+        std::fs::write(&cfg_path, include_str!("../../mira.example.toml")).unwrap();
+
+        let mut cfg = MiraConfig::load_or_default(&cfg_path).unwrap();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().into_owned();
+        cfg.storage.voices_dir = dir.join("voices").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+
+        let state = make_test_state(&dir, cfg.clone(), cfg_path.clone(), None);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        let list: serde_json::Value = client
+            .get(format!("{base}/api/nodes"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let arr = list["nodes"].as_array().unwrap();
+        assert_eq!(arr[0]["id"], "mac_local");
+        assert_eq!(arr[0]["builtin"], true);
+        assert!(
+            arr.iter()
+                .any(|n| n["id"] == "wsl_cuda" && n["kind"] == "remote_ssh")
+        );
+        assert!(
+            arr.iter()
+                .any(|n| n["id"] == "colab" && n["kind"] == "colab_gate")
+        );
+
+        let created_resp = client
+            .post(format!("{base}/api/nodes"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "id": "rtx_lab",
+                "kind": "remote_ssh",
+                "label": "Lab GPU",
+                "enabled": true,
+                "ssh_host": "lab-gpu-box",
+                "idle_ttl": 300,
+                "model_cache_max_gb": 120.0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created_resp.status(), StatusCode::OK);
+        let created_json: serde_json::Value = created_resp.json().await.unwrap();
+        assert_eq!(created_json["node"]["idle_ttl"], 300);
+        assert_eq!(created_json["node"]["model_cache_max_gb"], 120);
+        let on_disk = MiraConfig::load_or_default(&cfg_path).unwrap();
+        assert!(on_disk.nodes.contains_key("rtx_lab"));
+        assert_eq!(on_disk.server.api_key, cfg.server.api_key);
+
+        let upd_resp = client
+            .put(format!("{base}/api/nodes/rtx_lab"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "kind": "remote_ssh",
+                "label": "Lab GPU Updated",
+                "enabled": true,
+                "ssh_host": "lab-gpu-box"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upd_resp.status(), StatusCode::OK);
+        let upd_json: serde_json::Value = upd_resp.json().await.unwrap();
+        assert_eq!(upd_json["node"]["label"], "Lab GPU Updated");
+
+        let del_mac = client
+            .delete(format!("{base}/api/nodes/mac_local"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_mac.status(), StatusCode::BAD_REQUEST);
+
+        let del_lab = client
+            .delete(format!("{base}/api/nodes/rtx_lab"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_lab.status(), StatusCode::OK);
+
+        let bad_probe = client
+            .post(format!("{base}/api/nodes/probe"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "kind": "remote_ssh",
+                "ssh_host": "-oProxyCommand=id"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_probe.status(), StatusCode::BAD_REQUEST);
+
+        let mac_probe: serde_json::Value = client
+            .post(format!("{base}/api/nodes/mac_local/probe"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mac_probe["ok"], true);
+        assert_eq!(mac_probe["reachable"], true);
+
+        let bad_vlm = client
+            .post(format!("{base}/api/colab/vlm/bogus"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_vlm.status(), StatusCode::BAD_REQUEST);
+
+        let mus_dir = outputs_dir.join("mus-test01");
+        std::fs::create_dir_all(&mus_dir).unwrap();
+        let wav_path = mus_dir.join("track.wav");
+        write_tiny_wav(&wav_path);
+
+        let bad_fmt = client
+            .get(format!(
+                "{base}/api/artifacts/mus-test01/track.wav?format=ogg"
+            ))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_fmt.status(), StatusCode::BAD_REQUEST);
+
+        let has_ffmpeg = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let flac_resp = client
+            .get(format!(
+                "{base}/api/artifacts/mus-test01/track.wav?format=flac"
+            ))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        if has_ffmpeg {
+            assert_eq!(flac_resp.status(), StatusCode::OK);
+            assert_eq!(
+                flac_resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("audio/flac")
+            );
+            assert_eq!(
+                flac_resp
+                    .headers()
+                    .get(header::CONTENT_DISPOSITION)
+                    .and_then(|v| v.to_str().ok()),
+                Some("attachment; filename=\"mus-test01.flac\"")
+            );
+            let flac_bytes = flac_resp.bytes().await.unwrap();
+            assert!(
+                flac_bytes.starts_with(b"fLaC"),
+                "expected valid FLAC header"
+            );
+            assert!(
+                mus_dir.join("track.flac").is_file(),
+                "expected cached FLAC sibling"
+            );
+        } else {
+            assert_eq!(flac_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semver_comparison_handles_prerelease_and_tags() {
+        assert!(is_newer_version("0.1.0-alpha.2", "0.1.0-alpha.3"));
+        assert!(is_newer_version("0.1.0-alpha.2", "v0.1.0-alpha.10"));
+        assert!(is_newer_version("0.1.0-alpha.2", "0.1.0-beta.1"));
+        assert!(is_newer_version("0.1.0-alpha.2", "0.1.0"));
+        assert!(is_newer_version("0.1.0", "0.2.0"));
+        assert!(!is_newer_version("0.1.0-alpha.2", "0.1.0-alpha.2"));
+        assert!(!is_newer_version("0.1.0", "0.1.0-alpha.9"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+    }
+
+    #[test]
+    fn parses_music_songwriter_response_cleanly() {
+        let fenced = "<think>drafting</think>\n```json\n{\"prompt\":\"Dreamy city pop, warm Rhodes piano, crisp snare, airy female vocal, 108 BPM\",\"lyrics\":\"[Intro]\\nNeon rain\\n[Verse]\\nWalking through Tokyo nights\\n[Chorus]\\nHold the starlight\",\"duration_sec\":58,\"instrumental\":false}\n```";
+        let (prompt, lyrics, dur, inst) = parse_music_prompt_response(fenced, "fallback", false);
+        assert!(prompt.contains("Dreamy city pop"));
+        assert!(lyrics.contains("[Chorus]"));
+        assert_eq!(dur, 60);
+        assert!(!inst);
+
+        assert!(is_instrumental_hint(Some("纯音乐"), ""));
+        let (_, inst_lyrics, inst_dur, is_inst) = parse_music_prompt_response(
+            r#"{"prompt":"Ambient synth pad and cello","lyrics":"ignored","duration_sec":32,"instrumental":true}"#,
+            "fallback",
+            true,
+        );
+        assert!(is_inst);
+        assert!(inst_lyrics.is_empty());
+        assert_eq!(inst_dur, 30);
+    }
+
+    #[tokio::test]
+    async fn github_release_check_handles_404_and_newer_semver() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_clone = Arc::clone(&mode);
+        let mock_app = Router::new().route(
+            "/releases/latest",
+            get(move || {
+                let m = mode_clone.load(Ordering::SeqCst);
+                async move {
+                    match m {
+                        0 => (
+                            StatusCode::NOT_FOUND,
+                            Json(serde_json::json!({ "message": "Not Found" })),
+                        ),
+                        1 => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "tag_name": "v9.9.9",
+                                "html_url": "https://github.com/Surfire/Mira/releases/tag/v9.9.9",
+                                "body": "New release"
+                            })),
+                        ),
+                        _ => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "tag_name": format!("v{}", env!("CARGO_PKG_VERSION")),
+                                "html_url": "https://github.com/Surfire/Mira/releases/tag/current",
+                                "body": "Same release"
+                            })),
+                        ),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+        let url = format!("http://{addr}/releases/latest");
+
+        let r404 = check_github_release(Some(&url)).await;
+        assert_eq!(r404.status, "no_releases");
+        assert!(r404.up_to_date);
+        assert!(!r404.update_available);
+
+        mode.store(1, Ordering::SeqCst);
+        let r_new = check_github_release(Some(&url)).await;
+        assert_eq!(r_new.status, "update_available");
+        assert!(r_new.update_available);
+        assert!(!r_new.up_to_date);
+        assert_eq!(r_new.latest.as_deref(), Some("9.9.9"));
+
+        mode.store(2, Ordering::SeqCst);
+        let r_same = check_github_release(Some(&url)).await;
+        assert_eq!(r_same.status, "up_to_date");
+        assert!(r_same.up_to_date);
+        assert!(!r_same.update_available);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn colab_vlm_always_visible_and_transparently_auto_wakes_and_proxies() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockGateState {
+            stage: std::sync::Mutex<String>,
+            vlm_state: std::sync::Mutex<String>,
+            status_calls: AtomicUsize,
+            wake_calls: AtomicUsize,
+            vlm_load_calls: AtomicUsize,
+            chat_calls: AtomicUsize,
+            last_wake_body: std::sync::Mutex<Option<serde_json::Value>>,
+        }
+        let gate_state = Arc::new(MockGateState {
+            stage: std::sync::Mutex::new("sleeping".to_string()),
+            vlm_state: std::sync::Mutex::new("unloaded".to_string()),
+            status_calls: AtomicUsize::new(0),
+            wake_calls: AtomicUsize::new(0),
+            vlm_load_calls: AtomicUsize::new(0),
+            chat_calls: AtomicUsize::new(0),
+            last_wake_body: std::sync::Mutex::new(None),
+        });
+
+        let gs_status = Arc::clone(&gate_state);
+        let gs_wake = Arc::clone(&gate_state);
+        let gs_load = Arc::clone(&gate_state);
+        let gs_chat = Arc::clone(&gate_state);
+
+        let mock_gate = Router::new()
+            .route(
+                "/_gate/status",
+                get(move || {
+                    let gs = Arc::clone(&gs_status);
+                    async move {
+                        gs.status_calls.fetch_add(1, Ordering::SeqCst);
+                        let mut st = gs.stage.lock().unwrap();
+                        let cur = st.clone();
+                        if *st == "allocating" {
+                            *st = "ready".to_string();
+                        }
+                        let vs = gs.vlm_state.lock().unwrap().clone();
+                        Json(serde_json::json!({
+                            "state": cur,
+                            "profile": "minimax-h3-studio",
+                            "vlm": {
+                                "model": "qwen3.8-27b-heretic",
+                                "context": 131072,
+                                "state": vs
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/_gate/wake",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let gs = Arc::clone(&gs_wake);
+                    async move {
+                        gs.wake_calls.fetch_add(1, Ordering::SeqCst);
+                        *gs.last_wake_body.lock().unwrap() = Some(body);
+                        *gs.stage.lock().unwrap() = "allocating".to_string();
+                        (
+                            StatusCode::ACCEPTED,
+                            Json(serde_json::json!({ "joined": false, "state": "allocating" })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/_gate/vlm/load",
+                post(move || {
+                    let gs = Arc::clone(&gs_load);
+                    async move {
+                        gs.vlm_load_calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        *gs.vlm_state.lock().unwrap() = "ready".to_string();
+                        Json(serde_json::json!({
+                            "model": "qwen3.8-27b-heretic",
+                            "context": 131072,
+                            "state": "ready"
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let gs = Arc::clone(&gs_chat);
+                    async move {
+                        gs.chat_calls.fetch_add(1, Ordering::SeqCst);
+                        let model = body["model"].as_str().unwrap_or("").to_string();
+                        Json(serde_json::json!({
+                            "id": "chatcmpl-mock",
+                            "object": "chat.completion",
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "hello from colab 27b" },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12 }
+                        }))
+                    }
+                }),
+            );
+
+        let gate_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gate_addr = gate_listener.local_addr().unwrap();
+        let gate_server = tokio::spawn(async move {
+            let _ = axum::serve(gate_listener, mock_gate).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mira-colab-e2e-{}", Uuid::new_v4()));
+        let outputs_dir = dir.join("outputs");
+        std::fs::create_dir_all(&outputs_dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+        std::fs::write(&cfg_path, include_str!("../../mira.example.toml")).unwrap();
+
+        let mut cfg = MiraConfig::load_or_default(&cfg_path).unwrap();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().into_owned();
+        cfg.storage.voices_dir = dir.join("voices").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+        cfg.nodes.insert(
+            "colab".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: "colab_gate".to_string(),
+                base_url: Some(format!("http://{gate_addr}")),
+                accelerator_order: Some(vec!["G4".to_string(), "A100".to_string()]),
+                fallback_timeout_secs: Some(45),
+                idle_timeout_min: Some(10),
+                ..Default::default()
+            },
+        );
+
+        let state = make_test_state(&dir, cfg.clone(), cfg_path, Some(Duration::from_millis(15)));
+
+        let mira_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mira_addr = mira_listener.local_addr().unwrap();
+        let app = build_router(state);
+        let mira_server = tokio::spawn(async move {
+            let _ = axum::serve(mira_listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{mira_addr}");
+
+        let models_resp: serde_json::Value = client
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(gate_state.status_calls.load(Ordering::SeqCst), 0);
+        let heretic = models_resp["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "colab/qwen3.8-27b-heretic")
+            .expect("colab/qwen3.8-27b-heretic must always be listed when colab node is enabled");
+        assert_eq!(heretic["owned_by"], "colab-vlm");
+        assert_eq!(heretic["on_demand"], true);
+
+        // GET /v1/models/{*id} returns Colab model object with ZERO cold-start and ZERO gate calls
+        let single_model: serde_json::Value = client
+            .get(format!("{base}/v1/models/colab/qwen3.8-27b-heretic"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(single_model["id"], "colab/qwen3.8-27b-heretic");
+        assert_eq!(single_model["object"], "model");
+        assert_eq!(gate_state.status_calls.load(Ordering::SeqCst), 0);
+
+        let ver: serde_json::Value = client
+            .get(format!("{base}/api/version"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ver["name"], "Mira");
+        assert_eq!(ver["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(ver["slogan_zh"], MIRA_SLOGAN_ZH);
+        assert_eq!(ver["slogan_en"], MIRA_SLOGAN_EN);
+        assert_eq!(ver["license"], "MIT");
+
+        let charts: serde_json::Value = client
+            .get(format!("{base}/api/overview/charts"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(charts["memory_series"].is_array());
+        assert!(charts["llm_series"].is_array());
+        assert!(charts["modality_counts"].is_array());
+
+        let nodes_json: serde_json::Value = client
+            .get(format!("{base}/api/nodes"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let colab_view = nodes_json["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "colab")
+            .unwrap();
+        assert_eq!(
+            colab_view["accelerator_order"],
+            serde_json::json!(["G4", "A100"])
+        );
+        assert_eq!(colab_view["fallback_timeout_secs"], 45);
+        assert_eq!(colab_view["idle_timeout_min"], 10);
+
+        let empty_music = client
+            .post(format!("{base}/api/prompts/music"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({ "idea": "   " }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(empty_music.status(), StatusCode::BAD_REQUEST);
+
+        let req_body = serde_json::json!({
+            "model": "colab/qwen3.8-27b-heretic",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": false
+        });
+        let (r1, r2) = tokio::join!(
+            client
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth(&cfg.server.api_key)
+                .json(&req_body)
+                .send(),
+            client
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth(&cfg.server.api_key)
+                .json(&req_body)
+                .send(),
+        );
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r2.status(), StatusCode::OK);
+        let j1: serde_json::Value = r1.json().await.unwrap();
+        let j2: serde_json::Value = r2.json().await.unwrap();
+        assert_eq!(j1["model"], "qwen3.8-27b-heretic");
+        assert_eq!(
+            j1["choices"][0]["message"]["content"],
+            "hello from colab 27b"
+        );
+        assert_eq!(
+            j2["choices"][0]["message"]["content"],
+            "hello from colab 27b"
+        );
+
+        assert_eq!(gate_state.wake_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(gate_state.vlm_load_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(gate_state.chat_calls.load(Ordering::SeqCst), 2);
+        let wake_body = gate_state.last_wake_body.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            wake_body["accelerator_order"],
+            serde_json::json!(["G4", "A100"])
+        );
+        assert_eq!(wake_body["fallback_timeout_secs"], 45);
+        assert_eq!(wake_body["idle_timeout_min"], 10);
+
+        let models_after: serde_json::Value = client
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let heretic_after = models_after["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "colab/qwen3.8-27b-heretic")
+            .unwrap();
+        assert_eq!(heretic_after["on_demand"], false);
+
+        mira_server.abort();
+        gate_server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn colab_comfyui_image_and_video_dispatch_and_catalog_crud_work_end_to_end() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockComfyGate {
+            stage: std::sync::Mutex<String>,
+            vlm_state: std::sync::Mutex<String>,
+            wake_calls: AtomicUsize,
+            vlm_sleep_calls: AtomicUsize,
+            upload_calls: AtomicUsize,
+            prompts: std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
+        }
+        let gate = Arc::new(MockComfyGate {
+            stage: std::sync::Mutex::new("sleeping".to_string()),
+            vlm_state: std::sync::Mutex::new("ready".to_string()),
+            wake_calls: AtomicUsize::new(0),
+            vlm_sleep_calls: AtomicUsize::new(0),
+            upload_calls: AtomicUsize::new(0),
+            prompts: std::sync::Mutex::new(std::collections::HashMap::new()),
+        });
+
+        let g_status = Arc::clone(&gate);
+        let g_wake = Arc::clone(&gate);
+        let g_sleep = Arc::clone(&gate);
+        let g_upload = Arc::clone(&gate);
+        let g_prompt = Arc::clone(&gate);
+        let g_hist = Arc::clone(&gate);
+
+        let mock_gate = Router::new()
+            .route(
+                "/_gate/status",
+                get(move || {
+                    let g = Arc::clone(&g_status);
+                    async move {
+                        let mut st = g.stage.lock().unwrap();
+                        let cur = st.clone();
+                        if *st == "allocating" {
+                            *st = "ready".to_string();
+                        }
+                        let vs = g.vlm_state.lock().unwrap().clone();
+                        Json(serde_json::json!({
+                            "state": cur,
+                            "profile": "minimax-h3-studio",
+                            "accelerator": "A100",
+                            "models": { "on_demand": [], "fetching": [], "fetch_error": "" },
+                            "vlm": { "model": "qwen3.8-27b-heretic", "context": 131072, "state": vs }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/_gate/profiles",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "default": "minimax-h3-studio",
+                        "profiles": [{
+                            "id": "minimax-h3-studio",
+                            "workflows": [{ "id": "image-t2i", "title": "MiniMax H3 Image", "size_gb": 45.18 }]
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/_gate/wake",
+                post(move |Json(_body): Json<serde_json::Value>| {
+                    let g = Arc::clone(&g_wake);
+                    async move {
+                        g.wake_calls.fetch_add(1, Ordering::SeqCst);
+                        *g.stage.lock().unwrap() = "allocating".to_string();
+                        (
+                            StatusCode::ACCEPTED,
+                            Json(serde_json::json!({ "state": "allocating" })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/_gate/vlm/sleep",
+                post(move || {
+                    let g = Arc::clone(&g_sleep);
+                    async move {
+                        g.vlm_sleep_calls.fetch_add(1, Ordering::SeqCst);
+                        *g.vlm_state.lock().unwrap() = "sleeping".to_string();
+                        Json(serde_json::json!({ "state": "sleeping" }))
+                    }
+                }),
+            )
+            .route(
+                "/system_stats",
+                get(|| async { Json(serde_json::json!({ "system": {} })) }),
+            )
+            .route(
+                "/object_info/CLIPLoader",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "CLIPLoader": {
+                            "input": {
+                                "required": {
+                                    "clip_name": [[crate::colab::H3_CLIP_INT8]]
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/upload/image",
+                post(move |_body: Bytes| {
+                    let g = Arc::clone(&g_upload);
+                    async move {
+                        g.upload_calls.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({ "name": "uploaded_ref.png", "subfolder": "" }))
+                    }
+                }),
+            )
+            .route(
+                "/prompt",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let g = Arc::clone(&g_prompt);
+                    async move {
+                        let pid = body["prompt_id"].as_str().unwrap_or("p1").to_string();
+                        g.prompts.lock().unwrap().insert(pid.clone(), body);
+                        Json(serde_json::json!({ "prompt_id": pid }))
+                    }
+                }),
+            )
+            .route(
+                "/history/{prompt_id}",
+                get(move |Path(pid): Path<String>| {
+                    let g = Arc::clone(&g_hist);
+                    async move {
+                        let map = g.prompts.lock().unwrap();
+                        if let Some(sub) = map.get(&pid) {
+                            let is_video = sub["partial_execution_targets"]
+                                .as_array()
+                                .is_some_and(|a| a.iter().any(|x| x == "92"));
+                            let (nid, fname) = if is_video {
+                                ("92", "out_00001.mp4")
+                            } else {
+                                ("9", "out_00001.png")
+                            };
+                            Json(serde_json::json!({
+                                pid: {
+                                    "status": { "status_str": "success" },
+                                    "outputs": {
+                                        nid: {
+                                            "images": [{
+                                                "filename": fname,
+                                                "subfolder": "",
+                                                "type": "output"
+                                            }]
+                                        }
+                                    }
+                                }
+                            }))
+                        } else {
+                            Json(serde_json::json!({}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/view",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/octet-stream"),
+                        )],
+                        b"\x89PNG\r\n\x1a\nmock-media-bytes".to_vec(),
+                    )
+                }),
+            );
+
+        let gate_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gate_addr = gate_listener.local_addr().unwrap();
+        let gate_server = tokio::spawn(async move {
+            let _ = axum::serve(gate_listener, mock_gate).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mira-p3-e2e-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outputs_dir = dir.join("outputs");
+        std::fs::create_dir_all(&outputs_dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "test-p3-key".to_string();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().to_string();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().to_string();
+        cfg.nodes.insert(
+            "colab".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: KIND_COLAB_GATE.to_string(),
+                base_url: Some(format!("http://{gate_addr}")),
+                model_cache_dir: Some(dir.join("colab-state").to_string_lossy().to_string()),
+                accelerator_order: Some(vec!["A100".to_string()]),
+                fallback_timeout_secs: Some(30),
+                idle_timeout_min: Some(10),
+                ..Default::default()
+            },
+        );
+        std::fs::create_dir_all(dir.join("colab-state")).unwrap();
+
+        let state = make_test_state(&dir, cfg.clone(), cfg_path, Some(Duration::from_millis(10)));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. Dispatch Colab Image T2I (async)
+        let img_res: serde_json::Value = client
+            .post(format!("{base}/api/images/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "colab",
+                "model": "colab/minimax-h3-image",
+                "prompt": "editorial ceramic teacup in morning sunlight",
+                "width": 1024,
+                "height": 1024,
+                "steps": 6
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let img_job_id = img_res["job_id"].as_str().unwrap().to_string();
+
+        for _ in 0..80 {
+            let st: serde_json::Value = client
+                .get(format!("{base}/api/jobs/{img_job_id}"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st["status"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gate.wake_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(gate.vlm_sleep_calls.load(Ordering::SeqCst), 1);
+        assert!(outputs_dir.join(&img_job_id).join("output.png").is_file());
+        let img_meta: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(outputs_dir.join(&img_job_id).join("metadata.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(img_meta["node"], "colab");
+        assert_eq!(img_meta["accelerator"], "A100");
+        assert_eq!(img_meta["clip_encoder"], crate::colab::H3_CLIP_INT8);
+
+        // 1b. OpenAI sync /v1/images/generations?wait=true with b64_json returns standard {created, data:[{b64_json}]}
+        let sync_b64_resp = client
+            .post(format!("{base}/v1/images/generations?wait=true"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "colab",
+                "model": "colab/minimax-h3-image",
+                "prompt": "sunlit stoneware mug",
+                "response_format": "b64_json"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sync_b64_resp.status(), StatusCode::OK);
+        let sync_b64: serde_json::Value = sync_b64_resp.json().await.unwrap();
+        assert!(sync_b64["created"].is_i64());
+        let b64_str = sync_b64["data"][0]["b64_json"].as_str().unwrap();
+        assert_eq!(
+            crate::colab::decode_base64_image(b64_str).unwrap(),
+            b"\x89PNG\r\n\x1a\nmock-media-bytes"
+        );
+
+        // 1c. OpenAI sync body {"sync": true, "response_format": "url"} returns {created, data:[{url}]}
+        let sync_url_resp = client
+            .post(format!("{base}/v1/images/generations"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "colab",
+                "model": "colab/minimax-h3-image",
+                "prompt": "morning light on linen",
+                "sync": true,
+                "response_format": "url"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sync_url_resp.status(), StatusCode::OK);
+        let sync_url: serde_json::Value = sync_url_resp.json().await.unwrap();
+        assert!(
+            sync_url["data"][0]["url"]
+                .as_str()
+                .unwrap()
+                .ends_with("/output.png")
+        );
+
+        // 2. Dispatch Colab Sulphur-3 I2V with base64 reference image
+        let vid_res: serde_json::Value = client
+            .post(format!("{base}/api/videos/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "colab",
+                "model": "colab/sulphur-3",
+                "prompt": "ocean waves at golden hour with gentle surf audio",
+                "width": 1280,
+                "height": 704,
+                "num_frames": 121,
+                "steps": 8,
+                "input_image_base64": "data:image/png;base64,iVBORw0KGgo="
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let vid_job_id = vid_res["job_id"].as_str().unwrap().to_string();
+        for _ in 0..80 {
+            let st: serde_json::Value = client
+                .get(format!("{base}/api/jobs/{vid_job_id}"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st["status"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gate.upload_calls.load(Ordering::SeqCst), 1);
+        assert!(outputs_dir.join(&vid_job_id).join("output.mp4").is_file());
+        assert!(outputs_dir.join(&vid_job_id).join("ref.png").is_file());
+        let vid_meta: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(outputs_dir.join(&vid_job_id).join("metadata.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(vid_meta["model"], "colab/sulphur-3");
+        assert_eq!(vid_meta["has_input_image"], true);
+        assert_eq!(vid_meta["num_frames"], 124);
+
+        // 3. Unified Model Catalog CRUD + validation
+        let add_bad = client
+            .post(format!("{base}/api/catalog/add"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "wsl_cuda",
+                "modality": "image",
+                "repo_or_url": "../evil;rm -rf /",
+                "download_now": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add_bad.status(), StatusCode::BAD_REQUEST);
+
+        let add_ok: serde_json::Value = client
+            .post(format!("{base}/api/catalog/add"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "wsl_cuda",
+                "modality": "image",
+                "repo_or_url": "black-forest-labs/FLUX.1-schnell",
+                "name": "FLUX.1 Schnell",
+                "default_steps": 4,
+                "default_guidance": 0.0,
+                "download_now": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(add_ok["ok"], true);
+        assert_eq!(add_ok["model"]["id"], "black-forest-labs/FLUX.1-schnell");
+
+        let cat: serde_json::Value = client
+            .get(format!("{base}/api/catalog"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cat["summary"]["custom_count"], 1);
+        assert!(
+            cat["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "black-forest-labs/FLUX.1-schnell" && m["source"] == "custom")
+        );
+
+        let del_ok: serde_json::Value = client
+            .delete(format!(
+                "{base}/api/catalog/item?node=wsl_cuda&id=black-forest-labs/FLUX.1-schnell&delete_files=false"
+            ))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(del_ok["ok"], true);
+        assert_eq!(del_ok["removed_custom"], true);
+
+        let cat_after: serde_json::Value = client
+            .get(format!("{base}/api/catalog"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cat_after["summary"]["custom_count"], 0);
+
+        server.abort();
+        gate_server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn openai_models_get_and_unknown_v1_routes_never_cold_start_and_return_structured_errors()
+    {
+        let dir = std::env::temp_dir().join(format!("mira-oai-parity-{}", Uuid::new_v4()));
+        let models_root = dir.join("models");
+        let fake_model_dir = models_root.join("community").join("Fake-Flint-7B");
+        std::fs::create_dir_all(&fake_model_dir).unwrap();
+        std::fs::write(
+            fake_model_dir.join("config.json"),
+            r#"{"model_type":"flint"}"#,
+        )
+        .unwrap();
+        std::fs::write(fake_model_dir.join("model.safetensors"), b"fake").unwrap();
+        std::fs::write(fake_model_dir.join("tokenizer.json"), "{}").unwrap();
+        std::fs::write(fake_model_dir.join("tokenizer_config.json"), "{}").unwrap();
+
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "mira-oai-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        // Point splash_bin to a non-existent binary: any cold-start attempt would fail or be noticeable!
+        cfg.llm.splash_bin = dir
+            .join("does-not-exist-splash")
+            .to_string_lossy()
+            .into_owned();
+        cfg.llm.models_root = models_root.to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+
+        let state = make_test_state(&dir, cfg.clone(), dir.join("mira.toml"), None);
+        let arbiter_ref = Arc::clone(&state.arbiter);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. GET /v1/models/{id} returns OpenAI model object with 200 OK without acquiring Splash
+        let found = client
+            .get(format!("{base}/v1/models/local/Fake-Flint-7B"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(found.status(), StatusCode::OK);
+        let found_json: serde_json::Value = found.json().await.unwrap();
+        assert_eq!(found_json["id"], "local/Fake-Flint-7B");
+        assert_eq!(found_json["object"], "model");
+        assert_eq!(found_json["owned_by"], "splash");
+
+        // 2. GET /v1/models/{unknown} returns structured 404 without cold-start
+        let missing = client
+            .get(format!("{base}/v1/models/acme/does-not-exist"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let missing_json: serde_json::Value = missing.json().await.unwrap();
+        assert_eq!(missing_json["error"]["code"], "model_not_found");
+        assert_eq!(missing_json["error"]["type"], "not_found_error");
+        assert_eq!(missing_json["error"]["retryable"], false);
+        assert!(missing_json["error"]["hint"].is_string());
+
+        // 3. GET /v1/unknown-route returns structured 404 without cold-start
+        let unknown_get = client
+            .get(format!("{base}/v1/not-a-real-endpoint"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown_get.status(), StatusCode::NOT_FOUND);
+        let ug_json: serde_json::Value = unknown_get.json().await.unwrap();
+        assert_eq!(ug_json["error"]["code"], "endpoint_not_found");
+
+        // 4. GET /v1/chat/completions returns 405 Method Not Allowed without cold-start
+        let wrong_method = client
+            .get(format!("{base}/v1/chat/completions"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let wm_json: serde_json::Value = wrong_method.json().await.unwrap();
+        assert_eq!(wm_json["error"]["code"], "method_not_allowed");
+
+        // 5. Invalid response_format on /v1/audio/speech and /v1/images/generations rejected cleanly with 400
+        let bad_speech = client
+            .post(format!("{base}/v1/audio/speech"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "input": "hello",
+                "response_format": "ogg"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_speech.status(), StatusCode::BAD_REQUEST);
+        let bs_json: serde_json::Value = bad_speech.json().await.unwrap();
+        assert_eq!(bs_json["error"]["code"], "invalid_response_format");
+
+        let bad_img_fmt = client
+            .post(format!("{base}/v1/images/generations"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "prompt": "test",
+                "response_format": "bmp"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_img_fmt.status(), StatusCode::BAD_REQUEST);
+
+        // Verify arbiter never loaded/spawned the local model during any of the read-only probes
+        let snaps = arbiter_ref.model_snapshots(false).await;
+        assert!(
+            snaps
+                .iter()
+                .all(|s| s.state != crate::arbiter::ResidencyState::Loaded),
+            "read-only /v1/models and unknown GET /v1/* probes must never cold-start Splash"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn serialized_config_persistence_prevents_lost_updates_between_pin_and_nodes() {
+        let dir = std::env::temp_dir().join(format!("mira-cfg-serial-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+        std::fs::write(&cfg_path, include_str!("../../mira.example.toml")).unwrap();
+
+        let mut cfg = MiraConfig::load_or_default(&cfg_path).unwrap();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+
+        let state = make_test_state(&dir, cfg.clone(), cfg_path.clone(), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state_for_pin = Arc::clone(&state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Fire concurrent pin persistence and node creation
+        let (pin_res, node_res) = tokio::join!(
+            state_for_pin.persist_pinned_models_serialized(vec!["acme/pinned-model".to_string()]),
+            client
+                .post(format!("{base}/api/nodes"))
+                .bearer_auth(&cfg.server.api_key)
+                .json(&serde_json::json!({
+                    "id": "rtx_second",
+                    "kind": "remote_ssh",
+                    "ssh_host": "second-gpu",
+                    "enabled": true
+                }))
+                .send()
+        );
+        pin_res.unwrap();
+        assert_eq!(node_res.unwrap().status(), StatusCode::OK);
+
+        // Both mutations MUST survive on disk with zero Lost-Update!
+        let reloaded = MiraConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(
+            reloaded.llm.pinned_models,
+            vec!["acme/pinned-model".to_string()]
+        );
+        assert!(reloaded.nodes.contains_key("rtx_second"));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn zero_trust_local_boundary_blocks_bypass_cors_csrf_and_symlink_escape() {
+        assert!(is_loopback_host("127.0.0.1:8003"));
+        assert!(is_loopback_host("localhost:8003"));
+        assert!(is_loopback_host("[::1]:8003"));
+        assert!(!is_loopback_host("localhost.evil.com:8003"));
+        assert!(!is_loopback_host("127.0.0.1.evil.com"));
+
+        assert!(is_valid_loopback_origin("http://127.0.0.1:8003"));
+        assert!(is_valid_loopback_origin("http://localhost:8003"));
+        assert!(is_valid_loopback_origin("http://[::1]:8003"));
+        assert!(!is_valid_loopback_origin("http://localhost.evil.com"));
+        assert!(!is_valid_loopback_origin("https://attacker.example"));
+
+        let dir = std::env::temp_dir().join(format!("mira-sec-{}", Uuid::new_v4()));
+        let outputs_dir = dir.join("outputs");
+        let job_dir = outputs_dir.join("job-sec1");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        let ok_file = job_dir.join("ok.txt");
+        std::fs::write(&ok_file, b"hello").unwrap();
+        let outside_secret = dir.join("secret.txt");
+        std::fs::write(&outside_secret, b"TOP_SECRET").unwrap();
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(&outside_secret, job_dir.join("escape.txt"));
+        }
+
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "mira-secret-unit-key".to_string();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+
+        let state = make_test_state(&dir, cfg.clone(), dir.join("mira.toml"), None);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        assert_eq!(
+            client
+                .get(format!("{base}/api/version"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/artifacts/job-sec1/ok.txt"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/models"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let evil = client
+            .get(format!("{base}/api/nodes"))
+            .header(header::ORIGIN, "http://localhost.evil.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            evil.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+
+        let idx = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(idx.status(), StatusCode::OK);
+        assert!(idx.headers().get(header::CONTENT_SECURITY_POLICY).is_some());
+        let set_cookie = idx
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("GET / on loopback must set session cookie")
+            .to_string();
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        let ver_cookie = client
+            .get(format!("{base}/api/version"))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ver_cookie.status(), StatusCode::OK);
+        let models_cookie = client
+            .get(format!("{base}/v1/models"))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(models_cookie.status(), StatusCode::OK);
+        let art_cookie = client
+            .get(format!("{base}/api/artifacts/job-sec1/ok.txt"))
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(art_cookie.status(), StatusCode::OK);
+
+        let csrf = client
+            .get(format!("{base}/api/version"))
+            .header(header::COOKIE, &cookie_pair)
+            .header(header::ORIGIN, "http://localhost.evil.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf.status(), StatusCode::UNAUTHORIZED);
+
+        let rebind = client
+            .get(format!("{base}/api/version"))
+            .header(header::COOKIE, &cookie_pair)
+            .header(header::HOST, "attacker.example:8003")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebind.status(), StatusCode::UNAUTHORIZED);
+
+        let get_prune = client
+            .get(format!("{base}/api/wsl/cache?prune=true"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_prune.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        #[cfg(unix)]
+        {
+            let escape = client
+                .get(format!("{base}/api/artifacts/job-sec1/escape.txt"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(escape.status(), StatusCode::FORBIDDEN);
+        }
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_dom_proxy_head_detects_vision_and_validates_model() {
+        let text_only = br#"{"model":"org/m1","stream":true,"stream_options":{"include_usage":true},"reasoning_effort":"none","messages":[{"role":"user","content":"please explain image_url format"}]}"#;
+        let ProxyBodyParsed::Object(head) = serde_json::from_slice(text_only).unwrap() else {
+            panic!("expected object");
+        };
+        assert_eq!(head.model, ModelField::Valid("org/m1".into()));
+        assert_eq!(head.stream, Some(true));
+        assert!(head.has_stream_options);
+        assert!(head.has_reasoning_effort);
+        assert!(
+            !head.has_vision,
+            "plain text mentioning image_url must not trigger vision modality"
+        );
+
+        let vision_req = br#"{"model":"org/vlm","messages":[{"role":"user","content":[{"type":"text","text":"describe"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}"#;
+        let ProxyBodyParsed::Object(vhead) = serde_json::from_slice(vision_req).unwrap() else {
+            panic!("expected object");
+        };
+        assert!(vhead.has_vision);
+        assert!(!vhead.has_stream_options);
+        assert!(!vhead.has_reasoning_effort);
+
+        let bad_model = br#"{"model":123,"messages":[]}"#;
+        let ProxyBodyParsed::Object(bhead) = serde_json::from_slice(bad_model).unwrap() else {
+            panic!("expected object");
+        };
+        assert_eq!(bhead.model, ModelField::InvalidType);
+    }
+
+    #[tokio::test]
+    async fn instrumented_stream_measures_first_content_delta_and_extracts_usage_on_drop() {
+        assert!(!sse_line_has_content_delta(": keepalive"));
+        assert!(!sse_line_has_content_delta(""));
+        assert!(!sse_line_has_content_delta("data: [DONE]"));
+        assert!(!sse_line_has_content_delta(
+            r#"data: {"choices":[{"delta":{"role":"assistant","content":""}}]}"#
+        ));
+        assert!(sse_line_has_content_delta(
+            r#"data: {"choices":[{"delta":{"reasoning_content":"think"}}]}"#
+        ));
+        assert!(sse_line_has_content_delta(
+            r#"data: {"choices":[{"delta":{"content":"hello"}}]}"#
+        ));
+
+        let dir = std::env::temp_dir().join(format!("mira-stream-drop-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+
+        let chunks: Vec<Result<Bytes, reqwest::Error>> = vec![
+            Ok(Bytes::from_static(b": keepalive\n\n")),
+            Ok(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            )),
+            Ok(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+            )),
+            Ok(Bytes::from_static(
+                b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":34}}\n\n",
+            )),
+            Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+        ];
+        let guard = InflightGuard {
+            arbiter: None,
+            colab_vlm_lease: None,
+            ledger: Arc::clone(&ledger),
+            node: MAC_LOCAL_ID.to_string(),
+            model: "test/model".to_string(),
+            modality: "chat".to_string(),
+            started: Instant::now(),
+            created_at: Utc::now().to_rfc3339(),
+            ttft_ms: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            tok_per_sec: None,
+            status_ok: true,
+            released: false,
+        };
+        let mut stream = InstrumentedStream::new(futures_util::stream::iter(chunks), guard, true);
+        let _ = stream.next().await;
+        assert!(stream.guard.ttft_ms.is_none());
+        let _ = stream.next().await;
+        assert!(stream.guard.ttft_ms.is_none());
+        let _ = stream.next().await;
+        assert!(stream.guard.ttft_ms.is_some());
+        let _ = stream.next().await;
+        drop(stream);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let jobs = ledger.list_jobs_async(10, None).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].prompt_tokens, Some(12));
+        assert_eq!(jobs[0].completion_tokens, Some(34));
+        assert!(jobs[0].ttft_ms.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn artifact_range_streaming_supports_206_partial_content_and_416() {
+        let dir = std::env::temp_dir().join(format!("mira-range-test-{}", Uuid::new_v4()));
+        let outputs_dir = dir.join("outputs");
+        let job_dir = outputs_dir.join("job-range-1");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        let payload: Vec<u8> = (0u8..100u8).collect();
+        std::fs::write(job_dir.join("clip.bin"), &payload).unwrap();
+
+        let cfg_path = dir.join("mira.toml");
+        std::fs::write(&cfg_path, include_str!("../../mira.example.toml")).unwrap();
+        let mut cfg = MiraConfig::load_or_default(&cfg_path).unwrap();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().into_owned();
+        cfg.storage.voices_dir = dir.join("voices").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+
+        let state = make_test_state(&dir, cfg.clone(), cfg_path, None);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{addr}/api/artifacts/job-range-1/clip.bin");
+
+        let unauth = client.get(&url).send().await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let full = client
+            .get(&url)
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(
+            full.headers()
+                .get(header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(full.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+        let r1 = client
+            .get(&url)
+            .bearer_auth(&cfg.server.api_key)
+            .header(header::ORIGIN, "http://127.0.0.1:8003")
+            .header(header::RANGE, "bytes=10-25")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r1.headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 10-25/100")
+        );
+        assert_eq!(
+            r1.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://127.0.0.1:8003")
+        );
+        assert_eq!(r1.bytes().await.unwrap().as_ref(), &payload[10..=25]);
+
+        let r2 = client
+            .get(&url)
+            .bearer_auth(&cfg.server.api_key)
+            .header(header::RANGE, "bytes=90-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r2.headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 90-99/100")
+        );
+        assert_eq!(r2.bytes().await.unwrap().as_ref(), &payload[90..]);
+
+        let r3 = client
+            .get(&url)
+            .bearer_auth(&cfg.server.api_key)
+            .header(header::RANGE, "bytes=-5")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r3.headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 95-99/100")
+        );
+        assert_eq!(r3.bytes().await.unwrap().as_ref(), &payload[95..]);
+
+        let r416 = client
+            .get(&url)
+            .bearer_auth(&cfg.server.api_key)
+            .header(header::RANGE, "bytes=200-300")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            r416.headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes */100")
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn route_scoped_body_limit_blocks_17mb_on_control_but_allows_on_media_route() {
+        let dir = std::env::temp_dir().join(format!("mira-body-limit-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "mira-limit-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+
+        let state = make_test_state(&dir, cfg.clone(), dir.join("mira.toml"), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+        let big_body = vec![b'a'; 17 * 1024 * 1024];
+
+        // Control endpoint (/api/nodes) enforces 16 MB limit -> 413 Payload Too Large
+        let ctrl_resp = client
+            .post(format!("{base}/api/nodes"))
+            .bearer_auth(&cfg.server.api_key)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(big_body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ctrl_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Media endpoint (/api/images/generate) allows up to 160 MB -> NOT 413 (fails JSON parse with 400/422)
+        let media_resp = client
+            .post(format!("{base}/api/images/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(big_body)
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(
+            media_resp.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "media route must allow >16MB up to 160MB"
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mira_error_response_includes_cors_for_loopback_origin() {
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8003"),
+        );
+        let resp = MiraError::unauthorized("missing token").into_response_with_cors(&req_headers);
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://127.0.0.1:8003")
+        );
+    }
+}

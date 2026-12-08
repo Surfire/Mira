@@ -1127,4 +1127,193 @@ mod tests {
         let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
         let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
     }
+
+    #[tokio::test]
+    async fn delete_job_is_linearizable_and_removes_associated_workflows() {
+        let tmp = std::env::temp_dir().join(format!("mira-del-lin-{}.db", uuid::Uuid::new_v4()));
+        let ledger = Ledger::open(&tmp).unwrap();
+        let now = Utc::now().to_rfc3339();
+        ledger
+            .record_job(JobRecord {
+                id: "wf-del-1".into(),
+                modality: "workflow".into(),
+                node: "wsl_cuda".into(),
+                model: "test.py".into(),
+                status: "succeeded".into(),
+                created_at: now.clone(),
+                finished_at: Some(now.clone()),
+                duration_ms: Some(250),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: Some(0.25),
+                estimated_cu: None,
+                artifact_path: None,
+                summary: None,
+                error: None,
+            })
+            .await;
+        ledger
+            .record_workflow(WorkflowRecord {
+                id: "wfr-del-1".into(),
+                job_id: "wf-del-1".into(),
+                name: "test.py".into(),
+                node: "wsl_cuda".into(),
+                script_source: "print(1)".into(),
+                args_json: "[]".into(),
+                status: "succeeded".into(),
+                created_at: now,
+                duration_ms: Some(250),
+                artifact_dir: None,
+            })
+            .await;
+
+        // Synchronous delete_job waits for writer ack -> ZERO sleep needed for linearizable read!
+        ledger.delete_job("wf-del-1").await;
+        assert!(ledger.list_jobs(10, None).unwrap().is_empty());
+        assert!(ledger.list_workflows(10).unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_async_writes_and_summary_aggregates_accurately() {
+        let tmp = std::env::temp_dir().join(format!("mira-flush-agg-{}.db", uuid::Uuid::new_v4()));
+        let ledger = Ledger::open(&tmp).unwrap();
+        let now = Utc::now();
+        let old_ts = (now - chrono::Duration::hours(48)).to_rfc3339();
+        let recent_ts = now.to_rfc3339();
+
+        // Fire-and-forget writes that MUST be committed after shutdown().await
+        ledger.record_job_async(JobRecord {
+            id: "chat-old".into(),
+            modality: "chat".into(),
+            node: "mac_local".into(),
+            model: "qwen".into(),
+            status: "succeeded".into(),
+            created_at: old_ts,
+            finished_at: Some(recent_ts.clone()),
+            duration_ms: Some(1000),
+            ttft_ms: Some(100),
+            prompt_tokens: Some(50),
+            completion_tokens: Some(200),
+            tok_per_sec: Some(100.0),
+            rtf: None,
+            peak_vram_mb: None,
+            avg_power_w: None,
+            gpu_seconds: Some(1.0),
+            estimated_cu: None,
+            artifact_path: None,
+            summary: None,
+            error: None,
+        });
+        ledger.record_job_async(JobRecord {
+            id: "chat-new".into(),
+            modality: "chat".into(),
+            node: "mac_local".into(),
+            model: "qwen".into(),
+            status: "succeeded".into(),
+            created_at: recent_ts.clone(),
+            finished_at: Some(recent_ts.clone()),
+            duration_ms: Some(2000),
+            ttft_ms: Some(200),
+            prompt_tokens: Some(80),
+            completion_tokens: Some(300),
+            tok_per_sec: Some(200.0),
+            rtf: None,
+            peak_vram_mb: None,
+            avg_power_w: None,
+            gpu_seconds: Some(2.0),
+            estimated_cu: None,
+            artifact_path: None,
+            summary: None,
+            error: None,
+        });
+        ledger.record_job_async(JobRecord {
+            id: "img-fail".into(),
+            modality: "image".into(),
+            node: "wsl_cuda".into(),
+            model: "z".into(),
+            status: "failed".into(),
+            created_at: recent_ts.clone(),
+            finished_at: Some(recent_ts.clone()),
+            duration_ms: Some(500),
+            ttft_ms: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            tok_per_sec: None,
+            rtf: None,
+            peak_vram_mb: None,
+            avg_power_w: None,
+            gpu_seconds: Some(0.5),
+            estimated_cu: None,
+            artifact_path: None,
+            summary: None,
+            error: Some("oom".into()),
+        });
+        ledger.record_telemetry_async(TelemetrySample {
+            ts: recent_ts.clone(),
+            node: "mac_local".into(),
+            mem_used_mb: 16_384.0,
+            mem_total_mb: 65_536.0,
+            gpu_util_pct: Some(55.0),
+            temp_c: None,
+            power_w: None,
+        });
+        ledger.record_telemetry_async(TelemetrySample {
+            ts: (now - chrono::Duration::hours(96)).to_rfc3339(),
+            node: "mac_local".into(),
+            mem_used_mb: 8_192.0,
+            mem_total_mb: 65_536.0,
+            gpu_util_pct: None,
+            temp_c: None,
+            power_w: None,
+        });
+
+        ledger.shutdown().await;
+
+        let summary = ledger.summary().unwrap();
+        assert_eq!(summary.total_jobs, 3);
+        assert_eq!(summary.last_24h_jobs, 2);
+        assert_eq!(summary.total_completion_tokens, 500);
+        assert!((summary.total_gpu_seconds - 3.5).abs() < 1e-6);
+        assert_eq!(summary.avg_tok_per_sec, Some(150.0));
+        assert_eq!(summary.avg_ttft_ms, Some(150.0));
+
+        let chat_mod = summary
+            .by_modality
+            .iter()
+            .find(|m| m.modality == "chat")
+            .unwrap();
+        assert_eq!(chat_mod.total_jobs, 2);
+        assert_eq!(chat_mod.succeeded_jobs, 2);
+        assert_eq!(chat_mod.total_duration_ms, 3000);
+        assert_eq!(chat_mod.total_completion_tokens, 500);
+
+        let img_mod = summary
+            .by_modality
+            .iter()
+            .find(|m| m.modality == "image")
+            .unwrap();
+        assert_eq!(img_mod.total_jobs, 1);
+        assert_eq!(img_mod.succeeded_jobs, 0);
+
+        // Verify retention prune deletes 96h-old telemetry while preserving fresh sample
+        let conn = Connection::open(&tmp).unwrap();
+        prune_telemetry_and_checkpoint(&conn).unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM telemetry_samples", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1);
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+    }
 }

@@ -175,6 +175,12 @@ pub struct RoutingConfig {
     pub image_default: Vec<String>,
     #[serde(default)]
     pub video_default: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_image_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_video_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_workflow_node: Option<String>,
 }
 
 fn default_host() -> String {

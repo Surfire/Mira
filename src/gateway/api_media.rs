@@ -1,0 +1,1011 @@
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::{Multipart, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use chrono::Utc;
+use futures_util::StreamExt;
+use serde::Deserialize;
+use tokio_stream::wrappers::BroadcastStream;
+use tracing::{info, warn};
+
+use crate::mac_mlx::MusicGenRequest;
+use crate::nodes::active_remote_ssh_node;
+use crate::router::{CapabilityRouter, RouteDecision, RouteModality, RouteTarget};
+use crate::voice::SpeechRequest;
+use crate::wsl::{ImageGenRequest, VideoGenRequest, WorkflowRunRequest};
+
+use super::AppState;
+use super::artifacts::{AudioExportFormat, ensure_transcoded_audio, pick_primary_media_file};
+use super::auth::{check_access, cors_headers, json_error, json_with_cors};
+use super::error::MiraError;
+
+#[derive(Deserialize)]
+pub(crate) struct JobsQuery {
+    limit: Option<usize>,
+    modality: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ImageGenQuery {
+    #[serde(default)]
+    wait: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct OpenAiSpeechRequest {
+    #[serde(flatten)]
+    speech: SpeechRequest,
+    #[serde(default)]
+    response_format: Option<String>,
+}
+
+#[cfg(test)]
+pub(crate) fn is_colab_dispatch(node: Option<&str>, model: Option<&str>) -> bool {
+    CapabilityRouter::is_explicit_colab_request(node, model)
+}
+
+async fn resolve_route_with_health(
+    state: &AppState,
+    modality: RouteModality,
+    req_node: Option<&str>,
+    req_model: Option<&str>,
+) -> anyhow::Result<RouteDecision> {
+    let cfg = state.cfg_snapshot();
+    let mut reachability: HashMap<String, bool> = HashMap::new();
+
+    // Seed from zero-I/O live telemetry snapshots when previously probed
+    if let Some((active_ssh_id, _)) = active_remote_ssh_node(&cfg) {
+        let wsl_snap = state.telemetry.current_wsl();
+        if wsl_snap.updated_at.is_some() {
+            reachability.insert(active_ssh_id, wsl_snap.reachable);
+        }
+    }
+
+    // First optimistic resolution
+    let initial = CapabilityRouter::resolve(&cfg, modality, req_node, req_model, &reachability)?;
+    // If primary is a remote SSH node with an explicit fallback_node and no cached health yet,
+    // do a single fast 2s reachability check so fallback triggers automatically when unreachable.
+    if let RouteTarget::RemoteSsh(ref node_id) = initial.target
+        && !reachability.contains_key(node_id)
+        && cfg
+            .nodes
+            .get(node_id)
+            .and_then(|n| n.fallback_node.as_deref())
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        let ok = state.wsl.quick_reachability_check(node_id).await;
+        reachability.insert(node_id.clone(), ok);
+        if !ok {
+            let fallback =
+                CapabilityRouter::resolve(&cfg, modality, req_node, req_model, &reachability)?;
+            if fallback.used_fallback {
+                warn!(
+                    from = %node_id,
+                    to = %fallback.target.node_id(),
+                    ?modality,
+                    "primary remote_ssh node unreachable; routed to fallback_node"
+                );
+            }
+            return Ok(fallback);
+        }
+    }
+    Ok(initial)
+}
+
+pub(crate) async fn dispatch_image_job(
+    state: &AppState,
+    req: ImageGenRequest,
+) -> anyhow::Result<String> {
+    let decision = resolve_route_with_health(
+        state,
+        RouteModality::Image,
+        req.node.as_deref(),
+        req.model.as_deref(),
+    )
+    .await?;
+    match decision.target {
+        RouteTarget::Colab(_) => state.colab.spawn_image_job(req),
+        RouteTarget::MacLocal => state.mac_mlx.spawn_image_job(
+            req.prompt,
+            req.model,
+            req.width,
+            req.height,
+            req.steps.unwrap_or(8),
+            req.seed,
+        ),
+        RouteTarget::RemoteSsh(node_id) => state.wsl.spawn_image_job_on_node(Some(&node_id), req),
+    }
+}
+
+pub(crate) async fn dispatch_video_job(
+    state: &AppState,
+    req: VideoGenRequest,
+) -> anyhow::Result<String> {
+    let decision = resolve_route_with_health(
+        state,
+        RouteModality::Video,
+        req.node.as_deref(),
+        req.model.as_deref(),
+    )
+    .await?;
+    match decision.target {
+        RouteTarget::Colab(_) => state.colab.spawn_video_job(req),
+        RouteTarget::MacLocal => state.mac_mlx.spawn_video_job(
+            req.prompt,
+            req.model,
+            req.width.unwrap_or(1280),
+            req.height.unwrap_or(704),
+            req.num_frames.unwrap_or(49),
+            req.steps.unwrap_or(24),
+            req.seed,
+        ),
+        RouteTarget::RemoteSsh(node_id) => state.wsl.spawn_video_job_on_node(Some(&node_id), req),
+    }
+}
+
+pub(crate) async fn dispatch_workflow_job(
+    state: &AppState,
+    req: WorkflowRunRequest,
+) -> anyhow::Result<String> {
+    let decision = resolve_route_with_health(
+        state,
+        RouteModality::Workflow,
+        req.node.as_deref(),
+        req.model.as_deref(),
+    )
+    .await?;
+    match decision.target {
+        RouteTarget::RemoteSsh(node_id) => {
+            state.wsl.spawn_workflow_job_on_node(Some(&node_id), req)
+        }
+        other => Err(anyhow::anyhow!(
+            "node '{}' does not support PEP 723 workflows",
+            other.node_id()
+        )),
+    }
+}
+
+/// Standard RFC 4648 base64 encoder for OpenAI `b64_json` image responses.
+pub(crate) fn encode_base64_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+async fn wait_for_job_terminal(
+    state: &AppState,
+    job_id: &str,
+    timeout: Duration,
+) -> Result<crate::jobs::ActiveJob, MiraError> {
+    let mut rx = state.jobs.subscribe(job_id);
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(job) = state.jobs.get(job_id)
+            && job.status != "running"
+            && job.status != "queued"
+        {
+            return Ok(job);
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(MiraError::from_status(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("timed out waiting for job '{job_id}' to finish"),
+            ));
+        };
+        if let Some(ref mut ch) = rx {
+            match tokio::time::timeout(remaining.min(Duration::from_secs(2)), ch.recv()).await {
+                Ok(Ok(_)) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    rx = None;
+                }
+                Err(_) => continue,
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+// --- OpenAI-compatible Multimodal Endpoints (/v1/*) ---
+
+pub(crate) async fn v1_audio_speech(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<OpenAiSpeechRequest>,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
+    }
+    let export_fmt = match req
+        .response_format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => AudioExportFormat::Wav,
+        Some(raw) => match AudioExportFormat::parse(raw) {
+            Some(fmt) => fmt,
+            None => {
+                return MiraError::bad_request(format!(
+                    "unsupported response_format '{raw}'; allowed: wav, flac, mp3, m4a"
+                ))
+                .with_code("invalid_response_format")
+                .into_response_with_cors(&headers);
+            }
+        },
+    };
+
+    match state.voice.synthesize(req.speech).await {
+        Ok(res) => {
+            let final_path = if export_fmt == AudioExportFormat::Wav {
+                res.artifact_path
+            } else {
+                let target_dir = res
+                    .artifact_path
+                    .parent()
+                    .unwrap_or(state.outputs_dir.as_path());
+                match ensure_transcoded_audio(
+                    &state,
+                    &res.job_id,
+                    &res.artifact_path,
+                    target_dir,
+                    export_fmt,
+                )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        return json_error(&headers, StatusCode::INTERNAL_SERVER_ERROR, msg);
+                    }
+                }
+            };
+            match tokio::fs::read(&final_path).await {
+                Ok(bytes) => {
+                    let mut resp = (
+                        StatusCode::OK,
+                        [(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static(export_fmt.mime()),
+                        )],
+                        bytes,
+                    )
+                        .into_response();
+                    cors_headers(&headers, resp.headers_mut());
+                    resp
+                }
+                Err(err) => {
+                    json_error(&headers, StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+                }
+            }
+        }
+        Err(err) => json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
+    }
+}
+
+pub(crate) async fn v1_audio_transcriptions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    multipart: Multipart,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
+    }
+    handle_transcription_multipart(state, headers, multipart).await
+}
+
+pub(crate) async fn v1_audio_music(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<MusicGenRequest>,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
+    }
+    match state.mac_mlx.spawn_music_job(req) {
+        Ok(job_id) => json_with_cors(
+            &headers,
+            StatusCode::ACCEPTED,
+            serde_json::json!({
+                "job_id": job_id,
+                "status": "running",
+                "events_url": format!("/api/jobs/{job_id}/events"),
+            }),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+pub(crate) async fn v1_images_generations(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ImageGenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<ImageGenRequest>,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
+    }
+    let response_format = req
+        .response_format
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "url".to_string());
+    if response_format != "url" && response_format != "b64_json" {
+        return MiraError::bad_request(format!(
+            "unsupported response_format '{response_format}'; expected 'url' or 'b64_json'"
+        ))
+        .with_code("invalid_response_format")
+        .into_response_with_cors(&headers);
+    }
+    let sync_wait = q.wait.unwrap_or(false) || req.sync.unwrap_or(false);
+
+    let job_id = match dispatch_image_job(&state, req).await {
+        Ok(id) => id,
+        Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    };
+
+    if !sync_wait {
+        return json_with_cors(
+            &headers,
+            StatusCode::ACCEPTED,
+            serde_json::json!({
+                "job_id": job_id,
+                "status": "running",
+                "events_url": format!("/api/jobs/{job_id}/events"),
+            }),
+        );
+    }
+
+    let job = match wait_for_job_terminal(&state, &job_id, Duration::from_secs(600)).await {
+        Ok(j) => j,
+        Err(err) => return err.into_response_with_cors(&headers),
+    };
+    if job.status != "succeeded" {
+        let msg = job
+            .error
+            .unwrap_or_else(|| format!("image generation job '{job_id}' {}", job.status));
+        return MiraError::bad_gateway(msg).into_response_with_cors(&headers);
+    }
+
+    let primary_url = job
+        .artifacts
+        .iter()
+        .find(|a| {
+            let low = a.to_ascii_lowercase();
+            !low.ends_with("/ref.png")
+                && (low.ends_with(".png")
+                    || low.ends_with(".jpg")
+                    || low.ends_with(".jpeg")
+                    || low.ends_with(".webp"))
+        })
+        .cloned();
+    let Some(artifact_url) = primary_url else {
+        return MiraError::bad_gateway(format!(
+            "image job '{job_id}' succeeded but produced no image artifact"
+        ))
+        .into_response_with_cors(&headers);
+    };
+
+    let created = Utc::now().timestamp();
+    if response_format == "b64_json" {
+        let fname = artifact_url.rsplit('/').next().unwrap_or("output.png");
+        let disk_path = state.outputs_dir.join(&job_id).join(fname);
+        match tokio::fs::read(&disk_path).await {
+            Ok(bytes) => {
+                let b64 = encode_base64_standard(&bytes);
+                json_with_cors(
+                    &headers,
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "created": created,
+                        "data": [{ "b64_json": b64 }],
+                    }),
+                )
+            }
+            Err(err) => json_error(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to read generated image artifact: {err}"),
+            ),
+        }
+    } else {
+        json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::json!({
+                "created": created,
+                "data": [{ "url": artifact_url }],
+            }),
+        )
+    }
+}
+
+pub(crate) async fn v1_videos_generations(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<VideoGenRequest>,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
+    }
+    match dispatch_video_job(&state, req).await {
+        Ok(job_id) => json_with_cors(
+            &headers,
+            StatusCode::ACCEPTED,
+            serde_json::json!({
+                "job_id": job_id,
+                "status": "running",
+                "events_url": format!("/api/jobs/{job_id}/events"),
+            }),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+pub(crate) async fn v1_workflows_run(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<WorkflowRunRequest>,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
+    }
+    match dispatch_workflow_job(&state, req).await {
+        Ok(job_id) => json_with_cors(
+            &headers,
+            StatusCode::ACCEPTED,
+            serde_json::json!({
+                "job_id": job_id,
+                "status": "running",
+                "events_url": format!("/api/jobs/{job_id}/events"),
+            }),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+// --- Voice, Jobs, Gallery & Studio Media Endpoints (/api/*) ---
+
+pub(crate) async fn api_list_voices(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let cfg_snap = state.cfg_snapshot();
+    let voices = state.voice.list_voices();
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "tts_enabled": cfg_snap.voice.tts.enabled,
+            "asr_enabled": cfg_snap.voice.asr.enabled,
+            "voices": voices,
+        }),
+    )
+}
+
+pub(crate) async fn api_voice_synthesize(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SpeechRequest>,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match state.voice.synthesize(req).await {
+        Ok(res) => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::to_value(res).unwrap_or_default(),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
+    }
+}
+
+pub(crate) async fn api_voice_transcribe(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    multipart: Multipart,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    handle_transcription_multipart(state, headers, multipart).await
+}
+
+async fn handle_transcription_multipart(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    let mut audio_bytes: Option<Vec<u8>> = None;
+    let mut filename = "audio.wav".to_string();
+    let mut language = "Chinese".to_string();
+    let mut response_format = "json".to_string();
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or("").to_string();
+        match name.as_str() {
+            "file" => {
+                if let Some(fname) = field.file_name() {
+                    filename = fname.to_string();
+                }
+                match field.bytes().await {
+                    Ok(b) => audio_bytes = Some(b.to_vec()),
+                    Err(err) => {
+                        return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
+                    }
+                }
+            }
+            "language" => {
+                if let Ok(txt) = field.text().await
+                    && !txt.trim().is_empty()
+                {
+                    language = txt.trim().to_string();
+                }
+            }
+            "response_format" => {
+                if let Ok(txt) = field.text().await
+                    && !txt.trim().is_empty()
+                {
+                    response_format = txt.trim().to_ascii_lowercase();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !matches!(
+        response_format.as_str(),
+        "json" | "verbose_json" | "text" | "srt"
+    ) {
+        return MiraError::bad_request(format!(
+            "unsupported response_format '{response_format}'; allowed: json, text, srt"
+        ))
+        .with_code("invalid_response_format")
+        .into_response_with_cors(&headers);
+    }
+
+    let Some(bytes) = audio_bytes else {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "missing multipart field 'file'",
+        );
+    };
+
+    match state
+        .voice
+        .transcribe_bytes(&bytes, &filename, &language)
+        .await
+    {
+        Ok(res) => match response_format.as_str() {
+            "text" => {
+                let mut resp = (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/plain; charset=utf-8"),
+                    )],
+                    res.text,
+                )
+                    .into_response();
+                cors_headers(&headers, resp.headers_mut());
+                resp
+            }
+            "srt" => {
+                let mut resp = (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/x-subrip; charset=utf-8"),
+                    )],
+                    res.srt,
+                )
+                    .into_response();
+                cors_headers(&headers, resp.headers_mut());
+                resp
+            }
+            _ => json_with_cors(
+                &headers,
+                StatusCode::OK,
+                serde_json::to_value(res).unwrap_or_default(),
+            ),
+        },
+        Err(err) => json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
+    }
+}
+
+pub(crate) async fn api_voice_unload(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    state.voice.unload_all().await;
+    json_with_cors(&headers, StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
+pub(crate) async fn api_list_jobs(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<JobsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let limit = q.limit.unwrap_or(50);
+    let ledger_jobs = state
+        .ledger
+        .list_jobs_async(limit, q.modality)
+        .await
+        .unwrap_or_default();
+    let active_jobs = state.jobs.list_summaries();
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "active": active_jobs,
+            "history": ledger_jobs,
+        }),
+    )
+}
+
+pub(crate) async fn api_get_job(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if let Some(job) = state.jobs.get(&id) {
+        return json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::to_value(job).unwrap_or_default(),
+        );
+    }
+    json_error(
+        &headers,
+        StatusCode::NOT_FOUND,
+        format!("job '{id}' not found"),
+    )
+}
+
+pub(crate) async fn api_cancel_job(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if state.jobs.cancel_job(&id) {
+        json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::json!({ "ok": true, "job_id": id }),
+        )
+    } else {
+        json_error(
+            &headers,
+            StatusCode::NOT_FOUND,
+            format!("job '{id}' not found"),
+        )
+    }
+}
+
+pub(crate) async fn api_delete_job(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if id.is_empty()
+        || id.contains("..")
+        || id.contains('/')
+        || id.contains('\\')
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return json_error(&headers, StatusCode::BAD_REQUEST, "invalid job id");
+    }
+    if let Some(active) = state.jobs.get(&id)
+        && (active.status == "running" || active.status == "queued")
+    {
+        return json_error(
+            &headers,
+            StatusCode::CONFLICT,
+            "cannot delete a running job; cancel it first",
+        );
+    }
+
+    let dir = state.outputs_dir.join(&id);
+    let mut removed_disk = false;
+    if tokio::fs::metadata(&dir)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        if let Err(err) = tokio::fs::remove_dir_all(&dir).await {
+            return json_error(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to delete artifact directory: {err}"),
+            );
+        }
+        removed_disk = true;
+    }
+    state.jobs.remove(&id);
+    state.ledger.delete_job(&id).await;
+    info!(job_id = %id, removed_disk, "deleted job record and disk artifacts");
+
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "job_id": id,
+            "removed_disk": removed_disk,
+        }),
+    )
+}
+
+pub(crate) async fn api_gallery(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<JobsQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let limit = q.limit.unwrap_or(24).clamp(1, 100);
+    let jobs = state
+        .ledger
+        .list_jobs_async(limit, q.modality)
+        .await
+        .unwrap_or_default();
+
+    let outputs_dir = state.outputs_dir.clone();
+    let items = tokio::task::spawn_blocking(move || {
+        let mut items = Vec::new();
+        for job in jobs {
+            if job.status != "succeeded" {
+                continue;
+            }
+            let dir = outputs_dir.join(&job.id);
+            if !dir.is_dir() {
+                continue;
+            }
+            let entries: Vec<String> = std::fs::read_dir(&dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().is_file())
+                .filter_map(|e| e.file_name().to_str().map(ToString::to_string))
+                .collect();
+            let Some(fname) = pick_primary_media_file(&entries) else {
+                continue;
+            };
+            let meta: serde_json::Value = std::fs::read_to_string(dir.join("metadata.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or(serde_json::Value::Null);
+            let ref_image_url = if dir.join("ref.png").is_file() {
+                Some(format!("/api/artifacts/{}/ref.png", job.id))
+            } else {
+                None
+            };
+
+            items.push(serde_json::json!({
+                "job_id": job.id,
+                "modality": job.modality,
+                "node": job.node,
+                "model": job.model,
+                "created_at": job.created_at,
+                "duration_ms": job.duration_ms,
+                "peak_vram_mb": job.peak_vram_mb,
+                "avg_power_w": job.avg_power_w,
+                "media_url": format!("/api/artifacts/{}/{}", job.id, fname),
+                "ref_image_url": ref_image_url,
+                "filename": fname,
+                "prompt": meta.get("prompt").and_then(|v| v.as_str()).unwrap_or(""),
+                "negative_prompt": meta.get("negative_prompt").and_then(|v| v.as_str()).unwrap_or(""),
+                "width": meta.get("width"),
+                "height": meta.get("height"),
+                "steps": meta.get("steps"),
+                "guidance": meta.get("guidance"),
+                "seed": meta.get("seed"),
+                "num_frames": meta.get("num_frames"),
+                "fps": meta.get("fps"),
+                "lora": meta.get("lora"),
+                "has_input_image": meta.get("has_input_image").and_then(|v| v.as_bool()).unwrap_or(false),
+                "strength": meta.get("strength"),
+                "gen_sec": meta.get("gen_sec"),
+                "load_sec": meta.get("load_sec"),
+                "warm_hit": meta.get("warm_hit"),
+                "metadata": meta,
+            }));
+        }
+        items
+    })
+    .await
+    .unwrap_or_default();
+
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({ "items": items }),
+    )
+}
+
+pub(crate) async fn api_job_events(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(rx) = state.jobs.subscribe(&id) else {
+        return json_error(
+            &headers,
+            StatusCode::NOT_FOUND,
+            format!("job '{id}' not found"),
+        );
+    };
+    let stream = BroadcastStream::new(rx).filter_map(|msg| async move {
+        match msg {
+            Ok(ev) => {
+                let payload = serde_json::to_string(&ev).ok()?;
+                Some(Ok::<Event, Infallible>(
+                    Event::default().event(ev.kind).data(payload),
+                ))
+            }
+            Err(_) => None,
+        }
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+        .into_response()
+}
+
+pub(crate) async fn api_list_workflows(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let workflows = state
+        .ledger
+        .list_workflows_async(50)
+        .await
+        .unwrap_or_default();
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({ "workflows": workflows }),
+    )
+}
+
+pub(crate) async fn api_run_workflow(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<WorkflowRunRequest>,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match dispatch_workflow_job(&state, req).await {
+        Ok(job_id) => json_with_cors(
+            &headers,
+            StatusCode::ACCEPTED,
+            serde_json::json!({
+                "job_id": job_id,
+                "status": "running",
+                "events_url": format!("/api/jobs/{job_id}/events"),
+            }),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+pub(crate) async fn api_generate_image(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ImageGenRequest>,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match dispatch_image_job(&state, req).await {
+        Ok(job_id) => json_with_cors(
+            &headers,
+            StatusCode::ACCEPTED,
+            serde_json::json!({
+                "job_id": job_id,
+                "status": "running",
+                "events_url": format!("/api/jobs/{job_id}/events"),
+            }),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+pub(crate) async fn api_generate_video(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<VideoGenRequest>,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match dispatch_video_job(&state, req).await {
+        Ok(job_id) => json_with_cors(
+            &headers,
+            StatusCode::ACCEPTED,
+            serde_json::json!({
+                "job_id": job_id,
+                "status": "running",
+                "events_url": format!("/api/jobs/{job_id}/events"),
+            }),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+pub(crate) async fn api_generate_music(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<MusicGenRequest>,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match state.mac_mlx.spawn_music_job(req) {
+        Ok(job_id) => json_with_cors(
+            &headers,
+            StatusCode::ACCEPTED,
+            serde_json::json!({
+                "job_id": job_id,
+                "status": "running",
+                "events_url": format!("/api/jobs/{job_id}/events"),
+            }),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}

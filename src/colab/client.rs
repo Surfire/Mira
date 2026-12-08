@@ -1,0 +1,817 @@
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+use tracing::info;
+
+use crate::config::{MiraConfig, NodeConfig, expand_tilde};
+use crate::jobs::JobRegistry;
+use crate::ledger::Ledger;
+use crate::nodes::{
+    DEFAULT_COLAB_FALLBACK_TIMEOUT_SECS, DEFAULT_COLAB_IDLE_TIMEOUT_MIN, active_colab_gate_node,
+    deserialize_opt_string_vec_flexible, deserialize_opt_u32_flexible,
+    deserialize_opt_u64_flexible, normalize_accelerator_order,
+};
+use crate::telemetry::{ColabTelemetry, TelemetryHub};
+
+pub(crate) const MAX_CONSECUTIVE_POLL_ERRORS: u32 = 3;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ColabWakeOptions {
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_vec_flexible")]
+    pub accelerator_order: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_flexible")]
+    pub fallback_timeout_secs: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u32_flexible")]
+    pub idle_timeout_min: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColabExposedModel {
+    pub id: String,
+    pub max_model_len: Option<u64>,
+    pub on_demand: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CuLedgerFile {
+    #[serde(default)]
+    balance: Option<f64>,
+    #[serde(default)]
+    per_day: std::collections::BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ColabStatusDetail {
+    pub enabled: bool,
+    pub reachable: bool,
+    pub base_url: String,
+    pub state: String,
+    pub profile: Option<String>,
+    pub reason: Option<String>,
+    pub cu_balance: Option<f64>,
+    pub cu_today: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ColabRuntimeCache {
+    pub reachable: bool,
+    pub state: String,
+    pub vlm_models: Vec<String>,
+    pub vlm_context: Option<u64>,
+    pub vlm_state: Option<String>,
+}
+
+struct CachedUsage {
+    balance: Option<f64>,
+    fetched_at: Instant,
+}
+
+pub struct ColabClient {
+    config: Arc<RwLock<MiraConfig>>,
+    pub(crate) http: reqwest::Client,
+    telemetry: Arc<TelemetryHub>,
+    pub(crate) jobs: Arc<JobRegistry>,
+    pub(crate) ledger: Arc<Ledger>,
+    pub(crate) outputs_dir: PathBuf,
+    cached_usage: Mutex<Option<CachedUsage>>,
+    pub(crate) runtime_cache: RwLock<ColabRuntimeCache>,
+    pub(crate) wake_lock: tokio::sync::Mutex<()>,
+    /// Single-source GPU VRAM lease: shared read guards for concurrent VLM streams,
+    /// exclusive write guard for ComfyUI image/video runs. Strict lock order: gpu_lease -> wake_lock.
+    pub(crate) gpu_lease: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) poll_interval: Duration,
+}
+
+impl ColabClient {
+    pub fn new(
+        config: Arc<RwLock<MiraConfig>>,
+        telemetry: Arc<TelemetryHub>,
+        jobs: Arc<JobRegistry>,
+        ledger: Arc<Ledger>,
+        outputs_dir: PathBuf,
+    ) -> Arc<Self> {
+        Self::new_with_poll_interval(
+            config,
+            telemetry,
+            jobs,
+            ledger,
+            outputs_dir,
+            Duration::from_secs(2),
+        )
+    }
+
+    pub fn new_with_poll_interval(
+        config: Arc<RwLock<MiraConfig>>,
+        telemetry: Arc<TelemetryHub>,
+        jobs: Arc<JobRegistry>,
+        ledger: Arc<Ledger>,
+        outputs_dir: PathBuf,
+        poll_interval: Duration,
+    ) -> Arc<Self> {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .tcp_nodelay(true)
+            .build()
+            .expect("failed to build colab reqwest client");
+        Arc::new(Self {
+            config,
+            http,
+            telemetry,
+            jobs,
+            ledger,
+            outputs_dir,
+            cached_usage: Mutex::new(None),
+            runtime_cache: RwLock::new(ColabRuntimeCache::default()),
+            wake_lock: tokio::sync::Mutex::new(()),
+            gpu_lease: Arc::new(tokio::sync::RwLock::new(())),
+            poll_interval,
+        })
+    }
+
+    pub fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    pub fn runtime_snapshot(&self) -> ColabRuntimeCache {
+        self.runtime_cache.read().unwrap().clone()
+    }
+
+    pub(crate) fn active_node(&self) -> Option<NodeConfig> {
+        let guard = self.config.read().unwrap();
+        active_colab_gate_node(&guard).map(|(_, cfg)| cfg)
+    }
+
+    pub fn state_dir(&self) -> PathBuf {
+        self.active_node()
+            .and_then(|c| c.model_cache_dir)
+            .map(|p| expand_tilde(&p))
+            .unwrap_or_else(|| expand_tilde("~/.local/share/vpipe-colab"))
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.active_node().is_some_and(|c| c.enabled)
+    }
+
+    pub fn base_url(&self) -> Result<String> {
+        let cfg = self
+            .active_node()
+            .filter(|c| c.enabled)
+            .ok_or_else(|| anyhow!("Colab gate node is disabled in mira.toml"))?;
+        Ok(cfg
+            .base_url
+            .unwrap_or_else(|| "http://127.0.0.1:18788".to_string())
+            .trim_end_matches('/')
+            .to_string())
+    }
+
+    pub(crate) fn update_runtime_from_status(
+        &self,
+        reachable: bool,
+        state: &str,
+        status_json: Option<&serde_json::Value>,
+        discovered_models: Option<Vec<String>>,
+    ) {
+        let mut cache = self.runtime_cache.write().unwrap();
+        cache.reachable = reachable;
+        cache.state = state.to_string();
+        if let Some(vlm) = status_json.and_then(|j| j.get("vlm")) {
+            if let Some(vs) = vlm.get("state").and_then(|v| v.as_str()) {
+                cache.vlm_state = Some(vs.to_string());
+            }
+            if let Some(ctx) = vlm.get("context").and_then(|v| v.as_u64()) {
+                cache.vlm_context = Some(ctx);
+            }
+            if let Some(m) = vlm
+                .get("model")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                && !cache.vlm_models.iter().any(|x| x == m)
+            {
+                cache.vlm_models.push(m.to_string());
+            }
+        }
+        if let Some(models) = discovered_models
+            && !models.is_empty()
+        {
+            cache.vlm_models = models;
+        }
+    }
+
+    async fn read_local_cu_ledger(&self) -> (Option<f64>, Option<f64>) {
+        let path = self.state_dir().join("cu_ledger.json");
+        let Ok(raw) = tokio::fs::read_to_string(&path).await else {
+            return (None, None);
+        };
+        let Ok(parsed) = serde_json::from_str::<CuLedgerFile>(&raw) else {
+            return (None, None);
+        };
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let cu_today = parsed.per_day.get(&today).copied();
+        (parsed.balance, cu_today)
+    }
+
+    /// Query `colab usage` (cached for 120s unless forced) so account switches reflect live CU immediately.
+    async fn query_cli_balance(&self, force: bool) -> Option<f64> {
+        if !force {
+            let guard = self.cached_usage.lock().unwrap();
+            if let Some(c) = guard.as_ref()
+                && c.fetched_at.elapsed() < Duration::from_secs(120)
+            {
+                return c.balance;
+            }
+        }
+        let colab_bin = {
+            let local = expand_tilde("~/.local/bin/colab");
+            if local.is_file() {
+                local
+            } else {
+                PathBuf::from("colab")
+            }
+        };
+        let out = tokio::time::timeout(
+            Duration::from_secs(8),
+            Command::new(&colab_bin).arg("usage").output(),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+
+        let parsed = out.and_then(|o| {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            parse_colab_usage_balance(&combined)
+        });
+
+        let mut guard = self.cached_usage.lock().unwrap();
+        if parsed.is_some() || guard.is_none() {
+            *guard = Some(CachedUsage {
+                balance: parsed,
+                fetched_at: Instant::now(),
+            });
+        }
+        guard.as_ref().and_then(|c| c.balance)
+    }
+
+    pub(crate) async fn session_log_len(&self) -> u64 {
+        tokio::fs::metadata(self.state_dir().join("session.log"))
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    pub(crate) async fn read_session_log_since(&self, offset: &mut u64) -> Vec<String> {
+        let path = self.state_dir().join("session.log");
+        let start_offset = *offset;
+        let res = tokio::task::spawn_blocking(move || -> (u64, Vec<String>) {
+            let Ok(mut file) = fs::File::open(&path) else {
+                return (start_offset, Vec::new());
+            };
+            let Ok(meta) = file.metadata() else {
+                return (start_offset, Vec::new());
+            };
+            let len = meta.len();
+            let mut cur = if len < start_offset { 0 } else { start_offset };
+            if len == cur {
+                return (cur, Vec::new());
+            }
+            if file.seek(SeekFrom::Start(cur)).is_err() {
+                return (cur, Vec::new());
+            }
+            let to_read = (len - cur).min(64 * 1024) as usize;
+            let mut buf = vec![0u8; to_read];
+            let Ok(n) = file.read(&mut buf) else {
+                return (cur, Vec::new());
+            };
+            cur += n as u64;
+            let lines = String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            (cur, lines)
+        })
+        .await;
+        match res {
+            Ok((next_offset, lines)) => {
+                *offset = next_offset;
+                lines
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub(crate) async fn read_session_log_tail(&self, max_lines: usize) -> Vec<String> {
+        let path = self.state_dir().join("session.log");
+        let Ok(raw) = tokio::fs::read_to_string(&path).await else {
+            return Vec::new();
+        };
+        let lines: Vec<String> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let start = lines.len().saturating_sub(max_lines);
+        lines[start..].to_vec()
+    }
+
+    async fn read_local_session_meta(&self) -> (Option<String>, Option<String>) {
+        let path = self.state_dir().join("session.json");
+        let Ok(raw) = tokio::fs::read_to_string(&path).await else {
+            return (None, None);
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return (None, None);
+        };
+        let profile = val
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let reason = val
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        (profile, reason)
+    }
+
+    async fn fetch_v1_models(&self, base: &str) -> Option<Vec<String>> {
+        let resp = self
+            .http
+            .get(format!("{base}/v1/models"))
+            .timeout(Duration::from_millis(1500))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body = resp.json::<serde_json::Value>().await.ok()?;
+        let ids: Vec<String> = body
+            .get("data")
+            .and_then(|v| v.as_array())?
+            .iter()
+            .filter_map(|m| m.get("id").and_then(|id| id.as_str()))
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if ids.is_empty() { None } else { Some(ids) }
+    }
+
+    pub async fn probe(&self, force_cu: bool) -> ColabStatusDetail {
+        let Ok(base) = self.base_url() else {
+            self.update_runtime_from_status(false, "disabled", None, None);
+            let snap = ColabTelemetry {
+                enabled: false,
+                state: "disabled".to_string(),
+                gpu_model: None,
+                cu_balance: None,
+                cu_today: None,
+                profile: None,
+                detail: None,
+            };
+            self.telemetry.update_colab(snap);
+            return ColabStatusDetail {
+                enabled: false,
+                reachable: false,
+                base_url: String::new(),
+                state: "disabled".to_string(),
+                profile: None,
+                reason: None,
+                cu_balance: None,
+                cu_today: None,
+            };
+        };
+
+        let ((ledger_balance, cu_today), cli_balance, (profile, reason), resp) = tokio::join!(
+            self.read_local_cu_ledger(),
+            self.query_cli_balance(force_cu),
+            self.read_local_session_meta(),
+            self.http
+                .get(format!("{base}/_gate/status"))
+                .timeout(Duration::from_millis(1500))
+                .send()
+        );
+        let cu_balance = cli_balance.or(ledger_balance);
+
+        let (reachable, state, gpu_model, status_json) = match resp {
+            Ok(r) if r.status().is_success() => {
+                let data = r.json::<serde_json::Value>().await.unwrap_or_default();
+                let st = data
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("sleeping")
+                    .to_string();
+                let accel = data
+                    .get("accelerator")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                let cands = data
+                    .get("accelerator_candidates")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" → ")
+                    })
+                    .filter(|s| !s.is_empty());
+                let configured_order = self
+                    .active_node()
+                    .and_then(|n| n.accelerator_order)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.join(" → "));
+                let gpu = if matches!(
+                    st.as_str(),
+                    "ready" | "waking" | "allocating" | "installing" | "downloading" | "booting"
+                ) {
+                    accel.or(cands).or(configured_order)
+                } else {
+                    configured_order.or(cands).or(accel)
+                };
+                (true, st, gpu, Some(data))
+            }
+            _ => (false, "offline".to_string(), profile.clone(), None),
+        };
+
+        let discovered_models = if reachable && state == "ready" {
+            self.fetch_v1_models(&base).await
+        } else {
+            None
+        };
+        self.update_runtime_from_status(reachable, &state, status_json.as_ref(), discovered_models);
+
+        let snap = ColabTelemetry {
+            enabled: true,
+            state: state.clone(),
+            gpu_model,
+            cu_balance,
+            cu_today,
+            profile: profile.clone(),
+            detail: reason.clone(),
+        };
+        self.telemetry.update_colab(snap);
+
+        ColabStatusDetail {
+            enabled: true,
+            reachable,
+            base_url: base,
+            state,
+            profile,
+            reason,
+            cu_balance,
+            cu_today,
+        }
+    }
+
+    pub async fn workflows_overview(&self) -> serde_json::Value {
+        let Ok(base) = self.base_url() else {
+            return serde_json::json!({
+                "enabled": false,
+                "reachable": false,
+                "base_url": "",
+                "state": "disabled",
+                "profile": null,
+                "accelerator": null,
+                "accelerator_candidates": [],
+                "workflows": [],
+                "vlm": null,
+            });
+        };
+
+        let status_fut = self
+            .http
+            .get(format!("{base}/_gate/status"))
+            .timeout(Duration::from_secs(4))
+            .send();
+        let profiles_fut = self
+            .http
+            .get(format!("{base}/_gate/profiles"))
+            .timeout(Duration::from_secs(4))
+            .send();
+        let (status_res, profiles_res) = tokio::join!(status_fut, profiles_fut);
+
+        let status_json = match status_res {
+            Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
+            _ => None,
+        };
+        let profiles_json = match profiles_res {
+            Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
+            _ => None,
+        };
+
+        let reachable = status_json.is_some();
+        let state = status_json
+            .as_ref()
+            .and_then(|s| s.get("state"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(if reachable { "sleeping" } else { "offline" })
+            .to_string();
+        let active_profile = status_json
+            .as_ref()
+            .and_then(|s| s.get("profile"))
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                profiles_json
+                    .as_ref()
+                    .and_then(|p| p.get("default"))
+                    .and_then(|v| v.as_str())
+            })
+            .map(ToString::to_string);
+        let accelerator = status_json
+            .as_ref()
+            .and_then(|s| s.get("accelerator"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let accelerator_candidates = status_json
+            .as_ref()
+            .and_then(|s| s.get("accelerator_candidates"))
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]));
+        let vlm = status_json
+            .as_ref()
+            .and_then(|s| s.get("vlm"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+
+        let discovered_models = if reachable && state == "ready" {
+            self.fetch_v1_models(&base).await
+        } else {
+            None
+        };
+        self.update_runtime_from_status(reachable, &state, status_json.as_ref(), discovered_models);
+
+        let mut workflows = Vec::new();
+        if let Some(profiles) = profiles_json
+            .as_ref()
+            .and_then(|p| p.get("profiles"))
+            .and_then(|v| v.as_array())
+        {
+            for prof in profiles {
+                let prof_id = prof.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(ref active) = active_profile
+                    && !active.is_empty()
+                    && profiles.len() > 1
+                    && prof_id != active
+                {
+                    continue;
+                }
+                if let Some(wfs) = prof.get("workflows").and_then(|v| v.as_array()) {
+                    for wf in wfs {
+                        let mut item = wf.clone();
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert(
+                                "profile".to_string(),
+                                serde_json::Value::String(prof_id.to_string()),
+                            );
+                        }
+                        workflows.push(item);
+                    }
+                }
+            }
+        }
+
+        serde_json::json!({
+            "enabled": true,
+            "reachable": reachable,
+            "base_url": base,
+            "state": state,
+            "profile": active_profile,
+            "accelerator": accelerator,
+            "accelerator_candidates": accelerator_candidates,
+            "workflows": workflows,
+            "vlm": vlm,
+        })
+    }
+
+    pub(crate) async fn fetch_gate_status(&self, base: &str) -> Result<serde_json::Value> {
+        let resp = self
+            .http
+            .get(format!("{base}/_gate/status"))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!("Colab gate status failed ({status}): {text}"));
+        }
+        let data: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| anyhow!("invalid JSON from Colab gate /_gate/status: {e}"))?;
+        let st = data
+            .get("state")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        self.update_runtime_from_status(true, st, Some(&data), None);
+        Ok(data)
+    }
+
+    pub(crate) async fn wake_inner(
+        &self,
+        opts: ColabWakeOptions,
+        refresh_probe: bool,
+    ) -> Result<serde_json::Value> {
+        let base = self.base_url()?;
+        let node = self.active_node();
+        let norm_order = normalize_accelerator_order(opts.accelerator_order)?;
+        let accelerator_order = norm_order.or_else(|| {
+            node.as_ref()
+                .and_then(|n| n.accelerator_order.clone())
+                .filter(|v| !v.is_empty())
+        });
+        let fallback_timeout_secs = opts
+            .fallback_timeout_secs
+            .or_else(|| node.as_ref().and_then(|n| n.fallback_timeout_secs))
+            .unwrap_or(DEFAULT_COLAB_FALLBACK_TIMEOUT_SECS);
+        let idle_timeout_min = opts
+            .idle_timeout_min
+            .or_else(|| node.as_ref().and_then(|n| n.idle_timeout_min))
+            .unwrap_or(DEFAULT_COLAB_IDLE_TIMEOUT_MIN);
+
+        info!(
+            profile = ?opts.profile,
+            accelerator_order = ?accelerator_order,
+            fallback_timeout_secs,
+            idle_timeout_min,
+            "sending wake to Colab gate"
+        );
+        let mut body = serde_json::json!({
+            "fallback_timeout_secs": fallback_timeout_secs,
+            "idle_timeout_min": idle_timeout_min,
+        });
+        if let Some(p) = opts.profile.filter(|s| !s.trim().is_empty()) {
+            body["profile"] = serde_json::Value::String(p);
+        }
+        if let Some(order) = accelerator_order {
+            body["accelerator_order"] = serde_json::json!(order);
+        }
+        let resp = self
+            .http
+            .post(format!("{base}/_gate/wake"))
+            .json(&body)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if refresh_probe {
+            let _ = self.probe(false).await;
+        }
+        if status.is_success() {
+            Ok(serde_json::from_str(&text)
+                .unwrap_or_else(|_| serde_json::json!({ "ok": true, "raw": text })))
+        } else {
+            Err(anyhow!("Colab gate wake failed ({status}): {text}"))
+        }
+    }
+
+    pub async fn wake(&self, opts: ColabWakeOptions) -> Result<serde_json::Value> {
+        self.wake_inner(opts, true).await
+    }
+
+    pub async fn stop(&self) -> Result<serde_json::Value> {
+        let base = self.base_url()?;
+        info!("sending stop to Colab gate");
+        let resp = self
+            .http
+            .post(format!("{base}/_gate/stop"))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        let _ = self.probe(true).await;
+        if status.is_success() {
+            Ok(serde_json::from_str(&text)
+                .unwrap_or_else(|_| serde_json::json!({ "ok": true, "raw": text })))
+        } else {
+            if let Ok(st) = self.fetch_gate_status(&base).await
+                && st.get("state").and_then(|v| v.as_str()) == Some("sleeping")
+            {
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "state": "sleeping",
+                    "already_sleeping": true,
+                }));
+            }
+            Err(anyhow!("Colab gate stop failed ({status}): {text}"))
+        }
+    }
+}
+
+/// Hourly Compute Unit (CU) rate by Colab GPU tier.
+pub fn colab_gpu_cu_per_hour(accelerator: Option<&str>) -> f64 {
+    let norm = accelerator.unwrap_or("").trim().to_ascii_uppercase();
+    if norm.contains("H100") {
+        13.5
+    } else if norm.contains("A100") {
+        11.8
+    } else if norm.contains("G4") {
+        8.0
+    } else if norm.contains("L4") {
+        4.8
+    } else if norm.contains("T4") {
+        1.96
+    } else {
+        6.0
+    }
+}
+
+/// Estimate real Colab Compute Units consumed by a media job.
+/// Prefers observed CU delta from Gate `/_gate/status` when present and non-negative;
+/// otherwise multiplies GPU tier hourly rate by elapsed `gpu_seconds`.
+pub fn estimate_colab_cu(
+    accelerator: Option<&str>,
+    gpu_seconds: f64,
+    observed_delta_cu: Option<f64>,
+) -> f64 {
+    if let Some(delta) = observed_delta_cu
+        && delta.is_finite()
+        && delta >= 0.0
+    {
+        return (delta * 1000.0).round() / 1000.0;
+    }
+    if !gpu_seconds.is_finite() || gpu_seconds <= 0.0 {
+        return 0.0;
+    }
+    let cu = colab_gpu_cu_per_hour(accelerator) * (gpu_seconds / 3600.0);
+    (cu * 1000.0).round() / 1000.0
+}
+
+pub(crate) fn extract_gate_cu_used(status: &serde_json::Value) -> Option<f64> {
+    ["/cu/session_used", "/cu/used", "/cu/today"]
+        .into_iter()
+        .find_map(|ptr| status.pointer(ptr).and_then(|v| v.as_f64()))
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+pub fn parse_colab_usage_balance(text: &str) -> Option<f64> {
+    for line in text.lines() {
+        if let Some(rest) = line.split("Current balance:").nth(1)
+            && let Some(num) = rest.split_whitespace().next()
+            && let Ok(v) = num.parse::<f64>()
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+pub(crate) fn format_colab_boot_failure(state: &str, reason: &str, log_lines: &[String]) -> String {
+    let mut detail: Option<String> = None;
+    for line in log_lines.iter().rev() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("http 503")
+            || lower.contains("backend returned")
+            || lower.contains("kit_failed")
+            || lower.contains("boot error:")
+            || lower.contains("timed out")
+            || lower.contains("unavailable")
+            || lower.contains("error")
+        {
+            detail = Some(line.clone());
+            break;
+        }
+    }
+    let primary = match detail {
+        Some(ref d)
+            if reason.is_empty() || reason.contains("see setup log") || reason == "unknown" =>
+        {
+            d.as_str()
+        }
+        Some(ref d) if !reason.contains(d.as_str()) => {
+            return format!(
+                "Colab VM failed to become ready (state={state}, reason={reason}; {d}){}",
+                colab_boot_hint(reason, Some(d.as_str()))
+            );
+        }
+        _ => reason,
+    };
+    format!(
+        "Colab VM failed to become ready (state={state}, reason={primary}){}",
+        colab_boot_hint(reason, detail.as_deref())
+    )
+}
+
+fn colab_boot_hint(reason: &str, detail: Option<&str>) -> &'static str {
+    let combined_503 = reason.contains("503")
+        || detail
+            .is_some_and(|d| d.contains("503") || d.to_ascii_lowercase().contains("unavailable"));
+    if combined_503 {
+        " — Google Colab 当前该规格 GPU 暂无可用实例 (HTTP 503)，建议配置多卡回退（如 A100 → H100 → G4）或稍后重试"
+    } else {
+        ""
+    }
+}
