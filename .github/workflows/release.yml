@@ -68,7 +68,7 @@ jobs:
           python3 -B scripts/check-sanitized.py
           SWIFT_TEST_OUT="$(swift test --package-path macos/MiraApp --scratch-path target/swift-macos 2>&1)"
           printf '%s\n' "$SWIFT_TEST_OUT"
-          if ! printf '%s\n' "$SWIFT_TEST_OUT" | grep -Eq 'Test run with [1-9][0-9]* tests? in [0-9]+ suites? passed'; then
+          if ! printf '%s\n' "$SWIFT_TEST_OUT" | grep -Eq 'Test run with [1-9][0-9]* tests?( in [0-9]+ suites?)? passed'; then
             echo "error: Swift Testing reported 0 executed tests" >&2
             exit 1
           fi
