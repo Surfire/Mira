@@ -1899,7 +1899,7 @@ impl ColabClient {
     pub fn spawn_prepare_job(self: &Arc<Self>) -> Result<String> {
         let (program, args) = discover_colab_prepare_command().ok_or_else(|| {
             anyhow!(
-                "minimax_colab.py is not installed or discoverable on this host; set MIRA_COLAB_PREPARE_SCRIPT or install comfy-colab-kit"
+                "Colab cache prepare script is not installed or discoverable on this host; set MIRA_COLAB_PREPARE_SCRIPT or install a compatible Colab HTTP gate bridge"
             )
         })?;
 
@@ -2066,7 +2066,7 @@ pub fn discover_colab_prepare_command() -> Option<(String, Vec<String>)> {
         }
     }
 
-    // Check macOS LaunchAgent plist installed by comfy-colab-kit dynamically
+    // Check macOS LaunchAgent plist installed by an optional external Colab gate bridge dynamically
     let plist = expand_tilde("~/Library/LaunchAgents/local.vpipe.minimax-gate.plist");
     if plist.is_file()
         && let Ok(out) = std::process::Command::new("/usr/bin/plutil")
@@ -2380,7 +2380,7 @@ pub struct ComfyVideoGraphParams {
 }
 
 /// Build an exact ComfyUI API graph for `MiniMax-H3-Video` (`video-t2v`/`video-i2v`) or
-/// uncensored `Sulphur-3` (`s3.safetensors` + optional 8-step Turbo LoRA), with synchronized stereo audio.
+/// community `Sulphur-3` (`s3.safetensors` + optional 8-step Turbo LoRA), with synchronized stereo audio.
 /// Returns `(graph, targets, quantized_frames, effective_steps, turbo_enabled)`.
 pub fn build_comfy_video_graph(
     params: &ComfyVideoGraphParams,

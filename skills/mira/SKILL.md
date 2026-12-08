@@ -14,10 +14,10 @@ Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Musi
 ## Default Node & Routing Policy (Important!)
 
 - **Image generation, reference portrait editing, and video generation default to local WSL CUDA (`wsl_cuda`)**:
-  - Default image/edit model: **`wsl/minimax-h3-image`** (6 steps, 1024×1024, single/multi-reference `<Picture 1..9>` high-fidelity face preservation, ~27–30s warm on RTX 4070 Ti SUPER; auto-releases VRAM after idle TTL).
+  - Default image/edit model: **`wsl/minimax-h3-image`** (6 steps, 1024×1024, single/multi-reference `<Picture 1..9>` high-fidelity face preservation, ~27–30s warm on a 16 GB+ RTX GPU; auto-releases VRAM after idle TTL).
   - Default video model: **`wsl/minimax-h3-video`** (8-step Turbo, 832×480 @ 24fps, 73 frames ~3.0s, **native 32 kHz stereo audio**, T2V & I2V `--ref` / `--from-last-frame`, ~81s warm).
   - Character-consistent multi-ref video: **`wsl/minimax-h3-ref2v`** (4-step Turbo, `<Picture 1..9>` + optional `--ref-audio <wav>`, **native 32 kHz stereo audio**, ~60–75s).
-  - Uncensored video with native stereo audio: **`wsl/sulphur-3`** (8-step Turbo, T2V & I2V, **native 32 kHz stereo audio**).
+  - Custom community HuggingFace / ModelScope checkpoints and acceleration LoRAs are also supported via `--model` and `--lora`.
 - **NEVER wake or route to Colab (`--node colab`, `--model colab/...`, or `mira colab wake`) unless the user explicitly asks for Colab.** Colab GPU capacity is often contended; always use WSL by default.
 - **LLM/VLM chat, Music, TTS, and ASR default to local Apple Silicon Mac** (`Splash` / `MLX`).
 
@@ -49,8 +49,8 @@ mira video "gentle smile and hair swaying in evening breeze, soft harbour ambien
 mira video "camera pulls back slowly as character walks down the neon alley, footsteps and rain" --from-last-frame ./shot1.mp4 --out ./shot2.mp4
 # Multi-character reference-to-video (4-step Turbo, <Picture 1..9> + optional --ref-audio voice anchor):
 mira video "<Picture 1> woman and <Picture 2> man walking along sunlit riverside, warm laughter and breeze" --model wsl/minimax-h3-ref2v --ref ./woman.png --ref ./man.png --out ./ref2v.mp4
-# Uncensored synchronized audio+video on WSL:
-mira video "dramatic cinematic duel in misty courtyard" --model wsl/sulphur-3 --out ./sulphur.mp4
+# 720P Diffusers alternative on WSL:
+mira video "misty mountain valley at sunrise, slow aerial dolly" --model Wan-AI/Wan2.2-TI2V-5B-Diffusers --out ./wan22.mp4
 
 # 5. Local Apple Silicon Music Generation (ACE-Step MLX + lossless FLAC/MP3/M4A export)
 mira music "warm lo-fi acoustic guitar, gentle rain, cozy evening" --instrumental --duration 30 --out ./lofi.flac
@@ -88,7 +88,7 @@ All `/v1/*` routes require `Authorization: Bearer <api_key>` (configured in `~/.
 Control-plane `/api/*` routes accept either Bearer token or loopback same-origin requests.
 
 - **LLM / VLM & Transparent Colab VLM Routing (OpenAI-compatible, zero hot-path overhead)**:
-  - `GET /v1/models` — list discovered local Splash models plus `colab/<model>` (e.g. `colab/qwen3.8-27b-heretic`, `owned_by: "colab-vlm"`, `on_demand: true` when sleeping) whenever the Colab node is enabled (zero synchronous network I/O on `/v1/models`).
+  - `GET /v1/models` — list discovered local Splash models plus `colab/<model>` (`owned_by: "colab-vlm"`, `on_demand: true` when sleeping) whenever the Colab node is enabled (zero synchronous network I/O on `/v1/models`).
   - `POST /v1/chat/completions` — streaming chat & vision:
     - Local Splash models default `reasoning_effort` to `"none"`.
     - Models prefixed with `colab/` (or matching a known Colab VLM model when not local) automatically serialize cold wake + VLM load (`wake_lock` -> `POST /_gate/wake` with configured `accelerator_order` / `fallback_timeout_secs` / `idle_timeout_min` -> wait `ready` -> `POST /_gate/vlm/load` -> wait VLM `ready`), then transparently stream-proxy to the Colab gate `/v1/chat/completions` (stripping `colab/` prefix) and record usage asynchronously in SQLite `mira.db`.
@@ -101,14 +101,14 @@ Control-plane `/api/*` routes accept either Bearer token or loopback same-origin
   - `POST /api/nodes/{id}/probe` — probe a saved node and refresh live telemetry.
 - **Elastic Colab Gate, ComfyUI Media Dispatch & VLM Lifecycle**:
   - `GET /api/colab/status` — live Colab gate state, GPU fallback chain, and CU balance.
-  - `GET /api/colab/workflows` — discover active profile workflows (MiniMax-H3, Sulphur-3, etc.), accelerator candidates, and VLM state from Colab gate.
+  - `GET /api/colab/workflows` — discover active profile workflows (MiniMax-H3, custom ComfyUI workflows, etc.), accelerator candidates, and VLM state from an optional external Colab HTTP gate bridge.
   - `POST /api/colab/wake` / `POST /api/colab/stop` — wake (accepts optional `profile`, `accelerator_order`, `fallback_timeout_secs`, `idle_timeout_min`, defaulting to `[nodes.colab]` settings) or stop the Colab GPU VM (always stop when done; idle VMs also auto-release after `idle_timeout_min`).
   - `POST /api/colab/vlm/{action}` — manage the remote Colab VLM (`load`, `unload`, `sleep`, `wake`, or `status`).
-  - `POST /api/colab/prepare` — spawn a tracked 0-CU background job (`prep-xxxxxxxx`) running `minimax_colab.py prepare` with live SSE logs via `/api/jobs/{id}/events`.
+  - `POST /api/colab/prepare` — spawn a tracked 0-CU background job (`prep-xxxxxxxx`) running the configured Colab cache prepare script (`MIRA_COLAB_PREPARE_SCRIPT`) with live SSE logs via `/api/jobs/{id}/events`.
   - **Colab Image & Video Dispatch (`node: "colab"` or `colab/` model prefix)**:
     - `POST /api/images/generate` & `POST /v1/images/generations` — `model: "colab/minimax-h3-image"` (6-step T2I or I2I image-edit when `input_image_base64` is provided via `/upload/image`).
-    - `POST /api/videos/generate` & `POST /v1/videos/generations` — `model: "colab/minimax-h3-video"` (8-step Turbo LoRA synchronized stereo audio+video) and `model: "colab/sulphur-3"` (`s3.safetensors` uncensored + optional Turbo LoRA); supports `input_image_base64` for I2V.
-    - Automatically wakes a sleeping Colab VM, best-effort sleeps the 27B VLM if occupying VRAM, fetches on-demand workflow weights (`/_gate/fetch`), auto-detects the VM's H3 CLIP encoder via `/object_info/CLIPLoader` (supporting both G4 `nvfp4` and A100/H100 `int8_convrot`), polls `/history/{prompt_id}`, downloads `output.{png,mp4}` + `metadata.json` into `~/.local/share/mira/outputs/<job_id>/`, records in SQLite `mira.db` (`node: "colab"`), and forwards `POST /api/jobs/{id}/cancel` to ComfyUI `POST /interrupt`.
+    - `POST /api/videos/generate` & `POST /v1/videos/generations` — `model: "colab/minimax-h3-video"` (8-step Turbo LoRA synchronized stereo audio+video) and compatible custom ComfyUI checkpoints; supports `input_image_base64` for I2V.
+    - Automatically wakes a sleeping Colab VM, best-effort sleeps the remote Colab VLM if occupying VRAM, fetches on-demand workflow weights (`/_gate/fetch`), auto-detects the VM's H3 CLIP encoder via `/object_info/CLIPLoader` (supporting both G4 `nvfp4` and A100/H100 `int8_convrot`), polls `/history/{prompt_id}`, downloads `output.{png,mp4}` + `metadata.json` into `~/.local/share/mira/outputs/<job_id>/`, records in SQLite `mira.db` (`node: "colab"`), and forwards `POST /api/jobs/{id}/cancel` to ComfyUI `POST /interrupt`.
 - **Unified Native Model Catalog & Custom Model Management**:
   - `GET /api/catalog` (optional `?refresh_wsl=true`) — single-source-of-truth inventory merging Mac Splash (`arbiter`), Mac MLX cache (`~/.cache/mira/mac-mlx`), WSL CUDA cached models (zero-SSH cached default; refreshes on `?refresh_wsl=true`), Colab Drive SHA256-verified checkpoints (`cache-ready.json` + `/_gate/profiles`), and user-registered custom models (`~/.config/mira/models.json`).
   - `POST /api/catalog/add` — body `{ "node": "mac_local"|"wsl_cuda"|"colab", "modality": "chat"|"image"|"video"|"music"|"voice", "repo_or_url", "name", "default_steps", "default_guidance", "download_now" }`. Strictly validates repo/URL (no path traversal or shell metacharacters), persists atomically to `~/.config/mira/models.json`, and when `download_now: true` spawns a tracked ModelScope-first background download job (`dl-xxxxxxxx`) or 0-CU Colab cache sync.
@@ -117,7 +117,7 @@ Control-plane `/api/*` routes accept either Bearer token or loopback same-origin
   - Background telemetry loop atomically writes `~/.local/share/mira/widget-snapshot.json` every 5 seconds (zero hot-path tax) with `{ updated_at, mac, wsl, colab, loaded_models, today_jobs, today_tokens, media_counts, recent_jobs }` for zero-latency desktop widgets.
 - **AI Prompt Enhancer & Music AI Songwriter**:
   - `POST /api/prompts/enhance` — body `{ "prompt", "modality": "image"|"video", "target_model", "chat_model", "has_reference_image", "language" }`.
-  - Uses a loaded local Splash model (`reasoning_effort: "none"`) with tailored system prompts for `Z-Image-Turbo`, `Wan2.2` (720P 24fps motion + negative prompt), and `MiniMax-H3 / Sulphur-3` (synchronized audio+visual cinematic prompt).
+  - Uses a loaded local Splash model (`reasoning_effort: "none"`) with tailored system prompts for `Z-Image-Turbo`, `Wan2.2` (720P 24fps motion + negative prompt), and `MiniMax-H3` (synchronized audio+visual cinematic prompt).
   - Returns `{ "enhanced_prompt", "negative_prompt", "chat_model", "duration_ms" }`.
   - `POST /api/prompts/music` — body `{ "idea", "genre", "mood", "vocal", "tempo", "language", "chat_model" }`.
   - Uses local warm Splash (`reasoning_effort: "none"`, `max_tokens: 768`, `temperature: 0.75`) to craft a cohesive style prompt + structured `[Intro]/[Verse]/[Chorus]/[Bridge]/[Outro]` lyrics + `duration_sec` (`30` or `60`) + `instrumental` boolean.
@@ -136,7 +136,7 @@ Control-plane `/api/*` routes accept either Bearer token or loopback same-origin
 - **Ephemeral Remote SSH/WSL CUDA Image & Video Generation (Zero Resident VRAM)**:
   - `POST /v1/images/generations` — async job (`prompt`, `model`, `width`, `height`, `steps`, `guidance`, `seed`, `lora`, `lora_scale`, `negative_prompt`).
   - `POST /v1/videos/generations` — async job (`prompt`, `model`, `width`, `height`, `num_frames`, `fps`, `steps`, `guidance`, `lora`, `lora_scale`).
-  - Supports official checkpoints (`wsl/minimax-h3-image`, `wsl/minimax-h3-video`, `wsl/minimax-h3-ref2v`, `wsl/sulphur-3` via ephemeral Idle-TTL ComfyUI-GGUF + SageAttention + Plato's Key on 16 GB+ GPUs with native 32 kHz stereo audio & multi-reference portrait editing; `Tongyi-MAI/Z-Image-Turbo`, `Wan-AI/Wan2.2-TI2V-5B-Diffusers` via warm diffusers worker) as well as custom HuggingFace/ModelScope checkpoints and acceleration LoRAs.
+  - Supports official checkpoints (`wsl/minimax-h3-image`, `wsl/minimax-h3-video`, `wsl/minimax-h3-ref2v` via ephemeral Idle-TTL ComfyUI-GGUF + SageAttention + Plato's Key on 16 GB+ GPUs with native 32 kHz stereo audio & multi-reference portrait editing; `Tongyi-MAI/Z-Image-Turbo`, `Wan-AI/Wan2.2-TI2V-5B-Diffusers` via warm diffusers worker) as well as custom HuggingFace/ModelScope checkpoints and acceleration LoRAs.
 - **Agent-Authored PEP 723 Python Workflow Sandbox**:
   - CLI: `mira run --node wsl [--input FILE ...] script.py [-- args...]`
   - HTTP: `POST /v1/workflows/run` with `{ "name", "script", "args" }`
@@ -149,7 +149,7 @@ Control-plane `/api/*` routes accept either Bearer token or loopback same-origin
 ```sh
 mira status [--json]                                     # Live multi-node telemetry + model residency
 mira diagnose                                            # Toolchain & config readiness check
-mira chat "<prompt>" [--model ...] [--image FILE]        # Local Splash or Colab 27B LLM/VLM chat
+mira chat "<prompt>" [--model ...] [--image FILE]        # Local Splash or Colab remote LLM/VLM chat
 mira image "<prompt>" [--node ...] [--ref FILE] [-o OUT] # Generate or edit an image (waits for output)
 mira video "<prompt>" [--node ...] [--ref FILE] [-o OUT] # Generate T2V or I2V video (waits for output)
 mira music "<style>" [--lyrics ...] [-o OUT.flac]        # Local MLX music + FLAC/MP3/M4A/WAV export

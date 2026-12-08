@@ -551,11 +551,13 @@ impl Arbiter {
         ] {
             cmd.env_remove(key);
         }
-        cmd.env("HF_HUB_CACHE", &self.hf_cache)
-            .env("HF_HUB_OFFLINE", "1")
-            .stdin(Stdio::null())
-            .stdout(stdout_io)
-            .stderr(stderr_io);
+        if self.hf_cache.is_dir() {
+            cmd.env("HF_HUB_CACHE", &self.hf_cache);
+        }
+        if spec.draft_dir.is_some() {
+            cmd.env("HF_HUB_OFFLINE", "1");
+        }
+        cmd.stdin(Stdio::null()).stdout(stdout_io).stderr(stderr_io);
 
         let child = cmd
             .spawn()
@@ -870,8 +872,12 @@ fn build_splash_serve_args(spec: &ModelSpec) -> Vec<String> {
         spec.model_id.clone(),
         "--model-dir".to_string(),
         spec.model_dir.clone(),
-        "--draft-model".to_string(),
-        spec.draft_dir.clone(),
+    ];
+    if let Some(ref draft_dir) = spec.draft_dir {
+        args.push("--draft-model".to_string());
+        args.push(draft_dir.clone());
+    }
+    args.extend([
         "--served-model-name".to_string(),
         spec.model_id.clone(),
         "--announce-served-name".to_string(),
@@ -887,7 +893,7 @@ fn build_splash_serve_args(spec: &ModelSpec) -> Vec<String> {
         // Preserve per-model-hashed SSD prefix caches across restarts (14-day Splash GC).
         "--persistent-cache".to_string(),
         "--no-webui".to_string(),
-    ];
+    ]);
     args.extend(spec.extra_args.iter().cloned());
     args
 }
@@ -1011,16 +1017,42 @@ mod tests {
             service: "qwen4".into(),
             family: "Qwen4-35B-A3B".into(),
             model_dir: "/models/qwen4".into(),
-            draft_dir: "/hf/dflash2".into(),
+            draft_dir: Some("/hf/dflash2".into()),
             max_memory: "52G".into(),
             extra_args: vec!["--activations".into(), "auto".into()],
             weight_key: "/models/qwen4/w.safetensors".into(),
         };
         let args = build_splash_serve_args(&spec);
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--draft-model", "/hf/dflash2"])
+        );
         assert!(args.windows(2).any(|w| w == ["--idle-release", "off"]));
         assert!(args.windows(2).any(|w| w == ["--max-context", "auto"]));
         assert!(args.iter().any(|a| a == "--persistent-cache"));
         assert!(args.windows(2).any(|w| w == ["--activations", "auto"]));
+    }
+
+    #[test]
+    fn splash_serve_args_omit_draft_model_when_none() {
+        let spec = ModelSpec {
+            model_id: "local/Custom-Qwen3.8-27B-4bit".into(),
+            port: 8012,
+            service: "dyn_12345678".into(),
+            family: "Qwen3.8-27B".into(),
+            model_dir: "/models/qwen38".into(),
+            draft_dir: None,
+            max_memory: "44G".into(),
+            extra_args: vec!["--activations".into(), "auto".into()],
+            weight_key: "/models/qwen38/w.safetensors".into(),
+        };
+        let args = build_splash_serve_args(&spec);
+        assert!(!args.iter().any(|a| a == "--draft-model"));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--model-dir", "/models/qwen38"])
+        );
+        assert!(args.windows(2).any(|w| w == ["--idle-release", "off"]));
     }
 
     #[test]

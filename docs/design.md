@@ -4,7 +4,7 @@ Mira is a personal multi-node, multimodal local AI hub built as a thin, single-b
 
 ## 1. Core Principles (Adapted from Lumen)
 
-1. **Thin Control Plane, Zero Engine Reimplementation**: Delegate execution to best-in-class engines (`Splash` for Apple Silicon LLM/VLM, `MLX-Audio` for Qwen3-TTS voice cloning, `Qwen3-ASR` for transcription/verification, ephemeral `uv` CUDA scripts on remote WSL/Linux GPUs, and `comfy-colab-kit` for elastic Colab GPUs).
+1. **Thin Control Plane, Zero Engine Reimplementation**: Delegate execution to best-in-class engines (`Splash` for Apple Silicon LLM/VLM, `MLX-Audio` for Qwen3-TTS voice cloning, `Qwen3-ASR` for transcription/verification, ephemeral `uv` CUDA scripts on remote WSL/Linux GPUs, and an optional external OpenAI/ComfyUI-compatible Colab HTTP Gate bridge for elastic Colab GPUs).
 2. **Zero Hot-Path Tax**: Streaming LLM/VLM requests flow directly with zero per-request disk walks or extra subprocess overhead.
 3. **Single Source of Truth**: Disk + live engine `/status` govern model residency; bundled SQLite (`mira.db`) governs job history and compute telemetry.
 4. **Strict Separation of Open-Source Code & Private Runtime State**: All personal paths, SSH hostnames, API keys, voice references, and generated media live strictly under `~/.config/mira/` and `~/.local/share/mira/`.
@@ -16,7 +16,7 @@ Mira is a personal multi-node, multimodal local AI hub built as a thin, single-b
   - Shared LRU-capped disk model cache (`~/.cache/mira/models`);
   - Short warm window (`--idle-ttl 3m`) for batch runs, then complete process teardown releasing 100% VRAM;
   - **Agent-authored workflow sandbox** (`POST /v1/workflows/run` / `mira run --node wsl script.py`) supporting PEP 723 inline dependencies, live SSE logs, live `nvidia-smi` telemetry, and automatic artifact retrieval.
-- **Node C (Elastic Cloud GPU / Colab)**: Wraps `comfy-colab-kit` wake/sleep state machine, Compute Unit (CU) budget tracking, and graceful fallback routing when high-VRAM GPUs are unavailable.
+- **Node C (Elastic Cloud GPU / Colab)**: Integrates with an optional external Colab HTTP Gate bridge (compatible with any OpenAI/ComfyUI Colab bridge implementing `/_gate/*` + `/v1/*`) for wake/sleep lifecycle, Compute Unit (CU) budget tracking, and graceful fallback routing when high-VRAM GPUs are unavailable.
 
 ## 3. Compute Telemetry & SQLite Ledger
 

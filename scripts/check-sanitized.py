@@ -12,9 +12,17 @@ SKIP_DIRS = {".git", "target", ".build", "dist", "node_modules", ".venv", "__pyc
 
 FORBIDDEN_PATTERNS = [
     ("absolute_macos_user_path", re.compile(r"/Users/[A-Za-z0-9._-]+/")),
+    ("absolute_linux_user_path", re.compile(r"/home/[A-Za-z0-9._-]+/")),
     ("rfc1918_192_ip", re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b")),
     ("tailscale_cgnat_ip", re.compile(r"\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
     ("tailscale_domain", re.compile(r"\.ts\.net\b")),
+    (
+        "personal_project_or_host",
+        re.compile(r"\b(?:synapse-omlx|type4me|surfire-server)\b", re.IGNORECASE),
+    ),
+    ("github_pat", re.compile(r"\bghp_[A-Za-z0-9]{20,}\b")),
+    ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{10,}\b")),
+    ("openai_proj_key", re.compile(r"\bsk-proj-[A-Za-z0-9_-]{10,}\b")),
 ]
 
 

@@ -236,13 +236,17 @@ function populateModelSelects() {
   }
 
   if (!hasColabEntry && isColabNodeEnabled()) {
-    const id = "colab/qwen3.8-27b-heretic";
-    if (!seen.has(id)) {
-      seen.add(id);
-      chatEntries.push({
-        id,
-        label: zh ? "⚡ Colab · qwen3.8-27b-heretic (按需唤醒)" : "⚡ Colab · qwen3.8-27b-heretic (On-Demand)",
-      });
+    const reported = state.colabWorkflows?.vlm?.model;
+    if (reported) {
+      const id = reported.startsWith("colab/") ? reported : `colab/${reported}`;
+      if (!seen.has(id)) {
+        seen.add(id);
+        const shortName = id.replace(/^colab\//, "");
+        chatEntries.push({
+          id,
+          label: zh ? `⚡ Colab · ${shortName} (按需唤醒)` : `⚡ Colab · ${shortName} (On-Demand)`,
+        });
+      }
     }
   }
 
@@ -1246,9 +1250,9 @@ const ADD_MODEL_EXAMPLES = {
     music: ["facebook/musicgen-medium"],
   },
   colab: {
-    chat: ["colab/qwen3.8-27b-heretic"],
+    chat: ["colab/qwen3.8-27b-vlm"],
     image: ["colab/minimax-h3-image", "https://huggingface.co/owner/repo/resolve/main/model.safetensors"],
-    video: ["colab/minimax-h3-video", "colab/sulphur-3"],
+    video: ["colab/minimax-h3-video"],
     music: ["colab/minimax-music3"],
   },
 };
@@ -1475,7 +1479,7 @@ function renderColabWorkbenchHtml(node) {
 
   const vlm = cw.vlm || {};
   const vlmState = vlm.state || vlm.status || (vlm.loaded ? "loaded" : vlm.sleeping ? "sleeping" : "stopped");
-  const vlmModel = vlm.model || "qwen3.8-27b-heretic";
+  const vlmModel = vlm.model || "colab-vlm";
   const workflows = extractColabWorkflows(cw);
   const workbenchUrl = node.base_url || "http://127.0.0.1:18788";
 
@@ -1510,7 +1514,7 @@ function renderColabWorkbenchHtml(node) {
     </div>
     <div class="colab-vlm-bar">
       <div class="inline-actions">
-        <strong style="font-size:12px">${escapeHtml(t("colab.vlm_title", "27B Heretic VLM"))}</strong>
+        <strong style="font-size:12px">${escapeHtml(t("colab.vlm_title", "Colab 远端 VLM"))}</strong>
         <span class="mono-pill">${escapeHtml(vlmModel)}</span>
         ${pill(vlmState)}
       </div>
@@ -1519,7 +1523,7 @@ function renderColabWorkbenchHtml(node) {
         <button type="button" class="btn-soft" data-colab-vlm="sleep">${escapeHtml(t("colab.vlm_sleep", "休眠 VLM"))}</button>
       </div>
     </div>
-    <div class="colab-autowake-hint">⚡ ${escapeHtml(t("colab.autowake_hint", "colab/qwen3.8-27b-heretic 请求自动拉起"))}</div>
+    <div class="colab-autowake-hint">⚡ ${escapeHtml(t("colab.autowake_hint", "收到 colab/<模型> 请求时自动唤醒"))}</div>
     <div class="node-foot hidden" data-colab-status></div>
     <details class="colab-wf-details">
       <summary>

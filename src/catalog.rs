@@ -681,9 +681,9 @@ struct DriveFileEntry {
 fn colab_checkpoint_meta(filename: &str) -> (&'static str, &'static str, &'static str) {
     match filename {
         "s3.safetensors" => (
-            "Sulphur-3 (Uncensored Video DiT)",
+            "Sulphur-3 (Community Video DiT)",
             "video",
-            "Uncensored H3 video checkpoint",
+            "Community H3 video checkpoint",
         ),
         "minimax_h3_image_pruned_int8_convrot.safetensors" => (
             "MiniMax-H3-Image DiT (INT8)",
@@ -792,7 +792,7 @@ pub fn build_colab_catalog_items(
             let verified = !file.sha256_checksum.is_empty()
                 && verified_set.contains(file.sha256_checksum.as_str());
 
-            // Group Qwen3.8-27B-Heretic VLM shards into one clean catalog model
+            // Group sharded Colab VLM checkpoints into one clean catalog model
             if file.name.starts_with("model-0000") || file.name == "model-mtp-extra.safetensors" {
                 saw_vlm_shards = true;
                 vlm_bytes = vlm_bytes.saturating_add(bytes);
@@ -842,7 +842,19 @@ pub fn build_colab_catalog_items(
         }
     }
 
-    // Always surface the 27B VLM model cleanly
+    // Surface the remote Colab VLM cleanly using the gate-reported model name when available
+    let vlm_model_name = workflows_overview
+        .and_then(|v| v.get("vlm"))
+        .and_then(|v| v.get("model"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("remote-vlm");
+    let vlm_display_name = if vlm_model_name == "remote-vlm" {
+        "Colab Remote VLM (128K)".to_string()
+    } else {
+        format!("{vlm_model_name} (VLM · 128K)")
+    };
     let vlm_status = if vlm_ready {
         "loaded"
     } else if saw_vlm_shards && vlm_all_verified {
@@ -856,12 +868,12 @@ pub fn build_colab_catalog_items(
         None
     };
     items.push(CatalogModel {
-        id: "colab/qwen3.8-27b-heretic".to_string(),
-        name: "Qwen3.8-27B-Heretic (VLM · 128K)".to_string(),
+        id: format!("colab/{vlm_model_name}"),
+        name: vlm_display_name,
         node: "colab".to_string(),
         modality: "chat".to_string(),
         source: "colab_profile".to_string(),
-        repo_or_url: "qwen3.8-27b-heretic".to_string(),
+        repo_or_url: vlm_model_name.to_string(),
         size_gb: vlm_size_gb,
         status: vlm_status.to_string(),
         pinned: false,
@@ -869,9 +881,9 @@ pub fn build_colab_catalog_items(
         default_steps: None,
         default_guidance: None,
         detail: if saw_vlm_shards && vlm_all_verified {
-            "On-demand 27B VLM · SHA256 Drive verified".to_string()
+            "On-demand Remote VLM · SHA256 Drive verified".to_string()
         } else {
-            "On-demand 27B VLM via Colab gate".to_string()
+            "On-demand Remote VLM via Colab gate".to_string()
         },
     });
 
@@ -1033,14 +1045,6 @@ pub async fn build_unified_catalog(
                 10.64,
                 4,
                 "WSL RTX GGUF · 4步 Turbo 多参考图角色一致有声视频",
-            ),
-            (
-                "wsl/sulphur-3",
-                "Sulphur-3 Q4_K_M (WSL)",
-                "video",
-                10.77,
-                8,
-                "WSL RTX GGUF · 8步无审查音画同步",
             ),
         ] {
             if !models.iter().any(|m| m.node == "wsl_cuda" && m.id == id) {
@@ -1500,9 +1504,19 @@ mod tests {
         assert!(items.iter().any(|m| m.id == "colab/s3.safetensors"
             && m.status == "drive_verified"
             && m.size_gb == Some(40.23)));
-        assert!(items.iter().any(|m| m.id == "colab/qwen3.8-27b-heretic"
+        assert!(items.iter().any(|m| m.id == "colab/remote-vlm"
             && m.status == "drive_verified"
             && m.size_gb == Some(19.71)));
+        // When gate reports an explicit VLM model, surface that model ID cleanly
+        let overview = serde_json::json!({ "vlm": { "model": "qwen3.8-27b-vlm" } });
+        let items_with_overview = build_colab_catalog_items(&dir, Some(&overview), true);
+        assert!(
+            items_with_overview
+                .iter()
+                .any(|m| m.id == "colab/qwen3.8-27b-vlm"
+                    && m.status == "loaded"
+                    && m.size_gb == Some(19.71))
+        );
         // Non-safetensors metadata files are filtered out
         assert!(!items.iter().any(|m| m.repo_or_url == "config.json"));
 

@@ -313,7 +313,7 @@
           <div>
             <div class="kicker" data-i18n="image.kicker">IMAGE STUDIO</div>
             <h1 data-i18n="image.title">生图工坊</h1>
-            <p data-i18n="image.desc">按需调度 WSL 4070 Ti Super、Mac 本地 MLX 与 Colab 云端 GPU，任务结束自动释放显存。</p>
+            <p data-i18n="image.desc">按需调度远端 WSL CUDA、Mac 本地 MLX 与 Colab 云端 GPU，任务结束自动释放显存。</p>
           </div>
         </header>
 
@@ -351,8 +351,8 @@
             </div>
           </div>
           <div class="inline-drawer hidden" id="img-opts-drawer">
-            <div class="mini-field wide"><label>自定义模型（HF / ModelScope / 无审查权重）</label><input id="img-model" type="text" value="wsl/minimax-h3-image" /></div>
-            <div class="mini-field"><label>节点</label><select id="img-node"><option value="wsl_cuda">WSL 4070 Ti Super</option><option value="mac_local">Mac M5 Max MLX</option><option value="colab" data-i18n="node.colab_gpu">Colab 弹性云端 GPU</option></select></div>
+            <div class="mini-field wide"><label>自定义模型（HF / ModelScope / 自定义权重）</label><input id="img-model" type="text" value="wsl/minimax-h3-image" /></div>
+            <div class="mini-field"><label>节点</label><select id="img-node"><option value="wsl_cuda">远端 WSL CUDA</option><option value="mac_local">本机 Mac MLX</option><option value="colab" data-i18n="node.colab_gpu">Colab 弹性云端 GPU</option></select></div>
             <div class="mini-field"><label>Steps</label><input id="img-steps" type="number" value="6" min="1" max="60" /></div>
             <div class="mini-field"><label>Guidance</label><input id="img-guidance" type="number" step="0.5" value="1.0" /></div>
             <div class="mini-field"><label>Seed (-1 随机)</label><input id="img-seed" type="number" value="-1" /></div>
@@ -392,11 +392,9 @@
           <div class="preset-row" id="vid-presets">
             <button type="button" class="chip active" data-node="wsl_cuda" data-model="wsl/minimax-h3-video" data-steps="8" data-frames="73" data-fps="24" data-size="832x480">WSL · MiniMax-H3 Q4 (8步有声)</button>
             <button type="button" class="chip" data-node="wsl_cuda" data-model="wsl/minimax-h3-ref2v" data-steps="4" data-frames="73" data-fps="24" data-size="832x480">WSL · MiniMax-H3 Ref2V (4步角色一致)</button>
-            <button type="button" class="chip" data-node="wsl_cuda" data-model="wsl/sulphur-3" data-steps="8" data-frames="73" data-fps="24" data-size="832x480">WSL · Sulphur-3 Q4 (无审查有声)</button>
             <button type="button" class="chip" data-node="wsl_cuda" data-model="Wan-AI/Wan2.2-TI2V-5B-Diffusers" data-steps="40" data-frames="49" data-fps="24" data-size="1280x704">WSL · Wan2.2 5B 720P 精品 (40步)</button>
             <button type="button" class="chip" data-node="mac_local" data-model="PipeNetwork/MiniMax-H3-MLX-8bit" data-steps="24" data-frames="49" data-fps="24" data-size="1280x704">Mac · MiniMax-H3 8-bit (音画同步)</button>
             <button type="button" class="chip chip-colab" data-node="colab" data-model="colab/minimax-h3-video" data-steps="8" data-frames="121" data-fps="24" data-size="1280x704">Colab · MiniMax-H3 (音画同步)</button>
-            <button type="button" class="chip chip-colab" data-node="colab" data-model="colab/sulphur-3" data-steps="8" data-frames="121" data-fps="24" data-size="1280x704">Colab · Sulphur-3 (无审查有声)</button>
           </div>
           <textarea id="vid-prompt" rows="3" placeholder="详细描述主体、动作节奏、镜头运镜与光影氛围（支持附带首帧图生成 I2V 视频）..."></textarea>
           <div id="vid-ref-preview" class="attach-bar hidden"></div>
@@ -425,7 +423,7 @@
           </div>
           <div class="inline-drawer hidden" id="vid-opts-drawer">
             <div class="mini-field wide"><label>模型（HF / ModelScope / 自定义）</label><input id="vid-model" type="text" value="wsl/minimax-h3-video" /></div>
-            <div class="mini-field"><label>节点</label><select id="vid-node"><option value="wsl_cuda">WSL 4070 Ti Super</option><option value="mac_local">Mac M5 Max MLX</option><option value="colab" data-i18n="node.colab_gpu">Colab 弹性云端 GPU</option></select></div>
+            <div class="mini-field"><label>节点</label><select id="vid-node"><option value="wsl_cuda">远端 WSL CUDA</option><option value="mac_local">本机 Mac MLX</option><option value="colab" data-i18n="node.colab_gpu">Colab 弹性云端 GPU</option></select></div>
             <div class="mini-field"><label>帧数 (4k+1)</label><input id="vid-frames" type="number" value="73" min="9" max="124" step="1" /></div>
             <div class="mini-field"><label>FPS</label><input id="vid-fps" type="number" value="24" min="8" max="30" /></div>
             <div class="mini-field"><label>Steps</label><input id="vid-steps" type="number" value="8" min="4" max="60" /></div>
@@ -446,7 +444,7 @@
         <div class="gallery-stage surface" id="vid-preview">
           <div class="empty-canvas">
             <div class="empty-title">视频放映台</div>
-            <div class="empty-sub">生成的视频将自动归档并附带完整参数元数据。重型 Sulphur-3 无审查有声视频可在总览唤醒 Colab（自动 G4 → H100 → A100 回退）。</div>
+            <div class="empty-sub">生成的视频将自动归档并附带完整参数元数据。重型高分辨率音画同步视频可在总览唤醒 Colab（自动 G4 → H100 → A100 回退）。</div>
           </div>
         </div>
       </section>

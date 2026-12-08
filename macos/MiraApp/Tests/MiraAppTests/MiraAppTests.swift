@@ -254,7 +254,7 @@ func testWidgetSnapshotFromOverviewFallback() throws {
         "mac": {"total_gb":128.0,"used_gb":64.0,"wired_gb":30.0,"compressed_gb":5.0,"free_gb":64.0,"thermal_state":"nominal","memory_pressure":"normal"},
         "models": [
           {"model_id":"incoai/Qwen4-35B-A3B-Splash","port":8007,"service":"qwen4","family":"Qwen4","max_memory":"52G","state":"loaded","pinned":false,"inflight":0,"thermal_state":"nominal","memory_pressure":"normal","active_requests":0},
-          {"model_id":"local/Qwen3.8-27B-Heretic-v3","port":8005,"service":"qwen38","family":"Qwen3.8","max_memory":"44G","state":"released","pinned":false,"inflight":0,"thermal_state":"nominal","memory_pressure":"normal","active_requests":0}
+          {"model_id":"incoai/Qwen3.8-27B-Splash","port":8001,"service":"qwen38","family":"Qwen3.8","max_memory":"44G","state":"released","pinned":false,"inflight":0,"thermal_state":"nominal","memory_pressure":"normal","active_requests":0}
         ],
         "wsl": {"enabled":true,"reachable":true,"active_job_id":null,"gpu_name":"NVIDIA GeForce RTX 4070 Ti SUPER","vram_used_mb":512.0,"vram_total_mb":16376.0,"gpu_util_pct":2.0,"temp_c":35.0,"power_w":9.0,"updated_at":"2026-12-06T05:15:00Z"},
         "colab": {"enabled":true,"state":"ready","gpu_model":"A100","cu_balance":2490.0,"cu_today":6.5,"profile":"minimax-h3-studio","detail":"running"}

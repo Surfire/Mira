@@ -1,12 +1,12 @@
 # Mira 架构评审与下一代客户端蓝图（MIT Axiomatic Review & Client Architecture）
 
 > 本文档包含两部分：
-> - **Part A**：针对「`comfy-colab-kit` 核心能力迁移 + 一等算力节点（Compute Nodes）」的正式 **MIT Axiomatic Design 评审**（依据 `mit-axiomatic-review` 规范与仓库 `AGENTS.md` 六条反过度防御红线）。
+> - **Part A**：针对「外部 Colab HTTP Gate 桥接 + 一等算力节点（Compute Nodes）」的正式 **MIT Axiomatic Design 评审**（依据 `mit-axiomatic-review` 规范与仓库 `AGENTS.md` 六条反过度防御红线）。
 > - **Part B**：下一阶段 **Background Gateway + CLI + Agent SKILL + 原生 macOS 客户端（Lumen 风格）+ 菜单栏 + 桌面小组件** 的可落地架构蓝图与分阶段里程碑。
 
 ---
 
-## Part A — MIT Axiomatic Design 正式评审：算力节点一等公民化与 `comfy-colab-kit` 迁移
+## Part A — MIT Axiomatic Design 正式评审：算力节点一等公民化与外部 Colab HTTP Gate 桥接
 
 ### 1. Verdict（结论）
 
@@ -16,7 +16,7 @@
 
 ### 2. Passed / Good Convergence（已达成的良好收敛）
 
-1. **红线 1 边界清晰（Control Plane vs. Inference Engine）**：Colab 运行时、Drive/tmpfs 权重准备、ComfyUI 图执行与 vLLM/FlashInfer 内核缓存仍完全保留在外部 `comfy-colab-kit` Gate（`127.0.0.1:18788`）内；Mira 仅通过 `GET /_gate/status`、`GET /_gate/profiles`、`POST /_gate/wake|stop`、`POST /_gate/vlm/*` 及 OpenAI `/v1/chat/completions` 进行薄代理与遥测汇总，未向 Rust 核心引入任何 Python/ML 依赖。
+1. **红线 1 边界清晰（Control Plane vs. Inference Engine）**：Colab 运行时、Drive/tmpfs 权重准备、ComfyUI 图执行与 vLLM/FlashInfer 内核缓存仍完全保留在可选的外部 OpenAI/ComfyUI 兼容 Colab HTTP Gate（默认 `127.0.0.1:18788`）内；Mira 仅通过 `GET /_gate/status`、`GET /_gate/profiles`、`POST /_gate/wake|stop`、`POST /_gate/vlm/*` 及 OpenAI `/v1/chat/completions` 进行薄代理与遥测汇总，未向 Rust 核心引入任何 Python/ML 依赖。
 2. **异步非阻塞 SQLite 账本通道**：`src/ledger.rs` 中的 `Ledger` 已采用有界 `mpsc::channel(512)` + 独立 `mira-ledger-writer` 写线程，使 `InflightGuard::finish`（`src/gateway.rs`）与 Colab VLM 流式完成后的指标落库与请求热路径解耦。
 3. **懒转码单目录复用**：音频格式导出（`?format=flac|mp3|m4a|wav`）在原输出目录 `~/.local/share/mira/outputs/<job_id>/` 内惰性生成旁路缓存，使既有 `DELETE /api/jobs/{id}` 自动完成全变体清理，无需额外索引表或后台 GC 守护进程。
 
@@ -27,9 +27,9 @@
 | 能力域 | 功能需求 (FR) | 归属层级 | 设计参数 / 实现机制 (DP) | 禁止耦合 / 禁止迁移项 |
 |---|---|---|---|---|
 | **节点生命周期与配置** | 增删改查、持久化与连通性探测 `local_mac` / `remote_ssh` / `colab_gate` | **Mira 控制面** (`src/nodes.rs`, `src/config.rs`, `src/gateway.rs`) | `[nodes.<id>]` in `~/.config/mira/mira.toml` + `RwLock<MiraConfig>` 运行时共享视图 + `/api/nodes*` | 禁止把运行态状态（`state` / `cu_balance` / `vram_used`）回写 `mira.toml` |
-| **Colab VM 与模型缓存** | 0-CU CPU Drive 准备、tmpfs 115 GB 权重调度、G4→H100→A100 抢卡与 ComfyUI 执行 | **外部 `comfy-colab-kit` Gate** (`127.0.0.1:18788`) | `minimax_colab.py prepare` + `/_gate/wake` + `/_gate/fetch` + `session.json` | **严禁**把 Colab CLI/Drive HTTP v3 Range 下载器或 ComfyUI 节点管理重写进 Rust |
-| **Colab 工作流与 VLM 生命周期** | 在 Mira Studio 查看可用 Colab 工作流、按需 Load/Sleep/Wake/Unload 27B Heretic VLM | **Mira 薄代理** (`src/colab.rs`, `src/gateway.rs`) | `GET /api/colab/workflows` 透传 `/_gate/profiles` + `/_gate/status`；`POST /api/colab/vlm/{load\|unload\|sleep\|wake}` 透传 `/_gate/vlm/{action}`（`status` 从 `/_gate/status` 的 `vlm` 字段读取） | **严禁**在 Mira 内重建第二套 Colab 状态机或硬编码 workflow JSON 模板 |
-| **Pi / Chat 透明 VLM 路由** | 以同一 `127.0.0.1:8003/v1` 入口访问本地 Splash 与远端 `colab/qwen3.8-27b-heretic` | **Mira 网关** (`src/gateway.rs`) | `GET /v1/models` 读 `TelemetryHub` 缓存拼接；`POST /v1/chat/completions` 按 `colab/` 前缀前置分流至 `{base_url}/v1/chat/completions` | **严禁**让 `/v1/models` 同步阻塞等待 `/_gate/status` 或把本地 Splash 逻辑污染到 VLM 分支 |
+| **Colab VM 与模型缓存** | 0-CU CPU Drive 准备、tmpfs 权重调度、G4→H100→A100 抢卡与 ComfyUI 执行 | **可选外部 Colab HTTP Gate** (`127.0.0.1:18788`) | 外部 prepare 脚本 + `/_gate/wake` + `/_gate/fetch` + `session.json` | **严禁**把 Colab CLI/Drive HTTP v3 Range 下载器或 ComfyUI 节点管理重写进 Rust |
+| **Colab 工作流与 VLM 生命周期** | 在 Mira Studio 查看可用 Colab 工作流、按需 Load/Sleep/Wake/Unload 远端 Colab VLM | **Mira 薄代理** (`src/colab.rs`, `src/gateway.rs`) | `GET /api/colab/workflows` 透传 `/_gate/profiles` + `/_gate/status`；`POST /api/colab/vlm/{load\|unload\|sleep\|wake}` 透传 `/_gate/vlm/{action}`（`status` 从 `/_gate/status` 的 `vlm` 字段读取） | **严禁**在 Mira 内重建第二套 Colab 状态机或硬编码 workflow JSON 模板 |
+| **Pi / Chat 透明 VLM 路由** | 以同一 `127.0.0.1:8003/v1` 入口访问本地 Splash 与远端 `colab/<model>` | **Mira 网关** (`src/gateway.rs`) | `GET /v1/models` 读 `TelemetryHub` 缓存拼接；`POST /v1/chat/completions` 按 `colab/` 前缀前置分流至 `{base_url}/v1/chat/completions` | **严禁**让 `/v1/models` 同步阻塞等待 `/_gate/status` 或把本地 Splash 逻辑污染到 VLM 分支 |
 | **本地 LLM 热驻与显存仲裁** | Mac 端 Splash 35B+ 模型按需拉起、`max_hot` LRU、Pin 与秒级释放 | **Mira `Arbiter`** (`src/arbiter.rs`) | `ArbiterCore` 纯状态机 + `POST /v1/memory/release` | 禁止让 `colab_gate` 或 `remote_ssh` 任务参与本地 `ArbiterCore` 的 `max_hot` 计数 |
 | **多节点算力账本** | 统一记录跨节点延迟、TTFT、tok/s、峰值显存、GPU-s 与估算 CU | **Mira `Ledger`** (`src/ledger.rs`) | `~/.local/share/mira/mira.db` 异步写入 `jobs` / `telemetry_samples` | 禁止修改外部 `vpipe-colab/cu_ledger.json`（只读外部参考，单向消费） |
 
@@ -140,12 +140,12 @@ flowchart TB
 | `mira daemon install \| uninstall \| status \| logs` | `~/Library/LaunchAgents/local.mira.gateway.plist` | 一键安装/启停后台 `mira serve` 守护进程（开机自启、崩溃自动拉起、日志落 `~/.local/share/mira/mira.log`），不再依赖手动终端前台运行。 |
 | `mira nodes list \| probe <id> \| rm <id>` | `GET /api/nodes`, `POST /api/nodes/{id}/probe`, `DELETE /api/nodes/{id}` | CLI 与 Web Studio 使用同一节点管理 API。 |
 | `mira enhance --modality image\|video [--model ...] "<prompt>"` | `POST /api/prompts/enhance` | 让脚本与 Agent 可直接复用同一套本地 Splash 提示词优化器。 |
-| `mira colab status \| wake \| stop \| vlm <load\|sleep\|wake\|unload>` | `/api/colab/*` | 从终端与 Agent 一键控制 Colab 与 27B Heretic VLM。 |
+| `mira colab status \| wake \| stop \| vlm <load\|sleep\|wake\|unload>` | `/api/colab/*` | 从终端与 Agent 一键控制 Colab 与远端 VLM。 |
 | `mira run --node <node_id> script.py` | `POST /v1/workflows/run` | 将原本仅限 `"wsl"` 的参数泛化为任意已配置 `remote_ssh` 节点 ID。 |
 
 #### Agent `SKILL.md` 收敛定位
 
-- `skills/mira/SKILL.md` 继续作为外部 Agent（Pi / Claude / Codex / Antigravity）的唯一能力清单，直接指向 `http://127.0.0.1:8003` 的 `/v1/*` 与 `/api/*`（节点探测、`prompts/enhance`、Colab VLM `colab/qwen3.8-27b-heretic`、`?format=flac` 音频导出），不单独引入另一套私有协议。
+- `skills/mira/SKILL.md` 继续作为外部 Agent（Pi / Claude / Codex / Antigravity）的唯一能力清单，直接指向 `http://127.0.0.1:8003` 的 `/v1/*` 与 `/api/*`（节点探测、`prompts/enhance`、Colab VLM `colab/<model>`、`?format=flac` 音频导出），不单独引入另一套私有协议。
 
 ---
 
