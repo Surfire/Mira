@@ -66,7 +66,12 @@ jobs:
           python3 -B -m py_compile scripts/*.py workers/*.py
           python3 -B scripts/check-i18n.py
           python3 -B scripts/check-sanitized.py
-          swift test --package-path macos/MiraApp --scratch-path target/swift-macos
+          SWIFT_TEST_OUT="$(swift test --package-path macos/MiraApp --scratch-path target/swift-macos 2>&1)"
+          printf '%s\n' "$SWIFT_TEST_OUT"
+          if ! printf '%s\n' "$SWIFT_TEST_OUT" | grep -Eq 'Test run with [1-9][0-9]* tests? in [0-9]+ suites? passed'; then
+            echo "error: Swift Testing reported 0 executed tests" >&2
+            exit 1
+          fi
 
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           TARGET_VERSION="${TAG#v}"
@@ -84,7 +89,6 @@ jobs:
           HAS_CERT: ${{ secrets.APPLE_CERT_P12_BASE64 != '' }}
           HAS_PASS: ${{ secrets.APPLE_CERT_PASSWORD != '' }}
           HAS_ID: ${{ secrets.MIRA_SIGN_IDENTITY != '' }}
-          HAS_MANIFEST_KEY: ${{ secrets.MIRA_MANIFEST_KEY_PEM != '' }}
           HAS_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
           HAS_HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
         run: |
@@ -102,7 +106,7 @@ jobs:
           else
             printf 'Mira %s (macOS 14+ Apple Silicon)\n' "$TAG" > /tmp/mira-notes.txt
           fi
-          if [ "$HAS_CERT" = "true" ] && [ "$HAS_PASS" = "true" ] && [ "$HAS_ID" = "true" ] && [ "$HAS_MANIFEST_KEY" = "true" ]; then
+          if [ "$HAS_CERT" = "true" ] && [ "$HAS_PASS" = "true" ] && [ "$HAS_ID" = "true" ]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
@@ -123,7 +127,6 @@ jobs:
         env:
           CERT_B64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
           CERT_PASS: ${{ secrets.APPLE_CERT_PASSWORD }}
-          MANIFEST_KEY_PEM: ${{ secrets.MIRA_MANIFEST_KEY_PEM }}
           NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
           NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
@@ -132,8 +135,7 @@ jobs:
           KEYCHAIN="$RUNNER_TEMP_CLEAN/mira-signing.keychain-db"
           KC_PASS="$(openssl rand -hex 16)"
           printf '%s' "$CERT_B64" | base64 --decode > "$RUNNER_TEMP_CLEAN/cert.p12"
-          printf '%s\n' "$MANIFEST_KEY_PEM" > "$RUNNER_TEMP_CLEAN/manifest-key.pem"
-          chmod 600 "$RUNNER_TEMP_CLEAN/cert.p12" "$RUNNER_TEMP_CLEAN/manifest-key.pem"
+          chmod 600 "$RUNNER_TEMP_CLEAN/cert.p12"
           security create-keychain -p "$KC_PASS" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "$KC_PASS" "$KEYCHAIN"
@@ -141,7 +143,6 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -k "$KC_PASS" "$KEYCHAIN"
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"' | tr '\n' ' ')
           echo "MIRA_SIGN_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
-          echo "MIRA_MANIFEST_KEY=$RUNNER_TEMP_CLEAN/manifest-key.pem" >> "$GITHUB_ENV"
           if [ -n "$NOTARY_KEY_ID" ] && [ -n "$NOTARY_ISSUER_ID" ] && [ -n "$NOTARY_KEY_P8" ]; then
             printf '%s\n' "$NOTARY_KEY_P8" > "$RUNNER_TEMP_CLEAN/notary.p8"
             chmod 600 "$RUNNER_TEMP_CLEAN/notary.p8"
@@ -175,7 +176,7 @@ jobs:
         run: |
           RUNNER_TEMP_CLEAN="${RUNNER_TEMP:-/tmp}"
           security delete-keychain "$RUNNER_TEMP_CLEAN/mira-signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP_CLEAN/cert.p12" "$RUNNER_TEMP_CLEAN/manifest-key.pem" "$RUNNER_TEMP_CLEAN/notary.p8"
+          rm -f "$RUNNER_TEMP_CLEAN/cert.p12" "$RUNNER_TEMP_CLEAN/notary.p8"
 
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4

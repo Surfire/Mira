@@ -4,6 +4,31 @@
 
 ---
 
+## v0.2.0
+
+### 零信任本地边界、进程组生命周期与显存仲裁加固
+- **开箱零配置同源会话 + 严格本地安全边界**：同源 loopback 访问自动签发 `HttpOnly; SameSite=Strict` 会话 Cookie，彻底消除首次启动 `/v1/*` 401；强化 `Host`/`Origin` URL 解析校验（拦截 `localhost.evil.com` 与 DNS Rebinding）、收紧 loopback CORS、全量静态资源注入严格 `CSP`、`/api/artifacts/*` 强制鉴权与 `canonicalize` 防符号链接逃逸，并禁止 `GET /api/wsl/cache?prune=true` 写副作用。
+- **远程 SSH 与工作流沙箱加固**：封堵 `uv_bin`/`nvidia_smi_bin`/`model_cache_dir`/`safe_name` 多点 Shell 命令注入（全量字符白名单 + `shell_quote` + stdin JSON 传参，移除 `eval echo`）；将 `WorkflowInputFile.path` 锚定在 `outputs_dir`/`voices_dir` 沙箱内；默认优先加载 SHA/字节校验的内置 `workers_embed`。
+- **零孤儿进程与单源显存租约**：补齐 Unix `SIGTERM` + `SIGINT` 优雅关闭与全子进程组（`process_group(0)` + `kill_on_drop`）回收及 SQLite 退出刷盘栅栏；新增 `ArbiterCore::Releasing` 原子过渡态修复快路径驱逐竞态与短名 `manual_release` 绕过；引入 `ColabGpuLease` 读写租约锁彻底根除 Colab VLM 与 ComfyUI 并发抢杀 OOM。
+
+### 100x 核心控制面与多节点管线性能跃迁
+- **零税热路径代理与微秒级内核遥测**：`proxy_to_splash` 去除入口磁盘扫描并实现单遍局部解析（`ProxyBodyParsed`），跳过大体积多模态 JSON DOM 重编码；`InstrumentedStream` 改用 8KB 固定环形字节缓冲与首个有效 delta TTFT 提取；macOS 原生接入 `libc::host_statistics64` 替代派生 `vm_stat` 子进程，并彻底消灭闲置 5 秒轮询写盘与 `fsync`。
+- **并发仲裁、非阻塞账本与零拷贝媒体流**：`Arbiter` 多端口探活改用 `join_all` 并发与 50ms 指数退避，`parking_lot` 消除锁中毒级联 panic；SQLite 开启 WAL/mmap/`prepare_cached`/`spawn_blocking` 并补齐 `idx_workflows_job_id`；`src/web.rs` 启用 `Bytes::from_static` 与强 `ETag` (`304`)；`/api/artifacts` 升级为 `ReaderStream` HTTP `206 Range` 零拷贝分片拖拽播放与单飞转码锁。
+- **SSH ControlMaster、Mac MLX 热驻留池与 Colab 韧性**：远程 SSH 全链路启用 `ControlMaster=auto/ControlPersist=120` 连接池与流式 `ssh -> tar` 零堆内存产物拉取；`mac_mlx_runner.py` 新增 `--serve --idle-ttl` 热驻留服务消除连续生曲/生图冷启动；`tts_worker.py` 将 `ffmpeg loudnorm` 移出推理锁外且 `verify_asr` 仅归一化终选音频；修复 WSL Warm Worker Idle-TTL 竞态与 ComfyUI RFC 6455 WS 分片重组；Colab 增加 3 次瞬态网络容错与真实 `estimated_cu` 核算。
+
+### 模块化架构、多节点路由、CLI 2.0 与原生 `mira mcp`
+- **核心垂直拆解与多节点路由**：将巨型单文件垂直拆解为 `src/gateway/*`（11 模块）、`src/colab/*`（5 模块）、`src/wsl/*`（4 模块，per-node `gpu_lock` 支持多台 `remote_ssh` 并行）与 `src/cli/*`（7 模块，`src/main.rs` 精简至 34 行）；新增 `CapabilityRouter` 激活 `RoutingConfig` 与 `fallback_node`；落地结构化 `MiraError` 信封与分层 `16MB/160MB` BodyLimit；补全 OpenAI `GET /v1/models/{*id}` 无冷启、同步生图返回及音频 `response_format`。
+- **原生 stdio `mira mcp` 与 POSIX CLI 2.0**：交付零依赖 MCP `2024-11-05` JSON-RPC 服务端（暴露 12 项多节点工具）、`mira daemon install|uninstall|status|logs`（LaunchAgent 闭环）、`mira diagnose --fix` 一键自愈、全局 `--json`/stdin 管道/语义退出码、SSE 实时进度流及 `mira completions`。
+
+### Web Studio 2.0（Zero-Build ESM）与 Lumen Editorial 2.0 审美重铸
+- **零构建原生 ESM 与旗舰级创作台**：将 3,542 行 `web/app.js` 零构建拆分为 13 个原生 ES Modules（`web/js/*.js`）；指纹级增量 DOM 彻底根除 3 秒 SSE 菜单打断；重铸 Chat & VLM（思考链独立折叠、rAF 节流安全 Markdown 与代码复制、停止生成、智能滚动锁、真并行 A/B 对比、多会话本地持久化、粘贴与拖拽识图）；新增 9 图参考上传器、全局 `⌘K` 指挥面板、Toast + 5 秒撤销软删（0 处阻塞弹窗）与 100% 双语（454 组键全量校验）。
+- **Lumen Editorial 2.0 视觉工艺**：确立单源 [docs/brand/tokens.json](docs/brand/tokens.json) 贯通 Web 与 macOS，全量校准 WCAG AA 对比度；引入 `--font-display` 出版级衬线标题与 `tabular-nums`；升级 Monotone Cubic 平滑双轴 SVG 图表与交互十字准星 Tooltip；删除冗余 `.modality-strip` 与 32px 伪分割线、化解模型中心「药丸汤」并补齐 `960px` 64px 紧凑图标侧栏与微呼吸动效。
+
+### macOS 原生客户端（`MiraAppKit`）、Sonoma 小组件与发版打磨
+- **架构与原生交互闭环**：合并重复色板与折纸星标至单源 `MiraCore/MiraTheme.swift`，接入双语 `MiraStrings.swift`，抽取可测试 `MiraAppKit` 令 `swift test` 覆盖 **31 项测试（8 个 `@Suite`）**；新增休眠唤醒秒连 SSE、`⌘⇧M` 全局唤起、`UNUserNotificationCenter` 作业通知、文件拖拽投喂、30s WebView 热恢复宽限、优先同版本内置 `Contents/Helpers/mira`、`WidgetKit` Sonoma/Sequoia `.vibrant`/`.accented` 桌面材质适配，并清理无消费方的 `mira-update.json.cms` 死产物与递增 `CFBundleVersion`。
+
+---
+
 ## v0.1.0（GA 正式版）
 
 ### Apple Silicon 核心控制面与 Splash 1.7.8 性能升级

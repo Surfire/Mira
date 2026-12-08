@@ -39,7 +39,7 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
-        MARKETING_VERSION: "0.1.0-rc.1"
+        MARKETING_VERSION: "0.2.0"
         CURRENT_PROJECT_VERSION: "10051"
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
