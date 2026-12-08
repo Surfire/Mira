@@ -1,0 +1,124 @@
+export const VIEWS = ["overview", "chat", "image", "video", "music", "voice", "models"];
+
+export const $ = (id) => document.getElementById(id);
+
+export const state = {
+  locale: localStorage.getItem("mira.locale") || "zh-CN",
+  theme:
+    localStorage.getItem("mira.theme") ||
+    (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"),
+  dict: {},
+  activeView: "overview",
+  overviewDirty: false,
+  lastTelemetrySnap: null,
+  lastModelsFingerprint: "",
+  models: [],
+  v1Models: [],
+  colabEnabled: false,
+  catalog: [],
+  catalogSummary: null,
+  catalogFilter: "all",
+  catalogLoaded: false,
+  activeCatalogJobId: null,
+  activeCatalogWatch: null,
+  nodes: [],
+  workflows: [],
+  colabWorkbench: null,
+  nodeProbes: {},
+  nodeModal: { mode: "create", kind: "remote_ssh", editingId: null, builtin: false, idTouched: false },
+  enhanceUndo: { image: null, video: null },
+  voices: [],
+  chatHistory: [],
+  chatSessions: [],
+  activeChatSessionId: null,
+  attachedImageDataUrl: null,
+  imgRefs: [],
+  vidRefs: [],
+  galleryById: {},
+  imageGalleryIds: [],
+  imageLightboxIndex: -1,
+  currentMetaJobId: null,
+  lastSrt: "",
+  imgSize: "1024x1024",
+  vidSize: "832x480",
+  musicModel: "mlx-community/MiniMax-Music3-8bit",
+  musicDur: 30,
+  musicChips: { genre: null, vocal: null, tempo: null },
+  musicUndo: null,
+  musicInspireIdx: 0,
+  selectedMusicJobId: null,
+  ledgerCollapsed: localStorage.getItem("mira.ledgerCollapsed") !== "false",
+  overviewCharts: null,
+  lastOverviewSummary: null,
+  pendingDeletedJobIds: new Set(),
+  versionInfo: {
+    name: "Mira",
+    version: "0.1.0-rc.1",
+    slogan_zh: "用爱与 Gemini 打造",
+    slogan_en: "Crafted with ♥ and Gemini",
+    repo: "https://github.com/Surfire/Mira",
+    license: "MIT",
+  },
+  updateInfo: null,
+  activeJobs: { image: null, video: null, music: null },
+};
+
+// Cross-module hooks populated during boot to avoid circular imports
+export const hooks = {
+  switchView: () => {},
+  setTheme: () => {},
+  refreshOverview: () => Promise.resolve(),
+  markOverviewDirty: () => {},
+  refreshGallery: () => Promise.resolve(),
+  refreshModels: () => Promise.resolve(),
+  refreshCatalog: () => Promise.resolve(),
+  refreshV1Models: () => Promise.resolve(),
+  refreshNodes: () => Promise.resolve(),
+  refreshWorkflows: () => Promise.resolve(),
+  refreshVoices: () => Promise.resolve(),
+  populateModelSelects: () => {},
+  renderModelsTable: () => {},
+  openMetaModal: () => {},
+  openAboutModal: () => {},
+  openAddModelModal: () => {},
+  openNodeModal: () => {},
+  renderOverviewCharts: () => {},
+  renderAboutModal: () => {},
+  renderUpdateStatus: () => {},
+  renderCustomStudioChips: () => {},
+  renderComputeNodes: () => {},
+  renderAddModelExamples: () => {},
+  applyLedgerCollapseState: () => {},
+};
+
+export function escapeHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+export function escapeAttr(s) {
+  return escapeHtml(s).replace(/'/g, "&#39;");
+}
+
+export function canonicalNodeKind(raw) {
+  const k = String(raw || "").toLowerCase();
+  if (k === "local_mac" || k === "mac_local" || k === "local") return "local_mac";
+  if (k === "colab_gate" || k === "colab-gate" || k === "colab") return "colab_gate";
+  return "remote_ssh";
+}
+
+export function formatVersionTag(ver) {
+  const s = String(ver || "").trim();
+  if (!s) return "v0.1.0-rc.1";
+  return s.startsWith("v") ? s : `v${s}`;
+}
+
+export function modelsFingerprint(models) {
+  if (!Array.isArray(models)) return "";
+  return models
+    .map((m) => `${m.model_id || ""}:${m.state || ""}:${m.pinned ? 1 : 0}:${m.inflight || 0}`)
+    .join("|");
+}
