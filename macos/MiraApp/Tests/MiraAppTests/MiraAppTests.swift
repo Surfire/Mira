@@ -512,7 +512,7 @@ struct MiraStoreTests {
 
 // MARK: - 7. StudioWindowController Suite
 
-@Suite("StudioWindowController")
+@Suite("StudioWindowController", .serialized)
 struct StudioWindowControllerTests {
     @Test("Normalizes view tabs and parses mira:// deep links including mira://jobs/<id>")
     func tabNormalizationAndDeepLinks() throws {
@@ -579,7 +579,7 @@ struct StudioWindowControllerTests {
         #expect(manager.hasStudioWindowInstance)
 
         // Simulate closing Studio: schedules grace timer while keeping window warm.
-        manager.scheduleStudioTeardownGraceTimer()
+        manager.closeStudioWindow()
         #expect(manager.hasScheduledTeardown)
         #expect(manager.hasStudioWindowInstance)
 
@@ -591,12 +591,13 @@ struct StudioWindowControllerTests {
         // Now close window and wait past grace period -> destroys Studio window & WebView.
         var tornDown = false
         manager.onStudioTeardownCompleted = { tornDown = true }
-        // Hide window so grace check sees it's closed.
-        for win in NSApp.windows where win.title == "Mira Studio" {
-            win.orderOut(nil)
+        manager.closeStudioWindow()
+        #expect(manager.hasScheduledTeardown)
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !(tornDown && !manager.hasStudioWindowInstance), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
         }
-        manager.scheduleStudioTeardownGraceTimer()
-        try? await Task.sleep(for: .milliseconds(160))
 
         #expect(tornDown)
         #expect(!manager.hasStudioWindowInstance)
@@ -606,17 +607,24 @@ struct StudioWindowControllerTests {
     @MainActor
     func teardownGraceTimerProtectsActiveStream() async {
         let store = MiraStore(config: MiraConfig(host: "127.0.0.1", port: 8003))
-        let manager = AppWindowManager(store: store, teardownGraceInterval: 0.06)
-        manager.activeStreamCheckOverride = { true }
+        let manager = AppWindowManager(store: store, teardownGraceInterval: 0.05)
+        var streamChecks = 0
+        manager.activeStreamCheckOverride = {
+            streamChecks += 1
+            return true
+        }
 
         manager.openStudio()
-        for win in NSApp.windows where win.title == "Mira Studio" {
-            win.orderOut(nil)
-        }
-        manager.scheduleStudioTeardownGraceTimer()
+        manager.closeStudioWindow()
+        #expect(manager.hasScheduledTeardown)
 
-        try? await Task.sleep(for: .milliseconds(110))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !(streamChecks >= 1 && manager.hasScheduledTeardown), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+
         // Still alive and rescheduled because active stream is running!
+        #expect(streamChecks >= 1)
         #expect(manager.hasStudioWindowInstance)
         #expect(manager.hasScheduledTeardown)
 

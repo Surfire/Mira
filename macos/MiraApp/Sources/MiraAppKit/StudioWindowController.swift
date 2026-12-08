@@ -290,6 +290,10 @@ public final class AppWindowManager: NSObject {
         webView.pageZoom = max(webView.pageZoom - 0.1, 0.7)
     }
 
+    public func closeStudioWindow() {
+        studioWindow?.close()
+    }
+
     public func shutdownForTermination() {
         cancelTeardownTimer()
         destroyStudioWindowNow()
