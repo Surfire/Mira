@@ -59,8 +59,12 @@
   > ```sh
   > xattr -dr com.apple.quarantine /Applications/Mira.app
   > ```
+- **Homebrew Cask (Recommended · installs `Mira.app`, widgets & `mira` CLI in one step)**:
+  ```sh
+  brew install --cask --no-quarantine surfire/tap/mira
+  ```
+  > Upgrade with `brew upgrade --cask --no-quarantine mira`; uninstall while keeping configs/data with `brew uninstall --cask mira`.
 - **Standalone CLI & Daemon Tarball**: Download **`mira-cli-macos-arm64.tar.gz`** from [GitHub Releases](https://github.com/Surfire/Mira/releases/latest) (contains the `mira` single binary + `skills/mira/SKILL.md`) and extract it into `~/.local/bin` for headless or terminal-first usage.
-- **Homebrew (Planned Tap)**: Official GA releases are designed to sync with `Surfire/homebrew-tap` (`brew install --cask surfire/tap/mira`); use the DMG or CLI tarball in the meantime.
 
 ### 2. Three-Step First Run
 

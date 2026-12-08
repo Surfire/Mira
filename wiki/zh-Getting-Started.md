@@ -48,7 +48,16 @@ cargo build --release --locked
 bash scripts/build-macos-app.sh
 ```
 
-> **Homebrew 说明**：稳定版发版流水线已预留 `Surfire/homebrew-tap`（`Casks/mira.rb`）同步能力，后续将支持 `brew install --cask surfire/tap/mira`。
+### 方式 D：Homebrew Cask（推荐 · 一步装齐 `Mira.app` + 小组件 + `mira` CLI）
+
+```sh
+brew install --cask --no-quarantine surfire/tap/mira
+
+# 后续升级
+brew upgrade --cask --no-quarantine mira
+```
+
+> `--no-quarantine` 可免去社区自签名构建首次打开时的 macOS Gatekeeper 拦截；同时 Homebrew 会自动把内置 `mira` CLI 软链到 `PATH` 中。
 
 ---
 

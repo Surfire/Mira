@@ -59,8 +59,12 @@
   > ```sh
   > xattr -dr com.apple.quarantine /Applications/Mira.app
   > ```
+- **Homebrew Cask（推荐 · 一步装齐 `Mira.app` + 小组件 + `mira` CLI）**：
+  ```sh
+  brew install --cask --no-quarantine surfire/tap/mira
+  ```
+  > 升级使用 `brew upgrade --cask --no-quarantine mira`；卸载保留配置使用 `brew uninstall --cask mira`。
 - **独立 CLI / 守护进程压缩包**：从 [GitHub Releases](https://github.com/Surfire/Mira/releases/latest) 下载 **`mira-cli-macos-arm64.tar.gz`**（内含 `mira` 单二进制与 `skills/mira/SKILL.md`），解压放入 `~/.local/bin` 即可无界面纯终端使用。
-- **Homebrew（计划接入官方 Tap）**：稳定版发版后将同步至 `Surfire/homebrew-tap`（`brew install --cask surfire/tap/mira`），当前请优先使用 DMG 或 CLI 压缩包。
 
 ### 2. 三步完成首次启动
 

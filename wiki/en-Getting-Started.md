@@ -48,7 +48,16 @@ cargo build --release --locked
 bash scripts/build-macos-app.sh
 ```
 
-> **Homebrew Note**: Official GA releases are wired to sync with `Surfire/homebrew-tap` (`Casks/mira.rb`) for `brew install --cask surfire/tap/mira` once the tap is published.
+### Option D: Homebrew Cask (Recommended · installs `Mira.app`, Widgets & `mira` CLI)
+
+```sh
+brew install --cask --no-quarantine surfire/tap/mira
+
+# Upgrade later
+brew upgrade --cask --no-quarantine mira
+```
+
+> `--no-quarantine` skips the first-launch macOS Gatekeeper prompt on unsigned community builds, and Homebrew automatically links the bundled `mira` CLI onto your `PATH`.
 
 ---
 
