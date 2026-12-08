@@ -327,12 +327,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Send a prompt (and optional image) to Mira's local Splash or Colab 27B LLM/VLM
+    /// Send a prompt (and optional image) to Mira's local Splash or Colab remote LLM/VLM
     Chat {
         /// User prompt text
         #[arg(required = true)]
         prompt: Vec<String>,
-        /// Model ID (defaults to configured local Splash model; supports colab/qwen3.8-27b-heretic)
+        /// Model ID (defaults to configured local Splash model; supports colab/<model>)
         #[arg(long, short = 'm')]
         model: Option<String>,
         /// Optional system instruction

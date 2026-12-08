@@ -11,7 +11,7 @@ Designed for 16 GB VRAM GPUs (e.g., RTX 4070 Ti SUPER) using Q4_K_M GGUF weights
   * MiniMax-H3-Image (6-step T2I & single/multi-reference portrait/scene editing <Picture 1..N>)
   * MiniMax-H3-Video FL2VA (8-step Turbo synchronized 32 kHz stereo audio+video, T2V & I2V)
   * MiniMax-H3-Ref2VA (4-step Turbo multi-reference image + optional reference audio video)
-  * Sulphur-3 (uncensored synchronized 32 kHz stereo audio+video, T2V & I2V)
+  * Sulphur-3 (synchronized 32 kHz stereo audio+video, T2V & I2V)
 - Streams real ComfyUI execution stages and sampling step counts over stdlib WebSocket (/ws).
 """
 

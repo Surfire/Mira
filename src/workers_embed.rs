@@ -2,12 +2,29 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rust_embed::Embed;
 use uuid::Uuid;
 
-#[derive(Embed)]
-#[folder = "workers/"]
-struct WorkerAssets;
+/// Explicit allowlist of Python worker scripts embedded into the `mira` binary.
+///
+/// Using `include_bytes!` instead of a recursive directory walk guarantees that
+/// transient artifacts such as `workers/__pycache__/*.pyc` can never be baked
+/// into release binaries.
+pub const EMBEDDED_WORKERS: &[(&str, &[u8])] = &[
+    ("asr_worker.py", include_bytes!("../workers/asr_worker.py")),
+    (
+        "mac_mlx_runner.py",
+        include_bytes!("../workers/mac_mlx_runner.py"),
+    ),
+    ("tts_worker.py", include_bytes!("../workers/tts_worker.py")),
+    (
+        "wsl_comfy_h3.py",
+        include_bytes!("../workers/wsl_comfy_h3.py"),
+    ),
+    (
+        "wsl_cuda_runner.py",
+        include_bytes!("../workers/wsl_cuda_runner.py"),
+    ),
+];
 
 /// Materialize all embedded Python worker scripts into `target_dir` idempotently.
 ///
@@ -18,15 +35,7 @@ pub fn ensure_embedded_workers(target_dir: &Path) -> Result<PathBuf> {
     fs::create_dir_all(target_dir)
         .with_context(|| format!("failed to create workers dir {}", target_dir.display()))?;
 
-    for rel in WorkerAssets::iter() {
-        let rel_str = rel.as_ref();
-        if !rel_str.ends_with(".py") {
-            continue;
-        }
-        let Some(asset) = WorkerAssets::get(rel_str) else {
-            continue;
-        };
-        let bytes = asset.data.as_ref();
+    for &(rel_str, bytes) in EMBEDDED_WORKERS {
         let dest = target_dir.join(rel_str);
         if let Some(parent) = dest.parent()
             && !parent.as_os_str().is_empty()
@@ -108,6 +117,22 @@ mod tests {
 
     fn make_temp_dir(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("mira-{label}-{}", Uuid::new_v4()))
+    }
+
+    #[test]
+    fn embedded_workers_manifest_only_contains_python_sources() {
+        assert_eq!(EMBEDDED_WORKERS.len(), EXPECTED_WORKERS.len());
+        for &(name, bytes) in EMBEDDED_WORKERS {
+            assert!(name.ends_with(".py"), "unexpected non-py entry: {name}");
+            assert!(
+                !name.contains("__pycache__") && !name.contains(".pyc"),
+                "bytecode artifact must never be embedded: {name}"
+            );
+            assert!(
+                !bytes.is_empty(),
+                "embedded worker must be non-empty: {name}"
+            );
+        }
     }
 
     #[test]

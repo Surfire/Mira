@@ -5,7 +5,7 @@ This repository implements **Mira**, a personal multi-node, multimodal local AI 
 ## 6 Anti-Over-Defense Red Lines (Mandatory)
 
 1. **Never reimplement inference engines; stay a thin, reliable control plane.**
-   - Delegate inference to specialized engines (`Splash`, `mlx-audio`, `Qwen3-ASR`, ephemeral `uv` CUDA scripts, `comfy-colab-kit`) over clean HTTP/SSH/process boundaries.
+   - Delegate inference to specialized engines (`Splash`, `mlx-audio`, `Qwen3-ASR`, ephemeral `uv` CUDA scripts, optional Colab HTTP gate) over clean HTTP/SSH/process boundaries.
    - Never merge conflicting Python ML dependencies into the Rust core or into a single monolithic venv.
 
 2. **Guard ONLY real security, privacy, and resource boundaries; zero hot-path tax.**
