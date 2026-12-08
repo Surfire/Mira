@@ -27,6 +27,7 @@ jobs:
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       signed: ${{ steps.meta.outputs.signed }}
       has_homebrew_tap_token: ${{ steps.meta.outputs.has_homebrew_tap_token }}
+      has_homebrew_tap_deploy_key: ${{ steps.meta.outputs.has_homebrew_tap_deploy_key }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -85,6 +86,7 @@ jobs:
           HAS_ID: ${{ secrets.MIRA_SIGN_IDENTITY != '' }}
           HAS_MANIFEST_KEY: ${{ secrets.MIRA_MANIFEST_KEY_PEM != '' }}
           HAS_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+          HAS_HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           VERSION="${TAG#v}"
@@ -109,6 +111,11 @@ jobs:
             echo "has_homebrew_tap_token=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_homebrew_tap_token=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$HAS_HOMEBREW_TAP_DEPLOY_KEY" = "true" ]; then
+            echo "has_homebrew_tap_deploy_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_homebrew_tap_deploy_key=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Import Developer ID certificate and setup notarytool (Path A)
@@ -243,17 +250,26 @@ jobs:
             fi
           fi
 
-      - name: Skip Homebrew tap sync on prerelease or unset token
-        if: needs.build-macos.outputs.is_prerelease == 'true' || needs.build-macos.outputs.has_homebrew_tap_token != 'true'
+      - name: Skip Homebrew tap sync on prerelease or unset credentials
+        if: needs.build-macos.outputs.is_prerelease == 'true' || (needs.build-macos.outputs.has_homebrew_tap_deploy_key != 'true' && needs.build-macos.outputs.has_homebrew_tap_token != 'true')
         run: |
           if [ "${{ needs.build-macos.outputs.is_prerelease }}" = "true" ]; then
             echo "::notice::Release ${{ needs.build-macos.outputs.tag }} is a prerelease; skipping Surfire/homebrew-tap Casks/mira.rb sync."
           else
-            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping Surfire/homebrew-tap Casks/mira.rb sync."
+            echo "::notice::Neither HOMEBREW_TAP_DEPLOY_KEY nor HOMEBREW_TAP_TOKEN is set; skipping Surfire/homebrew-tap Casks/mira.rb sync."
           fi
 
-      - name: Checkout Surfire/homebrew-tap
-        if: needs.build-macos.outputs.is_prerelease != 'true' && needs.build-macos.outputs.has_homebrew_tap_token == 'true'
+      - name: Checkout Surfire/homebrew-tap (Deploy Key)
+        if: needs.build-macos.outputs.is_prerelease != 'true' && needs.build-macos.outputs.has_homebrew_tap_deploy_key == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: Surfire/homebrew-tap
+          ref: main
+          path: homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+
+      - name: Checkout Surfire/homebrew-tap (PAT)
+        if: needs.build-macos.outputs.is_prerelease != 'true' && needs.build-macos.outputs.has_homebrew_tap_deploy_key != 'true' && needs.build-macos.outputs.has_homebrew_tap_token == 'true'
         uses: actions/checkout@v4
         with:
           repository: Surfire/homebrew-tap
@@ -262,7 +278,7 @@ jobs:
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
 
       - name: Sync Casks/mira.rb to Surfire/homebrew-tap
-        if: needs.build-macos.outputs.is_prerelease != 'true' && needs.build-macos.outputs.has_homebrew_tap_token == 'true'
+        if: needs.build-macos.outputs.is_prerelease != 'true' && (needs.build-macos.outputs.has_homebrew_tap_deploy_key == 'true' || needs.build-macos.outputs.has_homebrew_tap_token == 'true')
         run: |
           if [ ! -f homebrew-tap/Casks/mira.rb ]; then
             echo "::notice::homebrew-tap/Casks/mira.rb not found yet; skipping cask sync."

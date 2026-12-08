@@ -61,7 +61,8 @@ xattr -dr com.apple.quarantine /Applications/Mira.app
 | `MIRA_SIGN_IDENTITY` | 签名身份名称（如 `Developer ID Application: ...`） |
 | `MIRA_MANIFEST_KEY_PEM` | 与证书配对的 PEM 私钥，用于签发 `mira-update.json.cms` |
 | `APPLE_NOTARY_KEY_ID` / `APPLE_NOTARY_ISSUER_ID` / `APPLE_NOTARY_KEY_P8` | （可选）启用 `xcrun notarytool` 自动公证与装订 |
-| `HOMEBREW_TAP_TOKEN` | （可选）GA 发版自动同步 `Surfire/homebrew-tap/Casks/mira.rb` |
+| `HOMEBREW_TAP_DEPLOY_KEY` | （推荐 · 永不过期）`Surfire/homebrew-tap` 专属可写 SSH Deploy Key 私钥，GA 发版自动同步 `Casks/mira.rb` |
+| `HOMEBREW_TAP_TOKEN` | （可选回退）具备 `Surfire/homebrew-tap` 写权限的 PAT，未设置 Deploy Key 时使用 |
 
 ---
 
