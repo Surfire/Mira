@@ -201,7 +201,7 @@ pub struct AsrArgs {
 
 #[derive(Args, Debug)]
 pub struct RunArgs {
-    /// Target compute node (currently: wsl)
+    /// Target remote SSH compute node ID (default: wsl; supports custom remote_ssh node IDs)
     #[arg(long, default_value = "wsl")]
     pub node: String,
     /// Optional input file(s) to upload into the remote job directory
@@ -528,13 +528,23 @@ pub async fn run_asr(ctx: &CliContext, args: AsrArgs) -> Result<()> {
     Ok(())
 }
 
+pub fn encode_workflow_input_file(path: &Path) -> Result<serde_json::Value> {
+    let content_base64 = read_file_as_base64(path)?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("input.bin");
+    Ok(serde_json::json!({
+        "name": name,
+        "content_base64": content_base64,
+    }))
+}
+
 pub async fn run_workflow_cmd(ctx: &CliContext, args: RunArgs) -> Result<()> {
-    if args.node != "wsl" && args.node != "wsl_cuda" {
-        return Err(CliError::Usage(format!(
-            "unsupported node '{}' (expected 'wsl' or 'wsl_cuda')",
-            args.node
-        ))
-        .into());
+    let node = args.node.trim();
+    if node.is_empty() {
+        return Err(CliError::Usage("node must not be empty".to_string()).into());
     }
     let client = DaemonClient::from_context(ctx)?;
     let source = fs::read_to_string(&args.script)
@@ -545,21 +555,15 @@ pub async fn run_workflow_cmd(ctx: &CliContext, args: RunArgs) -> Result<()> {
         .and_then(|n| n.to_str())
         .unwrap_or("workflow.py")
         .to_string();
-    let input_files: Vec<serde_json::Value> = args
-        .inputs
-        .iter()
-        .map(|p| {
-            let abs = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-            serde_json::json!({
-                "name": p.file_name().and_then(|n| n.to_str()).unwrap_or("input.bin"),
-                "path": abs.to_string_lossy(),
-            })
-        })
-        .collect();
+    let mut input_files = Vec::with_capacity(args.inputs.len());
+    for p in &args.inputs {
+        input_files.push(encode_workflow_input_file(p)?);
+    }
 
     let payload = serde_json::json!({
         "name": name,
         "script": source,
+        "node": node,
         "args": args.args,
         "modality": "workflow",
         "timeout_secs": args.timeout,
@@ -751,4 +755,24 @@ async fn handle_async_media_job(
         println!("{job_id}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_workflow_input_file_encodes_outside_sandbox_file_as_base64() {
+        let dir = std::env::temp_dir().join(format!("mira-cli-wf-in-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let sample = dir.join("sample.txt");
+        fs::write(&sample, b"Hello Mira").unwrap();
+
+        let encoded = encode_workflow_input_file(&sample).unwrap();
+        assert_eq!(encoded["name"], "sample.txt");
+        assert_eq!(encoded["content_base64"], "SGVsbG8gTWlyYQ==");
+        assert!(encoded.get("path").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

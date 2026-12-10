@@ -173,14 +173,46 @@ pub async fn run_status(ctx: &CliContext) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn cache_entry_size_gb(entry: &serde_json::Value) -> f64 {
+    entry
+        .get("size_mb")
+        .and_then(|v| v.as_f64())
+        .map(|mb| mb / 1024.0)
+        .or_else(|| entry.get("size_gb").and_then(|v| v.as_f64()))
+        .unwrap_or(0.0)
+}
+
+pub(crate) fn parse_node_probe_response(data: &serde_json::Value) -> (bool, &str) {
+    let reachable = data
+        .get("reachable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let summary = data
+        .get("summary")
+        .or_else(|| data.get("detail"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    (reachable, summary)
+}
+
+pub(crate) async fn fetch_wsl_cache_report(
+    client: &DaemonClient,
+    prune: bool,
+) -> Result<serde_json::Value> {
+    if prune {
+        client
+            .post_json("/api/wsl/cache", None, Duration::from_secs(30))
+            .await
+    } else {
+        client
+            .get_json("/api/wsl/cache", Duration::from_secs(30))
+            .await
+    }
+}
+
 pub async fn run_cache(ctx: &CliContext, prune: bool) -> Result<()> {
     let client = DaemonClient::from_context(ctx)?;
-    let report = client
-        .get_json(
-            &format!("/api/wsl/cache?prune={prune}"),
-            Duration::from_secs(30),
-        )
-        .await?;
+    let report = fetch_wsl_cache_report(&client, prune).await?;
 
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -196,11 +228,17 @@ pub async fn run_cache(ctx: &CliContext, prune: bool) -> Result<()> {
                 println!(
                     "  - {:48} {:6.2} GB",
                     e.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
-                    e.get("size_gb").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    cache_entry_size_gb(e),
                 );
             }
         } else {
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        if let Some(pruned) = report.get("pruned").and_then(|v| v.as_array())
+            && !pruned.is_empty()
+        {
+            let names: Vec<&str> = pruned.iter().filter_map(|v| v.as_str()).collect();
+            println!("Pruned ({}): {}", names.len(), names.join(", "));
         }
     }
     Ok(())
@@ -292,12 +330,11 @@ pub async fn run_nodes(ctx: &CliContext, action: Option<NodesAction>) -> Result<
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
-                let ok = data.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                let detail = data.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+                let (reachable, summary) = parse_node_probe_response(&data);
                 println!(
                     "Node '{id}' probe: {} {}",
-                    if ok { "OK" } else { "FAILED" },
-                    detail
+                    if reachable { "OK" } else { "FAILED" },
+                    summary
                 );
             }
         }
@@ -646,5 +683,115 @@ fn resolve_skill_targets(target: &str) -> Result<Vec<PathBuf>> {
                 ))
                 .into()
             }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mira::config::MiraConfig;
+
+    #[test]
+    fn cache_entry_size_gb_prefers_size_mb_and_falls_back_to_size_gb() {
+        let from_mb = serde_json::json!({ "name": "a", "size_mb": 2048.0 });
+        assert!((cache_entry_size_gb(&from_mb) - 2.0).abs() < 1e-6);
+
+        let from_gb = serde_json::json!({ "name": "b", "size_gb": 3.5 });
+        assert!((cache_entry_size_gb(&from_gb) - 3.5).abs() < 1e-6);
+
+        let missing = serde_json::json!({ "name": "c" });
+        assert_eq!(cache_entry_size_gb(&missing), 0.0);
+    }
+
+    #[test]
+    fn node_probe_parser_uses_reachable_and_summary() {
+        let offline = serde_json::json!({
+            "ok": true,
+            "reachable": false,
+            "summary": "SSH failed: connection refused"
+        });
+        assert_eq!(
+            parse_node_probe_response(&offline),
+            (false, "SSH failed: connection refused")
+        );
+
+        let online = serde_json::json!({
+            "ok": true,
+            "reachable": true,
+            "summary": "RTX 4070 Ti SUPER"
+        });
+        assert_eq!(
+            parse_node_probe_response(&online),
+            (true, "RTX 4070 Ti SUPER")
+        );
+
+        let legacy = serde_json::json!({
+            "reachable": true,
+            "detail": "legacy detail"
+        });
+        assert_eq!(parse_node_probe_response(&legacy), (true, "legacy detail"));
+    }
+
+    #[tokio::test]
+    async fn cache_prune_uses_post_endpoint_instead_of_get_query() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+
+        let app = Router::new().route(
+            "/api/wsl/cache",
+            get(
+                |axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    if q.get("prune").map(String::as_str) == Some("true") {
+                        return (
+                            StatusCode::METHOD_NOT_ALLOWED,
+                            Json(serde_json::json!({ "error": "use POST" })),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "total_gb": 2.0,
+                            "max_gb": 80,
+                            "entries": [{ "name": "models--a", "size_mb": 2048.0 }],
+                            "pruned": []
+                        })),
+                    )
+                },
+            )
+            .post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "total_gb": 0.5,
+                        "max_gb": 80,
+                        "entries": [{ "name": "models--b", "size_mb": 512.0 }],
+                        "pruned": ["models--a"]
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = DaemonClient::new(
+            format!("http://{addr}"),
+            "test-key".into(),
+            MiraConfig::default(),
+        )
+        .unwrap();
+
+        let inspected = fetch_wsl_cache_report(&client, false).await.unwrap();
+        assert_eq!(inspected["entries"][0]["name"], "models--a");
+        assert!((cache_entry_size_gb(&inspected["entries"][0]) - 2.0).abs() < 1e-6);
+
+        let pruned = fetch_wsl_cache_report(&client, true).await.unwrap();
+        assert_eq!(pruned["pruned"][0], "models--a");
+        assert!((cache_entry_size_gb(&pruned["entries"][0]) - 0.5).abs() < 1e-6);
+
+        server.abort();
     }
 }

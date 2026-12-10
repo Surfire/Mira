@@ -85,6 +85,15 @@ impl ColabClient {
                 }))
             }
             "load" | "unload" | "sleep" | "wake" => {
+                let _gpu_guard = if matches!(action, "unload" | "sleep") {
+                    Some(self.gpu_lease.try_write().map_err(|_| {
+                        anyhow!(
+                            "409 Conflict: Colab GPU is busy with an active job; cannot '{action}' VLM while inference is in flight"
+                        )
+                    })?)
+                } else {
+                    None
+                };
                 info!(action, "forwarding VLM lifecycle action to Colab gate");
                 let timeout = if action == "load" {
                     Duration::from_secs(900)

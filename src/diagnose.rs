@@ -428,9 +428,11 @@ async fn probe_daemon_health(cfg: &MiraConfig, timeout: Duration) -> CheckItem {
             let detail = match resp.json::<serde_json::Value>().await {
                 Ok(v) => {
                     let loaded = v.get("loaded_models").and_then(|x| x.as_u64()).or_else(|| {
-                        v.get("models")
-                            .and_then(|x| x.as_array())
-                            .map(|a| a.len() as u64)
+                        v.get("models").and_then(|x| {
+                            x.as_object()
+                                .map(|m| m.len() as u64)
+                                .or_else(|| x.as_array().map(|a| a.len() as u64))
+                        })
                     });
                     match loaded {
                         Some(n) => format!("reachable at {url} ({status}, models={n})"),
@@ -454,8 +456,9 @@ async fn probe_daemon_health(cfg: &MiraConfig, timeout: Duration) -> CheckItem {
 
 async fn probe_remote_node(id: &str, node: &NodeConfig, timeout: Duration) -> CheckItem {
     let name = format!("node:{id}");
-    match node.kind.as_str() {
-        "colab_gate" => {
+    let kind = crate::nodes::canonical_node_kind(&node.kind).unwrap_or(node.kind.as_str());
+    match kind {
+        crate::nodes::KIND_COLAB_GATE => {
             let Some(base) = node
                 .base_url
                 .as_deref()
@@ -489,14 +492,20 @@ async fn probe_remote_node(id: &str, node: &NodeConfig, timeout: Duration) -> Ch
                 Err(_) => CheckItem::warn(name, format!("colab_gate unreachable at {base}")),
             }
         }
-        "remote_ssh" => {
-            let Some(host) = node
+        crate::nodes::KIND_REMOTE_SSH => {
+            let Some(raw_host) = node
                 .ssh_host
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             else {
                 return CheckItem::warn(name, "enabled remote_ssh missing ssh_host");
+            };
+            let host = match crate::nodes::validate_ssh_host(raw_host) {
+                Ok(h) => h,
+                Err(err) => {
+                    return CheckItem::warn(name, format!("invalid ssh_host '{raw_host}': {err}"));
+                }
             };
             let secs = timeout.as_secs().max(1).to_string();
             let fut = tokio::process::Command::new("ssh")
@@ -507,7 +516,8 @@ async fn probe_remote_node(id: &str, node: &NodeConfig, timeout: Duration) -> Ch
                     &format!("ConnectTimeout={secs}"),
                     "-o",
                     "StrictHostKeyChecking=accept-new",
-                    host,
+                    "--",
+                    &host,
                     "true",
                 ])
                 .output();
@@ -864,6 +874,105 @@ mod tests {
             .expect("daemon check must be present");
         assert!(daemon_check.ok, "daemon check failed: {:?}", daemon_check);
         assert!(daemon_check.detail.contains("models=1"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn diagnose_counts_health_models_map_and_probes_canonicalized_remote_nodes() {
+        use axum::{Json, Router, routing::get};
+
+        let app = Router::new()
+            .route(
+                "/health",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "status": "ok",
+                        "models": {
+                            "qwen-3": "loaded",
+                            "gemma-4": "stopped"
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/_gate/status",
+                get(|| async { Json(serde_json::json!({ "state": "sleeping" })) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = MiraConfig::default();
+        cfg.server.host = "127.0.0.1".to_string();
+        cfg.server.port = addr.port();
+        cfg.nodes.insert(
+            "colab".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: "colab-gate".to_string(),
+                base_url: Some(format!("http://{addr}")),
+                ..Default::default()
+            },
+        );
+        cfg.nodes.insert(
+            "bad_ssh".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: "ssh-ephemeral-cuda".to_string(),
+                ssh_host: Some("-oProxyCommand=id".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let report = run_diagnose_async(
+            Path::new("/nonexistent/mira.toml"),
+            &cfg,
+            DiagnoseOptions {
+                probe_daemon: true,
+                probe_network: true,
+                network_timeout: Duration::from_secs(2),
+            },
+            Vec::new(),
+        )
+        .await;
+
+        let daemon_check = report.checks.iter().find(|c| c.name == "daemon").unwrap();
+        assert!(daemon_check.ok);
+        assert!(
+            daemon_check.detail.contains("models=2"),
+            "expected JSON map models=2, got: {}",
+            daemon_check.detail
+        );
+
+        let colab_check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "node:colab")
+            .unwrap();
+        assert!(colab_check.ok, "colab-gate alias must be probed");
+        assert!(
+            colab_check.detail.contains("state=sleeping"),
+            "got: {}",
+            colab_check.detail
+        );
+
+        let ssh_check = report
+            .checks
+            .iter()
+            .find(|c| c.name == "node:bad_ssh")
+            .unwrap();
+        assert!(
+            !ssh_check.ok,
+            "ssh-ephemeral-cuda with option-injection host must warn"
+        );
+        assert!(
+            ssh_check.detail.contains("invalid ssh_host"),
+            "got: {}",
+            ssh_check.detail
+        );
 
         server.abort();
     }

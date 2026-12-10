@@ -175,25 +175,26 @@ pub async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-async fn run_diagnose_cmd(ctx: &CliContext, fix: bool, network: bool) -> Result<()> {
-    // Allow diagnose to inspect an invalid mira.toml instead of crashing early.
-    let mut cfg = MiraConfig::load_or_default(&ctx.config_path).unwrap_or_default();
-    if let Some(ref host) = ctx.host_override {
-        cfg.server.host = host.clone();
-    }
-    if let Some(port) = ctx.port_override {
-        cfg.server.port = port;
-    }
-
-    let fixes = if fix {
-        let (healed_cfg, applied) = apply_diagnose_fixes(&ctx.config_path, &cfg)?;
-        cfg = healed_cfg;
+fn load_diagnose_config(ctx: &CliContext) -> MiraConfig {
+    ctx.load_config().unwrap_or_else(|_| {
+        let mut cfg = MiraConfig::default();
         if let Some(ref host) = ctx.host_override {
             cfg.server.host = host.clone();
         }
         if let Some(port) = ctx.port_override {
             cfg.server.port = port;
         }
+        cfg
+    })
+}
+
+async fn run_diagnose_cmd(ctx: &CliContext, fix: bool, network: bool) -> Result<()> {
+    // Allow diagnose to inspect an invalid mira.toml instead of crashing early.
+    let mut cfg = load_diagnose_config(ctx);
+
+    let fixes = if fix {
+        let (_healed_cfg, applied) = apply_diagnose_fixes(&ctx.config_path, &cfg)?;
+        cfg = load_diagnose_config(ctx);
         applied
     } else {
         Vec::new()

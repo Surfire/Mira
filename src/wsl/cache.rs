@@ -369,8 +369,15 @@ if not used_ms:
     print(f"[mira-dl] HF ready -> {p}", flush=True)
 "#;
 
+            let remote_pid = format!("/tmp/mira-dl-{job_id_bg}.pgid");
             let remote_cmd = format!(
-                "UV_BIN={uv_expr}; if [ -x \"$UV_BIN\" ]; then \"$UV_BIN\" run --with modelscope --with huggingface_hub python3 -c {py}; else python3 -c {py}; fi",
+                "UV_BIN=$({uv_expr}); \
+                 if [ -x \"$UV_BIN\" ]; then \
+                   setsid -w bash -c 'echo $$ > {remote_pid}; exec \"$@\"' _ \"$UV_BIN\" run --with modelscope --with huggingface_hub python3 -c {py}; \
+                 else \
+                   setsid -w bash -c 'echo $$ > {remote_pid}; exec \"$@\"' _ python3 -c {py}; \
+                 fi; \
+                 rc=$?; rm -f {remote_pid}; exit $rc",
                 py = shell_quote(script),
             );
             let child_res = ssh_command(&host, 10, &remote_cmd)
@@ -435,6 +442,11 @@ if not used_ms:
                 _ = cancel_rx.changed() => {
                     cancelled = true;
                     let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    let kill_cmd = format!(
+                        "if [ -f {remote_pid} ]; then PGID=$(cat {remote_pid}); kill -TERM -$PGID 2>/dev/null || true; sleep 1; kill -KILL -$PGID 2>/dev/null || true; rm -f {remote_pid}; fi"
+                    );
+                    let _ = ssh_command(&host, 5, &kill_cmd).output().await;
                     false
                 }
             };

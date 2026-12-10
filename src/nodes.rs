@@ -125,14 +125,7 @@ where
     let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
     match val {
         None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(s)) => {
-            let trimmed = s.trim().to_string();
-            if trimmed.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(trimmed))
-            }
-        }
+        Some(serde_json::Value::String(s)) => Ok(Some(s.trim().to_string())),
         Some(serde_json::Value::Number(n)) => {
             if let Some(secs) = n.as_u64() {
                 Ok(Some(format!("{secs}s")))
@@ -221,11 +214,7 @@ where
                 .map(|part| part.trim().to_string())
                 .filter(|part| !part.is_empty())
                 .collect();
-            if parts.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(parts))
-            }
+            Ok(Some(parts))
         }
         Some(serde_json::Value::Array(items)) => {
             let mut out = Vec::with_capacity(items.len());
@@ -240,11 +229,7 @@ where
                     out.push(trimmed.to_string());
                 }
             }
-            if out.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(out))
-            }
+            Ok(Some(out))
         }
         Some(_) => Err(serde::de::Error::custom(
             "expected string array or comma-separated string",
@@ -297,6 +282,24 @@ fn parse_opt_ttl_secs(raw: Option<&str>) -> Option<u64> {
 
 fn clean_opt(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Merge an optional string field on node upsert:
+/// - `None` (omitted) preserves `existing`
+/// - `Some("")` (whitespace/empty) explicitly clears the field to `None`
+/// - `Some(non_empty)` updates to the trimmed value
+fn merge_opt_string(req_val: Option<String>, existing_val: Option<&String>) -> Option<String> {
+    match req_val {
+        None => existing_val.cloned(),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    }
 }
 
 /// Normalize legacy and canonical node kinds into the 3 first-class kinds:
@@ -581,27 +584,29 @@ pub fn normalize_upsert(
 
     let ssh_host = match canonical_kind {
         KIND_REMOTE_SSH => {
-            let raw = clean_opt(req.ssh_host)
+            let raw = merge_opt_string(req.ssh_host, existing.and_then(|e| e.ssh_host.as_ref()))
                 .ok_or_else(|| anyhow!("remote_ssh node requires ssh_host"))?;
             Some(validate_ssh_host(&raw)?)
         }
-        _ => clean_opt(req.ssh_host),
+        _ => merge_opt_string(req.ssh_host, existing.and_then(|e| e.ssh_host.as_ref())),
     };
 
     let base_url = match canonical_kind {
         KIND_COLAB_GATE => {
-            let raw =
-                clean_opt(req.base_url).unwrap_or_else(|| "http://127.0.0.1:18788".to_string());
+            let raw = merge_opt_string(req.base_url, existing.and_then(|e| e.base_url.as_ref()))
+                .unwrap_or_else(|| "http://127.0.0.1:18788".to_string());
             Some(validate_base_url(&raw)?)
         }
-        _ => match clean_opt(req.base_url) {
+        _ => match merge_opt_string(req.base_url, existing.and_then(|e| e.base_url.as_ref())) {
             Some(u) => Some(validate_base_url(&u)?),
             None => None,
         },
     };
 
-    let accelerator_order = normalize_accelerator_order(req.accelerator_order)?
-        .or_else(|| existing.and_then(|e| e.accelerator_order.clone()));
+    let accelerator_order = match req.accelerator_order {
+        None => existing.and_then(|e| e.accelerator_order.clone()),
+        Some(items) => normalize_accelerator_order(Some(items))?,
+    };
 
     if let Some(secs) = req.fallback_timeout_secs
         && (secs == 0 || secs > 3600)
@@ -614,26 +619,59 @@ pub fn normalize_upsert(
         return Err(anyhow!("idle_timeout_min must be between 0 and 1440"));
     }
 
-    let model_cache_dir = match clean_opt(req.model_cache_dir) {
-        Some(raw) => Some(validate_remote_path_or_bin("model_cache_dir", &raw)?),
-        None if canonical_kind == KIND_REMOTE_SSH && existing.is_none() => {
-            Some("~/.cache/mira/models".to_string())
+    let model_cache_dir = match req.model_cache_dir {
+        None => existing
+            .and_then(|e| e.model_cache_dir.clone())
+            .or_else(|| {
+                if canonical_kind == KIND_REMOTE_SSH && existing.is_none() {
+                    Some("~/.cache/mira/models".to_string())
+                } else {
+                    None
+                }
+            }),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(validate_remote_path_or_bin("model_cache_dir", trimmed)?)
+            }
         }
-        None => None,
     };
-    let uv_bin = match clean_opt(req.uv_bin).or_else(|| existing.and_then(|e| e.uv_bin.clone())) {
+    let uv_bin = match merge_opt_string(req.uv_bin, existing.and_then(|e| e.uv_bin.as_ref())) {
         Some(raw) => Some(validate_remote_path_or_bin("uv_bin", &raw)?),
         None => None,
     };
-    let nvidia_smi_bin = match clean_opt(req.nvidia_smi_bin)
-        .or_else(|| existing.and_then(|e| e.nvidia_smi_bin.clone()))
-    {
+    let nvidia_smi_bin = match merge_opt_string(
+        req.nvidia_smi_bin,
+        existing.and_then(|e| e.nvidia_smi_bin.as_ref()),
+    ) {
         Some(raw) => Some(validate_remote_path_or_bin("nvidia_smi_bin", &raw)?),
         None => None,
     };
-    let hf_endpoint = match clean_opt(req.hf_endpoint) {
+    let hf_endpoint = match merge_opt_string(
+        req.hf_endpoint,
+        existing.and_then(|e| e.hf_endpoint.as_ref()),
+    ) {
         Some(raw) => Some(validate_base_url(&raw)?),
         None => None,
+    };
+    let idle_ttl = match req.idle_ttl {
+        None => existing.and_then(|e| e.idle_ttl.clone()).or_else(|| {
+            if canonical_kind == KIND_REMOTE_SSH && existing.is_none() {
+                Some("3m".to_string())
+            } else {
+                None
+            }
+        }),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
     };
 
     let node = NodeConfig {
@@ -643,31 +681,34 @@ pub fn normalize_upsert(
             req.enabled
         },
         kind: canonical_kind.to_string(),
-        label: clean_opt(req.label),
+        label: merge_opt_string(req.label, existing.and_then(|e| e.label.as_ref())),
         ssh_host,
         base_url,
         model_cache_dir,
-        model_cache_max_gb: req.model_cache_max_gb.or(
-            if canonical_kind == KIND_REMOTE_SSH && existing.is_none() {
+        model_cache_max_gb: req
+            .model_cache_max_gb
+            .or_else(|| existing.and_then(|e| e.model_cache_max_gb))
+            .or(if canonical_kind == KIND_REMOTE_SSH && existing.is_none() {
                 Some(80)
             } else {
                 None
-            },
-        ),
-        idle_ttl: clean_opt(req.idle_ttl).or_else(|| {
-            if canonical_kind == KIND_REMOTE_SSH && existing.is_none() {
-                Some("3m".to_string())
-            } else {
-                None
-            }
-        }),
+            }),
+        idle_ttl,
         hf_endpoint,
-        fallback_node: clean_opt(req.fallback_node)
-            .or_else(|| existing.and_then(|e| e.fallback_node.clone())),
+        fallback_node: merge_opt_string(
+            req.fallback_node,
+            existing.and_then(|e| e.fallback_node.as_ref()),
+        ),
         uv_bin,
         nvidia_smi_bin,
-        default_image_model: clean_opt(req.default_image_model),
-        default_video_model: clean_opt(req.default_video_model),
+        default_image_model: merge_opt_string(
+            req.default_image_model,
+            existing.and_then(|e| e.default_image_model.as_ref()),
+        ),
+        default_video_model: merge_opt_string(
+            req.default_video_model,
+            existing.and_then(|e| e.default_video_model.as_ref()),
+        ),
         accelerator_order,
         fallback_timeout_secs: req
             .fallback_timeout_secs
@@ -1370,5 +1411,112 @@ mod tests {
         assert!(validate_base_url("http://127.0.0.1:18788").is_ok());
         assert!(validate_base_url("http://169.254.169.254/latest/meta-data").is_err());
         assert!(validate_base_url("http://metadata.google.internal/computeMetadata").is_err());
+    }
+
+    #[test]
+    fn partial_update_preserves_optional_fields_and_explicit_empty_clears() {
+        let existing = NodeConfig {
+            enabled: true,
+            kind: KIND_REMOTE_SSH.to_string(),
+            label: Some("RTX Box".to_string()),
+            ssh_host: Some("rtx-host".to_string()),
+            base_url: None,
+            model_cache_dir: Some("/data/mira-models".to_string()),
+            model_cache_max_gb: Some(120),
+            idle_ttl: Some("7m".to_string()),
+            hf_endpoint: Some("https://hf-mirror.com".to_string()),
+            fallback_node: Some("colab".to_string()),
+            uv_bin: Some("~/.local/bin/uv".to_string()),
+            nvidia_smi_bin: Some("/usr/lib/wsl/lib/nvidia-smi".to_string()),
+            default_image_model: Some("wsl/minimax-h3-image".to_string()),
+            default_video_model: Some("wsl/minimax-h3-video".to_string()),
+            accelerator_order: None,
+            fallback_timeout_secs: None,
+            idle_timeout_min: None,
+        };
+
+        // Omitting optional fields must preserve all existing values (including idle_ttl).
+        let partial_req: NodeUpsertRequest = serde_json::from_value(serde_json::json!({
+            "kind": "remote_ssh",
+            "enabled": true,
+            "ssh_host": "rtx-host-2"
+        }))
+        .unwrap();
+        let (_, updated) =
+            normalize_upsert(Some("wsl_cuda"), partial_req, Some(&existing)).unwrap();
+        assert_eq!(updated.ssh_host.as_deref(), Some("rtx-host-2"));
+        assert_eq!(updated.idle_ttl.as_deref(), Some("7m"));
+        assert_eq!(
+            updated.model_cache_dir.as_deref(),
+            Some("/data/mira-models")
+        );
+        assert_eq!(updated.model_cache_max_gb, Some(120));
+        assert_eq!(
+            updated.hf_endpoint.as_deref(),
+            Some("https://hf-mirror.com")
+        );
+        assert_eq!(updated.fallback_node.as_deref(), Some("colab"));
+        assert_eq!(
+            updated.default_image_model.as_deref(),
+            Some("wsl/minimax-h3-image")
+        );
+        assert_eq!(
+            updated.default_video_model.as_deref(),
+            Some("wsl/minimax-h3-video")
+        );
+
+        // Passing explicit empty strings clears those optional fields to None.
+        let clear_req: NodeUpsertRequest = serde_json::from_value(serde_json::json!({
+            "kind": "remote_ssh",
+            "enabled": true,
+            "idle_ttl": "",
+            "model_cache_dir": "",
+            "hf_endpoint": "",
+            "fallback_node": "",
+            "default_image_model": "",
+            "default_video_model": ""
+        }))
+        .unwrap();
+        let (_, cleared) = normalize_upsert(Some("wsl_cuda"), clear_req, Some(&updated)).unwrap();
+        assert_eq!(cleared.ssh_host.as_deref(), Some("rtx-host-2"));
+        assert_eq!(cleared.idle_ttl, None);
+        assert_eq!(cleared.model_cache_dir, None);
+        assert_eq!(cleared.hf_endpoint, None);
+        assert_eq!(cleared.fallback_node, None);
+        assert_eq!(cleared.default_image_model, None);
+        assert_eq!(cleared.default_video_model, None);
+
+        // Colab accelerator_order preserves on None and clears on explicit empty string or [].
+        let colab_existing = NodeConfig {
+            enabled: true,
+            kind: KIND_COLAB_GATE.to_string(),
+            base_url: Some("http://127.0.0.1:18788".to_string()),
+            accelerator_order: Some(vec!["G4".to_string(), "A100".to_string()]),
+            fallback_node: Some("wsl_cuda".to_string()),
+            ..Default::default()
+        };
+        let keep_colab: NodeUpsertRequest = serde_json::from_value(serde_json::json!({
+            "kind": "colab_gate",
+            "enabled": true
+        }))
+        .unwrap();
+        let (_, kept) = normalize_upsert(Some("colab"), keep_colab, Some(&colab_existing)).unwrap();
+        assert_eq!(
+            kept.accelerator_order.as_deref(),
+            Some(&["G4".to_string(), "A100".to_string()][..])
+        );
+        assert_eq!(kept.fallback_node.as_deref(), Some("wsl_cuda"));
+
+        let clear_colab: NodeUpsertRequest = serde_json::from_value(serde_json::json!({
+            "kind": "colab_gate",
+            "enabled": true,
+            "accelerator_order": [],
+            "fallback_node": ""
+        }))
+        .unwrap();
+        let (_, cleared_colab) =
+            normalize_upsert(Some("colab"), clear_colab, Some(&colab_existing)).unwrap();
+        assert_eq!(cleared_colab.accelerator_order, None);
+        assert_eq!(cleared_colab.fallback_node, None);
     }
 }

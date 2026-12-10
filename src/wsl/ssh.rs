@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
@@ -10,12 +11,18 @@ use tokio::process::Command;
 use crate::config::{NodeConfig, expand_tilde};
 use crate::telemetry::WslGpuTelemetry;
 
+fn ssh_control_path() -> &'static str {
+    static CTRL_PATH: OnceLock<String> = OnceLock::new();
+    CTRL_PATH.get_or_init(|| {
+        let ctrl_dir = expand_tilde("~/.cache/mira");
+        let _ = fs::create_dir_all(&ctrl_dir);
+        ctrl_dir.join("ssh-ctrl-%C").to_string_lossy().into_owned()
+    })
+}
+
 /// Build standard OpenSSH CLI arguments with ControlMaster connection pooling
 /// and explicit `-- <host>` option-injection protection.
 pub fn ssh_base_args(host: &str, connect_timeout_secs: u64) -> Vec<String> {
-    let ctrl_dir = expand_tilde("~/.cache/mira");
-    let _ = fs::create_dir_all(&ctrl_dir);
-    let ctrl_path = ctrl_dir.join("ssh-ctrl-%C");
     vec![
         "-o".to_string(),
         "BatchMode=yes".to_string(),
@@ -26,7 +33,7 @@ pub fn ssh_base_args(host: &str, connect_timeout_secs: u64) -> Vec<String> {
         "-o".to_string(),
         "ControlPersist=120".to_string(),
         "-o".to_string(),
-        format!("ControlPath={}", ctrl_path.to_string_lossy()),
+        format!("ControlPath={}", ssh_control_path()),
         "--".to_string(),
         host.to_string(),
     ]

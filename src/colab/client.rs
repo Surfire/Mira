@@ -682,6 +682,11 @@ impl ColabClient {
     }
 
     pub async fn stop(&self) -> Result<serde_json::Value> {
+        let _gpu_guard = self.gpu_lease.try_write().map_err(|_| {
+            anyhow!(
+                "409 Conflict: Colab GPU is busy with an active job; wait for completion or cancel it before stopping"
+            )
+        })?;
         let base = self.base_url()?;
         info!("sending stop to Colab gate");
         let resp = self
@@ -813,5 +818,62 @@ fn colab_boot_hint(reason: &str, detail: Option<&str>) -> &'static str {
         " — Google Colab 当前该规格 GPU 暂无可用实例 (HTTP 503)，建议配置多卡回退（如 A100 → H100 → G4）或稍后重试"
     } else {
         ""
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arbiter::Arbiter;
+    use crate::ledger::Ledger;
+
+    #[tokio::test]
+    async fn stop_and_vlm_unload_sleep_return_conflict_when_gpu_lease_held() {
+        let dir = std::env::temp_dir().join(format!("mira-colab-lease-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.nodes.insert(
+            "colab".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: "colab_gate".to_string(),
+                base_url: Some("http://127.0.0.1:18788".to_string()),
+                ..Default::default()
+            },
+        );
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let telemetry = TelemetryHub::new(arbiter, Arc::clone(&ledger), false, true);
+        let jobs = JobRegistry::new();
+        let client = ColabClient::new(
+            Arc::new(RwLock::new(cfg)),
+            telemetry,
+            jobs,
+            ledger,
+            dir.join("outputs"),
+        );
+
+        // Simulate an active VLM stream holding a shared read lease.
+        let read_guard = client.gpu_lease.read().await;
+        for res in [
+            client.stop().await,
+            client.vlm_action("unload").await,
+            client.vlm_action("sleep").await,
+        ] {
+            let err = res.expect_err("must fail with 409 Conflict when GPU is busy");
+            assert!(
+                err.to_string().contains("409 Conflict"),
+                "unexpected error: {err}"
+            );
+        }
+        drop(read_guard);
+
+        // Simulate an active ComfyUI media job holding an exclusive write lease.
+        let write_guard = client.gpu_lease.write().await;
+        let stop_err = client.stop().await.unwrap_err();
+        assert!(stop_err.to_string().contains("409 Conflict"));
+        drop(write_guard);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

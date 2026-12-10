@@ -461,14 +461,22 @@ impl ColabClient {
         workflow_id: &str,
         params: &serde_json::Value,
         timeout: Duration,
+        cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<Option<(String, Vec<u8>)>> {
-        let Ok(prof_resp) = self
-            .http
-            .get(format!("{base}/_gate/profiles"))
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-        else {
+        if *cancel_rx.borrow() {
+            return Err(anyhow!("cancelled by user"));
+        }
+        let prof_resp = tokio::select! {
+            r = self
+                .http
+                .get(format!("{base}/_gate/profiles"))
+                .timeout(Duration::from_secs(3))
+                .send() => r,
+            _ = cancel_rx.changed() => {
+                return Err(anyhow!("cancelled by user"));
+            }
+        };
+        let Ok(prof_resp) = prof_resp else {
             return Ok(None);
         };
         if !prof_resp.status().is_success() {
@@ -496,13 +504,18 @@ impl ColabClient {
             "generating via Colab Gate profile".to_string(),
         );
 
-        let resp = self
-            .http
-            .post(&url)
-            .json(params)
-            .timeout(timeout)
-            .send()
-            .await;
+        let resp = tokio::select! {
+            r = self
+                .http
+                .post(&url)
+                .json(params)
+                .timeout(timeout)
+                .send() => r,
+            _ = cancel_rx.changed() => {
+                self.interrupt_comfy(base).await;
+                return Err(anyhow!("cancelled by user"));
+            }
+        };
         let Ok(resp) = resp else {
             return Ok(None);
         };
@@ -524,21 +537,26 @@ impl ColabClient {
             .is_some_and(|ct| ct.contains("application/json"));
 
         if !is_json {
-            let bytes = resp
-                .bytes()
-                .await
-                .context("failed to read declarative workflow media bytes")?
-                .to_vec();
+            let bytes = tokio::select! {
+                b = resp.bytes() => b.context("failed to read declarative workflow media bytes")?.to_vec(),
+                _ = cancel_rx.changed() => {
+                    self.interrupt_comfy(base).await;
+                    return Err(anyhow!("cancelled by user"));
+                }
+            };
             if bytes.is_empty() {
                 return Err(anyhow!("declarative workflow returned empty artifact"));
             }
             return Ok(Some((format!("decl-{job_id}"), bytes)));
         }
 
-        let json = resp
-            .json::<serde_json::Value>()
-            .await
-            .context("invalid JSON from declarative workflow endpoint")?;
+        let json = tokio::select! {
+            j = resp.json::<serde_json::Value>() => j.context("invalid JSON from declarative workflow endpoint")?,
+            _ = cancel_rx.changed() => {
+                self.interrupt_comfy(base).await;
+                return Err(anyhow!("cancelled by user"));
+            }
+        };
         if let Some(b64) = json
             .get("artifact_base64")
             .or_else(|| json.get("data_base64"))
@@ -768,7 +786,9 @@ impl ColabClient {
     /// Spawn a tracked Colab ComfyUI Image generation job (`colab/minimax-h3-image`, T2I or I2I edit).
     pub fn spawn_image_job(self: &Arc<Self>, req: ImageGenRequest) -> Result<String> {
         let model = normalize_colab_image_model(req.model.as_deref());
-        let input_bytes = decode_optional_ref_image(req.input_image_base64.as_deref())?;
+        let primary_ref =
+            select_primary_ref_image(req.input_image_base64.as_deref(), &req.input_images_base64);
+        let input_bytes = decode_optional_ref_image(primary_ref)?;
         if req.prompt.trim().is_empty() {
             return Err(anyhow!("prompt must not be empty"));
         }
@@ -778,7 +798,9 @@ impl ColabClient {
     /// Spawn a tracked Colab ComfyUI Video generation job (`colab/minimax-h3-video` or `colab/sulphur-3`, T2V or I2V).
     pub fn spawn_video_job(self: &Arc<Self>, req: VideoGenRequest) -> Result<String> {
         let model = normalize_colab_video_model(req.model.as_deref());
-        let input_bytes = decode_optional_ref_image(req.input_image_base64.as_deref())?;
+        let primary_ref =
+            select_primary_ref_image(req.input_image_base64.as_deref(), &req.input_images_base64);
+        let input_bytes = decode_optional_ref_image(primary_ref)?;
         if req.prompt.trim().is_empty() {
             return Err(anyhow!("prompt must not be empty"));
         }
@@ -821,12 +843,50 @@ impl ColabClient {
         input_bytes: Option<Vec<u8>>,
         mut cancel_rx: watch::Receiver<bool>,
     ) {
-        let _gpu_guard = Arc::clone(&self.gpu_lease).write_owned().await;
         let created_at = Utc::now().to_rfc3339();
+        let modality = req.modality();
+        if *cancel_rx.borrow() {
+            self.finalize_media_job(
+                job_id,
+                modality.to_string(),
+                model,
+                created_at,
+                Instant::now(),
+                Err(anyhow!("cancelled while queued")),
+                true,
+            )
+            .await;
+            return;
+        }
+        let gpu_lease = Arc::clone(&self.gpu_lease);
+        if gpu_lease.try_write().is_err() {
+            self.jobs
+                .set_status(&job_id, "queued", "queued for Colab GPU slot".to_string());
+        }
+        let _gpu_guard = tokio::select! {
+            g = gpu_lease.write_owned() => g,
+            _ = cancel_rx.changed() => {
+                self.finalize_media_job(
+                    job_id,
+                    modality.to_string(),
+                    model,
+                    created_at,
+                    Instant::now(),
+                    Err(anyhow!("cancelled while queued")),
+                    true,
+                )
+                .await;
+                return;
+            }
+        };
+        self.jobs.set_status(
+            &job_id,
+            "running",
+            "preparing Colab GPU runtime".to_string(),
+        );
         let total_started = Instant::now();
         let local_out_dir = self.outputs_dir.join(&job_id);
         let has_input = input_bytes.is_some();
-        let modality = req.modality();
         let workflow_id = req.workflow_id(&model, has_input);
         let artifact_name = req.artifact_name();
         let expected_ext = req.expected_ext();
@@ -981,6 +1041,7 @@ impl ColabClient {
                     workflow_id,
                     &declarative_payload,
                     timeout,
+                    &mut cancel_rx,
                 )
                 .await?
             {
@@ -1312,6 +1373,16 @@ impl ColabClient {
     }
 }
 
+pub(crate) fn select_primary_ref_image<'a>(
+    single: Option<&'a str>,
+    multi: &'a [String],
+) -> Option<&'a str> {
+    single
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| multi.iter().map(|s| s.trim()).find(|s| !s.is_empty()))
+}
+
 fn decode_optional_ref_image(raw: Option<&str>) -> Result<Option<Vec<u8>>> {
     let Some(b64) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -1462,4 +1533,102 @@ fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arbiter::Arbiter;
+    use crate::config::{MiraConfig, NodeConfig};
+    use crate::jobs::JobRegistry;
+    use crate::ledger::Ledger;
+    use crate::telemetry::TelemetryHub;
+    use std::sync::{Arc, RwLock};
+
+    #[test]
+    fn select_primary_ref_image_falls_back_to_multi_ref_array() {
+        assert_eq!(
+            select_primary_ref_image(None, &["img1".to_string(), "img2".to_string()]),
+            Some("img1")
+        );
+        assert_eq!(
+            select_primary_ref_image(Some("   "), &["".to_string(), "img2".to_string()]),
+            Some("img2")
+        );
+        assert_eq!(
+            select_primary_ref_image(Some("primary"), &["img1".to_string()]),
+            Some("primary")
+        );
+        assert_eq!(select_primary_ref_image(None, &[]), None);
+    }
+
+    #[tokio::test]
+    async fn execute_media_job_cancels_while_waiting_for_gpu_lease() {
+        let dir = std::env::temp_dir().join(format!("mira-colab-cancel-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.nodes.insert(
+            "colab".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: "colab_gate".to_string(),
+                base_url: Some("http://127.0.0.1:18788".to_string()),
+                ..Default::default()
+            },
+        );
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let telemetry = TelemetryHub::new(arbiter, Arc::clone(&ledger), false, true);
+        let jobs = JobRegistry::new();
+        let client = ColabClient::new(
+            Arc::new(RwLock::new(cfg)),
+            telemetry,
+            Arc::clone(&jobs),
+            ledger,
+            dir.join("outputs"),
+        );
+
+        // Hold exclusive GPU lease so the queued media job blocks on write_owned().
+        let _held = client.gpu_lease.write().await;
+        let req = ImageGenRequest {
+            prompt: "test cancel while queued".to_string(),
+            node: Some("colab".to_string()),
+            negative_prompt: None,
+            model: None,
+            width: 1024,
+            height: 1024,
+            steps: None,
+            guidance: None,
+            seed: None,
+            lora: None,
+            lora_scale: 1.0,
+            input_image_base64: None,
+            input_images_base64: vec!["SGVsbG8=".to_string()],
+            strength: None,
+            encoder: None,
+            response_format: None,
+            sync: None,
+        };
+        let job_id = client.spawn_image_job(req).unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(jobs.cancel_job(&job_id));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut final_status = String::new();
+        while Instant::now() < deadline {
+            if let Some(snap) = jobs.get(&job_id) {
+                final_status = snap.status;
+                if final_status == "cancelled" {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            final_status, "cancelled",
+            "queued Colab media job must cancel immediately even while GPU lease is held"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

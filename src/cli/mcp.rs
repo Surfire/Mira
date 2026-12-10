@@ -441,6 +441,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "script": { "type": "string", "description": "Inline Python script source (provide either script or script_path)" },
                     "script_path": { "type": "string", "description": "Local path to Python script" },
+                    "node": { "type": "string", "description": "Optional remote_ssh node ID (default: active WSL/SSH node)" },
                     "name": { "type": "string", "description": "Workflow script filename (default: workflow.py)" },
                     "args": { "type": "array", "items": { "type": "string" } },
                     "input_paths": { "type": "array", "items": { "type": "string" } },
@@ -866,22 +867,16 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
             };
             let name = opt_str(args, "name").unwrap_or(default_name);
             let script_args = opt_str_list(args, "args");
-            let input_files: Vec<Value> = opt_str_list(args, "input_paths")
-                .into_iter()
-                .map(|p| {
-                    let pb = PathBuf::from(&p);
-                    let abs = fs::canonicalize(&pb).unwrap_or(pb);
-                    json!({
-                        "name": abs.file_name().and_then(|n| n.to_str()).unwrap_or("input.bin"),
-                        "path": abs.to_string_lossy(),
-                    })
-                })
-                .collect();
+            let raw_inputs = opt_str_list(args, "input_paths");
+            let mut input_files = Vec::with_capacity(raw_inputs.len());
+            for p in &raw_inputs {
+                input_files.push(super::media::encode_workflow_input_file(Path::new(p))?);
+            }
             let timeout_secs = args
                 .get("timeout_secs")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(1800);
-            let payload = json!({
+            let mut payload = json!({
                 "name": name,
                 "script": source,
                 "args": script_args,
@@ -889,6 +884,12 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                 "timeout_secs": timeout_secs,
                 "input_files": input_files,
             });
+            if let Some(node) = opt_str(args, "node")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                payload["node"] = json!(node);
+            }
             let submitted = client
                 .post_json("/v1/workflows/run", Some(&payload), Duration::from_secs(30))
                 .await?;
@@ -900,7 +901,21 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                 .get("job_id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| CliError::General(format!("missing job_id: {submitted}")))?;
-            client.stream_job_until_done(job_id, |_| {}).await
+            let job = client.stream_job_until_done(job_id, |_| {}).await?;
+            let status = job
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            if status != "succeeded" {
+                let err_msg = job
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("workflow failed");
+                return Err(
+                    CliError::General(format!("workflow {job_id} {status}: {err_msg}")).into(),
+                );
+            }
+            Ok(job)
         }
         other => Err(CliError::Usage(format!("unknown tool '{other}'")).into()),
     }
@@ -1100,6 +1115,79 @@ mod tests {
                 .contains("\"state\": \"stopped\"")
         );
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_run_workflow_sends_base64_and_node_and_flags_failed_job_as_error() {
+        use axum::{Json, Router, routing::get, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let cap_clone = Arc::clone(&captured);
+        let app = Router::new()
+            .route(
+                "/v1/workflows/run",
+                post(move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap_clone);
+                    async move {
+                        *cap.lock().unwrap() = Some(body);
+                        Json(json!({ "job_id": "wf-fail-1" }))
+                    }
+                }),
+            )
+            .route(
+                "/api/jobs/wf-fail-1",
+                get(|| async {
+                    Json(json!({
+                        "id": "wf-fail-1",
+                        "status": "failed",
+                        "error": "script crashed"
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mira-mcp-wf-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let inp = dir.join("frame.bin");
+        fs::write(&inp, b"hello").unwrap();
+
+        let client = DaemonClient::new(
+            format!("http://{addr}"),
+            "test-key".into(),
+            MiraConfig::default(),
+        )
+        .unwrap();
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "mira_run_workflow",
+                "arguments": {
+                    "script": "print('hi')",
+                    "node": "rtx_lab",
+                    "input_paths": [inp.to_string_lossy()],
+                    "wait": true
+                }
+            }
+        });
+        let resp = handle_jsonrpc_message(&client, msg).await.unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        let err_text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(err_text.contains("script crashed"), "got: {err_text}");
+
+        let sent = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(sent["node"], "rtx_lab");
+        assert_eq!(sent["input_files"][0]["name"], "frame.bin");
+        assert_eq!(sent["input_files"][0]["content_base64"], "aGVsbG8=");
+
+        let _ = fs::remove_dir_all(&dir);
         server.abort();
     }
 }

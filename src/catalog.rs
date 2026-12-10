@@ -1306,6 +1306,11 @@ if not used_ms:
             c
         };
 
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+
         let child_res = cmd
             .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::piped())
@@ -1367,7 +1372,7 @@ if not used_ms:
             st = child.wait() => st.map(|s| s.success()).unwrap_or(false),
             _ = cancel_rx.changed() => {
                 cancelled = true;
-                let _ = child.kill().await;
+                crate::arbiter::terminate_process_group(&mut child).await;
                 false
             }
         };

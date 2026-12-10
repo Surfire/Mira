@@ -11,6 +11,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 const MAC_TELEMETRY_PERSIST_INTERVAL: Duration = Duration::from_secs(20);
+const WSL_TELEMETRY_PERSIST_INTERVAL: Duration = Duration::from_secs(20);
 const WIDGET_REUSE_FRESHNESS: Duration = Duration::from_secs(3);
 const ACTIVE_WIDGET_WRITE_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE_WIDGET_FALLBACK_INTERVAL: Duration = Duration::from_secs(60);
@@ -137,6 +138,7 @@ pub struct TelemetryHub {
     latest: RwLock<Option<TelemetrySnapshot>>,
     last_collected: RwLock<Option<Instant>>,
     last_mac_persisted: RwLock<Option<Instant>>,
+    last_wsl_persisted: RwLock<Option<Instant>>,
     collection_count: AtomicU64,
     tx: broadcast::Sender<TelemetrySnapshot>,
 }
@@ -171,6 +173,7 @@ impl TelemetryHub {
             latest: RwLock::new(None),
             last_collected: RwLock::new(None),
             last_mac_persisted: RwLock::new(None),
+            last_wsl_persisted: RwLock::new(None),
             collection_count: AtomicU64::new(0),
             tx,
         })
@@ -180,6 +183,17 @@ impl TelemetryHub {
         let mut guard = self.last_mac_persisted.write();
         let due = guard.is_none_or(|prev| {
             now.saturating_duration_since(prev) >= MAC_TELEMETRY_PERSIST_INTERVAL
+        });
+        if due {
+            *guard = Some(now);
+        }
+        due
+    }
+
+    fn should_persist_wsl(&self, now: Instant) -> bool {
+        let mut guard = self.last_wsl_persisted.write();
+        let due = guard.is_none_or(|prev| {
+            now.saturating_duration_since(prev) >= WSL_TELEMETRY_PERSIST_INTERVAL
         });
         if due {
             *guard = Some(now);
@@ -209,16 +223,16 @@ impl TelemetryHub {
     }
 
     pub fn update_wsl(&self, snapshot: WslGpuTelemetry) {
-        let sample = TelemetrySample {
-            ts: Utc::now().to_rfc3339(),
-            node: "wsl_cuda".to_string(),
-            mem_used_mb: snapshot.vram_used_mb,
-            mem_total_mb: snapshot.vram_total_mb,
-            gpu_util_pct: Some(snapshot.gpu_util_pct),
-            temp_c: Some(snapshot.temp_c),
-            power_w: Some(snapshot.power_w),
-        };
-        if snapshot.vram_total_mb > 0.0 {
+        if snapshot.vram_total_mb > 0.0 && self.should_persist_wsl(Instant::now()) {
+            let sample = TelemetrySample {
+                ts: Utc::now().to_rfc3339(),
+                node: "wsl_cuda".to_string(),
+                mem_used_mb: snapshot.vram_used_mb,
+                mem_total_mb: snapshot.vram_total_mb,
+                gpu_util_pct: Some(snapshot.gpu_util_pct),
+                temp_c: Some(snapshot.temp_c),
+                power_w: Some(snapshot.power_w),
+            };
             self.ledger.record_telemetry_async(sample);
         }
         *self.wsl_state.write() = snapshot;
@@ -877,6 +891,49 @@ mod tests {
         );
         #[cfg(not(target_os = "macos"))]
         assert_eq!(mac_points, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn throttles_wsl_telemetry_ledger_writes_while_updating_live_state() {
+        use crate::config::LlmConfig;
+
+        let dir = std::env::temp_dir().join(format!("mira-wsl-throttle-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let arbiter = Arbiter::new(LlmConfig::default());
+        let hub = TelemetryHub::new(arbiter, Arc::clone(&ledger), true, false);
+
+        for vram in [1200.0, 4800.0, 9600.0] {
+            hub.update_wsl(WslGpuTelemetry {
+                enabled: true,
+                reachable: true,
+                active_job_id: Some("img-1".to_string()),
+                gpu_name: Some("RTX 4070 Ti SUPER".to_string()),
+                vram_used_mb: vram,
+                vram_total_mb: 16376.0,
+                gpu_util_pct: 80.0,
+                temp_c: 62.0,
+                power_w: 210.0,
+                updated_at: Some(Utc::now().to_rfc3339()),
+            });
+        }
+
+        // In-memory state must reflect the latest sample immediately.
+        assert_eq!(hub.current_wsl().vram_used_mb, 9600.0);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let charts = ledger.overview_charts().unwrap();
+        let wsl_points = charts
+            .memory_series
+            .iter()
+            .filter(|p| p.node == "wsl_cuda")
+            .count();
+        assert_eq!(
+            wsl_points, 1,
+            "rapid update_wsl calls within 20s persist interval must write only 1 SQLite row"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

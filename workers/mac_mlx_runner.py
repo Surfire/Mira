@@ -771,7 +771,8 @@ class WarmMacMlxEngine:
         load_sec = 0.0
         eff_seed = seed
 
-        if "minimax-h3" in lower or "h3-image" in lower:
+        is_h3_image = "minimax-h3" in lower or "h3-image" in lower
+        if is_h3_image:
             # Release any other warm worker so unified memory stays clean
             if self._subworker is not None:
                 self._unload_locked()
@@ -868,19 +869,35 @@ class WarmMacMlxEngine:
                 _run_subprocess_streaming(cmd, emit)
                 gen_sec = round(time.monotonic() - t0, 2)
 
-        meta = {
+        meta: dict[str, Any] = {
             "modality": "image",
             "model": model,
             "prompt": prompt,
             "width": width,
             "height": height,
-            "steps": steps,
-            "seed": eff_seed,
             "warm_hit": warm_hit,
             "load_sec": load_sec,
             "gen_sec": gen_sec,
             "artifact": out_png.name,
         }
+        if not is_h3_image:
+            meta["steps"] = steps
+        if eff_seed >= 0:
+            meta["seed"] = eff_seed
+
+        unsupported_keys = (
+            ("steps", "guidance", "negative_prompt", "strength", "lora", "lora_scale")
+            if is_h3_image
+            else ("guidance", "negative_prompt", "strength", "lora", "lora_scale")
+        )
+        ignored_params = {
+            k: req[k]
+            for k in unsupported_keys
+            if k in req and req[k] is not None and req[k] != ""
+        }
+        if ignored_params:
+            meta["ignored_params"] = ignored_params
+
         (out_dir / "metadata.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
         emit_progress(100, 100, "completed", emit)
         emit(
@@ -896,11 +913,6 @@ class WarmMacMlxEngine:
         out_dir: Path,
         emit: EmitFn,
     ) -> dict[str, Any]:
-        width = int(req.get("width", 1024))
-        height = int(req.get("height", 1024))
-        num_frames = int(req.get("num_frames", 49))
-        steps = int(req.get("steps", 30))
-
         # Free any warm Music3/mflux subworker before heavy video synthesis
         if self._subworker is not None:
             self._unload_locked()
@@ -934,17 +946,20 @@ class WarmMacMlxEngine:
         env["MINIMAX_H3_WEIGHTS"] = model_path
         _run_subprocess_streaming(cmd, emit, cwd=str(repo_dir), env=env)
         gen_sec = round(time.monotonic() - t0, 2)
-        meta = {
+        meta: dict[str, Any] = {
             "modality": "video",
             "model": model,
             "prompt": prompt,
-            "width": width,
-            "height": height,
-            "num_frames": num_frames,
-            "steps": steps,
             "gen_sec": gen_sec,
             "artifact": out_mp4.name,
         }
+        ignored_params = {
+            k: req[k]
+            for k in ("width", "height", "num_frames", "fps", "steps", "guidance", "seed", "negative_prompt", "lora", "lora_scale")
+            if k in req and req[k] is not None and req[k] != "" and not (k == "seed" and int(req[k]) < 0)
+        }
+        if ignored_params:
+            meta["ignored_params"] = ignored_params
         (out_dir / "metadata.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
         emit_progress(100, 100, "completed", emit)
         emit(f"[mac-mlx] video saved to {out_mp4} in {gen_sec}s")

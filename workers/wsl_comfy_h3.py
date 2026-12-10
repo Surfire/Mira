@@ -48,6 +48,7 @@ PGID_FILE = STATE_DIR / "pgid"
 LAST_USED_FILE = STATE_DIR / "last_used"
 SERVER_LOG = STATE_DIR / "comfyui.log"
 WATCHDOG_SCRIPT = STATE_DIR / "idle_watchdog.py"
+SAGE_CACHE_FILE = STATE_DIR / "sage_attention.json"
 
 DEFAULT_CLIP_GGUF = "qwen3vl_32b_minimax_h3-Q4_K_M.gguf"
 DEFAULT_IMAGE_UNET = "MiniMax-H3-Image-Pruned-Q4_K_M.gguf"
@@ -96,17 +97,61 @@ def comfy_alive() -> bool:
         return False
 
 
+def _sage_cache_fingerprint() -> str:
+    parts = [str(COMFY_PYTHON)]
+    try:
+        parts.append(str(COMFY_PYTHON.stat().st_mtime_ns))
+    except OSError:
+        pass
+    venv_lib = COMFY_ROOT / ".venv" / "lib"
+    if venv_lib.is_dir():
+        for sp in sorted(venv_lib.glob("python*/site-packages")):
+            try:
+                parts.append(f"{sp.name}:{sp.stat().st_mtime_ns}")
+            except OSError:
+                pass
+    return "|".join(parts)
+
+
 def has_sage_attention() -> bool:
+    fingerprint = _sage_cache_fingerprint()
+    try:
+        if SAGE_CACHE_FILE.is_file():
+            cached = json.loads(SAGE_CACHE_FILE.read_text(encoding="utf-8"))
+            if (
+                isinstance(cached, dict)
+                and cached.get("fingerprint") == fingerprint
+                and isinstance(cached.get("has_sage"), bool)
+            ):
+                return cached["has_sage"]
+    except Exception:
+        pass
+
+    has_sage = False
     try:
         r = subprocess.run(
-            [str(COMFY_PYTHON), "-c", "import sageattention"],
+            [
+                str(COMFY_PYTHON),
+                "-c",
+                "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('sageattention') else 1)",
+            ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=10,
         )
-        return r.returncode == 0
+        has_sage = r.returncode == 0
     except Exception:
-        return False
+        has_sage = False
+
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        SAGE_CACHE_FILE.write_text(
+            json.dumps({"fingerprint": fingerprint, "has_sage": has_sage}),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+    return has_sage
 
 
 def stop_diffusers_warm_worker() -> None:
@@ -416,6 +461,8 @@ def build_image_graph(
     prompt = str(payload.get("prompt", "")).strip()
     steps = int(payload.get("steps") or 6)
     steps = max(1, min(50, steps))
+    raw_guidance = payload.get("guidance")
+    guidance = max(0.0, float(raw_guidance)) if raw_guidance is not None else 1.0
     seed = int(payload.get("seed", -1))
     if seed < 0:
         seed = random.randint(1, 2**31 - 1)
@@ -447,6 +494,7 @@ def build_image_graph(
         "clip": clip_label,
         "vae": vae_name,
         "steps": steps,
+        "guidance": guidance,
         "seed": seed,
         "width": width,
         "height": height,
@@ -493,7 +541,7 @@ def build_image_graph(
             "inputs": {
                 "seed": seed,
                 "steps": steps,
-                "cfg": 1.0,
+                "cfg": guidance,
                 "sampler_name": "euler",
                 "scheduler": "simple",
                 "denoise": 1.0,
@@ -523,7 +571,13 @@ def build_image_graph(
         node_labels[load_id] = f"loading reference image {idx}"
 
     # For single-image portrait edits when caller did not customize aspect, preserve image_1 size.
-    if len(remote_input_images) == 1 and not payload.get("explicit_size"):
+    raw_w = payload.get("width")
+    raw_h = payload.get("height")
+    explicit_size = bool(payload.get("explicit_size")) or (
+        (raw_w is not None and int(raw_w) != 1024)
+        or (raw_h is not None and int(raw_h) != 1024)
+    )
+    if len(remote_input_images) == 1 and not explicit_size:
         graph["50"] = {"class_type": "GetImageSize", "inputs": {"image": ["ref_resize_1", 0]}}
         cond_inputs["width"] = ["50", 0]
         cond_inputs["height"] = ["50", 1]
@@ -542,8 +596,10 @@ def build_video_graph(
 
     width = align_32(int(payload.get("width") or 832), 320, 1280)
     height = align_32(int(payload.get("height") or 480), 320, 1280)
+    raw_fps = payload.get("fps")
+    fps = max(1, min(60, int(raw_fps))) if raw_fps is not None and int(raw_fps) > 0 else 24
     q_frames = quantize_h3_frames(int(payload.get("num_frames") or 73))
-    seconds = round(q_frames / 24.0, 4)
+    seconds = round(q_frames / float(fps), 4)
 
     default_turbo_steps = 4 if is_ref2v else 8
     raw_steps = int(payload.get("steps") or default_turbo_steps)
@@ -618,7 +674,7 @@ def build_video_graph(
         "width": width,
         "height": height,
         "num_frames": q_frames,
-        "fps": 24,
+        "fps": fps,
         "ref_count": len(remote_ref_images),
         "has_ref_audio": bool(remote_ref_audio),
         "mode": mode,
@@ -696,7 +752,7 @@ def build_video_graph(
         "140:130": {
             "class_type": "CreateVideo",
             "inputs": {
-                "fps": 24,
+                "fps": fps,
                 "bit_depth": 8,
                 "color_space": "sRGB",
                 "codec": "none",
@@ -707,7 +763,7 @@ def build_video_graph(
         "140:132": {
             "class_type": "ComfyMathExpression",
             "inputs": {
-                "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17",
+                "expression": f"max(5, round(a * {fps})) + (5 - (max(5, round(a * {fps})) % 17)) % 17",
                 "values.a": ["140:133", 0],
             },
         },

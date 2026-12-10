@@ -67,6 +67,23 @@ pub fn post_idle_probe_delay_secs(
         .saturating_add(WSL_POST_IDLE_PROBE_GRACE_SECS)
 }
 
+pub(crate) fn effective_idle_ttl_secs(cfg: &NodeConfig, default_secs: u64, min_secs: u64) -> u64 {
+    let raw = cfg.idle_ttl.as_deref().map(str::trim).unwrap_or("");
+    let ttl = if raw.is_empty() {
+        default_secs
+    } else {
+        parse_duration_secs(raw, default_secs)
+    };
+    ttl.max(min_secs)
+}
+
+pub(crate) fn build_gpu_stream_remote_cmd(cfg: &NodeConfig) -> String {
+    let nvsmi_resolve = nvidia_smi_expr_for(cfg);
+    format!(
+        "NVSMI=$({nvsmi_resolve}); [ -n \"$NVSMI\" ] && exec \"$NVSMI\" --query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw --format=csv,noheader,nounits -l 2"
+    )
+}
+
 pub fn is_wsl_h3_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
     lower.starts_with("wsl/minimax-h3")
@@ -469,22 +486,30 @@ impl WslRunner {
         let out = ssh_command(&host, 5, &remote_cmd).output().await;
 
         let Ok(out) = out else {
-            return WslGpuTelemetry {
+            let snap = WslGpuTelemetry {
                 enabled: true,
                 reachable: false,
                 active_job_id,
                 updated_at: Some(Utc::now().to_rfc3339()),
                 ..Default::default()
             };
+            if is_primary {
+                self.telemetry.update_wsl(snap.clone());
+            }
+            return snap;
         };
         if !out.status.success() {
-            return WslGpuTelemetry {
+            let snap = WslGpuTelemetry {
                 enabled: true,
                 reachable: false,
                 active_job_id,
                 updated_at: Some(Utc::now().to_rfc3339()),
                 ..Default::default()
             };
+            if is_primary {
+                self.telemetry.update_wsl(snap.clone());
+            }
+            return snap;
         }
         let line = String::from_utf8_lossy(&out.stdout)
             .lines()
@@ -583,7 +608,12 @@ impl WslRunner {
             .input_image_base64
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| req.input_images_base64.first().cloned())
+            .or_else(|| {
+                req.input_images_base64
+                    .iter()
+                    .find(|s| !s.trim().is_empty())
+                    .cloned()
+            })
             .unwrap_or_default();
         let payload = serde_json::json!({
             "task": "image",
@@ -652,7 +682,12 @@ impl WslRunner {
             .input_image_base64
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| req.input_images_base64.first().cloned())
+            .or_else(|| {
+                req.input_images_base64
+                    .iter()
+                    .find(|s| !s.trim().is_empty())
+                    .cloned()
+            })
             .unwrap_or_default();
         let payload = serde_json::json!({
             "task": "video",
@@ -697,7 +732,7 @@ impl WslRunner {
         let script = fs::read_to_string(&worker_path)
             .with_context(|| format!("missing {}", worker_path.display()))?;
 
-        let ttl_secs = parse_duration_secs(cfg.idle_ttl.as_deref().unwrap_or("5m"), 300).max(60);
+        let ttl_secs = effective_idle_ttl_secs(&cfg, 300, 60);
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("idle_ttl_secs".to_string(), serde_json::json!(ttl_secs));
         }
@@ -780,32 +815,115 @@ impl WslRunner {
         let poll_peak = Arc::clone(&peak_vram);
         let poll_power = Arc::clone(&power_samples);
         let handle = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            let Ok((resolved_id, cfg, host)) = poll_runner.require_cfg_for(Some(&node_id)) else {
+                return;
+            };
+            let is_primary = poll_runner
+                .active_node()
+                .is_some_and(|(active_id, _)| active_id == resolved_id);
+            let remote_cmd = build_gpu_stream_remote_cmd(&cfg);
+            let mut backoff_secs = 2u64;
+
             loop {
-                tokio::select! {
-                    _ = stop_rx.changed() => break,
-                    _ = interval.tick() => {
-                        let snap = poll_runner
-                            .probe_gpu_for_node(Some(&node_id), Some(job_id.clone()))
-                            .await;
-                        if snap.reachable {
-                            let mut pk = poll_peak.lock().await;
-                            if snap.vram_used_mb > *pk {
-                                *pk = snap.vram_used_mb;
+                if *stop_rx.borrow() {
+                    break;
+                }
+                let child_res = ssh_command(&host, 5, &remote_cmd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn();
+
+                let mut child = match child_res {
+                    Ok(c) => c,
+                    Err(_) => {
+                        if is_primary {
+                            poll_runner.telemetry.update_wsl(WslGpuTelemetry {
+                                enabled: true,
+                                reachable: false,
+                                active_job_id: Some(job_id.clone()),
+                                updated_at: Some(Utc::now().to_rfc3339()),
+                                ..Default::default()
+                            });
+                        }
+                        tokio::select! {
+                            _ = stop_rx.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        }
+                        backoff_secs = (backoff_secs * 2).min(10);
+                        continue;
+                    }
+                };
+
+                let Some(stdout) = child.stdout.take() else {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    break;
+                };
+                let mut lines = BufReader::new(stdout).lines();
+
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            return;
+                        }
+                        line_res = lines.next_line() => {
+                            match line_res {
+                                Ok(Some(raw_line)) => {
+                                    let trimmed = raw_line.trim();
+                                    if trimmed.is_empty() {
+                                        continue;
+                                    }
+                                    let snap = parse_nvidia_smi_csv(trimmed, Some(job_id.clone()));
+                                    if is_primary {
+                                        poll_runner.telemetry.update_wsl(snap.clone());
+                                    }
+                                    if snap.reachable {
+                                        backoff_secs = 2;
+                                        let mut pk = poll_peak.lock().await;
+                                        if snap.vram_used_mb > *pk {
+                                            *pk = snap.vram_used_mb;
+                                        }
+                                        if snap.power_w > 0.0 {
+                                            poll_power.lock().await.push(snap.power_w);
+                                        }
+                                        poll_runner.jobs.emit_telemetry(&job_id, serde_json::json!({
+                                            "vram_used_mb": snap.vram_used_mb,
+                                            "vram_total_mb": snap.vram_total_mb,
+                                            "gpu_util_pct": snap.gpu_util_pct,
+                                            "temp_c": snap.temp_c,
+                                            "power_w": snap.power_w,
+                                        }));
+                                    }
+                                }
+                                Ok(None) | Err(_) => break,
                             }
-                            if snap.power_w > 0.0 {
-                                poll_power.lock().await.push(snap.power_w);
-                            }
-                            poll_runner.jobs.emit_telemetry(&job_id, serde_json::json!({
-                                "vram_used_mb": snap.vram_used_mb,
-                                "vram_total_mb": snap.vram_total_mb,
-                                "gpu_util_pct": snap.gpu_util_pct,
-                                "temp_c": snap.temp_c,
-                                "power_w": snap.power_w,
-                            }));
                         }
                     }
                 }
+
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                if *stop_rx.borrow() {
+                    break;
+                }
+                if is_primary {
+                    poll_runner.telemetry.update_wsl(WslGpuTelemetry {
+                        enabled: true,
+                        reachable: false,
+                        active_job_id: Some(job_id.clone()),
+                        updated_at: Some(Utc::now().to_rfc3339()),
+                        ..Default::default()
+                    });
+                }
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                }
+                backoff_secs = (backoff_secs * 2).min(10);
             }
         });
         GpuTelemetryPoller {
@@ -887,7 +1005,7 @@ impl WslRunner {
             .hf_endpoint
             .clone()
             .unwrap_or_else(|| "https://hf-mirror.com".to_string());
-        let idle_ttl = parse_duration_secs(cfg.idle_ttl.as_deref().unwrap_or("3m"), 180).max(30);
+        let idle_ttl = effective_idle_ttl_secs(cfg, 180, 30);
         let uv_expr = Self::uv_bin_expr(cfg);
         let prefer_ms = if hf_endpoint.contains("hf-mirror") {
             "1"
@@ -1058,8 +1176,33 @@ impl WslRunner {
             } else {
                 "failed"
             };
+            let err_msg = err.to_string();
             self.jobs
-                .finish_job(&job_id, status, Vec::new(), Some(err.to_string()));
+                .finish_job(&job_id, status, Vec::new(), Some(err_msg.clone()));
+            self.ledger
+                .record_job(JobRecord {
+                    id: job_id,
+                    modality,
+                    node: node_name,
+                    model: model_label,
+                    status: status.to_string(),
+                    created_at,
+                    finished_at: Some(Utc::now().to_rfc3339()),
+                    duration_ms: Some(started.elapsed().as_millis() as i64),
+                    ttft_ms: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    tok_per_sec: None,
+                    rtf: None,
+                    peak_vram_mb: None,
+                    avg_power_w: None,
+                    gpu_seconds: None,
+                    estimated_cu: None,
+                    artifact_path: None,
+                    summary: Some("warm-wsl".to_string()),
+                    error: Some(err_msg),
+                })
+                .await;
             return;
         }
 
@@ -1080,9 +1223,34 @@ impl WslRunner {
         {
             Ok(c) => c,
             Err(err) => {
-                let _ = poller.stop().await;
+                let (pk, avg_pw) = poller.stop().await;
+                let err_msg = err.to_string();
                 self.jobs
-                    .finish_job(&job_id, "failed", Vec::new(), Some(err.to_string()));
+                    .finish_job(&job_id, "failed", Vec::new(), Some(err_msg.clone()));
+                self.ledger
+                    .record_job(JobRecord {
+                        id: job_id,
+                        modality,
+                        node: node_name,
+                        model: model_label,
+                        status: "failed".to_string(),
+                        created_at,
+                        finished_at: Some(Utc::now().to_rfc3339()),
+                        duration_ms: Some(started.elapsed().as_millis() as i64),
+                        ttft_ms: None,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        tok_per_sec: None,
+                        rtf: None,
+                        peak_vram_mb: if pk > 0.0 { Some(pk) } else { None },
+                        avg_power_w: avg_pw,
+                        gpu_seconds: None,
+                        estimated_cu: None,
+                        artifact_path: None,
+                        summary: Some("warm-wsl".to_string()),
+                        error: Some(err_msg),
+                    })
+                    .await;
                 return;
             }
         };
@@ -1768,4 +1936,93 @@ impl WslRunner {
 
 async fn r_err_clone(err: &Arc<tokio::sync::Mutex<Option<String>>>) -> Option<String> {
     err.lock().await.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arbiter::Arbiter;
+    use crate::nodes::KIND_REMOTE_SSH;
+
+    #[test]
+    fn effective_idle_ttl_secs_respects_node_override_and_floor() {
+        let mut cfg = NodeConfig::default();
+        assert_eq!(effective_idle_ttl_secs(&cfg, 300, 60), 300);
+
+        cfg.idle_ttl = Some("10m".to_string());
+        assert_eq!(effective_idle_ttl_secs(&cfg, 300, 60), 600);
+
+        cfg.idle_ttl = Some("15s".to_string());
+        assert_eq!(effective_idle_ttl_secs(&cfg, 300, 60), 60);
+
+        cfg.idle_ttl = Some("".to_string());
+        assert_eq!(effective_idle_ttl_secs(&cfg, 180, 30), 180);
+    }
+
+    #[test]
+    fn build_gpu_stream_remote_cmd_uses_streaming_loop_interval() {
+        let cfg = NodeConfig {
+            nvidia_smi_bin: Some("/usr/lib/wsl/lib/nvidia-smi".to_string()),
+            ..Default::default()
+        };
+        let cmd = build_gpu_stream_remote_cmd(&cfg);
+        assert!(cmd.contains("exec \"$NVSMI\""), "cmd was: {cmd}");
+        assert!(cmd.contains("--format=csv,noheader,nounits -l 2"));
+        assert!(cmd.contains("/usr/lib/wsl/lib/nvidia-smi"));
+    }
+
+    #[tokio::test]
+    async fn probe_gpu_for_node_writes_unreachable_to_primary_telemetry_on_failure() {
+        let dir = std::env::temp_dir().join(format!("mira-wsl-probe-fail-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.nodes.insert(
+            "wsl_cuda".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: KIND_REMOTE_SSH.to_string(),
+                // Invalid local address that fails SSH quickly under BatchMode=yes
+                ssh_host: Some("mira_no_such_user@127.0.0.1".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let telemetry = TelemetryHub::new(arbiter, Arc::clone(&ledger), true, false);
+        telemetry.update_wsl(WslGpuTelemetry {
+            enabled: true,
+            reachable: true,
+            gpu_name: Some("RTX 4070 Ti SUPER".to_string()),
+            vram_total_mb: 16376.0,
+            vram_used_mb: 512.0,
+            ..Default::default()
+        });
+        assert!(telemetry.current_wsl().reachable);
+
+        let jobs = JobRegistry::new();
+        let runner = WslRunner::new(
+            Arc::new(RwLock::new(cfg)),
+            jobs,
+            ledger,
+            Arc::clone(&telemetry),
+        );
+
+        let snap = runner.probe_gpu_for_node(Some("wsl_cuda"), None).await;
+        assert!(
+            !snap.reachable,
+            "unreachable host must return reachable=false"
+        );
+        let cached = telemetry.current_wsl();
+        assert!(
+            !cached.reachable,
+            "primary TelemetryHub must be updated to reachable=false on SSH probe failure"
+        );
+        assert!(cached.updated_at.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
