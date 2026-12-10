@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
+use axum::middleware;
 use axum::routing::{delete, get, post, put};
 use tracing::info;
 use uuid::Uuid;
@@ -179,78 +180,62 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/artifacts/{job_id}/{filename}",
             get(artifacts::api_serve_artifact),
         )
-        .route("/i18n/{locale}", get(web::serve_locale));
+        .route("/i18n/{locale}", get(web::serve_locale))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth::api_cors_auth_middleware,
+        ));
+
+    let v1_router = Router::new()
+        .route(
+            "/",
+            post(proxy_llm::v1_chat_alias).layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/chat/completions",
+            post(proxy_llm::v1_proxy_handler)
+                .get(proxy_llm::v1_proxy_handler)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route("/models", get(api_models::v1_models))
+        .route("/models/{*id}", get(api_models::v1_get_model))
+        .route("/audio/speech", post(api_media::v1_audio_speech))
+        .route(
+            "/audio/transcriptions",
+            post(api_media::v1_audio_transcriptions)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route("/audio/music", post(api_media::v1_audio_music))
+        .route(
+            "/images/generations",
+            post(api_media::v1_images_generations)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/videos/generations",
+            post(api_media::v1_videos_generations)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/workflows/run",
+            post(api_media::v1_workflows_run).layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/{*rest}",
+            post(proxy_llm::v1_proxy_handler)
+                .get(proxy_llm::v1_proxy_handler)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth::v1_cors_auth_middleware,
+        ));
 
     Router::new()
         .route("/", get(web::serve_index))
         .route("/assets/{*path}", get(web::serve_asset))
         .route("/health", get(api_system::health_handler))
-        .route(
-            "/v1",
-            post(proxy_llm::v1_chat_alias)
-                .options(auth::cors_preflight)
-                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
-        )
-        .route(
-            "/v1/",
-            post(proxy_llm::v1_chat_alias)
-                .options(auth::cors_preflight)
-                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
-        )
-        .route(
-            "/v1/chat/completions",
-            post(proxy_llm::v1_proxy_handler)
-                .get(proxy_llm::v1_proxy_handler)
-                .options(auth::cors_preflight)
-                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
-        )
-        .route(
-            "/v1/models",
-            get(api_models::v1_models).options(auth::cors_preflight),
-        )
-        .route(
-            "/v1/models/{*id}",
-            get(api_models::v1_get_model).options(auth::cors_preflight),
-        )
-        .route(
-            "/v1/audio/speech",
-            post(api_media::v1_audio_speech).options(auth::cors_preflight),
-        )
-        .route(
-            "/v1/audio/transcriptions",
-            post(api_media::v1_audio_transcriptions)
-                .options(auth::cors_preflight)
-                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
-        )
-        .route(
-            "/v1/audio/music",
-            post(api_media::v1_audio_music).options(auth::cors_preflight),
-        )
-        .route(
-            "/v1/images/generations",
-            post(api_media::v1_images_generations)
-                .options(auth::cors_preflight)
-                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
-        )
-        .route(
-            "/v1/videos/generations",
-            post(api_media::v1_videos_generations)
-                .options(auth::cors_preflight)
-                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
-        )
-        .route(
-            "/v1/workflows/run",
-            post(api_media::v1_workflows_run)
-                .options(auth::cors_preflight)
-                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
-        )
-        .route(
-            "/v1/{*rest}",
-            post(proxy_llm::v1_proxy_handler)
-                .get(proxy_llm::v1_proxy_handler)
-                .options(auth::cors_preflight)
-                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
-        )
+        .nest("/v1", v1_router)
         .nest("/api", api_router)
         .layer(DefaultBodyLimit::max(DEFAULT_CONTROL_BODY_LIMIT))
         .with_state(state)
@@ -429,7 +414,9 @@ mod tests {
     };
     use super::artifacts::{AudioExportFormat, pick_primary_media_file};
     use super::proxy_llm::{
-        InflightGuard, InstrumentedStream, ModelField, ProxyBodyParsed, sse_line_has_content_delta,
+        InflightGuard, InstrumentedStream, ModelField, ProxyBodyParsed, is_hop_by_hop_req_header,
+        probe_messages_has_vision, probe_messages_str_has_vision, rewrite_top_level_json,
+        sse_line_has_content_delta,
     };
     use super::*;
     use crate::config::NodeConfig;
@@ -2339,5 +2326,451 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("http://127.0.0.1:8003")
         );
+        assert!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .is_none(),
+            "CORS responses must never emit Access-Control-Allow-Credentials: true"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_port_cookie_non_utf8_fail_closed_and_api_cors_preflight_enforced() {
+        let dir = std::env::temp_dir().join(format!("mira-p0-sec-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "mira-p0-secret-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+
+        let state = make_test_state(&dir, cfg.clone(), dir.join("mira.toml"), None);
+        let state_ref = Arc::clone(&state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Issue session cookie via loopback GET /
+        let idx = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(idx.status(), StatusCode::OK);
+        let set_cookie = idx
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("GET / must set session cookie")
+            .to_string();
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // 1) Cross-port loopback Origin + valid Cookie -> MUST return 401 on /api/overview & /v1/workflows/run
+        let xport_overview = client
+            .get(format!("{base}/api/overview"))
+            .header(header::HOST, "localhost:8003")
+            .header(header::ORIGIN, "http://localhost:3000")
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(xport_overview.status(), StatusCode::UNAUTHORIZED);
+
+        let xport_wf = client
+            .post(format!("{base}/v1/workflows/run"))
+            .header(header::HOST, "localhost:8003")
+            .header(header::ORIGIN, "http://localhost:3000")
+            .header(header::COOKIE, &cookie_pair)
+            .json(&serde_json::json!({ "name": "test" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(xport_wf.status(), StatusCode::UNAUTHORIZED);
+
+        // Cross-host same-port (localhost vs 127.0.0.1) + Cookie -> MUST return 401
+        let xhost_cookie = client
+            .get(format!("{base}/api/overview"))
+            .header(header::HOST, "127.0.0.1:8003")
+            .header(header::ORIGIN, "http://localhost:8003")
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(xhost_cookie.status(), StatusCode::UNAUTHORIZED);
+
+        // 2) Strict same-host + same-port Origin + Host + valid Cookie -> 200 OK
+        let same_origin_cookie = client
+            .get(format!("{base}/api/overview"))
+            .header(header::HOST, "127.0.0.1:8003")
+            .header(header::ORIGIN, "http://127.0.0.1:8003")
+            .header(header::COOKIE, &cookie_pair)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(same_origin_cookie.status(), StatusCode::OK);
+        let overview_json: serde_json::Value = same_origin_cookie.json().await.unwrap();
+        assert!(overview_json["today"]["jobs"].is_i64());
+        assert!(overview_json["today"]["tokens"].is_i64());
+        assert!(overview_json["today"]["media_counts"]["image"].is_i64());
+        assert!(overview_json["summary"].is_object());
+        assert!(overview_json["recent_jobs"].is_array());
+
+        // 3) Cross-port Origin + Bearer Token -> 200 OK, ACAO echoed, NO Access-Control-Allow-Credentials
+        let xport_bearer = client
+            .get(format!("{base}/api/overview"))
+            .header(header::ORIGIN, "http://localhost:3000")
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(xport_bearer.status(), StatusCode::OK);
+        assert_eq!(
+            xport_bearer
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://localhost:3000")
+        );
+        assert!(
+            xport_bearer
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .is_none()
+        );
+
+        // 4) Non-UTF-8 Host / Origin MUST fail-closed (401 in check_access & over HTTP; no cookie on GET /)
+        {
+            let mut h_bad_host = HeaderMap::new();
+            h_bad_host.insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+            h_bad_host.insert(
+                header::HOST,
+                HeaderValue::from_bytes(b"127.0.0.1:\xff").unwrap(),
+            );
+            assert!(!auth::check_access(&state_ref, &h_bad_host));
+
+            let mut h_bad_origin = HeaderMap::new();
+            h_bad_origin.insert(header::COOKIE, HeaderValue::from_str(&cookie_pair).unwrap());
+            h_bad_origin.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8003"));
+            h_bad_origin.insert(
+                header::ORIGIN,
+                HeaderValue::from_bytes(b"http://127.0.0.1:\xff").unwrap(),
+            );
+            assert!(!auth::check_access(&state_ref, &h_bad_origin));
+        }
+        let non_utf8_origin_http = client
+            .get(format!("{base}/api/overview"))
+            .header(header::COOKIE, &cookie_pair)
+            .header(
+                header::ORIGIN,
+                HeaderValue::from_bytes(b"http://127.0.0.1:\xff").unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(non_utf8_origin_http.status(), StatusCode::UNAUTHORIZED);
+
+        let non_utf8_host_index = client
+            .get(format!("{base}/"))
+            .header(
+                header::HOST,
+                HeaderValue::from_bytes(b"127.0.0.1:\xff").unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(non_utf8_host_index.status(), StatusCode::OK);
+        assert!(
+            non_utf8_host_index
+                .headers()
+                .get(header::SET_COOKIE)
+                .is_none()
+        );
+
+        // 5) OPTIONS /api/overview & OPTIONS /v1/chat/completions return 204 (not 405), no credentials header
+        let opt_api = client
+            .request(axum::http::Method::OPTIONS, format!("{base}/api/overview"))
+            .header(header::ORIGIN, "http://localhost:3000")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opt_api.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            opt_api
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://localhost:3000")
+        );
+        assert!(
+            opt_api
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .is_none()
+        );
+
+        let opt_v1 = client
+            .request(
+                axum::http::Method::OPTIONS,
+                format!("{base}/v1/chat/completions"),
+            )
+            .header(header::ORIGIN, "http://localhost:3000")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opt_v1.status(), StatusCode::NO_CONTENT);
+
+        let opt_v1_root = client
+            .request(axum::http::Method::OPTIONS, format!("{base}/v1"))
+            .header(header::ORIGIN, "http://localhost:3000")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opt_v1_root.status(), StatusCode::NO_CONTENT);
+
+        let unauth_v1_root = client
+            .post(format!("{base}/v1"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_v1_root.status(), StatusCode::UNAUTHORIZED);
+
+        // 6) Public routes (/health, /api/i18n/zh-CN) remain accessible without auth
+        let health = client.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        let locale = client
+            .get(format!("{base}/api/i18n/zh-CN"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(locale.status(), StatusCode::OK);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proxy_strips_credentials_and_rewrites_top_level_json_zero_copy() {
+        // 1) Credential headers MUST be stripped for both Splash and Colab upstreams
+        for strip_ct in [false, true] {
+            assert!(is_hop_by_hop_req_header(&header::COOKIE, strip_ct));
+            assert!(is_hop_by_hop_req_header(&header::AUTHORIZATION, strip_ct));
+            assert!(is_hop_by_hop_req_header(
+                &header::PROXY_AUTHORIZATION,
+                strip_ct
+            ));
+            assert!(!is_hop_by_hop_req_header(&header::ACCEPT, strip_ct));
+        }
+
+        // 2) Zero-copy top-level rewrite preserves verbatim `messages` bytes (including spacing & base64)
+        let verbatim_messages = r#"[  {"role":"user","content":[{"type":"text","text":"compare"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}},{"type":"input_image","image_url":"data:image/jpeg;base64,/9j/4AAQ"}]}  ]"#;
+        let raw_body = format!(
+            r#"{{"model":"short-alias","stream":true,"temperature":0.2,"messages":{verbatim_messages}}}"#
+        );
+        let rewritten =
+            rewrite_top_level_json(raw_body.as_bytes(), Some("org/canonical-vlm"), true, true)
+                .expect("zero-copy rewrite must succeed");
+        let rewritten_str = std::str::from_utf8(&rewritten).unwrap();
+        assert!(
+            rewritten_str.contains(verbatim_messages),
+            "messages payload bytes must be preserved verbatim without DOM re-serialization"
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(parsed["model"], "org/canonical-vlm");
+        assert_eq!(parsed["reasoning_effort"], "none");
+        assert_eq!(parsed["stream_options"]["include_usage"], true);
+        assert_eq!(parsed["temperature"], 0.2);
+
+        // 3) Vision probe detects image_url & input_image and short-circuits immediately
+        let input_img_raw = serde_json::value::RawValue::from_string(
+            r#"[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"},{"type":"text","text":"later"}]}]"#.to_string(),
+        )
+        .unwrap();
+        assert!(probe_messages_has_vision(input_img_raw.as_ref()));
+
+        // Short-circuit proof: even if trailing bytes after the first match are invalid JSON,
+        // probe_messages_str_has_vision returns true immediately at `"type":"image_url"`.
+        let truncated_after_match =
+            r#"[{"role":"user","content":[{"type":"image_url","image_url":{"url":"BROKEN"#;
+        assert!(probe_messages_str_has_vision(truncated_after_match));
+    }
+
+    #[tokio::test]
+    async fn proxy_to_colab_vlm_never_leaks_cookie_or_authorization_headers() {
+        let seen_headers = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen_clone = Arc::clone(&seen_headers);
+
+        let mock_gate = Router::new()
+            .route(
+                "/_gate/status",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "state": "ready",
+                        "profile": "minimax-h3-studio",
+                        "vlm": {
+                            "model": "qwen3.8-27b-heretic",
+                            "context": 131072,
+                            "state": "ready"
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(
+                    move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                        let seen = Arc::clone(&seen_clone);
+                        async move {
+                            let pairs: Vec<(String, String)> = headers
+                                .iter()
+                                .map(|(k, v)| {
+                                    (
+                                        k.as_str().to_ascii_lowercase(),
+                                        v.to_str().unwrap_or("").to_string(),
+                                    )
+                                })
+                                .collect();
+                            *seen.lock().unwrap() = pairs;
+                            Json(serde_json::json!({
+                                "id": "chatcmpl-cred-test",
+                                "object": "chat.completion",
+                                "model": body["model"],
+                                "choices": [{
+                                    "index": 0,
+                                    "message": { "role": "assistant", "content": "ok" },
+                                    "finish_reason": "stop"
+                                }]
+                            }))
+                        }
+                    },
+                ),
+            );
+
+        let gate_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gate_addr = gate_listener.local_addr().unwrap();
+        let gate_srv = tokio::spawn(async move {
+            let _ = axum::serve(gate_listener, mock_gate).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mira-cred-strip-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "mira-top-secret-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+        cfg.nodes.insert(
+            "colab".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: KIND_COLAB_GATE.to_string(),
+                base_url: Some(format!("http://{gate_addr}")),
+                ..Default::default()
+            },
+        );
+
+        let state = make_test_state(&dir, cfg.clone(), dir.join("mira.toml"), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .bearer_auth(&cfg.server.api_key)
+            .header(header::COOKIE, "mira_session=super-secret-cookie")
+            .json(&serde_json::json!({
+                "model": "colab/qwen3.8-27b-heretic",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let forwarded = seen_headers.lock().unwrap().clone();
+        assert!(
+            !forwarded.iter().any(|(k, _)| k == "cookie"),
+            "upstream must never receive Cookie header: {forwarded:?}"
+        );
+        assert!(
+            !forwarded.iter().any(|(k, _)| k == "authorization"),
+            "upstream must never receive inbound Authorization header: {forwarded:?}"
+        );
+
+        srv.abort();
+        gate_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn api_probe_saved_node_writes_offline_ssh_telemetry_on_failure() {
+        let dir = std::env::temp_dir().join(format!("mira-ssh-offline-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "mira-probe-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+        cfg.nodes.insert(
+            "wsl_cuda".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: crate::nodes::KIND_REMOTE_SSH.to_string(),
+                ssh_host: Some("nonexistent-mira-host.invalid".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let state = make_test_state(&dir, cfg.clone(), dir.join("mira.toml"), None);
+        // Seed stale online telemetry before probing the unreachable primary SSH node
+        state
+            .telemetry
+            .update_wsl(crate::telemetry::WslGpuTelemetry {
+                enabled: true,
+                reachable: true,
+                gpu_name: Some("RTX 4090".to_string()),
+                updated_at: Some(Utc::now().to_rfc3339()),
+                ..Default::default()
+            });
+        assert!(state.telemetry.current_wsl().reachable);
+
+        let telemetry_ref = Arc::clone(&state.telemetry);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .post(format!("http://{addr}/api/nodes/wsl_cuda/probe"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["reachable"], false);
+
+        let after = telemetry_ref.current_wsl();
+        assert!(
+            !after.reachable,
+            "failed primary SSH probe must mark telemetry.wsl reachable=false"
+        );
+        assert!(after.updated_at.is_some());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

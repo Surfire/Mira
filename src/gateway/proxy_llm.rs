@@ -1,17 +1,19 @@
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::State;
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode, Uri, header};
+use axum::extract::{OriginalUri, State};
+use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use chrono::Utc;
 use futures_util::Stream;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -20,7 +22,7 @@ use crate::ledger::{JobRecord, Ledger};
 use crate::nodes::MAC_LOCAL_ID;
 
 use super::AppState;
-use super::auth::{check_access, cors_headers, json_error};
+use super::auth::{cors_headers, json_error};
 use super::error::MiraError;
 
 pub(crate) async fn v1_chat_alias(
@@ -42,7 +44,7 @@ pub(crate) async fn v1_chat_alias(
 pub(crate) async fn v1_proxy_handler(
     State(state): State<Arc<AppState>>,
     method: Method,
-    uri: Uri,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -503,7 +505,66 @@ impl<'de> Deserialize<'de> for OptBoolField {
     }
 }
 
-struct VisionPartProbe(bool);
+const VISION_FOUND_SENTINEL: &str = "__mira_vision_found__";
+
+struct VisionTypeProbe;
+
+impl<'de> Deserialize<'de> for VisionTypeProbe {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TypeVisitor;
+        impl<'de> serde::de::Visitor<'de> for TypeVisitor {
+            type Value = VisionTypeProbe;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("content part type")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if matches!(v, "image_url" | "input_image" | "image") {
+                    Err(E::custom(VISION_FOUND_SENTINEL))
+                } else {
+                    Ok(VisionTypeProbe)
+                }
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(VisionTypeProbe)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(VisionTypeProbe)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(VisionTypeProbe)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(VisionTypeProbe)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(VisionTypeProbe)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(VisionTypeProbe)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(VisionTypeProbe)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(VisionTypeProbe)
+            }
+        }
+        deserializer.deserialize_any(TypeVisitor)
+    }
+}
+
+struct VisionPartProbe;
 
 impl<'de> Deserialize<'de> for VisionPartProbe {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -517,55 +578,49 @@ impl<'de> Deserialize<'de> for VisionPartProbe {
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut is_vision = false;
-                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
                     if key == "type" {
-                        let val = map.next_value::<ModelField>()?;
-                        if let ModelField::Valid(t) = val
-                            && (t == "image_url" || t == "image")
-                        {
-                            is_vision = true;
-                        }
+                        let _ = map.next_value::<VisionTypeProbe>()?;
                     } else {
                         let _ = map.next_value::<serde::de::IgnoredAny>()?;
                     }
                 }
-                Ok(VisionPartProbe(is_vision))
+                Ok(VisionPartProbe)
             }
             fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(VisionPartProbe(false))
+                Ok(VisionPartProbe)
             }
             fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(VisionPartProbe(false))
+                Ok(VisionPartProbe)
             }
             fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(VisionPartProbe(false))
+                Ok(VisionPartProbe)
             }
             fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(VisionPartProbe(false))
+                Ok(VisionPartProbe)
             }
             fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(VisionPartProbe(false))
+                Ok(VisionPartProbe)
             }
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(VisionPartProbe(false))
+                Ok(VisionPartProbe)
             }
             fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(VisionPartProbe(false))
+                Ok(VisionPartProbe)
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(VisionPartProbe(false))
+                Ok(VisionPartProbe)
             }
         }
         deserializer.deserialize_any(PartVisitor)
     }
 }
 
-struct VisionContentProbe(bool);
+struct VisionContentProbe;
 
 impl<'de> Deserialize<'de> for VisionContentProbe {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -579,34 +634,29 @@ impl<'de> Deserialize<'de> for VisionContentProbe {
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut found = false;
-                while let Some(part) = seq.next_element::<VisionPartProbe>()? {
-                    if part.0 {
-                        found = true;
-                    }
-                }
-                Ok(VisionContentProbe(found))
+                while seq.next_element::<VisionPartProbe>()?.is_some() {}
+                Ok(VisionContentProbe)
             }
             fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(VisionContentProbe(false))
+                Ok(VisionContentProbe)
             }
             fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(VisionContentProbe(false))
+                Ok(VisionContentProbe)
             }
             fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(VisionContentProbe(false))
+                Ok(VisionContentProbe)
             }
             fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(VisionContentProbe(false))
+                Ok(VisionContentProbe)
             }
             fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(VisionContentProbe(false))
+                Ok(VisionContentProbe)
             }
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(VisionContentProbe(false))
+                Ok(VisionContentProbe)
             }
             fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(VisionContentProbe(false))
+                Ok(VisionContentProbe)
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
@@ -616,14 +666,14 @@ impl<'de> Deserialize<'de> for VisionContentProbe {
                     .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
                     .is_some()
                 {}
-                Ok(VisionContentProbe(false))
+                Ok(VisionContentProbe)
             }
         }
         deserializer.deserialize_any(ContentVisitor)
     }
 }
 
-struct VisionMessageProbe(bool);
+struct VisionMessageProbe;
 
 impl<'de> Deserialize<'de> for VisionMessageProbe {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -637,52 +687,49 @@ impl<'de> Deserialize<'de> for VisionMessageProbe {
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut found = false;
-                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
                     if key == "content" {
-                        if map.next_value::<VisionContentProbe>()?.0 {
-                            found = true;
-                        }
+                        let _ = map.next_value::<VisionContentProbe>()?;
                     } else {
                         let _ = map.next_value::<serde::de::IgnoredAny>()?;
                     }
                 }
-                Ok(VisionMessageProbe(found))
+                Ok(VisionMessageProbe)
             }
             fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(VisionMessageProbe(false))
+                Ok(VisionMessageProbe)
             }
             fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(VisionMessageProbe(false))
+                Ok(VisionMessageProbe)
             }
             fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(VisionMessageProbe(false))
+                Ok(VisionMessageProbe)
             }
             fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(VisionMessageProbe(false))
+                Ok(VisionMessageProbe)
             }
             fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(VisionMessageProbe(false))
+                Ok(VisionMessageProbe)
             }
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(VisionMessageProbe(false))
+                Ok(VisionMessageProbe)
             }
             fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(VisionMessageProbe(false))
+                Ok(VisionMessageProbe)
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(VisionMessageProbe(false))
+                Ok(VisionMessageProbe)
             }
         }
         deserializer.deserialize_any(MsgVisitor)
     }
 }
 
-struct VisionMessagesProbe(bool);
+struct VisionMessagesProbe;
 
 impl<'de> Deserialize<'de> for VisionMessagesProbe {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -696,34 +743,29 @@ impl<'de> Deserialize<'de> for VisionMessagesProbe {
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut found = false;
-                while let Some(msg) = seq.next_element::<VisionMessageProbe>()? {
-                    if msg.0 {
-                        found = true;
-                    }
-                }
-                Ok(VisionMessagesProbe(found))
+                while seq.next_element::<VisionMessageProbe>()?.is_some() {}
+                Ok(VisionMessagesProbe)
             }
             fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(VisionMessagesProbe(false))
+                Ok(VisionMessagesProbe)
             }
             fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(VisionMessagesProbe(false))
+                Ok(VisionMessagesProbe)
             }
             fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(VisionMessagesProbe(false))
+                Ok(VisionMessagesProbe)
             }
             fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(VisionMessagesProbe(false))
+                Ok(VisionMessagesProbe)
             }
             fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(VisionMessagesProbe(false))
+                Ok(VisionMessagesProbe)
             }
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(VisionMessagesProbe(false))
+                Ok(VisionMessagesProbe)
             }
             fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(VisionMessagesProbe(false))
+                Ok(VisionMessagesProbe)
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
@@ -733,13 +775,135 @@ impl<'de> Deserialize<'de> for VisionMessagesProbe {
                     .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
                     .is_some()
                 {}
-                Ok(VisionMessagesProbe(false))
+                Ok(VisionMessagesProbe)
             }
         }
         deserializer.deserialize_any(MessagesVisitor)
     }
 }
 
+/// Zero-allocation, immediate short-circuit scan for `"type": "image_url" | "input_image" | "image"`
+/// inside a JSON `messages` slice. Stops scanning on the very first match.
+pub(crate) fn probe_messages_str_has_vision(raw: &str) -> bool {
+    match serde_json::from_str::<VisionMessagesProbe>(raw) {
+        Ok(VisionMessagesProbe) => false,
+        Err(err) => err.to_string().contains(VISION_FOUND_SENTINEL),
+    }
+}
+
+pub(crate) fn probe_messages_has_vision(raw: &RawValue) -> bool {
+    probe_messages_str_has_vision(raw.get())
+}
+
+enum RawTopLevel<'a> {
+    Object(BTreeMap<Cow<'a, str>, &'a RawValue>),
+    NonObject,
+}
+
+impl<'de> Deserialize<'de> for RawTopLevel<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TopLevelVisitor;
+        impl<'de> serde::de::Visitor<'de> for TopLevelVisitor {
+            type Value = RawTopLevel<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON request body")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut fields = BTreeMap::new();
+                while let Some((k, v)) = map.next_entry::<Cow<'de, str>, &'de RawValue>()? {
+                    fields.insert(k, v);
+                }
+                Ok(RawTopLevel::Object(fields))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawTopLevel::NonObject)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawTopLevel::NonObject)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawTopLevel::NonObject)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawTopLevel::NonObject)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RawTopLevel::NonObject)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(RawTopLevel::NonObject)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(RawTopLevel::NonObject)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(RawTopLevel::NonObject)
+            }
+        }
+        deserializer.deserialize_any(TopLevelVisitor)
+    }
+}
+
+fn serialize_rewritten_fields<'a>(
+    fields: &mut BTreeMap<Cow<'a, str>, &'a RawValue>,
+    capacity_hint: usize,
+    new_model_raw: Option<&'a RawValue>,
+    inject_reasoning_none: bool,
+    inject_stream_usage: bool,
+) -> Result<Vec<u8>, serde_json::Error> {
+    static REASONING_NONE: OnceLock<Box<RawValue>> = OnceLock::new();
+    static STREAM_USAGE: OnceLock<Box<RawValue>> = OnceLock::new();
+
+    if let Some(model_raw) = new_model_raw {
+        fields.insert(Cow::Borrowed("model"), model_raw);
+    }
+    if inject_reasoning_none {
+        let raw = REASONING_NONE
+            .get_or_init(|| RawValue::from_string("\"none\"".to_string()).expect("valid raw JSON"));
+        fields.insert(Cow::Borrowed("reasoning_effort"), raw.as_ref());
+    }
+    if inject_stream_usage {
+        let raw = STREAM_USAGE.get_or_init(|| {
+            RawValue::from_string(r#"{"include_usage":true}"#.to_string()).expect("valid raw JSON")
+        });
+        fields.insert(Cow::Borrowed("stream_options"), raw.as_ref());
+    }
+    let mut out = Vec::with_capacity(capacity_hint);
+    serde_json::to_writer(&mut out, fields)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+pub(crate) fn rewrite_top_level_json(
+    body: &[u8],
+    new_model: Option<&str>,
+    inject_reasoning_none: bool,
+    inject_stream_usage: bool,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let RawTopLevel::Object(mut fields) = serde_json::from_slice::<RawTopLevel<'_>>(body)? else {
+        return Ok(body.to_vec());
+    };
+    let owned_model = match new_model {
+        Some(m) => Some(RawValue::from_string(serde_json::to_string(m)?)?),
+        None => None,
+    };
+    serialize_rewritten_fields(
+        &mut fields,
+        body.len() + 96,
+        owned_model.as_deref(),
+        inject_reasoning_none,
+        inject_stream_usage,
+    )
+}
+
+#[cfg(test)]
 pub(crate) struct ProxyBodyHead {
     pub(crate) model: ModelField,
     pub(crate) stream: Option<bool>,
@@ -748,50 +912,35 @@ pub(crate) struct ProxyBodyHead {
     pub(crate) has_vision: bool,
 }
 
+#[cfg(test)]
 pub(crate) enum ProxyBodyParsed {
     Object(ProxyBodyHead),
     NonObject,
 }
 
+#[cfg(test)]
 impl<'de> Deserialize<'de> for ProxyBodyParsed {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct BodyVisitor;
-        impl<'de> serde::de::Visitor<'de> for BodyVisitor {
-            type Value = ProxyBodyParsed;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("JSON request body")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut model = ModelField::MissingOrNull;
-                let mut stream = None;
-                let mut has_stream_options = false;
-                let mut has_reasoning_effort = false;
-                let mut has_vision = false;
-                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "model" => model = map.next_value::<ModelField>()?,
-                        "stream" => stream = map.next_value::<OptBoolField>()?.0,
-                        "stream_options" => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                            has_stream_options = true;
-                        }
-                        "reasoning_effort" => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                            has_reasoning_effort = true;
-                        }
-                        "messages" => {
-                            if map.next_value::<VisionMessagesProbe>()?.0 {
-                                has_vision = true;
-                            }
-                        }
-                        _ => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                        }
-                    }
-                }
+        let top = RawTopLevel::deserialize(deserializer)?;
+        match top {
+            RawTopLevel::NonObject => Ok(ProxyBodyParsed::NonObject),
+            RawTopLevel::Object(fields) => {
+                let model = fields
+                    .get("model")
+                    .map(|raw| {
+                        serde_json::from_str::<ModelField>(raw.get())
+                            .unwrap_or(ModelField::InvalidType)
+                    })
+                    .unwrap_or(ModelField::MissingOrNull);
+                let stream = fields
+                    .get("stream")
+                    .and_then(|raw| serde_json::from_str::<OptBoolField>(raw.get()).ok())
+                    .and_then(|b| b.0);
+                let has_stream_options = fields.contains_key("stream_options");
+                let has_reasoning_effort = fields.contains_key("reasoning_effort");
+                let has_vision = fields
+                    .get("messages")
+                    .is_some_and(|raw| probe_messages_has_vision(raw));
                 Ok(ProxyBodyParsed::Object(ProxyBodyHead {
                     model,
                     stream,
@@ -800,52 +949,25 @@ impl<'de> Deserialize<'de> for ProxyBodyParsed {
                     has_vision,
                 }))
             }
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(ProxyBodyParsed::NonObject)
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(ProxyBodyParsed::NonObject)
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(ProxyBodyParsed::NonObject)
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(ProxyBodyParsed::NonObject)
-            }
-            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(ProxyBodyParsed::NonObject)
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(ProxyBodyParsed::NonObject)
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(ProxyBodyParsed::NonObject)
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(ProxyBodyParsed::NonObject)
-            }
         }
-        deserializer.deserialize_any(BodyVisitor)
     }
 }
 
 #[inline]
-fn is_hop_by_hop_req_header(name: &HeaderName, strip_auth_and_ct: bool) -> bool {
+pub(crate) fn is_hop_by_hop_req_header(name: &HeaderName, strip_content_type: bool) -> bool {
     let s = name.as_str();
     s.eq_ignore_ascii_case("host")
         || s.eq_ignore_ascii_case("origin")
         || s.eq_ignore_ascii_case("referer")
+        || s.eq_ignore_ascii_case("cookie")
+        || s.eq_ignore_ascii_case("authorization")
+        || s.eq_ignore_ascii_case("proxy-authorization")
         || s.eq_ignore_ascii_case("content-length")
         || s.eq_ignore_ascii_case("connection")
         || s.eq_ignore_ascii_case("keep-alive")
         || s.eq_ignore_ascii_case("transfer-encoding")
         || s.eq_ignore_ascii_case("upgrade")
-        || (strip_auth_and_ct
-            && (s.eq_ignore_ascii_case("authorization") || s.eq_ignore_ascii_case("content-type")))
+        || (strip_content_type && s.eq_ignore_ascii_case("content-type"))
 }
 
 #[inline]
@@ -894,10 +1016,6 @@ pub(crate) async fn proxy_to_splash(
     req_headers: HeaderMap,
     mut body: Bytes,
 ) -> Response {
-    if !check_access(&state, &req_headers) {
-        return json_error(&req_headers, StatusCode::UNAUTHORIZED, "invalid API key");
-    }
-
     let model: Option<String>;
     let mut modality = "chat".to_string();
     let path_only = upstream_path.split('?').next().unwrap_or(&upstream_path);
@@ -934,12 +1052,25 @@ pub(crate) async fn proxy_to_splash(
         };
         model = Some(loaded_id);
     } else if !body.is_empty() {
-        match serde_json::from_slice::<ProxyBodyParsed>(&body) {
-            Ok(ProxyBodyParsed::Object(head)) => {
-                if head.has_vision {
-                    modality = "vision".to_string();
-                }
-                let raw_model: Option<String> = match head.model {
+        let mut rewritten_body: Option<Bytes> = None;
+        let mut colab_dispatch: Option<(String, String)> = None;
+        match serde_json::from_slice::<RawTopLevel<'_>>(&body) {
+            Ok(RawTopLevel::Object(mut fields)) => {
+                let model_field = fields
+                    .get("model")
+                    .map(|raw| {
+                        serde_json::from_str::<ModelField>(raw.get())
+                            .unwrap_or(ModelField::InvalidType)
+                    })
+                    .unwrap_or(ModelField::MissingOrNull);
+                let stream = fields
+                    .get("stream")
+                    .and_then(|raw| serde_json::from_str::<OptBoolField>(raw.get()).ok())
+                    .and_then(|b| b.0);
+                let has_stream_options = fields.contains_key("stream_options");
+                let has_reasoning_effort = fields.contains_key("reasoning_effort");
+
+                let raw_model: Option<String> = match model_field {
                     ModelField::InvalidType => {
                         return json_error(
                             &req_headers,
@@ -976,96 +1107,150 @@ pub(crate) async fn proxy_to_splash(
                             "missing model name after 'colab/' prefix",
                         );
                     }
-                    let needs_stream_usage = head.stream == Some(true) && !head.has_stream_options;
-                    return proxy_to_colab_vlm(
-                        state,
-                        method,
-                        upstream_path,
-                        req_headers,
-                        body,
-                        true,
+                    if fields
+                        .get("messages")
+                        .is_some_and(|raw| probe_messages_has_vision(raw))
+                    {
+                        modality = "vision".to_string();
+                    }
+                    let needs_stream_usage = stream == Some(true) && !has_stream_options;
+                    let model_raw = match serde_json::to_string(&upstream_model)
+                        .and_then(RawValue::from_string)
+                    {
+                        Ok(r) => r,
+                        Err(err) => {
+                            return json_error(
+                                &req_headers,
+                                StatusCode::BAD_REQUEST,
+                                format!("failed to encode Colab VLM model: {err}"),
+                            );
+                        }
+                    };
+                    match serialize_rewritten_fields(
+                        &mut fields,
+                        body.len() + 96,
+                        Some(model_raw.as_ref()),
+                        false,
                         needs_stream_usage,
-                        upstream_model,
-                        modality,
-                    )
-                    .await;
-                }
-
-                let Some(resolved_model) = requested_model else {
-                    return json_error(
-                        &req_headers,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "no valid Splash models found on disk",
-                    );
-                };
-                let resolved_spec = if let Some(spec) = state.arbiter.resolve_spec(&resolved_model)
-                {
-                    spec
-                } else if state.colab.matches_unprefixed_vlm_model(&resolved_model) {
-                    let needs_model_rewrite = raw_model.as_deref() != Some(resolved_model.as_str());
-                    let needs_stream_usage = head.stream == Some(true) && !head.has_stream_options;
-                    return proxy_to_colab_vlm(
-                        state,
-                        method,
-                        upstream_path,
-                        req_headers,
-                        body,
-                        needs_model_rewrite,
-                        needs_stream_usage,
-                        resolved_model,
-                        modality,
-                    )
-                    .await;
+                    ) {
+                        Ok(encoded) => rewritten_body = Some(Bytes::from(encoded)),
+                        Err(err) => {
+                            return json_error(
+                                &req_headers,
+                                StatusCode::BAD_REQUEST,
+                                format!("failed to encode Colab VLM request: {err}"),
+                            );
+                        }
+                    }
+                    colab_dispatch = Some((upstream_model, modality.clone()));
+                    model = None;
                 } else {
-                    let (_, available) = state.arbiter.current_specs();
-                    return json_error(
-                        &req_headers,
-                        StatusCode::NOT_FOUND,
-                        format!(
-                            "unknown or unavailable model '{resolved_model}'; available models: {}",
-                            available.join(", ")
-                        ),
-                    );
-                };
-
-                let canonical_model = resolved_spec.model_id.clone();
-                model = Some(canonical_model.clone());
-
-                let needs_model_rewrite = raw_model.as_deref() != Some(canonical_model.as_str());
-                let needs_reasoning_default =
-                    path_only == "/v1/chat/completions" && !head.has_reasoning_effort;
-                let needs_stream_usage = path_only == "/v1/chat/completions"
-                    && head.stream == Some(true)
-                    && !head.has_stream_options;
-
-                if (needs_model_rewrite || needs_reasoning_default || needs_stream_usage)
-                    && let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(&body)
-                    && let Some(obj) = payload.as_object_mut()
-                {
-                    if needs_model_rewrite {
-                        obj.insert(
-                            "model".to_string(),
-                            serde_json::Value::String(canonical_model),
+                    let Some(resolved_model) = requested_model else {
+                        return json_error(
+                            &req_headers,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "no valid Splash models found on disk",
                         );
-                    }
-                    if needs_reasoning_default {
-                        obj.insert(
-                            "reasoning_effort".to_string(),
-                            serde_json::Value::String("none".to_string()),
+                    };
+                    if let Some(resolved_spec) = state.arbiter.resolve_spec(&resolved_model) {
+                        let canonical_model = resolved_spec.model_id.clone();
+                        // Only scan `messages` for vision parts on the cold/non-Loaded slow path;
+                        // warm `Loaded` hot-path requests skip scanning entirely.
+                        if !state.arbiter.is_loaded_cached(&canonical_model)
+                            && fields
+                                .get("messages")
+                                .is_some_and(|raw| probe_messages_has_vision(raw))
+                        {
+                            modality = "vision".to_string();
+                        }
+                        model = Some(canonical_model.clone());
+
+                        let needs_model_rewrite =
+                            raw_model.as_deref() != Some(canonical_model.as_str());
+                        let needs_reasoning_default =
+                            path_only == "/v1/chat/completions" && !has_reasoning_effort;
+                        let needs_stream_usage = path_only == "/v1/chat/completions"
+                            && stream == Some(true)
+                            && !has_stream_options;
+
+                        if needs_model_rewrite || needs_reasoning_default || needs_stream_usage {
+                            let owned_model = if needs_model_rewrite {
+                                serde_json::to_string(&canonical_model)
+                                    .and_then(RawValue::from_string)
+                                    .ok()
+                            } else {
+                                None
+                            };
+                            if let Ok(encoded) = serialize_rewritten_fields(
+                                &mut fields,
+                                body.len() + 96,
+                                owned_model.as_deref(),
+                                needs_reasoning_default,
+                                needs_stream_usage,
+                            ) {
+                                rewritten_body = Some(Bytes::from(encoded));
+                            }
+                        }
+                    } else if state.colab.matches_unprefixed_vlm_model(&resolved_model) {
+                        if fields
+                            .get("messages")
+                            .is_some_and(|raw| probe_messages_has_vision(raw))
+                        {
+                            modality = "vision".to_string();
+                        }
+                        let needs_model_rewrite =
+                            raw_model.as_deref() != Some(resolved_model.as_str());
+                        let needs_stream_usage = stream == Some(true) && !has_stream_options;
+                        if needs_model_rewrite || needs_stream_usage {
+                            let owned_model = if needs_model_rewrite {
+                                match serde_json::to_string(&resolved_model)
+                                    .and_then(RawValue::from_string)
+                                {
+                                    Ok(r) => Some(r),
+                                    Err(err) => {
+                                        return json_error(
+                                            &req_headers,
+                                            StatusCode::BAD_REQUEST,
+                                            format!("failed to encode Colab VLM model: {err}"),
+                                        );
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            match serialize_rewritten_fields(
+                                &mut fields,
+                                body.len() + 96,
+                                owned_model.as_deref(),
+                                false,
+                                needs_stream_usage,
+                            ) {
+                                Ok(encoded) => rewritten_body = Some(Bytes::from(encoded)),
+                                Err(err) => {
+                                    return json_error(
+                                        &req_headers,
+                                        StatusCode::BAD_REQUEST,
+                                        format!("failed to encode Colab VLM request: {err}"),
+                                    );
+                                }
+                            }
+                        }
+                        colab_dispatch = Some((resolved_model, modality.clone()));
+                        model = None;
+                    } else {
+                        let (_, available) = state.arbiter.current_specs();
+                        return json_error(
+                            &req_headers,
+                            StatusCode::NOT_FOUND,
+                            format!(
+                                "unknown or unavailable model '{resolved_model}'; available models: {}",
+                                available.join(", ")
+                            ),
                         );
-                    }
-                    if needs_stream_usage {
-                        obj.insert(
-                            "stream_options".to_string(),
-                            serde_json::json!({ "include_usage": true }),
-                        );
-                    }
-                    if let Ok(encoded) = serde_json::to_vec(&payload) {
-                        body = Bytes::from(encoded);
                     }
                 }
             }
-            Ok(ProxyBodyParsed::NonObject) => {
+            Ok(RawTopLevel::NonObject) => {
                 model = state.arbiter.default_model_cached();
             }
             Err(_) => {
@@ -1075,6 +1260,21 @@ pub(crate) async fn proxy_to_splash(
                     "invalid JSON request body",
                 );
             }
+        }
+        if let Some(encoded) = rewritten_body {
+            body = encoded;
+        }
+        if let Some((upstream_model, colab_modality)) = colab_dispatch {
+            return proxy_to_colab_vlm(
+                state,
+                method,
+                upstream_path,
+                req_headers,
+                body,
+                upstream_model,
+                colab_modality,
+            )
+            .await;
         }
     } else {
         model = state.arbiter.default_model_cached();
@@ -1196,9 +1396,7 @@ async fn proxy_to_colab_vlm(
     method: Method,
     upstream_path: String,
     req_headers: HeaderMap,
-    mut body: Bytes,
-    needs_model_rewrite: bool,
-    needs_stream_usage: bool,
+    body: Bytes,
     upstream_model: String,
     modality: String,
 ) -> Response {
@@ -1212,42 +1410,6 @@ async fn proxy_to_colab_vlm(
             );
         }
     };
-    if needs_model_rewrite || needs_stream_usage {
-        let mut payload = match serde_json::from_slice::<serde_json::Value>(&body) {
-            Ok(v) => v,
-            Err(err) => {
-                return json_error(
-                    &req_headers,
-                    StatusCode::BAD_REQUEST,
-                    format!("failed to parse Colab VLM request: {err}"),
-                );
-            }
-        };
-        if let Some(obj) = payload.as_object_mut() {
-            if needs_model_rewrite {
-                obj.insert(
-                    "model".to_string(),
-                    serde_json::Value::String(upstream_model.clone()),
-                );
-            }
-            if needs_stream_usage {
-                obj.insert(
-                    "stream_options".to_string(),
-                    serde_json::json!({ "include_usage": true }),
-                );
-            }
-        }
-        body = match serde_json::to_vec(&payload) {
-            Ok(b) => Bytes::from(b),
-            Err(err) => {
-                return json_error(
-                    &req_headers,
-                    StatusCode::BAD_REQUEST,
-                    format!("failed to encode Colab VLM request: {err}"),
-                );
-            }
-        };
-    }
 
     let vlm_lease = match state.colab.acquire_vlm_lease().await {
         Ok(lease) => lease,

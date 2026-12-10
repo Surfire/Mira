@@ -701,4 +701,25 @@ mod tests {
         assert_eq!(parse_duration_secs("0", 60), 0);
         assert_eq!(parse_duration_secs("bad", 99), 99);
     }
+
+    #[test]
+    fn ignores_removed_legacy_toml_keys_cleanly() {
+        let legacy = r#"
+[server]
+host = "127.0.0.1"
+port = 8003
+api_key = "legacy-key"
+max_concurrent_wsl_jobs = 2
+
+[nodes.colab]
+enabled = false
+kind = "colab-gate"
+base_url = "http://127.0.0.1:18788"
+idle_unload_secs = 600
+"#;
+        let cfg = MiraConfig::from_toml_str(legacy)
+            .expect("legacy mira.toml with removed ghost keys must still parse");
+        assert_eq!(cfg.server.api_key, "legacy-key");
+        assert!(cfg.nodes.contains_key("colab"));
+    }
 }

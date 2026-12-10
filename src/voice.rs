@@ -332,16 +332,11 @@ impl VoiceManager {
         let port = Self::alloc_loopback_port()?;
         let idle_secs = parse_duration_secs(&cfg.voice.asr.idle_unload, 600);
         let model = expand_tilde(&cfg.voice.asr.model_id);
+        let args = build_asr_worker_args(&script, port, &model, idle_secs);
 
         info!(port, script = %script.display(), "starting isolated ASR worker");
         let mut cmd = Command::new(&py);
-        cmd.arg(&script)
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--model")
-            .arg(&model)
-            .arg("--idle-unload-secs")
-            .arg(idle_secs.to_string())
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -520,7 +515,13 @@ impl VoiceManager {
                 };
                 match self.transcribe_file_internal(&out_path, asr_lang).await {
                     Ok((recognized, _, _, _)) => {
-                        let (sim, diff) = compute_text_diff(&text, &recognized);
+                        let target_for_diff = text.clone();
+                        let recognized_for_diff = recognized.clone();
+                        let (sim, diff) = tokio::task::spawn_blocking(move || {
+                            compute_text_diff(&target_for_diff, &recognized_for_diff)
+                        })
+                        .await
+                        .unwrap_or_else(|_| (0.0, Vec::new()));
                         let passed = sim >= req.min_similarity;
                         let candidate = AsrVerification {
                             target_text: text.clone(),
@@ -763,6 +764,23 @@ async fn apply_ffmpeg_loudnorm(input: &Path, output: &Path, sample_rate: u32) ->
     Ok(())
 }
 
+fn build_asr_worker_args(
+    script: &Path,
+    port: u16,
+    model: &Path,
+    idle_unload_secs: u64,
+) -> Vec<String> {
+    vec![
+        script.to_string_lossy().into_owned(),
+        "--port".to_string(),
+        port.to_string(),
+        "--model".to_string(),
+        model.to_string_lossy().into_owned(),
+        "--idle-unload-secs".to_string(),
+        idle_unload_secs.to_string(),
+    ]
+}
+
 fn normalize_chars(s: &str) -> Vec<char> {
     s.chars()
         .filter(|c| c.is_alphanumeric())
@@ -770,7 +788,133 @@ fn normalize_chars(s: &str) -> Vec<char> {
         .collect()
 }
 
-/// Compute LCS-based character similarity (0.0..=1.0) and highlight spans for Voice Studio.
+const MAX_EXACT_LCS_CELLS: usize = 4_000_000;
+const WINDOWED_LCS_CHUNK: usize = 1000;
+
+fn push_diff_char(spans: &mut Vec<DiffSpan>, op: &str, ch: char) {
+    if let Some(last) = spans.last_mut()
+        && last.op == op
+    {
+        last.text.push(ch);
+        return;
+    }
+    spans.push(DiffSpan {
+        op: op.to_string(),
+        text: ch.to_string(),
+    });
+}
+
+fn push_diff_slice(spans: &mut Vec<DiffSpan>, op: &str, chars: &[char]) {
+    if chars.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.op == op
+    {
+        last.text.extend(chars.iter().copied());
+        return;
+    }
+    spans.push(DiffSpan {
+        op: op.to_string(),
+        text: chars.iter().collect(),
+    });
+}
+
+/// Linear-space forward LCS last row (`O(b.len())` memory).
+fn lcs_last_row_forward(a: &[char], b: &[char]) -> Vec<u32> {
+    let m = b.len();
+    let mut prev = vec![0u32; m + 1];
+    let mut curr = vec![0u32; m + 1];
+    for &ac in a {
+        curr[0] = 0;
+        for j in 0..m {
+            curr[j + 1] = if ac == b[j] {
+                prev[j] + 1
+            } else {
+                prev[j + 1].max(curr[j])
+            };
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev
+}
+
+/// Linear-space backward LCS first row (`O(b.len())` memory).
+fn lcs_first_row_backward(a: &[char], b: &[char]) -> Vec<u32> {
+    let m = b.len();
+    let mut next = vec![0u32; m + 1];
+    let mut curr = vec![0u32; m + 1];
+    for &ac in a.iter().rev() {
+        curr[m] = 0;
+        for j in (0..m).rev() {
+            curr[j] = if ac == b[j] {
+                next[j + 1] + 1
+            } else {
+                next[j].max(curr[j + 1])
+            };
+        }
+        std::mem::swap(&mut next, &mut curr);
+    }
+    next
+}
+
+/// Exact linear-space Hirschberg LCS diff emitter (`O(min(n, m))` memory, zero 2D matrix).
+fn hirschberg_diff(a: &[char], b: &[char], spans: &mut Vec<DiffSpan>, lcs_count: &mut usize) {
+    if a.is_empty() {
+        push_diff_slice(spans, "extra", b);
+        return;
+    }
+    if b.is_empty() {
+        push_diff_slice(spans, "missing", a);
+        return;
+    }
+    if a.len() == 1 {
+        let target = a[0];
+        if let Some(pos) = b.iter().position(|&c| c == target) {
+            push_diff_slice(spans, "extra", &b[..pos]);
+            push_diff_char(spans, "equal", target);
+            *lcs_count += 1;
+            push_diff_slice(spans, "extra", &b[pos + 1..]);
+        } else {
+            push_diff_char(spans, "missing", target);
+            push_diff_slice(spans, "extra", b);
+        }
+        return;
+    }
+    if b.len() == 1 {
+        let extra = b[0];
+        if let Some(pos) = a.iter().position(|&c| c == extra) {
+            push_diff_slice(spans, "missing", &a[..pos]);
+            push_diff_char(spans, "equal", extra);
+            *lcs_count += 1;
+            push_diff_slice(spans, "missing", &a[pos + 1..]);
+        } else {
+            push_diff_slice(spans, "missing", a);
+            push_diff_char(spans, "extra", extra);
+        }
+        return;
+    }
+
+    let mid = a.len() / 2;
+    let split_k = {
+        let left = lcs_last_row_forward(&a[..mid], b);
+        let right = lcs_first_row_backward(&a[mid..], b);
+        let mut best_k = 0usize;
+        let mut best_score = 0u32;
+        for k in 0..=b.len() {
+            let score = left[k] + right[k];
+            if score >= best_score {
+                best_score = score;
+                best_k = k;
+            }
+        }
+        best_k
+    };
+    hirschberg_diff(&a[..mid], &b[..split_k], spans, lcs_count);
+    hirschberg_diff(&a[mid..], &b[split_k..], spans, lcs_count);
+}
+
+/// Compute bounded linear-space LCS character similarity (0.0..=1.0) and highlight spans for Voice Studio.
 pub fn compute_text_diff(target: &str, recognized: &str) -> (f64, Vec<DiffSpan>) {
     let a = normalize_chars(target);
     let b = normalize_chars(recognized);
@@ -794,56 +938,48 @@ pub fn compute_text_diff(target: &str, recognized: &str) -> (f64, Vec<DiffSpan>)
         return (0.0, vec![span]);
     }
 
-    let mut dp = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            if a[i] == b[j] {
-                dp[i][j] = dp[i + 1][j + 1] + 1;
-            } else {
-                dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
-            }
-        }
-    }
-    let lcs = dp[0][0];
-    let sim = (2.0 * lcs as f64) / ((n + m) as f64);
+    // Trim identical prefix & suffix in O(min(n, m)) time and O(1) space.
+    let prefix = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
 
     let mut spans: Vec<DiffSpan> = Vec::new();
-    let mut push_ch = |op: &str, ch: char| {
-        if let Some(last) = spans.last_mut()
-            && last.op == op
-        {
-            last.text.push(ch);
-            return;
-        }
-        spans.push(DiffSpan {
-            op: op.to_string(),
-            text: ch.to_string(),
-        });
-    };
+    let mut lcs_count = prefix + suffix;
+    push_diff_slice(&mut spans, "equal", &a[..prefix]);
 
-    let (mut i, mut j) = (0, 0);
-    while i < n && j < m {
-        if a[i] == b[j] {
-            push_ch("equal", a[i]);
-            i += 1;
-            j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            push_ch("missing", a[i]);
-            i += 1;
-        } else {
-            push_ch("extra", b[j]);
-            j += 1;
+    let a_mid = &a[prefix..n - suffix];
+    let b_mid = &b[prefix..m - suffix];
+
+    if a_mid.len().saturating_mul(b_mid.len()) <= MAX_EXACT_LCS_CELLS {
+        hirschberg_diff(a_mid, b_mid, &mut spans, &mut lcs_count);
+    } else {
+        // Partition extreme-length inputs into proportional bounded windows so CPU & RAM stay strictly capped.
+        let windows = a_mid
+            .len()
+            .max(b_mid.len())
+            .div_ceil(WINDOWED_LCS_CHUNK)
+            .max(1);
+        for w in 0..windows {
+            let a_start = w * a_mid.len() / windows;
+            let a_end = (w + 1) * a_mid.len() / windows;
+            let b_start = w * b_mid.len() / windows;
+            let b_end = (w + 1) * b_mid.len() / windows;
+            hirschberg_diff(
+                &a_mid[a_start..a_end],
+                &b_mid[b_start..b_end],
+                &mut spans,
+                &mut lcs_count,
+            );
         }
-    }
-    while i < n {
-        push_ch("missing", a[i]);
-        i += 1;
-    }
-    while j < m {
-        push_ch("extra", b[j]);
-        j += 1;
     }
 
+    push_diff_slice(&mut spans, "equal", &a[n - suffix..]);
+
+    let sim = (2.0 * lcs_count as f64) / ((n + m) as f64);
     (sim, spans)
 }
 
@@ -891,6 +1027,55 @@ mod tests {
         let (sim, spans) = compute_text_diff("你好世界，今天天气真好！", "你好世界今天天气好");
         assert!(sim > 0.90 && sim < 1.0);
         assert!(spans.iter().any(|s| s.op == "missing" && s.text == "真"));
+
+        let (sim2, spans2) = compute_text_diff("hello world", "hello brave world!");
+        assert!(sim2 > 0.70 && sim2 < 1.0);
+        assert!(spans2.iter().any(|s| s.op == "extra" && s.text == "brave"));
+        let recon_target: String = spans2
+            .iter()
+            .filter(|s| s.op != "extra")
+            .map(|s| s.text.as_str())
+            .collect();
+        let recon_recog: String = spans2
+            .iter()
+            .filter(|s| s.op != "missing")
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(recon_target, "helloworld");
+        assert_eq!(recon_recog, "hellobraveworld");
+    }
+
+    #[test]
+    fn text_diff_handles_large_inputs_with_bounded_memory_and_valid_reconstruction() {
+        let long_a = "甲乙丙丁戊己庚辛壬癸".repeat(500);
+        let mut long_b = "甲乙丙丁戊己庚辛壬癸".repeat(500);
+        long_b.replace_range(30..36, "子丑");
+        let (sim, spans) = compute_text_diff(&long_a, &long_b);
+        assert!(sim > 0.99 && sim < 1.0, "unexpected similarity {sim}");
+        let recon_a: String = spans
+            .iter()
+            .filter(|s| s.op != "extra")
+            .map(|s| s.text.as_str())
+            .collect();
+        let recon_b: String = spans
+            .iter()
+            .filter(|s| s.op != "missing")
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(recon_a, long_a);
+        assert_eq!(recon_b, long_b);
+    }
+
+    #[test]
+    fn asr_worker_args_include_idle_unload_secs() {
+        let args = build_asr_worker_args(
+            Path::new("/tmp/asr_worker.py"),
+            18099,
+            Path::new("/models/qwen3-asr"),
+            420,
+        );
+        assert!(args.windows(2).any(|w| w == ["--idle-unload-secs", "420"]));
+        assert!(args.windows(2).any(|w| w == ["--port", "18099"]));
     }
 
     #[test]

@@ -111,10 +111,12 @@ fn serve_embedded(
 
 pub async fn serve_index(State(state): State<Arc<AppState>>, req_headers: HeaderMap) -> Response {
     let mut resp = serve_web_file("index.html", &req_headers);
-    let host_ok = req_headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .is_none_or(is_loopback_host);
+    let mut host_headers = req_headers.get_all(header::HOST).iter();
+    let host_ok = match (host_headers.next(), host_headers.next()) {
+        (None, _) => true,
+        (Some(v), None) => v.to_str().ok().is_some_and(is_loopback_host),
+        (Some(_), Some(_)) => false,
+    };
     if host_ok {
         let cookie = format!(
             "{SESSION_COOKIE_NAME}={}; Path=/; HttpOnly; SameSite=Strict",

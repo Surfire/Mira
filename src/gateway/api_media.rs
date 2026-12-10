@@ -22,7 +22,7 @@ use crate::wsl::{ImageGenRequest, VideoGenRequest, WorkflowRunRequest};
 
 use super::AppState;
 use super::artifacts::{AudioExportFormat, ensure_transcoded_audio, pick_primary_media_file};
-use super::auth::{check_access, cors_headers, json_error, json_with_cors};
+use super::auth::{cors_headers, json_error, json_with_cors};
 use super::error::MiraError;
 
 #[derive(Deserialize)]
@@ -238,9 +238,6 @@ pub(crate) async fn v1_audio_speech(
     headers: HeaderMap,
     Json(req): Json<OpenAiSpeechRequest>,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
-    }
     let export_fmt = match req
         .response_format
         .as_deref()
@@ -312,9 +309,6 @@ pub(crate) async fn v1_audio_transcriptions(
     headers: HeaderMap,
     multipart: Multipart,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
-    }
     handle_transcription_multipart(state, headers, multipart).await
 }
 
@@ -323,9 +317,6 @@ pub(crate) async fn v1_audio_music(
     headers: HeaderMap,
     Json(req): Json<MusicGenRequest>,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
-    }
     match state.mac_mlx.spawn_music_job(req) {
         Ok(job_id) => json_with_cors(
             &headers,
@@ -346,9 +337,6 @@ pub(crate) async fn v1_images_generations(
     headers: HeaderMap,
     Json(req): Json<ImageGenRequest>,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
-    }
     let response_format = req
         .response_format
         .as_deref()
@@ -450,9 +438,6 @@ pub(crate) async fn v1_videos_generations(
     headers: HeaderMap,
     Json(req): Json<VideoGenRequest>,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
-    }
     match dispatch_video_job(&state, req).await {
         Ok(job_id) => json_with_cors(
             &headers,
@@ -472,9 +457,6 @@ pub(crate) async fn v1_workflows_run(
     headers: HeaderMap,
     Json(req): Json<WorkflowRunRequest>,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
-    }
     match dispatch_workflow_job(&state, req).await {
         Ok(job_id) => json_with_cors(
             &headers,
@@ -495,9 +477,6 @@ pub(crate) async fn api_list_voices(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     let cfg_snap = state.cfg_snapshot();
     let voices = state.voice.list_voices();
     json_with_cors(
@@ -516,9 +495,6 @@ pub(crate) async fn api_voice_synthesize(
     headers: HeaderMap,
     Json(req): Json<SpeechRequest>,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     match state.voice.synthesize(req).await {
         Ok(res) => json_with_cors(
             &headers,
@@ -534,9 +510,6 @@ pub(crate) async fn api_voice_transcribe(
     headers: HeaderMap,
     multipart: Multipart,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     handle_transcription_multipart(state, headers, multipart).await
 }
 
@@ -647,9 +620,6 @@ pub(crate) async fn api_voice_unload(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     state.voice.unload_all().await;
     json_with_cors(&headers, StatusCode::OK, serde_json::json!({ "ok": true }))
 }
@@ -659,9 +629,6 @@ pub(crate) async fn api_list_jobs(
     Query(q): Query<JobsQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     let limit = q.limit.unwrap_or(50);
     let ledger_jobs = state
         .ledger
@@ -684,9 +651,6 @@ pub(crate) async fn api_get_job(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     if let Some(job) = state.jobs.get(&id) {
         return json_with_cors(
             &headers,
@@ -706,9 +670,6 @@ pub(crate) async fn api_cancel_job(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     if state.jobs.cancel_job(&id) {
         json_with_cors(
             &headers,
@@ -729,9 +690,6 @@ pub(crate) async fn api_delete_job(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     if id.is_empty()
         || id.contains("..")
         || id.contains('/')
@@ -788,9 +746,6 @@ pub(crate) async fn api_gallery(
     Query(q): Query<JobsQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     let limit = q.limit.unwrap_or(24).clamp(1, 100);
     let jobs = state
         .ledger
@@ -877,9 +832,6 @@ pub(crate) async fn api_job_events(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     let Some(rx) = state.jobs.subscribe(&id) else {
         return json_error(
             &headers,
@@ -907,9 +859,6 @@ pub(crate) async fn api_list_workflows(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     let workflows = state
         .ledger
         .list_workflows_async(50)
@@ -927,9 +876,6 @@ pub(crate) async fn api_run_workflow(
     headers: HeaderMap,
     Json(req): Json<WorkflowRunRequest>,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     match dispatch_workflow_job(&state, req).await {
         Ok(job_id) => json_with_cors(
             &headers,
@@ -949,9 +895,6 @@ pub(crate) async fn api_generate_image(
     headers: HeaderMap,
     Json(req): Json<ImageGenRequest>,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     match dispatch_image_job(&state, req).await {
         Ok(job_id) => json_with_cors(
             &headers,
@@ -971,9 +914,6 @@ pub(crate) async fn api_generate_video(
     headers: HeaderMap,
     Json(req): Json<VideoGenRequest>,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     match dispatch_video_job(&state, req).await {
         Ok(job_id) => json_with_cors(
             &headers,
@@ -993,9 +933,6 @@ pub(crate) async fn api_generate_music(
     headers: HeaderMap,
     Json(req): Json<MusicGenRequest>,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     match state.mac_mlx.spawn_music_job(req) {
         Ok(job_id) => json_with_cors(
             &headers,

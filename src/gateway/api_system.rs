@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
+use crate::ledger::OverviewTodayStats;
+
 use super::AppState;
-use super::auth::{check_access, json_error, json_with_cors};
+use super::auth::{json_error, json_with_cors};
 
 pub const MIRA_REPO_URL: &str = "https://github.com/Surfire/Mira";
 pub const MIRA_RELEASES_API_URL: &str = "https://api.github.com/repos/Surfire/Mira/releases/latest";
@@ -54,20 +56,15 @@ pub(crate) async fn api_overview(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     let cfg_snap = state.cfg_snapshot();
     let telemetry = match state.telemetry.fresh_snapshot(Duration::from_secs(2)) {
         Some(snap) => snap,
         None => state.telemetry.collect_once().await,
     };
-    let (summary, recent_jobs) = tokio::join!(
-        state.ledger.summary_async(),
-        state.ledger.list_jobs_async(15, None),
-    );
-    let summary = summary.ok();
-    let recent_jobs = recent_jobs.unwrap_or_default();
+    let (summary, recent_jobs, today) = match state.ledger.overview_bundle_async(15).await {
+        Ok(bundle) => (Some(bundle.summary), bundle.recent_jobs, bundle.today),
+        Err(_) => (None, Vec::new(), OverviewTodayStats::default()),
+    };
     let active_jobs = state.jobs.list_summaries();
     let voices = state.voice.list_voices();
 
@@ -82,6 +79,7 @@ pub(crate) async fn api_overview(
             "api_key_configured": !cfg_snap.server.api_key.is_empty(),
             "telemetry": telemetry,
             "summary": summary,
+            "today": today,
             "active_jobs": active_jobs,
             "recent_jobs": recent_jobs,
             "voices_count": voices.len(),
@@ -93,9 +91,6 @@ pub(crate) async fn api_overview_charts(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     match state.ledger.overview_charts_async().await {
         Ok(charts) => json_with_cors(
             &headers,
@@ -106,13 +101,7 @@ pub(crate) async fn api_overview_charts(
     }
 }
 
-pub(crate) async fn api_version(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
+pub(crate) async fn api_version(headers: HeaderMap) -> Response {
     json_with_cors(
         &headers,
         StatusCode::OK,
@@ -132,9 +121,6 @@ pub(crate) async fn api_update_check(
     Query(q): Query<UpdateCheckQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     let force = q.force.unwrap_or(false);
     if !force {
         let guard = state.update_cache.read().await;
@@ -159,13 +145,7 @@ pub(crate) async fn api_update_check(
     )
 }
 
-pub(crate) async fn api_telemetry_stream(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
+pub(crate) async fn api_telemetry_stream(State(state): State<Arc<AppState>>) -> Response {
     let rx: broadcast::Receiver<_> = state.telemetry.subscribe();
     let initial = match state.telemetry.fresh_snapshot(Duration::from_secs(2)) {
         Some(snap) => snap,
@@ -197,9 +177,6 @@ pub(crate) async fn api_ledger_summary(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     match state.ledger.summary_async().await {
         Ok(summary) => json_with_cors(
             &headers,
@@ -285,6 +262,7 @@ fn shared_github_release_client(no_proxy: bool) -> &'static reqwest::Client {
     };
     slot.get_or_init(|| {
         let mut builder = reqwest::Client::builder()
+            .tcp_nodelay(true)
             .timeout(Duration::from_secs(5))
             .user_agent(concat!("mira/", env!("CARGO_PKG_VERSION")));
         if no_proxy {

@@ -139,6 +139,20 @@ pub struct WidgetLedgerStats {
     pub recent_jobs: Vec<WidgetRecentJob>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OverviewTodayStats {
+    pub jobs: i64,
+    pub tokens: i64,
+    pub media_counts: WidgetMediaCounts,
+}
+
+#[derive(Debug, Clone)]
+pub struct OverviewLedgerBundle {
+    pub summary: LedgerSummary,
+    pub recent_jobs: Vec<JobRecord>,
+    pub today: OverviewTodayStats,
+}
+
 enum LedgerCmd {
     UpsertJob(Box<JobRecord>),
     UpsertWorkflow(Box<WorkflowRecord>),
@@ -270,50 +284,7 @@ impl Ledger {
 
     pub fn list_jobs(&self, limit: usize, modality: Option<&str>) -> Result<Vec<JobRecord>> {
         let conn = self.read_conn.lock();
-        let limit = limit.clamp(1, 500) as i64;
-        let sql = if modality.is_some() {
-            "SELECT id, modality, node, model, status, created_at, finished_at, duration_ms, \
-             ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb, \
-             avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error \
-             FROM jobs WHERE modality = ?1 ORDER BY created_at DESC LIMIT ?2"
-        } else {
-            "SELECT id, modality, node, model, status, created_at, finished_at, duration_ms, \
-             ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb, \
-             avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error \
-             FROM jobs ORDER BY created_at DESC LIMIT ?1"
-        };
-        let mut stmt = conn.prepare_cached(sql)?;
-        let mut rows = if let Some(m) = modality {
-            stmt.query(params![m, limit])?
-        } else {
-            stmt.query(params![limit])?
-        };
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(JobRecord {
-                id: row.get(0)?,
-                modality: row.get(1)?,
-                node: row.get(2)?,
-                model: row.get(3)?,
-                status: row.get(4)?,
-                created_at: row.get(5)?,
-                finished_at: row.get(6)?,
-                duration_ms: row.get(7)?,
-                ttft_ms: row.get(8)?,
-                prompt_tokens: row.get(9)?,
-                completion_tokens: row.get(10)?,
-                tok_per_sec: row.get(11)?,
-                rtf: row.get(12)?,
-                peak_vram_mb: row.get(13)?,
-                avg_power_w: row.get(14)?,
-                gpu_seconds: row.get(15)?,
-                estimated_cu: row.get(16)?,
-                artifact_path: row.get(17)?,
-                summary: row.get(18)?,
-                error: row.get(19)?,
-            });
-        }
-        Ok(out)
+        query_list_jobs(&conn, limit, modality)
     }
 
     pub fn list_workflows(&self, limit: usize) -> Result<Vec<WorkflowRecord>> {
@@ -344,57 +315,7 @@ impl Ledger {
 
     pub fn summary(&self) -> Result<LedgerSummary> {
         let conn = self.read_conn.lock();
-        let cutoff = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
-        let mut agg_stmt = conn.prepare_cached(
-            "SELECT COUNT(*), COALESCE(SUM(gpu_seconds), 0.0), COALESCE(SUM(completion_tokens), 0), \
-             AVG(CASE WHEN tok_per_sec > 0 THEN tok_per_sec END), \
-             AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END) FROM jobs",
-        )?;
-        let (total_jobs, total_gpu_seconds, total_completion_tokens, avg_tok_per_sec, avg_ttft_ms): (
-            i64,
-            f64,
-            i64,
-            Option<f64>,
-            Option<f64>,
-        ) = agg_stmt.query_row([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })?;
-        let mut recent_cnt_stmt =
-            conn.prepare_cached("SELECT COUNT(*) FROM jobs WHERE created_at >= ?1")?;
-        let last_24h_jobs: i64 = recent_cnt_stmt.query_row(params![cutoff], |r| r.get(0))?;
-
-        let mut stmt = conn.prepare_cached(
-            "SELECT modality, COUNT(*), \
-             SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), \
-             COALESCE(SUM(duration_ms), 0), \
-             COALESCE(SUM(completion_tokens), 0), \
-             AVG(tok_per_sec), \
-             COALESCE(SUM(gpu_seconds), 0.0) \
-             FROM jobs GROUP BY modality ORDER BY COUNT(*) DESC",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut by_modality = Vec::new();
-        while let Some(row) = rows.next()? {
-            by_modality.push(ModalitySummary {
-                modality: row.get(0)?,
-                total_jobs: row.get(1)?,
-                succeeded_jobs: row.get(2)?,
-                total_duration_ms: row.get(3)?,
-                total_completion_tokens: row.get(4)?,
-                avg_tok_per_sec: row.get(5)?,
-                total_gpu_seconds: row.get(6)?,
-            });
-        }
-
-        Ok(LedgerSummary {
-            total_jobs,
-            last_24h_jobs,
-            total_gpu_seconds,
-            total_completion_tokens,
-            avg_tok_per_sec,
-            avg_ttft_ms,
-            by_modality,
-        })
+        query_summary(&conn)
     }
 
     pub fn overview_charts(&self) -> Result<OverviewCharts> {
@@ -493,37 +414,7 @@ impl Ledger {
 
     pub fn widget_stats(&self) -> Result<WidgetLedgerStats> {
         let conn = self.read_conn.lock();
-        let today_start_utc = chrono::Local::now()
-            .date_naive()
-            .and_hms_opt(0, 0, 0)
-            .and_then(|dt| dt.and_local_timezone(chrono::Local).earliest())
-            .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
-            .unwrap_or_else(|| (Utc::now() - chrono::Duration::hours(24)).to_rfc3339());
-
-        let mut today_stmt = conn.prepare_cached(
-            "SELECT COUNT(*), COALESCE(SUM(completion_tokens), 0) FROM jobs WHERE created_at >= ?1",
-        )?;
-        let (today_jobs, today_tokens): (i64, i64) =
-            today_stmt.query_row(params![today_start_utc], |r| Ok((r.get(0)?, r.get(1)?)))?;
-
-        let mut media_counts = WidgetMediaCounts::default();
-        let mut media_stmt = conn.prepare_cached(
-            "SELECT modality, COUNT(*) FROM jobs
-             WHERE status = 'succeeded' AND modality IN ('image', 'video', 'music', 'tts', 'asr', 'voice')
-             GROUP BY modality",
-        )?;
-        let mut media_rows = media_stmt.query([])?;
-        while let Some(row) = media_rows.next()? {
-            let modality: String = row.get(0)?;
-            let count: i64 = row.get(1)?;
-            match modality.as_str() {
-                "image" => media_counts.image += count,
-                "video" => media_counts.video += count,
-                "music" => media_counts.music += count,
-                "tts" | "asr" | "voice" => media_counts.voice += count,
-                _ => {}
-            }
-        }
+        let today = query_today_stats(&conn)?;
 
         let mut recent_stmt = conn.prepare_cached(
             "SELECT id, modality, node, model, status, created_at, duration_ms
@@ -544,14 +435,38 @@ impl Ledger {
         }
 
         Ok(WidgetLedgerStats {
-            today_jobs,
-            today_tokens,
-            media_counts,
+            today_jobs: today.jobs,
+            today_tokens: today.tokens,
+            media_counts: today.media_counts,
             recent_jobs,
         })
     }
 
+    /// Single-lock aggregation for `/api/overview` returning summary, recent jobs, and
+    /// today's widget-aligned stats in one SQLite reader lock acquisition.
+    pub fn overview_bundle(&self, recent_limit: usize) -> Result<OverviewLedgerBundle> {
+        let conn = self.read_conn.lock();
+        let summary = query_summary(&conn)?;
+        let recent_jobs = query_list_jobs(&conn, recent_limit, None)?;
+        let today = query_today_stats(&conn)?;
+        Ok(OverviewLedgerBundle {
+            summary,
+            recent_jobs,
+            today,
+        })
+    }
+
     /// Non-blocking async read wrappers that offload SQLite execution off Tokio worker threads.
+    pub async fn overview_bundle_async(
+        self: &Arc<Self>,
+        recent_limit: usize,
+    ) -> Result<OverviewLedgerBundle> {
+        let ledger = Arc::clone(self);
+        tokio::task::spawn_blocking(move || ledger.overview_bundle(recent_limit))
+            .await
+            .context("ledger overview_bundle blocking task failed")?
+    }
+
     pub async fn list_jobs_async(
         self: &Arc<Self>,
         limit: usize,
@@ -586,6 +501,151 @@ impl Ledger {
             .await
             .context("ledger overview_charts blocking task failed")?
     }
+}
+
+fn query_list_jobs(
+    conn: &Connection,
+    limit: usize,
+    modality: Option<&str>,
+) -> Result<Vec<JobRecord>> {
+    let limit = limit.clamp(1, 500) as i64;
+    let sql = if modality.is_some() {
+        "SELECT id, modality, node, model, status, created_at, finished_at, duration_ms, \
+         ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb, \
+         avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error \
+         FROM jobs WHERE modality = ?1 ORDER BY created_at DESC LIMIT ?2"
+    } else {
+        "SELECT id, modality, node, model, status, created_at, finished_at, duration_ms, \
+         ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb, \
+         avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error \
+         FROM jobs ORDER BY created_at DESC LIMIT ?1"
+    };
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut rows = if let Some(m) = modality {
+        stmt.query(params![m, limit])?
+    } else {
+        stmt.query(params![limit])?
+    };
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(JobRecord {
+            id: row.get(0)?,
+            modality: row.get(1)?,
+            node: row.get(2)?,
+            model: row.get(3)?,
+            status: row.get(4)?,
+            created_at: row.get(5)?,
+            finished_at: row.get(6)?,
+            duration_ms: row.get(7)?,
+            ttft_ms: row.get(8)?,
+            prompt_tokens: row.get(9)?,
+            completion_tokens: row.get(10)?,
+            tok_per_sec: row.get(11)?,
+            rtf: row.get(12)?,
+            peak_vram_mb: row.get(13)?,
+            avg_power_w: row.get(14)?,
+            gpu_seconds: row.get(15)?,
+            estimated_cu: row.get(16)?,
+            artifact_path: row.get(17)?,
+            summary: row.get(18)?,
+            error: row.get(19)?,
+        });
+    }
+    Ok(out)
+}
+
+fn query_summary(conn: &Connection) -> Result<LedgerSummary> {
+    let cutoff = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+    let mut agg_stmt = conn.prepare_cached(
+        "SELECT COUNT(*), COALESCE(SUM(gpu_seconds), 0.0), COALESCE(SUM(completion_tokens), 0), \
+         AVG(CASE WHEN tok_per_sec > 0 THEN tok_per_sec END), \
+         AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END) FROM jobs",
+    )?;
+    let (total_jobs, total_gpu_seconds, total_completion_tokens, avg_tok_per_sec, avg_ttft_ms): (
+        i64,
+        f64,
+        i64,
+        Option<f64>,
+        Option<f64>,
+    ) = agg_stmt.query_row([], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })?;
+    let mut recent_cnt_stmt =
+        conn.prepare_cached("SELECT COUNT(*) FROM jobs WHERE created_at >= ?1")?;
+    let last_24h_jobs: i64 = recent_cnt_stmt.query_row(params![cutoff], |r| r.get(0))?;
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT modality, COUNT(*), \
+         SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), \
+         COALESCE(SUM(duration_ms), 0), \
+         COALESCE(SUM(completion_tokens), 0), \
+         AVG(tok_per_sec), \
+         COALESCE(SUM(gpu_seconds), 0.0) \
+         FROM jobs GROUP BY modality ORDER BY COUNT(*) DESC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut by_modality = Vec::new();
+    while let Some(row) = rows.next()? {
+        by_modality.push(ModalitySummary {
+            modality: row.get(0)?,
+            total_jobs: row.get(1)?,
+            succeeded_jobs: row.get(2)?,
+            total_duration_ms: row.get(3)?,
+            total_completion_tokens: row.get(4)?,
+            avg_tok_per_sec: row.get(5)?,
+            total_gpu_seconds: row.get(6)?,
+        });
+    }
+
+    Ok(LedgerSummary {
+        total_jobs,
+        last_24h_jobs,
+        total_gpu_seconds,
+        total_completion_tokens,
+        avg_tok_per_sec,
+        avg_ttft_ms,
+        by_modality,
+    })
+}
+
+fn query_today_stats(conn: &Connection) -> Result<OverviewTodayStats> {
+    let today_start_utc = chrono::Local::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|dt| dt.and_local_timezone(chrono::Local).earliest())
+        .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+        .unwrap_or_else(|| (Utc::now() - chrono::Duration::hours(24)).to_rfc3339());
+
+    let mut today_stmt = conn.prepare_cached(
+        "SELECT COUNT(*), COALESCE(SUM(completion_tokens), 0) FROM jobs WHERE created_at >= ?1",
+    )?;
+    let (jobs, tokens): (i64, i64) =
+        today_stmt.query_row(params![today_start_utc], |r| Ok((r.get(0)?, r.get(1)?)))?;
+
+    let mut media_counts = WidgetMediaCounts::default();
+    let mut media_stmt = conn.prepare_cached(
+        "SELECT modality, COUNT(*) FROM jobs
+         WHERE status = 'succeeded' AND modality IN ('image', 'video', 'music', 'tts', 'asr', 'voice')
+         GROUP BY modality",
+    )?;
+    let mut media_rows = media_stmt.query([])?;
+    while let Some(row) = media_rows.next()? {
+        let modality: String = row.get(0)?;
+        let count: i64 = row.get(1)?;
+        match modality.as_str() {
+            "image" => media_counts.image += count,
+            "video" => media_counts.video += count,
+            "music" => media_counts.music += count,
+            "tts" | "asr" | "voice" => media_counts.voice += count,
+            _ => {}
+        }
+    }
+
+    Ok(OverviewTodayStats {
+        jobs,
+        tokens,
+        media_counts,
+    })
 }
 
 fn configure_sqlite_pragmas(conn: &Connection, is_writer: bool) -> Result<()> {
@@ -636,6 +696,7 @@ fn init_schema(conn: &Connection) -> Result<()> {
          );
          CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
          CREATE INDEX IF NOT EXISTS idx_jobs_modality ON jobs(modality, created_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_jobs_status_modality ON jobs(status, modality);
 
          CREATE TABLE IF NOT EXISTS workflows (
              id TEXT PRIMARY KEY,
@@ -1311,6 +1372,33 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM telemetry_samples", [], |r| r.get(0))
             .unwrap();
         assert_eq!(remaining, 1);
+
+        // Verify idx_jobs_status_modality covering index and single-lock overview_bundle parity with widget_stats
+        {
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN SELECT modality, COUNT(*) FROM jobs
+                     WHERE status = 'succeeded' AND modality IN ('image', 'video', 'music', 'tts', 'asr', 'voice')
+                     GROUP BY modality",
+                )
+                .unwrap();
+            let plan: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(
+                plan.iter().any(|p| p.contains("idx_jobs_status_modality")),
+                "expected idx_jobs_status_modality in query plan, got {plan:?}"
+            );
+        }
+        let bundle = ledger.overview_bundle_async(15).await.unwrap();
+        let wstats = ledger.widget_stats().unwrap();
+        assert_eq!(bundle.summary.total_jobs, 3);
+        assert_eq!(bundle.recent_jobs.len(), 3);
+        assert_eq!(bundle.today.jobs, wstats.today_jobs);
+        assert_eq!(bundle.today.tokens, wstats.today_tokens);
+        assert_eq!(bundle.today.media_counts, wstats.media_counts);
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(tmp.with_extension("db-wal"));

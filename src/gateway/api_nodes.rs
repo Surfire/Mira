@@ -5,6 +5,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use bytes::Bytes;
+use chrono::Utc;
 use serde::Deserialize;
 use tracing::info;
 
@@ -14,9 +15,10 @@ use crate::nodes::{
     self, KIND_COLAB_GATE, KIND_LOCAL_MAC, KIND_REMOTE_SSH, MAC_LOCAL_ID, NodeProbeRequest,
     NodeUpsertRequest,
 };
+use crate::telemetry::WslGpuTelemetry;
 
 use super::AppState;
-use super::auth::{check_access, json_error, json_with_cors};
+use super::auth::{json_error, json_with_cors};
 
 #[derive(Deserialize)]
 pub(crate) struct CacheQuery {
@@ -29,9 +31,6 @@ pub(crate) async fn api_list_nodes(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     let cfg_snap = state.cfg_snapshot();
     let views = nodes::build_node_views(&cfg_snap, &state.arbiter, &state.telemetry);
     json_with_cors(
@@ -46,9 +45,6 @@ pub(crate) async fn api_create_node(
     headers: HeaderMap,
     Json(req): Json<NodeUpsertRequest>,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     upsert_node_inner(state, headers, None, req).await
 }
 
@@ -58,9 +54,6 @@ pub(crate) async fn api_update_node(
     headers: HeaderMap,
     Json(req): Json<NodeUpsertRequest>,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     upsert_node_inner(state, headers, Some(id), req).await
 }
 
@@ -132,9 +125,6 @@ pub(crate) async fn api_delete_node(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     let normalized_id = id.trim().to_ascii_lowercase();
     if normalized_id == MAC_LOCAL_ID {
         return json_error(
@@ -200,9 +190,6 @@ pub(crate) async fn api_probe_draft_node(
     headers: HeaderMap,
     Json(req): Json<NodeProbeRequest>,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     let kind_raw = req
         .kind
         .as_deref()
@@ -256,9 +243,6 @@ pub(crate) async fn api_probe_saved_node(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     let (kind, node_cfg, is_active_ssh, is_active_colab) = {
         let guard = state.config.read().unwrap();
         if id == MAC_LOCAL_ID {
@@ -290,8 +274,16 @@ pub(crate) async fn api_probe_saved_node(
 
     match nodes::probe_node(&kind, &node_cfg, &state.arbiter, state.colab.http_client()).await {
         Ok((result, gpu_snap)) => {
-            if is_active_ssh && let Some(snap) = gpu_snap {
-                state.telemetry.update_wsl(snap);
+            if is_active_ssh {
+                match gpu_snap {
+                    Some(snap) if result.reachable => state.telemetry.update_wsl(snap),
+                    _ => state.telemetry.update_wsl(WslGpuTelemetry {
+                        enabled: node_cfg.enabled,
+                        reachable: false,
+                        updated_at: Some(Utc::now().to_rfc3339()),
+                        ..Default::default()
+                    }),
+                }
             }
             if is_active_colab {
                 let _ = state.colab.probe(false).await;
@@ -302,7 +294,17 @@ pub(crate) async fn api_probe_saved_node(
                 serde_json::to_value(result).unwrap_or_default(),
             )
         }
-        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+        Err(err) => {
+            if is_active_ssh {
+                state.telemetry.update_wsl(WslGpuTelemetry {
+                    enabled: node_cfg.enabled,
+                    reachable: false,
+                    updated_at: Some(Utc::now().to_rfc3339()),
+                    ..Default::default()
+                });
+            }
+            json_error(&headers, StatusCode::BAD_REQUEST, err.to_string())
+        }
     }
 }
 
@@ -312,9 +314,6 @@ pub(crate) async fn api_colab_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     let detail = state.colab.probe(true).await;
     json_with_cors(
         &headers,
@@ -327,9 +326,6 @@ pub(crate) async fn api_colab_workflows(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     let data = state.colab.workflows_overview().await;
     json_with_cors(&headers, StatusCode::OK, data)
 }
@@ -339,9 +335,6 @@ pub(crate) async fn api_colab_vlm_action(
     Path(action): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     if !matches!(
         action.as_str(),
         "load" | "unload" | "sleep" | "wake" | "status"
@@ -356,7 +349,15 @@ pub(crate) async fn api_colab_vlm_action(
     }
     match state.colab.vlm_action(&action).await {
         Ok(res) => json_with_cors(&headers, StatusCode::OK, res),
-        Err(err) => json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.starts_with("409") || msg.contains("409 Conflict") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            json_error(&headers, status, msg)
+        }
     }
 }
 
@@ -365,9 +366,6 @@ pub(crate) async fn api_colab_vlm_get(
     Path(action): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     if action != "status" {
         return json_error(
             &headers,
@@ -386,9 +384,6 @@ pub(crate) async fn api_colab_wake(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     let opts: ColabWakeOptions = if body.is_empty() {
         ColabWakeOptions::default()
     } else {
@@ -416,15 +411,20 @@ pub(crate) async fn api_colab_stop(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     match state.colab.stop().await {
         Ok(res) => {
             state.telemetry.refresh_widget_snapshot_now().await;
             json_with_cors(&headers, StatusCode::OK, res)
         }
-        Err(err) => json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.starts_with("409") || msg.contains("409 Conflict") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            json_error(&headers, status, msg)
+        }
     }
 }
 
@@ -432,9 +432,6 @@ pub(crate) async fn api_colab_prepare(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     match state.colab.spawn_prepare_job() {
         Ok(job_id) => json_with_cors(
             &headers,
@@ -456,9 +453,6 @@ pub(crate) async fn api_wsl_probe(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     let snap = state.wsl.probe_gpu(None).await;
     json_with_cors(
         &headers,
@@ -471,9 +465,6 @@ pub(crate) async fn api_wsl_unload(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     match state.wsl.unload_warm_worker().await {
         Ok(snap) => {
             state.telemetry.refresh_widget_snapshot_now().await;
@@ -492,9 +483,6 @@ pub(crate) async fn api_wsl_cache(
     Query(q): Query<CacheQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     if q.prune == Some(true) {
         return json_error(
             &headers,
@@ -516,9 +504,6 @@ pub(crate) async fn api_wsl_cache_prune(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
     match state.wsl.inspect_cache(true).await {
         Ok(report) => json_with_cors(
             &headers,

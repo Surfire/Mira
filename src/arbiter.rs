@@ -102,6 +102,25 @@ impl ArbiterCore {
         }
     }
 
+    /// Reconcile an out-of-band `/status` probe against local in-flight and releasing state
+    /// so lockless probes can never resurrect a `Releasing` model or demote an active in-flight model.
+    pub fn sync_probed_state(&mut self, model_id: &str, probed: ResidencyState) -> ResidencyState {
+        let Some(&current) = self.states.get(model_id) else {
+            return probed;
+        };
+        if current == ResidencyState::Releasing && probed == ResidencyState::Loaded {
+            return ResidencyState::Releasing;
+        }
+        if self.inflight_count(model_id) > 0
+            && matches!(probed, ResidencyState::Released | ResidencyState::Stopped)
+        {
+            self.set_state(model_id, ResidencyState::Loaded);
+            return ResidencyState::Loaded;
+        }
+        self.set_state(model_id, probed);
+        probed
+    }
+
     pub fn set_pinned(&mut self, model: &str, pinned: bool) -> bool {
         if !self.states.contains_key(model) {
             return false;
@@ -453,6 +472,12 @@ impl Arbiter {
         guard.core.pinned_list()
     }
 
+    /// Lock-free (inner-mutex-only) check whether `model` is currently known `Loaded`.
+    pub fn is_loaded_cached(&self, model: &str) -> bool {
+        let guard = self.inner.lock();
+        guard.core.states.get(model) == Some(&ResidencyState::Loaded)
+    }
+
     pub async fn probe_splash(&self, port: u16, timeout_ms: u64) -> SplashProbe {
         let url = format!("http://127.0.0.1:{port}/status");
         let resp = self
@@ -702,7 +727,7 @@ impl Arbiter {
         let victims = {
             let mut guard = self.inner.lock();
             for (m, st) in &live_states {
-                guard.core.set_state(m, *st);
+                guard.core.sync_probed_state(m, *st);
             }
             let planned = guard.core.plan_evictions(model);
             planned
@@ -900,7 +925,7 @@ impl Arbiter {
         let mut out = Vec::with_capacity(probed.len());
         let mut guard = self.inner.lock();
         for (spec, probe) in probed {
-            guard.core.set_state(&spec.model_id, probe.state);
+            let effective_state = guard.core.sync_probed_state(&spec.model_id, probe.state);
             let pinned = guard.core.is_pinned(&spec.model_id);
             let inflight = guard.core.inflight_count(&spec.model_id);
             out.push(ModelStatusSnapshot {
@@ -910,7 +935,7 @@ impl Arbiter {
                 family: spec.family,
                 model_dir: spec.model_dir,
                 max_memory: spec.max_memory,
-                state: probe.state,
+                state: effective_state,
                 pinned,
                 inflight,
                 thermal_state: probe.thermal_state,
@@ -1317,6 +1342,52 @@ mod tests {
         assert!(core.begin_release("org/model-a"));
         core.mark_evicted("org/model-a");
         assert_eq!(core.states["org/model-a"], ResidencyState::Released);
+    }
+
+    #[test]
+    fn sync_probed_state_preserves_releasing_and_active_inflight_invariants() {
+        let mut core = ArbiterCore::new(2, Vec::new());
+        core.sync_catalog(&["org/model-a".to_string(), "org/model-b".to_string()]);
+
+        // 1) Releasing + stale Loaded probe -> stays Releasing (fast acquire stays blocked)
+        core.commit_acquire("org/model-a");
+        core.release_inflight("org/model-a");
+        assert!(core.begin_release("org/model-a"));
+        assert_eq!(
+            core.sync_probed_state("org/model-a", ResidencyState::Loaded),
+            ResidencyState::Releasing
+        );
+        assert_eq!(core.states["org/model-a"], ResidencyState::Releasing);
+        assert!(!core.try_fast_acquire("org/model-a"));
+
+        // Releasing + Released probe -> accepts transition to Released
+        assert_eq!(
+            core.sync_probed_state("org/model-a", ResidencyState::Released),
+            ResidencyState::Released
+        );
+        assert_eq!(core.states["org/model-a"], ResidencyState::Released);
+
+        // 2) Active inflight > 0 + stale Released/Stopped probe -> stays Loaded
+        core.commit_acquire("org/model-b");
+        assert_eq!(core.inflight_count("org/model-b"), 1);
+        assert_eq!(
+            core.sync_probed_state("org/model-b", ResidencyState::Released),
+            ResidencyState::Loaded
+        );
+        assert_eq!(core.states["org/model-b"], ResidencyState::Loaded);
+        assert_eq!(
+            core.sync_probed_state("org/model-b", ResidencyState::Stopped),
+            ResidencyState::Loaded
+        );
+        assert_eq!(core.states["org/model-b"], ResidencyState::Loaded);
+
+        // Once inflight drops to 0, Released probe takes effect
+        core.release_inflight("org/model-b");
+        assert_eq!(
+            core.sync_probed_state("org/model-b", ResidencyState::Released),
+            ResidencyState::Released
+        );
+        assert_eq!(core.states["org/model-b"], ResidencyState::Released);
     }
 
     #[test]
