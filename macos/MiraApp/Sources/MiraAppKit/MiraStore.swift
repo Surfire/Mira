@@ -87,6 +87,8 @@ public final class MiraStore {
     /// avoiding 3s SwiftUI body & `MenuBarWindowFitter` layout churn in the background.
     @ObservationIgnored private var deferredTelemetry: TelemetrySnapshot?
     @ObservationIgnored public private(set) var wakeReconnectCount: Int = 0
+    @ObservationIgnored public private(set) var consecutiveOfflineFailures: Int = 0
+    @ObservationIgnored public private(set) var reconnectResetCount: Int = 0
     @ObservationIgnored private var jobTracker = JobTransitionTracker()
 
     @ObservationIgnored private var client: MiraAPIClient
@@ -96,8 +98,9 @@ public final class MiraStore {
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private var started = false
 
-    /// Test hook allowing deterministic SSE stream injection without live network.
+    /// Test hooks allowing deterministic SSE stream and lightweight offline probe injection without live network.
     @ObservationIgnored public var telemetryStreamFactory: (() -> AsyncThrowingStream<TelemetrySnapshot, Error>)?
+    @ObservationIgnored public var lightweightProbeOverride: (() async -> Bool)?
 
     public init(
         config: MiraConfig = .load(),
@@ -168,6 +171,22 @@ public final class MiraStore {
         startStreams()
     }
 
+    /// Computes reconnect backoff in seconds.
+    /// When the gateway is offline and the popover is hidden, stretches backoff (`10 -> 20 -> 30 -> 60s`)
+    /// so macOS App Nap stays idle with zero background `URLSession` churn.
+    nonisolated public static func offlineBackoffSeconds(
+        consecutiveFailures: Int,
+        gatewayOnline: Bool,
+        isPopoverVisible: Bool
+    ) -> Double {
+        let failures = max(1, consecutiveFailures)
+        if !gatewayOnline && !isPopoverVisible {
+            let schedule: [Double] = [10, 20, 30, 60]
+            return schedule[min(failures - 1, schedule.count - 1)]
+        }
+        return min(2.0 * pow(1.5, Double(failures - 1)), 8.0)
+    }
+
     public func stop() {
         unsubscribeFromSystemWake()
         sseTask?.cancel()
@@ -177,6 +196,7 @@ public final class MiraStore {
         bannerClearTask?.cancel()
         bannerClearTask = nil
         sseConnected = false
+        consecutiveOfflineFailures = 0
         started = false
     }
 
@@ -192,17 +212,33 @@ public final class MiraStore {
         restartStreams()
     }
 
-    public func onPopoverVisibilityChanged(_ visible: Bool) {
+    public func setPopoverVisible(_ visible: Bool) {
+        let wasVisible = isPopoverVisible
         isPopoverVisible = visible
         if visible {
             flushDeferredTelemetryIfNeeded()
-            Task { await refreshOverview(quiet: true) }
+            let needsImmediateReconnect = !gatewayOnline || !sseConnected || consecutiveOfflineFailures > 0
+            if needsImmediateReconnect {
+                consecutiveOfflineFailures = 0
+                if started {
+                    restartStreams()
+                    return
+                }
+            }
+            if !wasVisible {
+                Task { await refreshOverview(quiet: true) }
+            }
         }
+    }
+
+    public func onPopoverVisibilityChanged(_ visible: Bool) {
+        setPopoverVisible(visible)
     }
 
     /// Called on `NSWorkspace.didWakeNotification` to cancel backoff and reconnect SSE immediately (<1s).
     public func handleSystemWake() {
         wakeReconnectCount += 1
+        consecutiveOfflineFailures = 0
         sseConnected = false
         guard started else { return }
         restartStreams()
@@ -341,6 +377,7 @@ public final class MiraStore {
     public func startGateway() async {
         guard !isStartingGateway else { return }
         isStartingGateway = true
+        consecutiveOfflineFailures = 0
         defer { isStartingGateway = false }
 
         do {
@@ -567,9 +604,22 @@ public final class MiraStore {
     }
 
     private func restartStreams() {
+        consecutiveOfflineFailures = 0
+        reconnectResetCount += 1
         sseTask?.cancel()
         jobsPollTask?.cancel()
         startStreams()
+    }
+
+    private func performLightweightOfflineProbe() async -> Bool {
+        if let override = lightweightProbeOverride {
+            return await override()
+        }
+        let host = config.host
+        let port = config.port
+        return await Task.detached(priority: .utility) {
+            GatewayLauncher.isPortListening(host: host, port: port, timeoutMilliseconds: 200)
+        }.value
     }
 
     private func startStreams() {
@@ -577,32 +627,104 @@ public final class MiraStore {
 
         sseTask = Task { [weak self] in
             guard let self else { return }
-            await self.refreshOverview(quiet: true)
-            await self.refreshVersion()
+            if self.telemetryStreamFactory != nil {
+                await self.refreshOverview(quiet: true)
+                if self.gatewayOnline {
+                    await self.refreshVersion()
+                }
+            } else if await self.performLightweightOfflineProbe() {
+                await self.refreshOverview(quiet: true)
+                if self.gatewayOnline {
+                    self.consecutiveOfflineFailures = 0
+                    await self.refreshVersion()
+                }
+            } else {
+                self.gatewayOnline = false
+                self.sseConnected = false
+                self.hasCompletedInitialProbe = true
+            }
 
-            var retrySeconds: Double = 2
             while !Task.isCancelled {
-                let stream = self.telemetryStreamFactory?() ?? apiClient.telemetryStream()
-                let receivedAny = await self.consumeTelemetryStreamOnce(stream)
-                if receivedAny {
-                    retrySeconds = 2
+                // Offline fast-path: single lightweight TCP probe with long App Nap backoff (10 -> 20 -> 30 -> 60s)
+                // when popover is hidden, avoiding 3x URLSession storms every 2-8s.
+                if !self.gatewayOnline && self.telemetryStreamFactory == nil {
+                    self.consecutiveOfflineFailures += 1
+                    let delay = Self.offlineBackoffSeconds(
+                        consecutiveFailures: self.consecutiveOfflineFailures,
+                        gatewayOnline: false,
+                        isPopoverVisible: self.isPopoverVisible
+                    )
+                    try? await Task.sleep(for: .seconds(delay))
+                    if Task.isCancelled { break }
+
+                    let listening = await self.performLightweightOfflineProbe()
+                    if !listening {
+                        self.gatewayOnline = false
+                        self.sseConnected = false
+                        self.hasCompletedInitialProbe = true
+                        continue
+                    }
+
+                    await self.refreshOverview(quiet: true)
+                    if self.gatewayOnline {
+                        self.consecutiveOfflineFailures = 0
+                        await self.refreshVersion()
+                    } else {
+                        continue
+                    }
                 }
 
                 if Task.isCancelled { break }
 
-                // Fallback poll via `/api/overview` whenever SSE disconnects or backend restarts.
-                await self.refreshOverview(quiet: true)
-                try? await Task.sleep(for: .seconds(retrySeconds))
-                retrySeconds = min(retrySeconds * 1.5, 8)
+                let stream = self.telemetryStreamFactory?() ?? apiClient.telemetryStream()
+                let receivedAny = await self.consumeTelemetryStreamOnce(stream)
+                if receivedAny {
+                    self.consecutiveOfflineFailures = 0
+                }
+
+                if Task.isCancelled { break }
+
+                // Fallback poll via `/api/overview` whenever an active SSE stream disconnects or daemon restarts.
+                let shouldRefreshOverview: Bool
+                if self.telemetryStreamFactory != nil {
+                    shouldRefreshOverview = true
+                } else {
+                    shouldRefreshOverview = await self.performLightweightOfflineProbe()
+                }
+                if shouldRefreshOverview {
+                    await self.refreshOverview(quiet: true)
+                } else {
+                    self.gatewayOnline = false
+                    self.sseConnected = false
+                    self.activeJobs = []
+                    self.jobTracker.reset()
+                }
+
+                if Task.isCancelled { break }
+
+                if self.gatewayOnline {
+                    self.consecutiveOfflineFailures = 0
+                    let delay = Self.offlineBackoffSeconds(
+                        consecutiveFailures: 1,
+                        gatewayOnline: true,
+                        isPopoverVisible: self.isPopoverVisible
+                    )
+                    try? await Task.sleep(for: .seconds(delay))
+                }
             }
         }
 
         jobsPollTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                let interval: Duration = (self.isPopoverVisible || !self.activeJobs.isEmpty || self.telemetry?.wsl.activeJobId != nil)
-                    ? .seconds(2.5)
-                    : .seconds(15)
+                let interval: Duration
+                if !self.gatewayOnline && !self.isPopoverVisible {
+                    interval = .seconds(60)
+                } else if self.isPopoverVisible || !self.activeJobs.isEmpty || self.telemetry?.wsl.activeJobId != nil {
+                    interval = .seconds(2.5)
+                } else {
+                    interval = .seconds(15)
+                }
                 try? await Task.sleep(for: interval)
                 if Task.isCancelled { break }
                 guard self.gatewayOnline else { continue }

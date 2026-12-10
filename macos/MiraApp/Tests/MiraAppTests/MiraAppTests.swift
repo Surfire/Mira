@@ -508,6 +508,74 @@ struct MiraStoreTests {
         let duplicate = tracker.resolveFetchedJob(failedDetail)
         #expect(duplicate == nil)
     }
+
+    @Test("Uses 10->20->30->60s App Nap backoff when offline and hidden, resetting immediately on popover open and system wake")
+    @MainActor
+    func offlineBackoffScheduleAndWakePopoverReset() async {
+        // Pure backoff schedule verification
+        #expect(MiraStore.offlineBackoffSeconds(consecutiveFailures: 1, gatewayOnline: false, isPopoverVisible: false) == 10)
+        #expect(MiraStore.offlineBackoffSeconds(consecutiveFailures: 2, gatewayOnline: false, isPopoverVisible: false) == 20)
+        #expect(MiraStore.offlineBackoffSeconds(consecutiveFailures: 3, gatewayOnline: false, isPopoverVisible: false) == 30)
+        #expect(MiraStore.offlineBackoffSeconds(consecutiveFailures: 4, gatewayOnline: false, isPopoverVisible: false) == 60)
+        #expect(MiraStore.offlineBackoffSeconds(consecutiveFailures: 9, gatewayOnline: false, isPopoverVisible: false) == 60)
+
+        // Interactive fast backoff when popover is open or gateway was online
+        #expect(MiraStore.offlineBackoffSeconds(consecutiveFailures: 1, gatewayOnline: false, isPopoverVisible: true) == 2)
+        #expect(MiraStore.offlineBackoffSeconds(consecutiveFailures: 2, gatewayOnline: false, isPopoverVisible: true) == 3)
+        #expect(MiraStore.offlineBackoffSeconds(consecutiveFailures: 5, gatewayOnline: false, isPopoverVisible: true) == 8)
+        #expect(MiraStore.offlineBackoffSeconds(consecutiveFailures: 1, gatewayOnline: true, isPopoverVisible: false) == 2)
+
+        // Live task lifecycle with deterministic lightweight probe hook (no network)
+        let store = MiraStore(config: MiraConfig(host: "127.0.0.1", port: 1))
+        var probeCount = 0
+        store.lightweightProbeOverride = {
+            probeCount += 1
+            return false
+        }
+
+        store.start()
+        defer { store.stop() }
+
+        let initialDeadline = ContinuousClock.now + .seconds(2)
+        while !(store.hasCompletedInitialProbe && store.consecutiveOfflineFailures >= 1), ContinuousClock.now < initialDeadline {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(!store.gatewayOnline)
+        #expect(probeCount >= 1)
+        #expect(store.consecutiveOfflineFailures >= 1)
+
+        // Opening popover cancels 10-60s sleep, resets backoff, and immediately re-probes.
+        let probesBeforeOpen = probeCount
+        let resetsBeforeOpen = store.reconnectResetCount
+        store.setPopoverVisible(true)
+        #expect(store.reconnectResetCount == resetsBeforeOpen + 1)
+
+        let openDeadline = ContinuousClock.now + .seconds(2)
+        while probeCount <= probesBeforeOpen, ContinuousClock.now < openDeadline {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(probeCount > probesBeforeOpen)
+
+        // Hiding popover and triggering system wake also resets backoff and immediately re-probes.
+        store.setPopoverVisible(false)
+        let backoffDeadline = ContinuousClock.now + .seconds(2)
+        while store.consecutiveOfflineFailures < 1, ContinuousClock.now < backoffDeadline {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+
+        let probesBeforeWake = probeCount
+        let resetsBeforeWake = store.reconnectResetCount
+        let wakesBefore = store.wakeReconnectCount
+        store.handleSystemWake()
+        #expect(store.wakeReconnectCount == wakesBefore + 1)
+        #expect(store.reconnectResetCount == resetsBeforeWake + 1)
+
+        let wakeDeadline = ContinuousClock.now + .seconds(2)
+        while probeCount <= probesBeforeWake, ContinuousClock.now < wakeDeadline {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(probeCount > probesBeforeWake)
+    }
 }
 
 // MARK: - 7. StudioWindowController Suite
@@ -659,6 +727,198 @@ struct StudioWindowControllerTests {
         #expect(js.contains("window.__miraReceiveDrop"))
         #expect(js.contains("\"image\""))
         #expect(js.contains("\"ref.png\""))
+    }
+
+    @Test("FileDropRouter classifies mp4/mov as audio and dispatches multi-image batches as JSON array")
+    func fileDropRouterMp4MovAndMultiImageBatch() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let img1 = tempDir.appendingPathComponent("ref1.png")
+        let img2 = tempDir.appendingPathComponent("ref2.jpg")
+        let mp4 = tempDir.appendingPathComponent("interview.mp4")
+        let mov = tempDir.appendingPathComponent("ScreenRecording.MOV")
+        let txt = tempDir.appendingPathComponent("readme.txt")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: img1)
+        try Data([0xFF, 0xD8, 0xFF]).write(to: img2)
+        try Data("ftypmp42".utf8).write(to: mp4)
+        try Data("ftypqt  ".utf8).write(to: mov)
+        try Data("ignore".utf8).write(to: txt)
+
+        let mp4Class = try #require(FileDropRouter.classify(url: mp4))
+        #expect(mp4Class.kind == .audio)
+        #expect(mp4Class.mimeType == "video/mp4")
+        #expect(FileDropRouter.isSupportedFileURL(mp4))
+
+        let movClass = try #require(FileDropRouter.classify(url: mov))
+        #expect(movClass.kind == .audio)
+        #expect(movClass.mimeType == "video/quicktime")
+        #expect(FileDropRouter.isSupportedFileURL(mov))
+
+        let imageBatch = try FileDropRouter.encodeFiles(at: [img1, txt, img2])
+        #expect(imageBatch.count == 2)
+        #expect(imageBatch.map(\.filename) == ["ref1.png", "ref2.jpg"])
+
+        let batchJS = FileDropRouter.jsDispatchScript(for: imageBatch)
+        #expect(batchJS.contains("window.__miraReceiveDrop(\"image\", ["))
+        #expect(batchJS.contains("\"filename\":\"ref1.png\""))
+        #expect(batchJS.contains("\"filename\":\"ref2.jpg\""))
+        #expect(batchJS.contains("\"dataUrl\":\"data:image\\/png;base64,") || batchJS.contains("\"dataUrl\":\"data:image/png;base64,"))
+        #expect(batchJS.contains("\"dataUrl\":\"data:image\\/jpeg;base64,") || batchJS.contains("\"dataUrl\":\"data:image/jpeg;base64,"))
+
+        let audioBatch = try FileDropRouter.encodeFiles(at: [mp4, mov])
+        #expect(audioBatch.count == 1)
+        #expect(audioBatch[0].kind == .audio)
+        #expect(audioBatch[0].filename == "interview.mp4")
+
+        let audioJS = FileDropRouter.jsDispatchScript(for: audioBatch)
+        #expect(audioJS.contains("window.__miraReceiveDrop(\"audio\", "))
+        #expect(audioJS.contains("\"interview.mp4\""))
+    }
+
+    @Test("MiraStudioWebView passes drops to native DOM when Studio URL is ready and preserves multi-image batches when offline")
+    @MainActor
+    func studioWebViewDropPassthroughAndMultiImageRouting() async throws {
+        final class MockDraggingInfo: NSObject, NSDraggingInfo {
+            let pasteboard: NSPasteboard
+            init(urls: [URL]) {
+                let pb = NSPasteboard(name: NSPasteboard.Name("mira.test.drop.\(UUID().uuidString)"))
+                pb.clearContents()
+                pb.writeObjects(urls as [NSURL])
+                self.pasteboard = pb
+                super.init()
+            }
+            var draggingDestinationWindow: NSWindow? { nil }
+            var draggingSourceOperationMask: NSDragOperation { .copy }
+            var draggingLocation: NSPoint { .zero }
+            var draggedImageLocation: NSPoint { .zero }
+            var draggedImage: NSImage? { nil }
+            var draggingPasteboard: NSPasteboard { pasteboard }
+            var draggingSource: Any? { nil }
+            var draggingSequenceNumber: Int { 1 }
+            func slideDraggedImage(to screenPoint: NSPoint) {}
+            override func namesOfPromisedFilesDropped(atDestination dropDestination: URL) -> [String]? { nil }
+            var draggingFormation: NSDraggingFormation {
+                get { .default }
+                set {}
+            }
+            var animatesToDestination: Bool {
+                get { false }
+                set {}
+            }
+            var numberOfValidItemsForDrop: Int {
+                get { 1 }
+                set {}
+            }
+            func enumerateDraggingItems(
+                options enumOpts: NSDraggingItemEnumerationOptions,
+                for view: NSView?,
+                classes classArray: [AnyClass],
+                searchOptions: [NSPasteboard.ReadingOptionKey: Any],
+                using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void
+            ) {}
+            var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+            func resetSpringLoading() {}
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let img1 = tempDir.appendingPathComponent("first.png")
+        let img2 = tempDir.appendingPathComponent("second.webp")
+        let mp4 = tempDir.appendingPathComponent("voice.mp4")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: img1)
+        try Data("RIFF".utf8).write(to: img2)
+        try Data("ftypmp42".utf8).write(to: mp4)
+
+        let wv = MiraStudioWebView(frame: NSRect(x: 0, y: 0, width: 640, height: 480), configuration: WKWebViewConfiguration())
+        var interceptedURLs: [URL] = []
+        wv.onReceiveDroppedFileURLs = { urls in
+            interceptedURLs = urls
+        }
+
+        let dragInfo = MockDraggingInfo(urls: [img1, img2])
+
+        // When Studio URL is NOT ready, native fallback intercepts and forwards ALL supported URLs.
+        wv.shouldPassDropsToWeb = { false }
+        #expect(wv.resolveDropRoute(for: dragInfo.draggingPasteboard) == .handleNatively([img1, img2]))
+        #expect(wv.draggingEntered(dragInfo) == .copy)
+        #expect(wv.performDragOperation(dragInfo))
+        #expect(interceptedURLs == [img1, img2])
+
+        // When Studio URL IS ready, drop passes through to WebView DOM (native bridge does NOT hijack).
+        interceptedURLs = []
+        wv.shouldPassDropsToWeb = { true }
+        #expect(wv.resolveDropRoute(for: dragInfo.draggingPasteboard) == .passToWeb)
+        #expect(interceptedURLs.isEmpty)
+
+        // Verify AppWindowManager preserves multi-image drops without forcing a tab switch to "image",
+        // and flips its real Studio WebView drop route to `.passToWeb` once the live Studio URL finishes loading.
+        let store = MiraStore(config: MiraConfig(host: "127.0.0.1", port: 8003))
+        let manager = AppWindowManager(store: store, teardownGraceInterval: 0.05)
+        defer { manager.shutdownForTermination() }
+
+        manager.handleDroppedFileURLs([img1, img2])
+        let imgDeadline = ContinuousClock.now + .seconds(2)
+        while manager.pendingDrops.count < 2, ContinuousClock.now < imgDeadline {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(manager.pendingDrops.map(\.filename) == ["first.png", "second.webp"])
+        #expect(manager.pendingViewTab == nil)
+        #expect(manager.studioWebViewForTesting?.resolveDropRoute(for: dragInfo.draggingPasteboard) == .handleNatively([img1, img2]))
+
+        // Verify mp4 routes as audio to the "voice" tab.
+        manager.handleDroppedFileURLs([mp4])
+        let audioDeadline = ContinuousClock.now + .seconds(2)
+        while manager.pendingDrop?.filename != "voice.mp4", ContinuousClock.now < audioDeadline {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(manager.pendingDrop?.kind == .audio)
+        #expect(manager.pendingViewTab == "voice")
+
+        // Once Studio finishes loading on the live origin, drops delegate straight to Web DOM.
+        manager.handleDidFinishNavigation(url: URL(string: "http://127.0.0.1:8003/"))
+        #expect(manager.isStudioURLReady)
+        #expect(manager.studioWebViewForTesting?.resolveDropRoute(for: dragInfo.draggingPasteboard) == .passToWeb)
+    }
+
+    @Test("Studio WKWebView omits plaintext apiKey from user scripts and rejects cross-port localhost navigation")
+    @MainActor
+    func studioWebViewNoPlaintextTokenAndStrictSameOriginPolicy() throws {
+        let secret = "mira-secret-sentinel-token-9421"
+        let store = MiraStore(config: MiraConfig(host: "127.0.0.1", port: 8003, apiKey: secret))
+        let manager = AppWindowManager(store: store, teardownGraceInterval: 0.05)
+        defer { manager.shutdownForTermination() }
+
+        manager.openStudio()
+        let wv = try #require(manager.studioWebViewForTesting)
+        let scripts = wv.configuration.userContentController.userScripts.map(\.source)
+        #expect(!scripts.isEmpty)
+
+        for script in scripts {
+            #expect(!script.contains(secret))
+            #expect(!script.contains("api-key-input"))
+        }
+        #expect(scripts.contains { $0.contains("mira-macos-app") })
+        #expect(scripts.contains { $0.contains("mira-macos-chrome-fallback") })
+
+        // Drop passthrough tracks isStudioURLReady accurately.
+        #expect(wv.shouldPassDropsToWeb?() == false)
+        manager.handleDidFinishNavigation(url: URL(string: "http://127.0.0.1:8003/"))
+        #expect(wv.shouldPassDropsToWeb?() == true)
+
+        // Navigation policy strictly requires matching host AND port as baseURL.
+        let base = store.config.baseURL
+        #expect(AppWindowManager.shouldAllowInStudioNavigation(URL(string: "http://127.0.0.1:8003/"), matching: base))
+        #expect(AppWindowManager.shouldAllowInStudioNavigation(URL(string: "http://127.0.0.1:8003/?view=chat"), matching: base))
+        #expect(AppWindowManager.shouldAllowInStudioNavigation(URL(string: "about:blank"), matching: base))
+        #expect(!AppWindowManager.shouldAllowInStudioNavigation(URL(string: "http://127.0.0.1:3000/"), matching: base))
+        #expect(!AppWindowManager.shouldAllowInStudioNavigation(URL(string: "http://localhost:8003/"), matching: base))
+        #expect(!AppWindowManager.shouldAllowInStudioNavigation(URL(string: "http://localhost:3000/"), matching: base))
+        #expect(!AppWindowManager.shouldAllowInStudioNavigation(URL(string: "http://[::1]:8003/"), matching: base))
+        #expect(!AppWindowManager.shouldAllowInStudioNavigation(URL(string: "https://example.com/"), matching: base))
     }
 
     @Test("WindowDragStripView pins to top 32pt clearing traffic lights and injects mira-macos-app into WKWebView")
@@ -942,5 +1202,83 @@ struct WidgetSnapshotTests {
         )
         #expect(!loaded.isOnline)
         #expect(loaded.todayJobs == 7)
+    }
+
+    @Test("Prefers /api/overview today 24h metrics over cumulative summary totals so widget refresh never jumps")
+    func prefersOverviewTodayStatsOverCumulativeSummary() throws {
+        let overviewJSON = """
+        {
+          "version": "0.2.1",
+          "default_locale": "zh-CN",
+          "default_model": "incoai/Qwen4-35B-A3B-Splash",
+          "max_hot": 2,
+          "telemetry": {
+            "ts": "2026-12-10T05:15:13Z",
+            "mac": {"total_gb":128.0,"used_gb":64.0,"wired_gb":30.0,"compressed_gb":5.0,"free_gb":64.0,"thermal_state":"nominal","memory_pressure":"normal"},
+            "models": [],
+            "wsl": {"enabled":true,"reachable":true,"active_job_id":null,"gpu_name":"RTX 4070 Ti SUPER","vram_used_mb":512.0,"vram_total_mb":16376.0,"gpu_util_pct":2.0,"temp_c":35.0,"power_w":9.0,"updated_at":"2026-12-10T05:15:00Z"},
+            "colab": {"enabled":true,"state":"sleeping","gpu_model":"A100","cu_balance":2490.0,"cu_today":6.5,"profile":"minimax-h3-studio","detail":"stopped"}
+          },
+          "active_jobs": [],
+          "summary": {
+            "total_jobs": 500,
+            "last_24h_jobs": 19,
+            "total_completion_tokens": 987654,
+            "by_modality": [
+              {"modality":"image","total_jobs":80,"succeeded_jobs":75},
+              {"modality":"video","total_jobs":20,"succeeded_jobs":18},
+              {"modality":"music","total_jobs":15,"succeeded_jobs":14},
+              {"modality":"tts","total_jobs":30,"succeeded_jobs":29}
+            ]
+          },
+          "today": {
+            "jobs": 7,
+            "tokens": 4200,
+            "media_counts": {
+              "image": 2,
+              "video": 0,
+              "music": 1,
+              "voice": 3
+            }
+          },
+          "recent_jobs": []
+        }
+        """
+
+        let overview = try JSONDecoder().decode(OverviewResponse.self, from: Data(overviewJSON.utf8))
+        let snap = WidgetSnapshot.from(overview: overview)
+
+        #expect(snap.todayJobs == 7)
+        #expect(snap.todayTokens == 4200)
+        #expect(snap.formattedTokens == "4.2k")
+        #expect(snap.mediaCounts == WidgetMediaCounts(image: 2, video: 0, music: 1, voice: 3))
+
+        // Zero-activity 24h window must still report 0 instead of falling back to cumulative summary.
+        let zeroTodayJSON = overviewJSON.replacingOccurrences(
+            of: """
+            "today": {
+                "jobs": 7,
+                "tokens": 4200,
+                "media_counts": {
+                  "image": 2,
+                  "video": 0,
+                  "music": 1,
+                  "voice": 3
+                }
+              }
+            """,
+            with: """
+            "today": {
+                "jobs": 0,
+                "tokens": 0,
+                "media_counts": {}
+              }
+            """
+        )
+        let zeroOverview = try JSONDecoder().decode(OverviewResponse.self, from: Data(zeroTodayJSON.utf8))
+        let zeroSnap = WidgetSnapshot.from(overview: zeroOverview)
+        #expect(zeroSnap.todayJobs == 0)
+        #expect(zeroSnap.todayTokens == 0)
+        #expect(zeroSnap.mediaCounts.total == 0)
     }
 }

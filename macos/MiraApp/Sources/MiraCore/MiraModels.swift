@@ -395,6 +395,7 @@ public struct OverviewResponse: Codable, Sendable, Equatable {
     public let activeJobs: [ActiveJob]
     public let recentJobs: [OverviewRecentJob]?
     public let summary: OverviewSummary?
+    public let today: OverviewTodayStats?
 
     enum CodingKeys: String, CodingKey {
         case version
@@ -405,6 +406,7 @@ public struct OverviewResponse: Codable, Sendable, Equatable {
         case activeJobs = "active_jobs"
         case recentJobs = "recent_jobs"
         case summary
+        case today
     }
 }
 

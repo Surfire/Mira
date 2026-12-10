@@ -9,10 +9,16 @@ private extension NSToolbarItem.Identifier {
     static let miraSettings = NSToolbarItem.Identifier("io.mira.studio.toolbar.settings")
 }
 
-/// Subclass of `WKWebView` that accepts dropped local image/audio files anywhere in the Studio window
-/// and routes them through `FileDropRouter` to `window.__miraReceiveDrop`.
+/// Subclass of `WKWebView` that delegates drops to Web Studio's native DOM handlers once loaded,
+/// falling back to `FileDropRouter` -> `window.__miraReceiveDrop` when the live page is not ready.
 @MainActor
 final class MiraStudioWebView: WKWebView {
+    enum DropRoute: Equatable {
+        case passToWeb
+        case handleNatively([URL])
+    }
+
+    var shouldPassDropsToWeb: (() -> Bool)?
     var onReceiveDroppedFileURLs: (([URL]) -> Void)?
 
     override init(frame: CGRect, configuration: WKWebViewConfiguration) {
@@ -25,20 +31,31 @@ final class MiraStudioWebView: WKWebView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        if !extractSupportedFileURLs(from: sender.draggingPasteboard).isEmpty {
-            return .copy
+    func resolveDropRoute(for pasteboard: NSPasteboard) -> DropRoute {
+        if shouldPassDropsToWeb?() == true {
+            return .passToWeb
         }
-        return super.draggingEntered(sender)
+        let urls = extractSupportedFileURLs(from: pasteboard)
+        return urls.isEmpty ? .passToWeb : .handleNatively(urls)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        switch resolveDropRoute(for: sender.draggingPasteboard) {
+        case .handleNatively:
+            return .copy
+        case .passToWeb:
+            return super.draggingEntered(sender)
+        }
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        let urls = extractSupportedFileURLs(from: sender.draggingPasteboard)
-        if !urls.isEmpty {
+        switch resolveDropRoute(for: sender.draggingPasteboard) {
+        case let .handleNatively(urls):
             onReceiveDroppedFileURLs?(urls)
             return true
+        case .passToWeb:
+            return super.performDragOperation(sender)
         }
-        return super.performDragOperation(sender)
     }
 
     private func extractSupportedFileURLs(from pasteboard: NSPasteboard) -> [URL] {
@@ -71,12 +88,14 @@ public final class AppWindowManager: NSObject {
 
     public private(set) var pendingViewTab: String?
     public private(set) var pendingJobId: String?
-    public private(set) var pendingDrop: DroppedFilePayload?
+    public private(set) var pendingDrops: [DroppedFilePayload] = []
+    public var pendingDrop: DroppedFilePayload? { pendingDrops.first }
     public private(set) var isStudioURLReady: Bool = false
 
     /// Test hooks for deterministic unit verification without requiring a live gateway.
     public var activeStreamCheckOverride: (() async -> Bool)?
     public var onStudioTeardownCompleted: (() -> Void)?
+    internal var studioWebViewForTesting: MiraStudioWebView? { webView }
 
     public init(
         store: MiraStore,
@@ -146,6 +165,16 @@ public final class AppWindowManager: NSObject {
         let baseScheme = baseURL.scheme?.lowercased() ?? "http"
         let basePort = baseURL.port ?? (baseScheme == "https" ? 443 : 80)
         return urlHost == baseHost && urlPort == basePort
+    }
+
+    /// Returns `true` if `WKWebView` should load `url` in-place; HTTP(S) URLs outside the exact
+    /// Studio host & port are handed off to the system browser instead.
+    nonisolated public static func shouldAllowInStudioNavigation(_ url: URL?, matching baseURL: URL) -> Bool {
+        guard let url else { return true }
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return true
+        }
+        return isStudioURL(url, matching: baseURL)
     }
 
     // MARK: - Studio Window (On-Demand WKWebView + 30s Warm Grace Period)
@@ -234,7 +263,8 @@ public final class AppWindowManager: NSObject {
     }
 
     public func handleDroppedFileURLs(_ urls: [URL]) {
-        guard let first = urls.first(where: { FileDropRouter.isSupportedFileURL($0) }) else {
+        let supportedURLs = urls.filter { FileDropRouter.isSupportedFileURL($0) }
+        guard let first = supportedURLs.first else {
             if let unsupported = urls.first {
                 store.showBanner(store.strings.bannerDropUnsupported(unsupported.lastPathComponent), tone: .warning)
             }
@@ -242,24 +272,30 @@ public final class AppWindowManager: NSObject {
         }
 
         Task { [weak self] in
-            let encoded: Result<DroppedFilePayload?, Error> = await Task.detached(priority: .userInitiated) {
-                Result { try FileDropRouter.encodeFile(at: first) }
+            let encoded: Result<[DroppedFilePayload], Error> = await Task.detached(priority: .userInitiated) {
+                Result { try FileDropRouter.encodeFiles(at: supportedURLs) }
             }.value
 
             guard let self else { return }
             switch encoded {
-            case let .success(.some(payload)):
-                self.pendingDrop = payload
-                let targetTab = payload.kind == .audio ? "voice" : "image"
+            case let .success(payloads) where !payloads.isEmpty:
+                let firstPayload = payloads[0]
+                self.pendingDrops = payloads
+                // Audio drops route to Voice ASR; image drops preserve active Chat/Video/Image view
+                // and let `window.__miraReceiveDrop` handle view routing without kicking users off Chat/Video.
+                let targetTab: String? = firstPayload.kind == .audio ? "voice" : nil
                 self.openStudio(viewTab: targetTab)
                 if self.isStudioURLReady {
                     self.flushPendingStudioActions()
                 }
+                let filenameLabel = payloads.count == 1
+                    ? firstPayload.filename
+                    : "\(firstPayload.filename) (+\(payloads.count - 1))"
                 self.store.showBanner(
-                    self.store.strings.bannerDropRouted(kind: payload.kind.rawValue, filename: payload.filename),
+                    self.store.strings.bannerDropRouted(kind: firstPayload.kind.rawValue, filename: filenameLabel),
                     tone: .success
                 )
-            case .success(nil):
+            case .success:
                 self.store.showBanner(self.store.strings.bannerDropUnsupported(first.lastPathComponent), tone: .warning)
             case let .failure(err):
                 self.store.showBanner(err.localizedDescription, tone: .error)
@@ -437,7 +473,8 @@ public final class AppWindowManager: NSObject {
             )
         )
 
-        let tokenJSON = FileDropRouter.jsonLiteral(store.config.apiKey)
+        // Same-origin Studio requests authenticate automatically via the gateway's
+        // `HttpOnly; SameSite=Strict` `mira_session` cookie — never inject plaintext `api_key` into the DOM.
         let shellScript = """
         (function() {
           try {
@@ -450,11 +487,6 @@ public final class AppWindowManager: NSObject {
                 html.mira-macos-app .canvas { padding-top: 40px; }
               `;
               document.head.insertBefore(style, document.head.firstChild);
-            }
-            const input = document.getElementById('api-key-input');
-            const cfgToken = \(tokenJSON);
-            if (input && cfgToken && (!input.value || input.value === 'splash')) {
-              input.value = cfgToken;
             }
           } catch (_) {}
         })();
@@ -469,6 +501,9 @@ public final class AppWindowManager: NSObject {
         wv.uiDelegate = self
         wv.allowsBackForwardNavigationGestures = false
         wv.setValue(false, forKey: "drawsBackground")
+        wv.shouldPassDropsToWeb = { [weak self] in
+            self?.isStudioURLReady == true
+        }
         wv.onReceiveDroppedFileURLs = { [weak self] urls in
             self?.handleDroppedFileURLs(urls)
         }
@@ -482,6 +517,7 @@ public final class AppWindowManager: NSObject {
         dragStrip = nil
         isStudioURLReady = false
         guard let wv = webView else { return }
+        wv.shouldPassDropsToWeb = nil
         wv.onReceiveDroppedFileURLs = nil
         wv.stopLoading()
         wv.pauseAllMediaPlayback(completionHandler: nil)
@@ -502,7 +538,7 @@ public final class AppWindowManager: NSObject {
         }
         pendingViewTab = nil
         pendingJobId = nil
-        pendingDrop = nil
+        pendingDrops = []
         onStudioTeardownCompleted?()
     }
 
@@ -538,10 +574,10 @@ public final class AppWindowManager: NSObject {
             pendingViewTab = nil
         }
 
-        if let drop = pendingDrop {
-            let script = FileDropRouter.jsDispatchScript(for: drop)
+        if !pendingDrops.isEmpty {
+            let script = FileDropRouter.jsDispatchScript(for: pendingDrops)
             webView?.evaluateJavaScript(script, completionHandler: nil)
-            pendingDrop = nil
+            pendingDrops = []
         }
     }
 
@@ -672,13 +708,9 @@ extension AppWindowManager: WKNavigationDelegate {
         guard let url = navigationAction.request.url else {
             return .allow
         }
-        if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
-            let host = url.host?.lowercased() ?? ""
-            let isLocal = host == "127.0.0.1" || host == "localhost" || host == "::1" || host == store.config.host.lowercased()
-            if !isLocal {
-                NSWorkspace.shared.open(url)
-                return .cancel
-            }
+        if !Self.shouldAllowInStudioNavigation(url, matching: store.config.baseURL) {
+            NSWorkspace.shared.open(url)
+            return .cancel
         }
         return .allow
     }

@@ -31,9 +31,14 @@ public enum FileDropError: LocalizedError, Sendable, Equatable {
     }
 }
 
-/// Routes dropped local image/audio files into Studio's `window.__miraReceiveDrop(kind, dataUrl, filename)` bridge.
+/// Routes dropped local image/audio files into Studio's `window.__miraReceiveDrop(kind, dataUrlOrList, filename)` bridge.
 public enum FileDropRouter {
     public static let defaultMaxBytes = 50 * 1024 * 1024
+
+    private struct JSBatchItem: Encodable {
+        let dataUrl: String
+        let filename: String
+    }
 
     private static let imageMimeByExt: [String: String] = [
         "png": "image/png",
@@ -52,6 +57,8 @@ public enum FileDropRouter {
         "wav": "audio/wav",
         "mp3": "audio/mpeg",
         "m4a": "audio/mp4",
+        "mp4": "video/mp4",
+        "mov": "video/quicktime",
         "flac": "audio/flac",
         "ogg": "audio/ogg",
         "aac": "audio/aac",
@@ -97,6 +104,36 @@ public enum FileDropRouter {
         )
     }
 
+    /// Reads and base64-encodes a homogeneous batch of local image or audio files.
+    /// The first supported URL determines the batch kind: multiple images are preserved in order,
+    /// while audio/video ASR drops encode the primary supported file.
+    public static func encodeFiles(at urls: [URL], maxBytes: Int = defaultMaxBytes) throws -> [DroppedFilePayload] {
+        let supported: [(url: URL, kind: DroppedFileKind)] = urls.compactMap { url in
+            guard url.isFileURL, let match = classify(url: url) else { return nil }
+            return (url, match.kind)
+        }
+        guard let primaryKind = supported.first?.kind else {
+            return []
+        }
+
+        let matchingURLs: [URL]
+        switch primaryKind {
+        case .image:
+            matchingURLs = supported.filter { $0.kind == .image }.map(\.url)
+        case .audio:
+            matchingURLs = supported.first(where: { $0.kind == .audio }).map { [$0.url] } ?? []
+        }
+
+        var payloads: [DroppedFilePayload] = []
+        payloads.reserveCapacity(matchingURLs.count)
+        for url in matchingURLs {
+            if let payload = try encodeFile(at: url, maxBytes: maxBytes) {
+                payloads.append(payload)
+            }
+        }
+        return payloads
+    }
+
     /// Builds a safe JavaScript snippet invoking `window.__miraReceiveDrop(kind, dataUrl, filename)`.
     public static func jsDispatchScript(for payload: DroppedFilePayload) -> String {
         let kindJSON = jsonLiteral(payload.kind.rawValue)
@@ -106,6 +143,37 @@ public enum FileDropRouter {
         (function() {
           if (typeof window.__miraReceiveDrop === 'function') {
             window.__miraReceiveDrop(\(kindJSON), \(dataJSON), \(nameJSON));
+            return true;
+          }
+          return false;
+        })();
+        """
+    }
+
+    /// Builds a safe JavaScript snippet dispatching a single file or multi-image batch to
+    /// `window.__miraReceiveDrop`. Multiple images are sent as `[{ dataUrl, filename }, ...]`.
+    public static func jsDispatchScript(for payloads: [DroppedFilePayload]) -> String {
+        guard let first = payloads.first else {
+            return "(function() { return false; })();"
+        }
+        if payloads.count == 1 || first.kind != .image {
+            return jsDispatchScript(for: first)
+        }
+
+        let items = payloads.map { JSBatchItem(dataUrl: $0.dataURL, filename: $0.filename) }
+        let itemsJSON: String
+        if let data = try? JSONEncoder().encode(items),
+           let encoded = String(data: data, encoding: .utf8)
+        {
+            itemsJSON = encoded
+        } else {
+            itemsJSON = "[]"
+        }
+        let kindJSON = jsonLiteral(first.kind.rawValue)
+        return """
+        (function() {
+          if (typeof window.__miraReceiveDrop === 'function') {
+            window.__miraReceiveDrop(\(kindJSON), \(itemsJSON));
             return true;
           }
           return false;

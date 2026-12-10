@@ -65,6 +65,33 @@ public struct WidgetMediaCounts: Codable, Sendable, Equatable {
     }
 }
 
+/// Rolling 24-hour ("today") aggregate returned by `/api/overview`,
+/// matching the exact semantics of `~/.local/share/mira/widget-snapshot.json`.
+public struct OverviewTodayStats: Codable, Sendable, Equatable {
+    public let jobs: Int
+    public let tokens: Int
+    public let mediaCounts: WidgetMediaCounts
+
+    enum CodingKeys: String, CodingKey {
+        case jobs
+        case tokens
+        case mediaCounts = "media_counts"
+    }
+
+    public init(jobs: Int = 0, tokens: Int = 0, mediaCounts: WidgetMediaCounts = WidgetMediaCounts()) {
+        self.jobs = jobs
+        self.tokens = tokens
+        self.mediaCounts = mediaCounts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.jobs = try c.decodeIfPresent(Int.self, forKey: .jobs) ?? 0
+        self.tokens = try c.decodeIfPresent(Int.self, forKey: .tokens) ?? 0
+        self.mediaCounts = try c.decodeIfPresent(WidgetMediaCounts.self, forKey: .mediaCounts) ?? WidgetMediaCounts()
+    }
+}
+
 /// Compact job record emitted inside `widget-snapshot.json` (`recent_jobs`, top 4).
 public struct WidgetRecentJob: Codable, Sendable, Equatable, Identifiable {
     public let id: String
@@ -274,25 +301,43 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
                 )
             }
 
-        var imageCount = 0
-        var videoCount = 0
-        var musicCount = 0
-        var voiceCount = 0
-        if let modalities = overview.summary?.byModality {
-            for item in modalities {
-                switch item.modality.lowercased() {
-                case "image":
-                    imageCount += item.succeededJobs
-                case "video":
-                    videoCount += item.succeededJobs
-                case "music":
-                    musicCount += item.succeededJobs
-                case "tts", "asr", "voice":
-                    voiceCount += item.succeededJobs
-                default:
-                    break
+        let todayJobs: Int
+        let todayTokens: Int
+        let mediaCounts: WidgetMediaCounts
+
+        if let today = overview.today {
+            todayJobs = today.jobs
+            todayTokens = today.tokens
+            mediaCounts = today.mediaCounts
+        } else {
+            var imageCount = 0
+            var videoCount = 0
+            var musicCount = 0
+            var voiceCount = 0
+            if let modalities = overview.summary?.byModality {
+                for item in modalities {
+                    switch item.modality.lowercased() {
+                    case "image":
+                        imageCount += item.succeededJobs
+                    case "video":
+                        videoCount += item.succeededJobs
+                    case "music":
+                        musicCount += item.succeededJobs
+                    case "tts", "asr", "voice":
+                        voiceCount += item.succeededJobs
+                    default:
+                        break
+                    }
                 }
             }
+            todayJobs = overview.summary?.last24hJobs ?? overview.summary?.totalJobs ?? 0
+            todayTokens = overview.summary?.totalCompletionTokens ?? 0
+            mediaCounts = WidgetMediaCounts(
+                image: imageCount,
+                video: videoCount,
+                music: musicCount,
+                voice: voiceCount
+            )
         }
 
         let recent: [WidgetRecentJob] = (overview.recentJobs ?? []).prefix(4).map {
@@ -313,14 +358,9 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
             wsl: overview.telemetry.wsl,
             colab: overview.telemetry.colab,
             loadedModels: loaded,
-            todayJobs: overview.summary?.last24hJobs ?? overview.summary?.totalJobs ?? 0,
-            todayTokens: overview.summary?.totalCompletionTokens ?? 0,
-            mediaCounts: WidgetMediaCounts(
-                image: imageCount,
-                video: videoCount,
-                music: musicCount,
-                voice: voiceCount
-            ),
+            todayJobs: todayJobs,
+            todayTokens: todayTokens,
+            mediaCounts: mediaCounts,
             recentJobs: recent,
             isOnline: true
         )
