@@ -749,6 +749,9 @@ html, body {
 .chart-axis-text.is-green {
   fill: var(--green);
 }
+.chart-axis-text.is-amber {
+  fill: var(--amber);
+}
 
 .chart-bar-label {
   fill: var(--text-secondary);

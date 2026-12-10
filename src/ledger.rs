@@ -1,10 +1,11 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, SecondsFormat, Utc};
 use parking_lot::Mutex;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -319,51 +320,94 @@ impl Ledger {
     }
 
     pub fn overview_charts(&self) -> Result<OverviewCharts> {
+        const OVERVIEW_MEMORY_WINDOW_HOURS: i64 = 2;
+        const OVERVIEW_MEMORY_MAX_POINTS_PER_NODE: usize = 60;
+        const OVERVIEW_MEMORY_SCAN_LIMIT: i64 = 4000;
+
         let conn = self.read_conn.lock();
 
-        let mut node_stmt = conn.prepare_cached(
-            "WITH RECURSIVE nodes(n) AS (
-                 SELECT MIN(node) FROM telemetry_samples WHERE node IS NOT NULL
-                 UNION ALL
-                 SELECT (SELECT MIN(node) FROM telemetry_samples WHERE node > n)
-                 FROM nodes
-                 WHERE n IS NOT NULL
-             )
-             SELECT n FROM nodes WHERE n IS NOT NULL",
-        )?;
-        let nodes: Vec<String> = node_stmt
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        // Anchor all nodes to one shared recent window based on the freshest sample so
+        // sparse nodes (e.g. on-demand WSL probes) never stretch the X-axis across days
+        // and crush continuously sampled nodes (e.g. Mac every 20s) into a thin sliver.
+        let latest_ts: Option<String> = conn
+            .prepare_cached("SELECT ts FROM telemetry_samples ORDER BY ts DESC LIMIT 1")?
+            .query_row([], |row| row.get(0))
+            .optional()?;
 
-        let mut mem_stmt = conn.prepare_cached(
-            "SELECT id, ts, node, mem_used_mb, mem_total_mb, gpu_util_pct
-             FROM telemetry_samples
-             WHERE node = ?1
-             ORDER BY id DESC
-             LIMIT 60",
-        )?;
-        let mut keyed_series: Vec<(i64, MemorySeriesPoint)> = Vec::new();
-        for node in &nodes {
-            let mut mem_rows = mem_stmt.query(params![node])?;
-            while let Some(row) = mem_rows.next()? {
+        let mut per_node: BTreeMap<String, Vec<(i64, i64, MemorySeriesPoint)>> = BTreeMap::new();
+        if let Some(latest_ts_str) = latest_ts {
+            let cutoff_dt = DateTime::parse_from_rfc3339(&latest_ts_str).ok().map(|dt| {
+                dt.with_timezone(&Utc) - chrono::Duration::hours(OVERVIEW_MEMORY_WINDOW_HOURS)
+            });
+
+            let mut collect_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
                 let id: i64 = row.get(0)?;
+                let ts: String = row.get(1)?;
+                let node: String = row.get(2)?;
                 let used_mb: f64 = row.get(3)?;
                 let total_mb: f64 = row.get(4)?;
-                keyed_series.push((
+                let gpu_util_pct: Option<f64> = row.get(5)?;
+                let parsed_dt = DateTime::parse_from_rfc3339(&ts)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&Utc));
+                if let (Some(cut), Some(dt)) = (cutoff_dt, parsed_dt)
+                    && dt < cut
+                {
+                    return Ok(());
+                }
+                let sort_ts_ms = parsed_dt.map(|dt| dt.timestamp_millis()).unwrap_or(0);
+                per_node.entry(node.clone()).or_default().push((
+                    sort_ts_ms,
                     id,
                     MemorySeriesPoint {
-                        ts: row.get(1)?,
-                        node: row.get(2)?,
+                        ts,
+                        node,
                         used_gb: ((used_mb / 1024.0) * 100.0).round() / 100.0,
                         total_gb: ((total_mb / 1024.0) * 100.0).round() / 100.0,
-                        gpu_util_pct: row.get(5)?,
+                        gpu_util_pct,
                     },
                 ));
+                Ok(())
+            };
+
+            if let Some(cut) = cutoff_dt {
+                let cutoff_str = cut.to_rfc3339_opts(SecondsFormat::Secs, false);
+                let mut mem_stmt = conn.prepare_cached(
+                    "SELECT id, ts, node, mem_used_mb, mem_total_mb, gpu_util_pct
+                     FROM telemetry_samples
+                     WHERE ts >= ?1
+                     ORDER BY ts DESC
+                     LIMIT ?2",
+                )?;
+                let mut mem_rows =
+                    mem_stmt.query(params![cutoff_str, OVERVIEW_MEMORY_SCAN_LIMIT])?;
+                while let Some(row) = mem_rows.next()? {
+                    collect_row(row)?;
+                }
+            } else {
+                let mut mem_stmt = conn.prepare_cached(
+                    "SELECT id, ts, node, mem_used_mb, mem_total_mb, gpu_util_pct
+                     FROM telemetry_samples
+                     ORDER BY id DESC
+                     LIMIT 120",
+                )?;
+                let mut mem_rows = mem_stmt.query([])?;
+                while let Some(row) = mem_rows.next()? {
+                    collect_row(row)?;
+                }
             }
         }
-        keyed_series.sort_by_key(|(id, _)| *id);
-        let memory_series: Vec<MemorySeriesPoint> =
-            keyed_series.into_iter().map(|(_, p)| p).collect();
+
+        let mut merged: Vec<(i64, i64, MemorySeriesPoint)> = Vec::new();
+        for (_node, mut pts) in per_node {
+            pts.sort_by_key(|(ts_ms, id, _)| (*ts_ms, *id));
+            merged.extend(downsample_memory_series(
+                pts,
+                OVERVIEW_MEMORY_MAX_POINTS_PER_NODE,
+            ));
+        }
+        merged.sort_by_key(|(ts_ms, id, _)| (*ts_ms, *id));
+        let memory_series: Vec<MemorySeriesPoint> = merged.into_iter().map(|(_, _, p)| p).collect();
 
         let mut llm_stmt = conn.prepare_cached(
             "SELECT id, created_at, tok_per_sec, ttft_ms, COALESCE(completion_tokens, 0)
@@ -501,6 +545,37 @@ impl Ledger {
             .await
             .context("ledger overview_charts blocking task failed")?
     }
+}
+
+fn downsample_memory_series(
+    pts: Vec<(i64, i64, MemorySeriesPoint)>,
+    max_points: usize,
+) -> Vec<(i64, i64, MemorySeriesPoint)> {
+    let n = pts.len();
+    if n <= max_points || max_points < 3 {
+        return pts;
+    }
+    let mut out = Vec::with_capacity(max_points);
+    out.push(pts[0].clone());
+    let middle_len = n - 2;
+    let buckets = max_points - 2;
+    for b in 0..buckets {
+        let start = 1 + (b * middle_len) / buckets;
+        let end = 1 + ((b + 1) * middle_len) / buckets;
+        let slice = &pts[start..end];
+        let best = slice
+            .iter()
+            .max_by(|a, b| {
+                a.2.used_gb
+                    .total_cmp(&b.2.used_gb)
+                    .then_with(|| a.0.cmp(&b.0))
+                    .then_with(|| a.1.cmp(&b.1))
+            })
+            .unwrap_or(&pts[start]);
+        out.push(best.clone());
+    }
+    out.push(pts[n - 1].clone());
+    out
 }
 
 fn query_list_jobs(
@@ -1399,6 +1474,113 @@ mod tests {
         assert_eq!(bundle.today.jobs, wstats.today_jobs);
         assert_eq!(bundle.today.tokens, wstats.today_tokens);
         assert_eq!(bundle.today.media_counts, wstats.media_counts);
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+    }
+
+    #[tokio::test]
+    async fn overview_charts_aligns_nodes_to_unified_2h_window_and_preserves_peaks() {
+        let tmp =
+            std::env::temp_dir().join(format!("mira_charts_window_{}.db", uuid::Uuid::new_v4()));
+        let ledger = Ledger::open(&tmp).expect("open ledger");
+        let now = Utc::now();
+
+        // Stale WSL samples from 24h ago must NOT pollute the 2h overview window
+        for i in 0..10i64 {
+            ledger.record_telemetry_async(TelemetrySample {
+                ts: (now - chrono::Duration::hours(24) + chrono::Duration::minutes(i)).to_rfc3339(),
+                node: "wsl_cuda".into(),
+                mem_used_mb: 12_288.0,
+                mem_total_mb: 16_384.0,
+                gpu_util_pct: Some(85.0),
+                temp_c: None,
+                power_w: None,
+            });
+        }
+
+        // Dense Mac samples over the last 2h (120 points, 1/min) including a sharp 112 GB spike
+        for i in 0..120i64 {
+            let mem_used_mb = if i == 47 {
+                112.0 * 1024.0
+            } else {
+                (48.0 + (i % 10) as f64) * 1024.0
+            };
+            ledger.record_telemetry_async(TelemetrySample {
+                ts: (now - chrono::Duration::minutes(119 - i)).to_rfc3339(),
+                node: "mac_local".into(),
+                mem_used_mb,
+                mem_total_mb: 128.0 * 1024.0,
+                gpu_util_pct: None,
+                temp_c: None,
+                power_w: None,
+            });
+        }
+
+        // Recent WSL burst 45 minutes ago (6 samples) inside the 2h window
+        for i in 0..6i64 {
+            ledger.record_telemetry_async(TelemetrySample {
+                ts: (now - chrono::Duration::minutes(45 - i)).to_rfc3339(),
+                node: "wsl_cuda".into(),
+                mem_used_mb: (4.0 + i as f64 * 2.3) * 1024.0,
+                mem_total_mb: 16.0 * 1024.0,
+                gpu_util_pct: Some(70.0),
+                temp_c: None,
+                power_w: None,
+            });
+        }
+
+        ledger.shutdown().await;
+        let charts = ledger.overview_charts().unwrap();
+
+        let mac_points: Vec<_> = charts
+            .memory_series
+            .iter()
+            .filter(|p| p.node == "mac_local")
+            .collect();
+        let wsl_points: Vec<_> = charts
+            .memory_series
+            .iter()
+            .filter(|p| p.node == "wsl_cuda")
+            .collect();
+
+        // Downsampled cleanly to 60 points while preserving the 112 GB spike and chronological order
+        assert_eq!(mac_points.len(), 60);
+        assert!(
+            mac_points.iter().any(|p| (p.used_gb - 112.0).abs() < 0.05),
+            "expected peak-preserving downsampler to keep 112 GB spike"
+        );
+        for w in mac_points.windows(2) {
+            assert!(w[0].ts < w[1].ts, "mac points must stay strictly ordered");
+        }
+
+        // Only the 6 recent WSL samples survive; the 10 stale 24h-old outliers are excluded
+        assert_eq!(wsl_points.len(), 6);
+        assert!(wsl_points[0].ts >= mac_points[0].ts);
+
+        // Verify window query uses idx_telemetry_ts without full-table scans
+        {
+            let conn = Connection::open(&tmp).unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN SELECT id, ts, node, mem_used_mb, mem_total_mb, gpu_util_pct
+                     FROM telemetry_samples
+                     WHERE ts >= '2026-01-01T00:00:00+00:00'
+                     ORDER BY ts DESC
+                     LIMIT 4000",
+                )
+                .unwrap();
+            let plan: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(
+                plan.iter().any(|p| p.contains("idx_telemetry_ts")),
+                "expected idx_telemetry_ts in query plan, got {plan:?}"
+            );
+        }
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(tmp.with_extension("db-wal"));

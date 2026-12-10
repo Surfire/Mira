@@ -18,6 +18,85 @@ function fmtShortClock(ms) {
   return `${hh}:${mm}`;
 }
 
+function fmtChartTick(ms, spanTs) {
+  if (!ms) return "";
+  if (spanTs > 12 * 3600_000) {
+    const d = new Date(ms);
+    const mo = String(d.getMonth() + 1).padStart(2, "0");
+    const da = String(d.getDate()).padStart(2, "0");
+    return `${mo}/${da} ${fmtShortClock(ms)}`;
+  }
+  return fmtShortClock(ms);
+}
+
+function fmtWindowLabel(spanTs) {
+  if (!spanTs || spanTs <= 0) return "GB";
+  const mins = Math.max(1, Math.round(spanTs / 60_000));
+  if (mins >= 90) {
+    const n = Math.round(mins / 60);
+    return t("charts.window_hours", { n }, `近 ${n} 小时`);
+  }
+  return t("charts.window_mins", { n: mins }, `近 ${mins} 分钟`);
+}
+
+function computeNiceGbMax(pts, minCeiling = 4) {
+  if (!pts.length) return minCeiling;
+  const maxVal = Math.max(...pts.map((p) => p.val), 0);
+  const maxTotal = Math.max(...pts.map((p) => p.total || 0), 0);
+  const niceTotal = maxTotal > 0 ? Math.ceil(maxTotal / 2) * 2 : 0;
+  const padded = Math.max(maxVal * 1.15, minCeiling);
+  if (niceTotal >= minCeiling && maxVal <= niceTotal && padded >= niceTotal * 0.92) {
+    return niceTotal;
+  }
+  const step = padded > 48 ? 16 : padded > 16 ? 8 : padded > 6 ? 4 : 2;
+  const rounded = Math.max(minCeiling, Math.ceil(padded / step) * step);
+  return niceTotal >= minCeiling && maxVal <= niceTotal ? Math.min(rounded, niceTotal) : rounded;
+}
+
+function splitCoordsByGap(coords, spanTs) {
+  if (!coords.length) return [];
+  if (coords.length === 1) return [coords];
+  const gapThresholdMs = spanTs > 0 ? Math.max(8 * 60_000, spanTs * 0.12) : Infinity;
+  const segments = [];
+  let current = [coords[0]];
+  for (let i = 1; i < coords.length; i++) {
+    const prevTs = coords[i - 1].pt.ts;
+    const curTs = coords[i].pt.ts;
+    if (prevTs > 0 && curTs > 0 && curTs - prevTs > gapThresholdMs) {
+      segments.push(current);
+      current = [coords[i]];
+    } else {
+      current.push(coords[i]);
+    }
+  }
+  segments.push(current);
+  return segments;
+}
+
+function buildSegmentedPaths(coords, baselineY, spanTs) {
+  const segments = splitCoordsByGap(coords, spanTs);
+  const lineParts = [];
+  const areaParts = [];
+  const isolatedPoints = [];
+  for (const seg of segments) {
+    if (seg.length === 1) {
+      isolatedPoints.push(seg[0]);
+      continue;
+    }
+    const pts = seg.map((c) => [c.x, c.y]);
+    const lineD = monotoneCubicPath(pts);
+    if (lineD) lineParts.push(lineD);
+    const areaD = buildAreaPath(lineD, pts, baselineY);
+    if (areaD) areaParts.push(areaD);
+  }
+  return {
+    segments,
+    lineD: lineParts.join(" "),
+    areaD: areaParts.join(" "),
+    isolatedPoints,
+  };
+}
+
 /**
  * Fritsch-Carlson Monotone Cubic Hermite spline -> SVG cubic Bezier path.
  * Smooth, publication-grade curves with zero overshoot.
@@ -88,6 +167,23 @@ function buildAreaPath(lineD, points, baselineY) {
   return `${lineD} L ${lastX} ${baselineY.toFixed(1)} L ${firstX} ${baselineY.toFixed(1)} Z`;
 }
 
+function positionTooltipWithinPlot(container, tip, xSvg, W, L, R) {
+  const cw = container.clientWidth;
+  if (!cw) {
+    const pctX = Math.max(16, Math.min(84, (xSvg / W) * 100));
+    tip.style.left = `${pctX}%`;
+    return;
+  }
+  const halfTip = (tip.offsetWidth || 120) / 2;
+  const plotLeft = (L / W) * cw;
+  const plotRight = (R / W) * cw;
+  const rawPx = (xSvg / W) * cw;
+  const fitsInsidePlot = plotRight - plotLeft >= halfTip * 2 + 4;
+  const minPx = fitsInsidePlot ? plotLeft + halfTip + 2 : Math.min(cw / 2, halfTip + 4);
+  const maxPx = fitsInsidePlot ? plotRight - halfTip - 2 : Math.max(cw / 2, cw - halfTip - 4);
+  tip.style.left = `${Math.max(minPx, Math.min(maxPx, rawPx)).toFixed(1)}px`;
+}
+
 function attachHoverCrosshair(container, svg, { L, R, T, B, W, points, formatTooltip }) {
   if (!svg || !points.length) return;
   const ns = "http://www.w3.org/2000/svg";
@@ -145,8 +241,7 @@ function attachHoverCrosshair(container, svg, { L, R, T, B, W, points, formatToo
 
     tip.innerHTML = formatTooltip(best);
     tip.classList.remove("hidden");
-    const pctX = Math.max(16, Math.min(84, (best.x / W) * 100));
-    tip.style.left = `${pctX}%`;
+    positionTooltipWithinPlot(container, tip, best.x, W, L, R);
   });
 
   svg.addEventListener("mouseleave", hide);
@@ -168,9 +263,11 @@ function findNearestCoordByTs(coords, targetTs, fallbackRelX, useTs) {
 
 /**
  * Pure geometry builder for the Memory/VRAM chart: normalizes X coordinates
- * strictly by real timestamps `[minTs, maxTs]` across both Mac & WSL series.
+ * strictly by real timestamps `[minTs, maxTs]` across both Mac & WSL series,
+ * and scales Mac RAM (left axis) and WSL VRAM (right axis) independently so
+ * 16 GB VRAM bursts are never crushed against 128 GB unified memory.
  */
-export function buildMemoryChartModel(series, { L = 34, R = 332, T = 10, B = 100 } = {}) {
+export function buildMemoryChartModel(series, { L = 34, R, T = 10, B = 100 } = {}) {
   const rows = Array.isArray(series) ? series : [];
   const macPts = rows
     .filter((r) => /mac|local|apple/i.test(String(r.node || "")))
@@ -181,10 +278,15 @@ export function buildMemoryChartModel(series, { L = 34, R = 332, T = 10, B = 100
     .map((r) => ({ ts: parseChartTs(r.ts), val: Number(r.used_gb) || 0, total: Number(r.total_gb) || 0 }))
     .sort((a, b) => a.ts - b.ts);
 
-  const allVals = [...macPts, ...wslPts].map((p) => p.val);
-  const maxVal = allVals.length ? Math.max(...allVals, 1) : 1;
-  const maxY = Math.max(8, Math.ceil((maxVal * 1.18) / 8) * 8);
-  const plotW = R - L;
+  const hasMac = macPts.length > 0;
+  const hasWsl = wslPts.length > 0;
+  const dualAxis = hasMac && hasWsl;
+  const resolvedR = R ?? (dualAxis ? 304 : 332);
+
+  const maxMacY = computeNiceGbMax(macPts, 8);
+  const maxWslY = computeNiceGbMax(wslPts, 4);
+  const maxY = hasMac ? maxMacY : maxWslY;
+  const plotW = resolvedR - L;
   const plotH = B - T;
 
   const allTs = [...macPts, ...wslPts].map((p) => p.ts).filter((ts) => ts > 0).sort((a, b) => a - b);
@@ -192,7 +294,7 @@ export function buildMemoryChartModel(series, { L = 34, R = 332, T = 10, B = 100
   const maxTs = allTs.length ? allTs[allTs.length - 1] : 0;
   const spanTs = maxTs - minTs;
 
-  const mapCoords = (pts) =>
+  const mapCoords = (pts, axisMax) =>
     pts.map((p, i) => {
       let x;
       if (allTs.length > 0 && p.ts > 0) {
@@ -200,30 +302,39 @@ export function buildMemoryChartModel(series, { L = 34, R = 332, T = 10, B = 100
       } else {
         x = pts.length === 1 ? L + plotW / 2 : L + (i / (pts.length - 1)) * plotW;
       }
-      const y = B - Math.min(1, Math.max(0, p.val / maxY)) * plotH;
+      const y = B - Math.min(1, Math.max(0, p.val / axisMax)) * plotH;
       return { x, y, pt: p };
     });
 
+  const macCoords = mapCoords(macPts, maxMacY);
+  const wslCoords = mapCoords(wslPts, maxWslY);
+
   return {
     L,
-    R,
+    R: resolvedR,
     T,
     B,
     plotW,
     plotH,
+    dualAxis,
     maxY,
+    maxMacY,
+    maxWslY,
     minTs,
     maxTs,
     spanTs,
     macPts,
     wslPts,
-    macCoords: mapCoords(macPts),
-    wslCoords: mapCoords(wslPts),
+    macCoords,
+    wslCoords,
+    macSegments: splitCoordsByGap(macCoords, spanTs),
+    wslSegments: splitCoordsByGap(wslCoords, spanTs),
   };
 }
 
 /**
- * Resolve hovered X coordinate to the closest timestamped Mac and WSL samples independently.
+ * Resolve hovered X coordinate to the closest timestamped Mac and WSL samples independently,
+ * rejecting samples separated by multi-minute idle gaps so hover dots never jump across voids.
  */
 export function matchMemoryHoverAtX(relX, model) {
   const { L, R, plotW, minTs, spanTs, macCoords, wslCoords } = model;
@@ -232,21 +343,19 @@ export function matchMemoryHoverAtX(relX, model) {
   const clampedX = Math.max(L, Math.min(R, relX));
   const useTs = spanTs > 0 && minTs > 0;
   const targetTs = useTs ? minTs + ((clampedX - L) / plotW) * spanTs : minTs;
-  const tol = useTs ? Math.max(90_000, Math.min(300_000, spanTs * 0.08)) : Infinity;
+  const tol = useTs ? Math.max(60_000, Math.min(180_000, spanTs * 0.035)) : Infinity;
 
-  const withinSpan = (coords, ts) => {
-    if (!coords.length) return false;
-    if (!useTs) return true;
-    const firstTs = coords[0].pt.ts;
-    const lastTs = coords[coords.length - 1].pt.ts;
-    if (!firstTs || !lastTs) return true;
-    return ts >= firstTs - tol && ts <= lastTs + tol;
+  const nearestWithinTol = (coords, ts, fallbackX) => {
+    const candidate = findNearestCoordByTs(coords, ts, fallbackX, useTs);
+    if (!candidate) return null;
+    if (!useTs || !candidate.pt.ts) return candidate;
+    return Math.abs(candidate.pt.ts - ts) <= tol ? candidate : null;
   };
 
-  let mac = withinSpan(macCoords, targetTs) ? findNearestCoordByTs(macCoords, targetTs, clampedX, useTs) : null;
-  let wsl = withinSpan(wslCoords, targetTs) ? findNearestCoordByTs(wslCoords, targetTs, clampedX, useTs) : null;
+  let mac = nearestWithinTol(macCoords, targetTs, clampedX);
+  let wsl = nearestWithinTol(wslCoords, targetTs, clampedX);
 
-  // If mouse is in an empty gap between two non-overlapping spans, snap to the nearest overall point
+  // If mouse is inside an empty gap where neither series has a nearby sample, snap to nearest overall
   if (!mac && !wsl) {
     const all = [...macCoords.map((c) => ({ side: "mac", c })), ...wslCoords.map((c) => ({ side: "wsl", c }))];
     let best = all[0];
@@ -260,14 +369,10 @@ export function matchMemoryHoverAtX(relX, model) {
     }
     if (best.side === "mac") {
       mac = best.c;
-      if (withinSpan(wslCoords, best.c.pt.ts)) {
-        wsl = findNearestCoordByTs(wslCoords, best.c.pt.ts, best.c.x, useTs);
-      }
+      wsl = nearestWithinTol(wslCoords, best.c.pt.ts, best.c.x);
     } else {
       wsl = best.c;
-      if (withinSpan(macCoords, best.c.pt.ts)) {
-        mac = findNearestCoordByTs(macCoords, best.c.pt.ts, best.c.x, useTs);
-      }
+      mac = nearestWithinTol(macCoords, best.c.pt.ts, best.c.x);
     }
   }
 
@@ -352,8 +457,7 @@ function attachMemoryHoverCrosshair(container, svg, { W, model, formatTooltip })
 
     tip.innerHTML = formatTooltip(matched);
     tip.classList.remove("hidden");
-    const pctX = Math.max(16, Math.min(84, (matched.x / W) * 100));
-    tip.style.left = `${pctX}%`;
+    positionTooltipWithinPlot(container, tip, matched.x, W, model.L, model.R);
   });
 
   svg.addEventListener("mouseleave", hide);
@@ -364,9 +468,9 @@ export function renderMemoryChart(series) {
   const pillsEl = $("chart-memory-pills");
   if (!el || !pillsEl) return;
 
-  const W = 340, H = 122, L = 34, R = 332, T = 10, B = 100;
-  const model = buildMemoryChartModel(series, { L, R, T, B });
-  const { macPts, wslPts, macCoords, wslCoords, maxY, minTs, maxTs } = model;
+  const W = 340, H = 122, L = 34, T = 10, B = 100;
+  const model = buildMemoryChartModel(series, { L, T, B });
+  const { R, dualAxis, macPts, wslPts, macCoords, wslCoords, maxMacY, maxWslY, maxY, minTs, maxTs, spanTs } = model;
 
   const pills = [];
   if (macPts.length) {
@@ -382,47 +486,85 @@ export function renderMemoryChart(series) {
     return;
   }
 
-  const macLine = monotoneCubicPath(macCoords.map((c) => [c.x, c.y]));
-  const wslLine = monotoneCubicPath(wslCoords.map((c) => [c.x, c.y]));
-  const macArea = buildAreaPath(macLine, macCoords.map((c) => [c.x, c.y]), B);
-  const wslArea = buildAreaPath(wslLine, wslCoords.map((c) => [c.x, c.y]), B);
+  const macPaths = buildSegmentedPaths(macCoords, B, spanTs);
+  const wslPaths = buildSegmentedPaths(wslCoords, B, spanTs);
 
-  const tStart = minTs ? fmtShortClock(minTs) : "";
-  const tEnd = maxTs ? fmtShortClock(maxTs) : "";
-  const midYVal = Math.round(maxY / 2);
+  const renderIsolatedDots = (pts, color) =>
+    pts
+      .map(
+        (c) =>
+          `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="5.5" fill="${color}" fill-opacity="0.18" />` +
+          `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="2.8" fill="${color}" />`
+      )
+      .join("");
+
+  const tStart = minTs ? fmtChartTick(minTs, spanTs) : "";
+  const tMid = minTs && spanTs >= 4 * 60_000 ? fmtChartTick(minTs + spanTs / 2, spanTs) : "";
+  const tEnd = maxTs ? fmtChartTick(maxTs, spanTs) : "";
+
+  const leftAxisClass = dualAxis ? "chart-axis-text is-green" : "chart-axis-text";
+  const leftMaxY = macPts.length ? maxMacY : maxY;
+  const leftMidY = Math.round(leftMaxY / 2);
+
+  const rightAxis = dualAxis
+    ? `<text class="chart-axis-text is-amber" x="${R + 4}" y="${T + 3}" text-anchor="start">${maxWslY}G</text>
+       <text class="chart-axis-text is-amber" x="${R + 4}" y="${(T + B) / 2 + 3}" text-anchor="start">${Math.round(maxWslY / 2)}G</text>
+       <text class="chart-axis-text is-amber" x="${R + 4}" y="${B + 3}" text-anchor="start">0G</text>`
+    : "";
+
+  const legendItems = [];
+  if (macPts.length) {
+    const label = dualAxis
+      ? t("charts.mac_mem_left", "Mac 内存 (左轴)")
+      : t("charts.mac_mem", "Mac 内存");
+    legendItems.push(
+      `<span class="chart-legend-item"><span class="chart-legend-dot" style="background:var(--green)"></span>${escapeHtml(label)}</span>`
+    );
+  }
+  if (wslPts.length) {
+    const label = dualAxis
+      ? t("charts.wsl_vram_right", "WSL 显存 (右轴)")
+      : t("charts.wsl_vram", "WSL 显存");
+    legendItems.push(
+      `<span class="chart-legend-item"><span class="chart-legend-dot" style="background:var(--amber)"></span>${escapeHtml(label)}</span>`
+    );
+  }
 
   el.innerHTML = `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${escapeAttr(t("charts.memory_title", "节点资源趋势"))}">
     <defs>
       <linearGradient id="mira-grad-green" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="var(--green)" stop-opacity="0.22" />
+        <stop offset="0%" stop-color="var(--green)" stop-opacity="0.20" />
         <stop offset="100%" stop-color="var(--green)" stop-opacity="0.01" />
       </linearGradient>
       <linearGradient id="mira-grad-amber-mem" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="var(--amber)" stop-opacity="0.26" />
+        <stop offset="0%" stop-color="var(--amber)" stop-opacity="0.22" />
         <stop offset="100%" stop-color="var(--amber)" stop-opacity="0.01" />
       </linearGradient>
     </defs>
     <line class="chart-grid-line" x1="${L}" y1="${T}" x2="${R}" y2="${T}" />
     <line class="chart-grid-line" x1="${L}" y1="${(T + B) / 2}" x2="${R}" y2="${(T + B) / 2}" />
     <line class="chart-grid-line" x1="${L}" y1="${B}" x2="${R}" y2="${B}" />
-    <text class="chart-axis-text" x="${L - 4}" y="${T + 3}" text-anchor="end">${maxY}G</text>
-    <text class="chart-axis-text" x="${L - 4}" y="${(T + B) / 2 + 3}" text-anchor="end">${midYVal}G</text>
-    <text class="chart-axis-text" x="${L - 4}" y="${B + 3}" text-anchor="end">0G</text>
-    ${macArea ? `<path d="${macArea}" fill="url(#mira-grad-green)" />` : ""}
-    ${wslArea ? `<path d="${wslArea}" fill="url(#mira-grad-amber-mem)" />` : ""}
-    ${macLine ? `<path d="${macLine}" fill="none" stroke="var(--green)" stroke-width="2" stroke-linecap="round" />` : ""}
-    ${wslLine ? `<path d="${wslLine}" fill="none" stroke="var(--amber)" stroke-width="2" stroke-linecap="round" />` : ""}
+    <text class="${leftAxisClass}" x="${L - 4}" y="${T + 3}" text-anchor="end">${leftMaxY}G</text>
+    <text class="${leftAxisClass}" x="${L - 4}" y="${(T + B) / 2 + 3}" text-anchor="end">${leftMidY}G</text>
+    <text class="${leftAxisClass}" x="${L - 4}" y="${B + 3}" text-anchor="end">0G</text>
+    ${rightAxis}
+    ${macPaths.areaD ? `<path d="${macPaths.areaD}" fill="url(#mira-grad-green)" />` : ""}
+    ${wslPaths.areaD ? `<path d="${wslPaths.areaD}" fill="url(#mira-grad-amber-mem)" />` : ""}
+    ${macPaths.lineD ? `<path d="${macPaths.lineD}" fill="none" stroke="var(--green)" stroke-width="2" stroke-linecap="round" />` : ""}
+    ${wslPaths.lineD ? `<path d="${wslPaths.lineD}" fill="none" stroke="var(--amber)" stroke-width="2" stroke-linecap="round" />` : ""}
+    ${renderIsolatedDots(macPaths.isolatedPoints, "var(--green)")}
+    ${renderIsolatedDots(wslPaths.isolatedPoints, "var(--amber)")}
     ${macCoords.length ? `<circle cx="${macCoords[macCoords.length - 1].x.toFixed(1)}" cy="${macCoords[macCoords.length - 1].y.toFixed(1)}" r="3.2" fill="var(--green)" />` : ""}
     ${wslCoords.length ? `<circle cx="${wslCoords[wslCoords.length - 1].x.toFixed(1)}" cy="${wslCoords[wslCoords.length - 1].y.toFixed(1)}" r="3.2" fill="var(--amber)" />` : ""}
     ${tStart ? `<text class="chart-axis-text" x="${L}" y="${H - 4}" text-anchor="start">${escapeHtml(tStart)}</text>` : ""}
+    ${tMid && tMid !== tStart && tMid !== tEnd ? `<text class="chart-axis-text" x="${((L + R) / 2).toFixed(1)}" y="${H - 4}" text-anchor="middle">${escapeHtml(tMid)}</text>` : ""}
     ${tEnd && tEnd !== tStart ? `<text class="chart-axis-text" x="${R}" y="${H - 4}" text-anchor="end">${escapeHtml(tEnd)}</text>` : ""}
   </svg>
   <div class="chart-legend">
     <div class="chart-legend-items">
-      <span class="chart-legend-item"><span class="chart-legend-dot" style="background:var(--green)"></span>${escapeHtml(t("charts.mac_mem", "Mac 内存"))}</span>
-      <span class="chart-legend-item"><span class="chart-legend-dot" style="background:var(--amber)"></span>${escapeHtml(t("charts.wsl_vram", "WSL 显存"))}</span>
+      ${legendItems.join("")}
     </div>
-    <span>GB</span>
+    <span>${escapeHtml(fmtWindowLabel(spanTs))}</span>
   </div>`;
 
   attachMemoryHoverCrosshair(el, el.querySelector("svg"), {
@@ -430,9 +572,15 @@ export function renderMemoryChart(series) {
     model,
     formatTooltip: (p) => {
       const parts = [];
-      if (p.ts) parts.push(`<strong>${escapeHtml(fmtShortClock(p.ts))}</strong>`);
-      if (p.mac != null) parts.push(`Mac ${p.mac.pt.val.toFixed(1)} GB`);
-      if (p.wsl != null) parts.push(`WSL ${p.wsl.pt.val.toFixed(1)} GB`);
+      if (p.ts) parts.push(`<strong>${escapeHtml(fmtChartTick(p.ts, spanTs))}</strong>`);
+      if (p.mac != null) {
+        const tot = p.mac.pt.total > 0 ? `/${Math.round(p.mac.pt.total)}G` : " GB";
+        parts.push(`Mac ${p.mac.pt.val.toFixed(1)}${tot}`);
+      }
+      if (p.wsl != null) {
+        const tot = p.wsl.pt.total > 0 ? `/${Math.round(p.wsl.pt.total)}G` : " GB";
+        parts.push(`WSL ${p.wsl.pt.val.toFixed(1)}${tot}`);
+      }
       return parts.join(" · ");
     },
   });
