@@ -27,12 +27,13 @@ import {
   bindStudioMediaEvents,
 } from "./js/studio_media.js";
 import { bindMusicEvents } from "./js/music.js";
-import { refreshVoices, bindVoiceEvents } from "./js/voice.js";
+import { refreshVoices, receiveDroppedAudio, bindVoiceEvents } from "./js/voice.js";
 import {
   populateModelSelects,
   renderModelsTable,
   renderCustomStudioChips,
   renderComputeNodes,
+  syncStudioNodeSelects,
   renderAddModelExamples,
   refreshModels,
   refreshCatalog,
@@ -210,6 +211,7 @@ Object.assign(hooks, {
   renderUpdateStatus,
   renderCustomStudioChips,
   renderComputeNodes,
+  syncStudioNodeSelects,
   renderAddModelExamples,
   applyLedgerCollapseState,
 });
@@ -218,15 +220,68 @@ Object.assign(hooks, {
 window.__miraHasActiveStream = () => hasActiveStream();
 window.__miraSwitchView = (tab) => switchView(tab);
 window.__miraOpenJob = (jobId) => openJobById(jobId);
-window.__miraReceiveDrop = (kind, dataUrl, filename = "dropped.png") => {
-  const target = kind || state.activeView;
-  if (target === "image" || target === "video") {
-    switchView(target);
-    addStudioRefDataUrl(target, dataUrl, filename);
-  } else {
-    switchView("chat");
-    setAttachedImage(dataUrl, filename);
+function normalizeDroppedItems(dataUrlOrList, defaultFilename) {
+  if (Array.isArray(dataUrlOrList)) {
+    return dataUrlOrList
+      .map((item, idx) => {
+        if (typeof item === "string") {
+          return { dataUrl: item, filename: defaultFilename || `dropped-${idx + 1}.png` };
+        }
+        if (item && typeof item === "object") {
+          const url = item.dataUrl || item.dataURL || item.url || "";
+          const name = item.filename || item.name || defaultFilename || `dropped-${idx + 1}.png`;
+          return { dataUrl: url, filename: name };
+        }
+        return null;
+      })
+      .filter((x) => x && x.dataUrl);
   }
+  if (dataUrlOrList && typeof dataUrlOrList === "object") {
+    const url = dataUrlOrList.dataUrl || dataUrlOrList.dataURL || dataUrlOrList.url || "";
+    const name = dataUrlOrList.filename || dataUrlOrList.name || defaultFilename;
+    return url ? [{ dataUrl: url, filename: name }] : [];
+  }
+  if (typeof dataUrlOrList === "string" && dataUrlOrList) {
+    return [{ dataUrl: dataUrlOrList, filename: defaultFilename }];
+  }
+  return [];
+}
+
+window.__miraReceiveDrop = (kind, dataUrlOrList, filename = "dropped.png") => {
+  const normKind = String(kind || "").toLowerCase();
+  const items = normalizeDroppedItems(dataUrlOrList, filename);
+  if (!items.length) return false;
+
+  const first = items[0];
+  const looksLikeAudio =
+    normKind === "audio" ||
+    (!normKind && (first.dataUrl.startsWith("data:audio/") || first.dataUrl.startsWith("data:video/")));
+
+  if (looksLikeAudio) {
+    switchView("voice");
+    return receiveDroppedAudio(first.dataUrl, first.filename || "dropped.wav");
+  }
+
+  let target;
+  if (normKind === "image") {
+    target = ["chat", "image", "video"].includes(state.activeView) ? state.activeView : "image";
+  } else if (normKind === "video" || normKind === "chat") {
+    target = normKind;
+  } else {
+    target = ["chat", "image", "video"].includes(state.activeView) ? state.activeView : "image";
+  }
+
+  if (state.activeView !== target) switchView(target);
+
+  if (target === "image" || target === "video") {
+    for (const item of items) {
+      addStudioRefDataUrl(target, item.dataUrl, item.filename || "dropped.png");
+    }
+    return true;
+  }
+
+  setAttachedImage(first.dataUrl, first.filename || "dropped.png");
+  return true;
 };
 
 function bindShellEvents() {
@@ -331,7 +386,10 @@ onLocaleChange(() => {
   if (state.updateInfo) renderUpdateStatus(state.updateInfo);
   if (state.models.length || state.catalog.length) renderModelsTable();
   if (state.catalog.length) renderCustomStudioChips();
-  if (state.nodes.length) renderComputeNodes();
+  if (state.nodes.length) {
+    renderComputeNodes();
+    syncStudioNodeSelects();
+  }
   renderAddModelExamples();
   if (["image", "video", "music"].includes(state.activeView)) {
     refreshGallery(state.activeView);

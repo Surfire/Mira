@@ -1383,7 +1383,8 @@ input[type="file"]::file-selector-button {
   background: var(--amber-soft);
   font-weight: 600;
 }
-.msg-action-btn.is-pick:hover {
+.msg-action-btn.is-pick:hover,
+.msg-action-btn.is-pick.is-selected {
   background: var(--cta-bg);
   color: #fff;
 }
@@ -1503,7 +1504,15 @@ input[type="file"]::file-selector-button {
   margin: 10px 0;
 }
 
+.md-stream-stable:not(:empty) + .md-stream-tail:not(:empty) {
+  margin-top: 8px;
+}
+
 .compare-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.compare-grid .msg.is-picked {
+  border-color: var(--amber);
+  box-shadow: 0 0 0 1px var(--amber-soft);
+}
 
 .composer-shell {
   background: var(--surface-bg);
@@ -2404,7 +2413,7 @@ html.mira-macos-app .page-head .kicker {
 
 /* --- Add / Pull Model Guided Modal --- */
 .add-model-modal-card { width: min(640px, 100%); max-height: 90vh; overflow-y: auto; }
-.add-node-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.add-node-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; }
 .add-node-card {
   text-align: left;
   background: var(--canvas-bg);

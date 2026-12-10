@@ -1,9 +1,44 @@
 import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, modelsFingerprint } from "./state.js";
-import { t, modalityLabel, pill, catalogNodeMeta, normalizeStatusKey } from "./i18n.js";
+import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson, safeUrl, watchJobEvents } from "./api.js";
 import { openModal, closeModal, showToast, confirmDialog } from "./modal.js";
 
 let pendingSelectRefresh = false;
+
+/**
+ * Resolve display metadata for a catalog node ID, preferring live node labels
+ * from `state.nodes` instead of hardcoding all SSH nodes as "WSL CUDA".
+ */
+export function catalogNodeMeta(node, nodesList = state.nodes) {
+  const raw = String(node || "").trim();
+  const k = raw.toLowerCase();
+  const nodes = Array.isArray(nodesList) ? nodesList : [];
+  const matched = nodes.find((n) => String(n.id || "").toLowerCase() === k);
+  const kind = matched ? canonicalNodeKind(matched.kind) : null;
+
+  if (k === "mac_local" || k === "local_mac" || kind === "local_mac") {
+    const label = matched?.label || t("catalog.node_mac", "本机 Mac");
+    return { key: matched?.id || "mac_local", filterKey: "mac_local", cls: "is-mac", label, short: "Mac" };
+  }
+  if (k === "colab" || k === "colab_gate" || kind === "colab_gate") {
+    const label = matched?.label || t("catalog.node_colab", "云端 Colab");
+    return { key: "colab", filterKey: "colab", cls: "is-colab", label, short: "Colab" };
+  }
+  if (matched) {
+    const label = matched.label || matched.id;
+    const short =
+      String(matched.id).toLowerCase() === "wsl_cuda" && !matched.label
+        ? "WSL"
+        : label.length > 18
+        ? `${label.slice(0, 16)}…`
+        : label;
+    return { key: matched.id, filterKey: "wsl_cuda", cls: "is-wsl", label, short };
+  }
+  if (!raw || k === "wsl_cuda") {
+    return { key: "wsl_cuda", filterKey: "wsl_cuda", cls: "is-wsl", label: t("catalog.node_wsl", "远端 WSL"), short: "WSL" };
+  }
+  return { key: raw, filterKey: "wsl_cuda", cls: "is-wsl", label: raw, short: raw };
+}
 
 function isColabNodeEnabled() {
   if (state.colabEnabled) return true;
@@ -143,10 +178,10 @@ function renderCatalogCounts(items) {
   let wsl = 0;
   let colab = 0;
   for (const item of items) {
-    const k = catalogNodeMeta(item.node).key;
-    if (k === "mac_local") mac += 1;
-    else if (k === "wsl_cuda") wsl += 1;
-    else if (k === "colab") colab += 1;
+    const fk = catalogNodeMeta(item.node).filterKey;
+    if (fk === "mac_local") mac += 1;
+    else if (fk === "wsl_cuda") wsl += 1;
+    else if (fk === "colab") colab += 1;
   }
   if ($("catalog-count-all")) $("catalog-count-all").textContent = String(items.length);
   if ($("catalog-count-mac")) $("catalog-count-mac").textContent = String(mac);
@@ -156,8 +191,8 @@ function renderCatalogCounts(items) {
 
 function buildModelRowCells(m, splashById) {
   const nMeta = catalogNodeMeta(m.node);
-  const splash = nMeta.key === "mac_local" ? splashById.get(m.id) || splashById.get(m.repo_or_url) : null;
-  const isSplash = Boolean(splash) || (nMeta.key === "mac_local" && m.source === "discovered" && m.modality === "chat");
+  const splash = nMeta.filterKey === "mac_local" ? splashById.get(m.id) || splashById.get(m.repo_or_url) : null;
+  const isSplash = Boolean(splash) || (nMeta.filterKey === "mac_local" && m.source === "discovered" && m.modality === "chat");
   const status = normalizeStatusKey(splash ? splash.state : m.status || "stopped");
   const isPinned = splash ? Boolean(splash.pinned) : Boolean(m.pinned);
   const displayName = m.name || m.id || m.repo_or_url || "--";
@@ -237,7 +272,13 @@ export function renderModelsTable({ patchOnly = false } = {}) {
   // Skip offscreen table rebuild if patchOnly and Models view isn't visible
   if (patchOnly && state.activeView !== "models") return;
 
-  const visible = filter === "all" ? items : items.filter((m) => catalogNodeMeta(m.node).key === filter);
+  const visible =
+    filter === "all"
+      ? items
+      : items.filter((m) => {
+          const meta = catalogNodeMeta(m.node);
+          return meta.key === filter || meta.filterKey === filter;
+        });
 
   if (!visible.length) {
     tbody.innerHTML = `<tr><td colspan="6" class="empty-row">${escapeHtml(t("catalog.empty", "当前筛选下暂无模型"))}</td></tr>`;
@@ -304,7 +345,7 @@ export function renderCustomStudioChips() {
       const label = baseName.toLowerCase().startsWith(nMeta.short.toLowerCase()) ? baseName : `${nMeta.short} · ${baseName}`;
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = m.source === "custom" ? "chip chip-custom" : nMeta.key === "colab" ? "chip chip-colab" : "chip";
+      btn.className = m.source === "custom" ? "chip chip-custom" : nMeta.filterKey === "colab" ? "chip chip-colab" : "chip";
       btn.dataset.dynamicChip = "true";
       btn.dataset.node = nMeta.key;
       btn.dataset.model = modelRef;
@@ -313,7 +354,7 @@ export function renderCustomStudioChips() {
         btn.dataset.steps = String(m.default_steps ?? (lowModel.includes("minimax-h3") ? 6 : 8));
         btn.dataset.guidance = String(m.default_guidance ?? (lowModel.includes("minimax-h3") ? 1.0 : 0.0));
       } else if (cfg.modality === "video") {
-        const isWslH3 = nMeta.key === "wsl_cuda" && (lowModel.includes("minimax-h3") || lowModel.includes("sulphur"));
+        const isWslH3 = nMeta.filterKey === "wsl_cuda" && (lowModel.includes("minimax-h3") || lowModel.includes("sulphur"));
         btn.dataset.steps = String(m.default_steps ?? (lowModel.includes("ref2v") ? 4 : isWslH3 ? 8 : 24));
         if (m.default_guidance != null) btn.dataset.guidance = String(m.default_guidance);
         btn.dataset.frames = isWslH3 ? "73" : "49";
@@ -322,7 +363,7 @@ export function renderCustomStudioChips() {
       }
       if (prevActiveModel && prevActiveModel === modelRef) btn.classList.add("active");
       btn.textContent = label;
-      if (m.source === "builtin" && nMeta.key === "wsl_cuda") {
+      if (m.source === "builtin" && nMeta.filterKey === "wsl_cuda") {
         const firstNonWsl = row.querySelector(".chip:not([data-node='wsl_cuda'])");
         if (firstNonWsl) row.insertBefore(btn, firstNonWsl);
         else row.appendChild(btn);
@@ -552,13 +593,100 @@ const ADD_MODEL_EXAMPLES = {
   },
 };
 
+function getAddModelNodeTargets() {
+  const nodes = Array.isArray(state.nodes) ? state.nodes : [];
+  if (!nodes.length) {
+    return [
+      {
+        id: "mac_local",
+        title: t("catalog.add_node_mac", "本机 Mac (Splash / MLX)"),
+        desc: t("catalog.add_node_mac_desc", "本地统一内存 MLX 推理与 Splash 对话池"),
+      },
+      {
+        id: "wsl_cuda",
+        title: t("catalog.add_node_wsl", "远端 WSL CUDA"),
+        desc: t("catalog.add_node_wsl_desc", "按需独显 Diffusers 权重缓存"),
+      },
+      {
+        id: "colab",
+        title: t("catalog.add_node_colab", "云端 Colab"),
+        desc: t("catalog.add_node_colab_desc", "ComfyUI / GDrive 弹性大显存权重"),
+      },
+    ];
+  }
+
+  const targets = [];
+  const seen = new Set();
+
+  const localMac = nodes.find((n) => canonicalNodeKind(n.kind) === "local_mac");
+  if (!localMac || localMac.enabled !== false) {
+    const id = localMac?.id || "mac_local";
+    seen.add(id);
+    targets.push({
+      id,
+      title: localMac?.label || t("catalog.add_node_mac", "本机 Mac (Splash / MLX)"),
+      desc: t("catalog.add_node_mac_desc", "本地统一内存 MLX 推理与 Splash 对话池"),
+    });
+  }
+
+  for (const n of nodes) {
+    if (canonicalNodeKind(n.kind) !== "remote_ssh" || n.enabled === false) continue;
+    if (!n.id || seen.has(n.id)) continue;
+    seen.add(n.id);
+    const desc = n.ssh_host
+      ? `SSH · ${n.ssh_host}`
+      : t("catalog.add_node_wsl_desc", "按需独显 Diffusers 权重缓存");
+    targets.push({
+      id: n.id,
+      title: n.label || n.id,
+      desc,
+    });
+  }
+
+  const colabNode = nodes.find((n) => canonicalNodeKind(n.kind) === "colab_gate" && n.enabled !== false);
+  if (colabNode && !seen.has("colab")) {
+    seen.add("colab");
+    targets.push({
+      id: "colab",
+      title: colabNode.label || t("catalog.add_node_colab", "云端 Colab"),
+      desc: t("catalog.add_node_colab_desc", "ComfyUI / GDrive 弹性大显存权重"),
+    });
+  }
+
+  if (!targets.length) {
+    targets.push({
+      id: "mac_local",
+      title: t("catalog.add_node_mac", "本机 Mac (Splash / MLX)"),
+      desc: t("catalog.add_node_mac_desc", "本地统一内存 MLX 推理与 Splash 对话池"),
+    });
+  }
+  return targets;
+}
+
+function renderAddModelNodeCards() {
+  const grid = $("add-model-node-grid");
+  if (!grid) return [];
+  const targets = getAddModelNodeTargets();
+  const current = $("add-model-node")?.value || targets[0].id;
+  grid.innerHTML = targets
+    .map(
+      (item) => `<button type="button" class="add-node-card${item.id === current ? " active" : ""}" data-add-node="${escapeAttr(item.id)}">
+        <div class="add-node-title">${escapeHtml(item.title)}</div>
+        <div class="add-node-desc">${escapeHtml(item.desc)}</div>
+      </button>`
+    )
+    .join("");
+  return targets;
+}
+
 export function renderAddModelExamples() {
   const wrap = $("add-model-examples");
   const repoInput = $("add-model-repo");
   if (!wrap) return;
   const node = $("add-model-node")?.value || "mac_local";
   const mod = $("add-model-modality")?.value || "image";
-  const list = ADD_MODEL_EXAMPLES[node]?.[mod] || ADD_MODEL_EXAMPLES.mac_local.image;
+  const exampleGroup = node === "mac_local" || node === "colab" ? node : "wsl_cuda";
+  const list = ADD_MODEL_EXAMPLES[exampleGroup]?.[mod] || ADD_MODEL_EXAMPLES.mac_local.image;
   if (repoInput && list.length) repoInput.placeholder = `e.g. ${list[0]}`;
   wrap.innerHTML = list
     .map((ex) => `<button type="button" class="example-chip" data-example-repo="${escapeAttr(ex)}">${escapeHtml(ex)}</button>`)
@@ -566,7 +694,14 @@ export function renderAddModelExamples() {
 }
 
 function setAddModelNode(node) {
-  const normalized = ["mac_local", "wsl_cuda", "colab"].includes(node) ? node : "mac_local";
+  const targets = getAddModelNodeTargets();
+  const allowedIds = targets.map((item) => item.id);
+  let normalized = allowedIds.includes(node) ? node : null;
+  if (!normalized && node === "wsl_cuda") {
+    const firstSsh = targets.find((item) => item.id !== "mac_local" && item.id !== "colab");
+    normalized = firstSsh?.id || null;
+  }
+  normalized = normalized || allowedIds[0] || "mac_local";
   if ($("add-model-node")) $("add-model-node").value = normalized;
   $("add-model-node-grid")?.querySelectorAll(".add-node-card").forEach((c) => {
     c.classList.toggle("active", c.dataset.addNode === normalized);
@@ -575,7 +710,14 @@ function setAddModelNode(node) {
 }
 
 export function openAddModelModal() {
-  const initialNode = ["mac_local", "wsl_cuda", "colab"].includes(state.catalogFilter) ? state.catalogFilter : "mac_local";
+  const targets = renderAddModelNodeCards();
+  const filter = state.catalogFilter;
+  const initialNode =
+    targets.some((item) => item.id === filter)
+      ? filter
+      : filter === "wsl_cuda"
+      ? targets.find((item) => item.id !== "mac_local" && item.id !== "colab")?.id || targets[0]?.id || "mac_local"
+      : targets[0]?.id || "mac_local";
   setAddModelNode(initialNode);
   if ($("add-model-modality")) $("add-model-modality").value = "image";
   if ($("add-model-repo")) $("add-model-repo").value = "";
@@ -695,7 +837,12 @@ export async function refreshNodes() {
     if (hasColab) await refreshColabWorkbench();
     renderComputeNodes();
     syncStudioNodeSelects();
+    renderAddModelNodeCards();
     populateModelSelects();
+    if (state.catalogLoaded) {
+      renderModelsTable();
+      renderCustomStudioChips();
+    }
   } catch (e) {
     grid.innerHTML = `<div class="surface empty-canvas"><div class="empty-title">${escapeHtml(
       t("nodes.empty", "暂未配置算力节点")
@@ -703,23 +850,56 @@ export async function refreshNodes() {
   }
 }
 
-function syncStudioNodeSelects() {
-  const selectable = state.nodes.filter((n) => n.enabled !== false && canonicalNodeKind(n.kind) !== "colab_gate");
-  if (!selectable.length) return;
+export function syncStudioNodeSelects() {
+  const nodes = Array.isArray(state.nodes) ? state.nodes : [];
+  if (!nodes.length) return;
+
+  const desired = [];
+  const seen = new Set();
+
+  for (const n of nodes) {
+    if (n.enabled === false || canonicalNodeKind(n.kind) !== "remote_ssh") continue;
+    if (!n.id || seen.has(n.id)) continue;
+    seen.add(n.id);
+    desired.push({ value: n.id, label: n.label || n.id });
+  }
+
+  for (const n of nodes) {
+    if (n.enabled === false || canonicalNodeKind(n.kind) !== "local_mac") continue;
+    const val = n.id || "mac_local";
+    if (seen.has(val)) continue;
+    seen.add(val);
+    desired.push({ value: val, label: n.label || t("node.mac_mlx", "本机 Mac MLX") });
+  }
+
+  const colabNode = nodes.find((n) => canonicalNodeKind(n.kind) === "colab_gate" && n.enabled !== false);
+  if (colabNode || state.colabEnabled) {
+    if (!seen.has("colab")) {
+      seen.add("colab");
+      desired.push({ value: "colab", label: colabNode?.label || t("node.colab_gpu", "Colab 弹性云端 GPU") });
+    }
+  }
+
+  if (!desired.length) {
+    desired.push({ value: "mac_local", label: t("node.mac_mlx", "本机 Mac MLX") });
+  }
+
   for (const id of ["img-node", "vid-node"]) {
     const sel = $(id);
     if (!sel) continue;
     const prev = sel.value;
-    const existingVals = new Set(Array.from(sel.options).map((o) => o.value));
-    for (const n of selectable) {
-      if (!existingVals.has(n.id)) {
-        const opt = document.createElement("option");
-        opt.value = n.id;
-        opt.textContent = n.label || n.id;
-        sel.appendChild(opt);
-      }
+    sel.innerHTML = "";
+    for (const item of desired) {
+      const opt = document.createElement("option");
+      opt.value = item.value;
+      opt.textContent = item.label;
+      sel.appendChild(opt);
     }
-    if (prev && Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
+    if (prev && desired.some((item) => item.value === prev)) {
+      sel.value = prev;
+    } else if (desired.length) {
+      sel.value = desired[0].value;
+    }
   }
 }
 

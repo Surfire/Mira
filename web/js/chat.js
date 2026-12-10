@@ -1,7 +1,7 @@
 import { state, $, escapeHtml, escapeAttr, hooks } from "./state.js";
 import { t } from "./i18n.js";
 import { authHeaders } from "./api.js";
-import { renderMarkdown } from "./markdown.js";
+import { renderMarkdown, createMarkdownStreamRenderer } from "./markdown.js";
 import { showToast } from "./modal.js";
 
 const SESSIONS_KEY = "mira.chatSessions.v2";
@@ -9,6 +9,8 @@ const MAX_SESSIONS = 16;
 const MAX_PERSISTED_MSGS = 60;
 const MAX_CONTEXT_MESSAGES = 48;
 const MAX_HISTORY_IMAGES = 2;
+const MAX_STORAGE_CHARS = 1_800_000;
+const MAX_THUMB_CHARS = 160_000;
 
 let activeControllers = [];
 let autoScrollLocked = false;
@@ -21,7 +23,7 @@ function makeSessionId() {
   return `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
 
-async function createLightThumbnail(dataUrl, maxDim = 240) {
+async function createLightThumbnail(dataUrl, maxDim = 640, quality = 0.78) {
   if (!dataUrl || !dataUrl.startsWith("data:image/")) return null;
   return new Promise((resolve) => {
     const img = new Image();
@@ -35,7 +37,13 @@ async function createLightThumbnail(dataUrl, maxDim = 240) {
       const ctx = canvas.getContext("2d");
       ctx?.drawImage(img, 0, 0, w, h);
       try {
-        resolve(canvas.toDataURL("image/jpeg", 0.65));
+        const qualities = [quality, 0.62, 0.48];
+        let encoded = null;
+        for (const q of qualities) {
+          encoded = canvas.toDataURL("image/jpeg", q);
+          if (encoded.length <= 140_000) break;
+        }
+        resolve(encoded && encoded.length <= MAX_THUMB_CHARS ? encoded : null);
       } catch {
         resolve(null);
       }
@@ -43,6 +51,121 @@ async function createLightThumbnail(dataUrl, maxDim = 240) {
     img.onerror = () => resolve(null);
     img.src = dataUrl;
   });
+}
+
+function compactComparePayload(compare, maxText, maxReasoning) {
+  if (!compare || typeof compare !== "object") return null;
+  const compactSide = (val) => ({
+    content: String(val?.content || "").slice(0, maxText),
+    reasoning: val?.reasoning ? String(val.reasoning).slice(0, maxReasoning) : "",
+    metrics: val?.metrics ? String(val.metrics) : "",
+  });
+  return {
+    modelA: compare.modelA || null,
+    valA: compactSide(compare.valA),
+    modelB: compare.modelB || null,
+    valB: compactSide(compare.valB),
+    picked: compare.picked === "A" || compare.picked === "B" ? compare.picked : null,
+  };
+}
+
+function compactTurnForStorage(turn, { maxText, maxReasoning, keepThumb }) {
+  const rawThumb = keepThumb && turn.thumb ? String(turn.thumb) : null;
+  const safeThumb = rawThumb && rawThumb.length <= MAX_THUMB_CHARS ? rawThumb : null;
+  const out = {
+    role: turn.role,
+    text: String(turn.text || "").slice(0, maxText),
+    thumb: safeThumb,
+    model: turn.model || null,
+    metrics: turn.metrics || null,
+    reasoning: turn.reasoning ? String(turn.reasoning).slice(0, maxReasoning) : null,
+  };
+  if (turn.compare) {
+    out.compare = compactComparePayload(turn.compare, maxText, maxReasoning);
+  }
+  return out;
+}
+
+/**
+ * Serialize chat sessions under a strict character budget by progressively trimming
+ * oldest non-active sessions first, then oldest thumbnails, then oldest turns,
+ * while always preserving truncated `reasoning` and `compare` metadata.
+ */
+export function serializeSessionsWithinBudget(
+  sessions,
+  {
+    maxChars = MAX_STORAGE_CHARS,
+    activeSessionId = null,
+    maxSessions = MAX_SESSIONS,
+    maxTurns = MAX_PERSISTED_MSGS,
+    maxText = 60_000,
+    maxReasoning = 16_000,
+    keepThumbs = true,
+  } = {}
+) {
+  const list = (Array.isArray(sessions) ? sessions : []).slice(0, maxSessions).map((s) => ({
+    id: s.id,
+    title: s.title || "",
+    updatedAt: s.updatedAt || 0,
+    turns: (s.turns || []).slice(-maxTurns).map((turn) =>
+      compactTurnForStorage(turn, { maxText, maxReasoning, keepThumb: keepThumbs })
+    ),
+  }));
+
+  let json = JSON.stringify(list);
+  if (json.length <= maxChars) return json;
+
+  // Stage 1: Drop oldest non-active sessions from the back
+  while (json.length > maxChars && list.length > 1) {
+    let dropIdx = list.length - 1;
+    while (dropIdx >= 0 && activeSessionId && list[dropIdx].id === activeSessionId) {
+      dropIdx -= 1;
+    }
+    if (dropIdx < 0) break;
+    list.splice(dropIdx, 1);
+    json = JSON.stringify(list);
+  }
+  if (json.length <= maxChars) return json;
+
+  // Stage 2: Drop thumbnails from oldest turns first (keep newest images when possible)
+  for (let sIdx = list.length - 1; sIdx >= 0 && json.length > maxChars; sIdx--) {
+    const turns = list[sIdx].turns;
+    for (let tIdx = 0; tIdx < turns.length && json.length > maxChars; tIdx++) {
+      if (turns[tIdx].thumb) {
+        turns[tIdx].thumb = null;
+        json = JSON.stringify(list);
+      }
+    }
+  }
+  if (json.length <= maxChars) return json;
+
+  // Stage 3: Trim oldest turns from remaining sessions (keep at least last 2 turns)
+  for (let sIdx = list.length - 1; sIdx >= 0 && json.length > maxChars; sIdx--) {
+    const turns = list[sIdx].turns;
+    while (turns.length > 2 && json.length > maxChars) {
+      turns.shift();
+      json = JSON.stringify(list);
+    }
+  }
+  if (json.length <= maxChars) return json;
+
+  // Stage 4: Progressively cap long text/reasoning while preserving reasoning
+  const caps = [
+    [20_000, 8_000],
+    [8_000, 4_000],
+    [3_000, 1_500],
+  ];
+  for (const [tCap, rCap] of caps) {
+    for (const s of list) {
+      s.turns = s.turns.map((turn) =>
+        compactTurnForStorage(turn, { maxText: tCap, maxReasoning: rCap, keepThumb: false })
+      );
+    }
+    json = JSON.stringify(list);
+    if (json.length <= maxChars) return json;
+  }
+
+  return json;
 }
 
 function loadSessionsFromStorage() {
@@ -63,39 +186,42 @@ function loadSessionsFromStorage() {
 }
 
 function saveSessionsToStorage() {
+  const activeId = state.activeChatSessionId;
   try {
-    const compact = state.chatSessions.slice(0, MAX_SESSIONS).map((s) => ({
-      id: s.id,
-      title: s.title,
-      updatedAt: s.updatedAt,
-      turns: (s.turns || []).slice(-MAX_PERSISTED_MSGS).map((turn) => ({
-        role: turn.role,
-        text: String(turn.text || "").slice(0, 60000),
-        thumb: turn.thumb ? String(turn.thumb).slice(0, 28000) : null,
-        model: turn.model || null,
-        metrics: turn.metrics || null,
-        reasoning: turn.reasoning ? String(turn.reasoning).slice(0, 16000) : null,
-      })),
-    }));
-    localStorage.setItem(SESSIONS_KEY, JSON.stringify(compact));
+    const payload = serializeSessionsWithinBudget(state.chatSessions, {
+      maxChars: MAX_STORAGE_CHARS,
+      activeSessionId: activeId,
+    });
+    localStorage.setItem(SESSIONS_KEY, payload);
   } catch {
-    // Storage quota full — trim older sessions
+    // Storage quota tighter than 1.8MB — degrade gracefully while preserving truncated reasoning
     try {
-      const trimmed = state.chatSessions.slice(0, 6).map((s) => ({
-        id: s.id,
-        title: s.title,
-        updatedAt: s.updatedAt,
-        turns: (s.turns || []).slice(-16).map((turn) => ({
-          role: turn.role,
-          text: String(turn.text || "").slice(0, 20000),
-          thumb: null,
-          model: turn.model || null,
-          metrics: turn.metrics || null,
-        })),
-      }));
-      localStorage.setItem(SESSIONS_KEY, JSON.stringify(trimmed));
+      const trimmed = serializeSessionsWithinBudget(state.chatSessions, {
+        maxChars: 600_000,
+        activeSessionId: activeId,
+        maxSessions: 6,
+        maxTurns: 16,
+        maxText: 20_000,
+        maxReasoning: 8_000,
+        keepThumbs: false,
+      });
+      localStorage.setItem(SESSIONS_KEY, trimmed);
     } catch {
-      // noop
+      try {
+        const activeOnly = state.chatSessions.filter((s) => s.id === activeId);
+        const minimal = serializeSessionsWithinBudget(activeOnly.length ? activeOnly : state.chatSessions.slice(0, 1), {
+          maxChars: 160_000,
+          activeSessionId: activeId,
+          maxSessions: 1,
+          maxTurns: 6,
+          maxText: 12_000,
+          maxReasoning: 4_000,
+          keepThumbs: false,
+        });
+        localStorage.setItem(SESSIONS_KEY, minimal);
+      } catch {
+        // noop
+      }
     }
   }
 }
@@ -118,13 +244,14 @@ function rebuildChatHistoryFromSession(session) {
   for (let i = turns.length - 1; i >= 0; i--) {
     const turn = turns[i];
     if (turn.role === "user") {
-      if (turn.fullImage && imgCount < MAX_HISTORY_IMAGES) {
+      const imgUrl = turn.fullImage || turn.thumb;
+      if (imgUrl && imgCount < MAX_HISTORY_IMAGES) {
         imgCount += 1;
         result.unshift({
           role: "user",
           content: [
             { type: "text", text: turn.text || "Describe this image." },
-            { type: "image_url", image_url: { url: turn.fullImage } },
+            { type: "image_url", image_url: { url: imgUrl } },
           ],
         });
       } else {
@@ -182,9 +309,73 @@ function renderEmptyFeed() {
 
 export function refreshChatLocale() {
   renderSessionSelect();
-  if (!state.chatHistory.length && !hasActiveStream()) {
-    renderEmptyFeed();
+  if (!hasActiveStream()) {
+    renderActiveSessionFeed();
   }
+}
+
+function populateAssistantCard(card, val) {
+  card.metricsEl.textContent = val?.metrics || "";
+  if (val?.reasoning) {
+    card.thinkingDetails.classList.remove("hidden");
+    card.thinkingBody.textContent = val.reasoning;
+  }
+  const text = val?.content ?? val?.text ?? "";
+  card.bodyEl.innerHTML = renderMarkdown(text);
+  card.box.dataset.rawText = text;
+}
+
+function attachComparePickButtons(session, turn, cardA, cardB) {
+  const cmp = turn?.compare;
+  if (!cmp) return;
+
+  const btnA = document.createElement("button");
+  btnA.type = "button";
+  btnA.className = "msg-action-btn is-pick";
+
+  const btnB = document.createElement("button");
+  btnB.type = "button";
+  btnB.className = "msg-action-btn is-pick";
+
+  const syncPickedUi = () => {
+    const picked = cmp.picked;
+    cardA.box.classList.toggle("is-picked", picked === "A");
+    cardB.box.classList.toggle("is-picked", picked === "B");
+    btnA.classList.toggle("is-selected", picked === "A");
+    btnB.classList.toggle("is-selected", picked === "B");
+    btnA.textContent =
+      picked === "A"
+        ? t("chat.picked_badge", { side: "A" }, "✓ 已选用模型 A")
+        : t("chat.use_model_a", "采用模型 A");
+    btnB.textContent =
+      picked === "B"
+        ? t("chat.picked_badge", { side: "B" }, "✓ 已选用模型 B")
+        : t("chat.use_model_b", "采用模型 B");
+  };
+
+  const applyPick = (side, modelId, val) => {
+    cmp.picked = side;
+    turn.text = val?.content || "";
+    turn.reasoning = val?.reasoning || "";
+    turn.model = modelId;
+    turn.metrics = val?.metrics || "";
+    session.updatedAt = Date.now();
+    syncPickedUi();
+    rebuildChatHistoryFromSession(session);
+    saveSessionsToStorage();
+    showToast({
+      message: t("chat.picked_model", { model: String(modelId || "").split("/").pop() }, `已选用 ${String(modelId || "").split("/").pop()} 继续对话`),
+      type: "ok",
+      durationMs: 2200,
+    });
+  };
+
+  btnA.addEventListener("click", () => applyPick("A", cmp.modelA, cmp.valA));
+  btnB.addEventListener("click", () => applyPick("B", cmp.modelB, cmp.valB));
+
+  cardA.actionsEl.prepend(btnA);
+  cardB.actionsEl.prepend(btnB);
+  syncPickedUi();
 }
 
 function createAssistantMessageCard(modelId, { turnIndex = -1, showRegenerate = true } = {}) {
@@ -234,15 +425,20 @@ function renderActiveSessionFeed() {
       div.innerHTML = `${thumbHtml}<div class="msg-body"></div>`;
       div.querySelector(".msg-body").textContent = turn.text || t("chat.attached_image_tag", "[已附图片]");
       feed.appendChild(div);
+    } else if (turn.compare && turn.compare.modelA && turn.compare.modelB) {
+      const wrap = document.createElement("div");
+      wrap.className = "compare-grid";
+      const cardA = createAssistantMessageCard(turn.compare.modelA, { turnIndex: idx, showRegenerate: false });
+      const cardB = createAssistantMessageCard(turn.compare.modelB, { turnIndex: idx, showRegenerate: false });
+      populateAssistantCard(cardA, turn.compare.valA);
+      populateAssistantCard(cardB, turn.compare.valB);
+      attachComparePickButtons(session, turn, cardA, cardB);
+      wrap.appendChild(cardA.box);
+      wrap.appendChild(cardB.box);
+      feed.appendChild(wrap);
     } else {
       const card = createAssistantMessageCard(turn.model || "Assistant", { turnIndex: idx });
-      card.metricsEl.textContent = turn.metrics || "";
-      if (turn.reasoning) {
-        card.thinkingDetails.classList.remove("hidden");
-        card.thinkingBody.textContent = turn.reasoning;
-      }
-      card.bodyEl.innerHTML = renderMarkdown(turn.text || "");
-      card.box.dataset.rawText = turn.text || "";
+      populateAssistantCard(card, turn);
       feed.appendChild(card.box);
     }
   });
@@ -306,7 +502,9 @@ async function streamCompletion(model, messages, card, signal) {
     return parts.join(" · ");
   };
 
-  const flushUi = () => {
+  const mdStream = createMarkdownStreamRenderer(card.bodyEl);
+
+  const flushUi = (isFinal = false) => {
     rafId = null;
     if (throttleTimer) {
       clearTimeout(throttleTimer);
@@ -319,7 +517,8 @@ async function streamCompletion(model, messages, card, signal) {
       card.thinkingDetails.classList.remove("hidden");
       card.thinkingBody.textContent = reasoning;
     }
-    card.bodyEl.innerHTML = renderMarkdown(content);
+    if (isFinal === true) mdStream.finalize(content);
+    else mdStream.update(content);
     card.box.dataset.rawText = content;
     card.metricsEl.textContent = formatMetrics();
     scrollFeedToBottom(false);
@@ -379,6 +578,43 @@ async function streamCompletion(model, messages, card, signal) {
     const decoder = new TextDecoder();
     let buf = "";
 
+    const processSseLine = (raw) => {
+      const line = raw.trim();
+      if (!line.startsWith("data:")) return;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === "[DONE]") return;
+      let chunk;
+      try {
+        chunk = JSON.parse(payload);
+      } catch {
+        // ignore partial/malformed JSON line
+        return;
+      }
+      if (chunk?.error) {
+        const errMsg =
+          typeof chunk.error === "string"
+            ? chunk.error
+            : chunk.error.message || JSON.stringify(chunk.error);
+        throw new Error(errMsg);
+      }
+      if (chunk.usage?.completion_tokens) usageTokens = chunk.usage.completion_tokens;
+      const tps = chunk.timings?.predicted_per_second ?? chunk.timings?.tokens_per_second;
+      if (typeof tps === "number" && Number.isFinite(tps) && tps > 0) reportedTps = tps;
+      const choice = chunk.choices?.[0];
+      if (choice?.finish_reason) finishReason = choice.finish_reason;
+      const delta = choice?.delta;
+      if (!delta) return;
+      const rPiece = delta.reasoning_content || "";
+      const cPiece = delta.content || "";
+      if (rPiece || cPiece) {
+        if (ttft === null) ttft = Math.round(performance.now() - t0);
+        if (rPiece) reasoning += rPiece;
+        if (cPiece) content += cPiece;
+        tokens += 1;
+        scheduleFlush();
+      }
+    };
+
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
@@ -386,32 +622,17 @@ async function streamCompletion(model, messages, card, signal) {
       const lines = buf.split("\n");
       buf = lines.pop() || "";
       for (const raw of lines) {
-        const line = raw.trim();
-        if (!line.startsWith("data:")) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === "[DONE]") continue;
-        try {
-          const chunk = JSON.parse(payload);
-          if (chunk.usage?.completion_tokens) usageTokens = chunk.usage.completion_tokens;
-          const tps = chunk.timings?.predicted_per_second ?? chunk.timings?.tokens_per_second;
-          if (typeof tps === "number" && Number.isFinite(tps) && tps > 0) reportedTps = tps;
-          const choice = chunk.choices?.[0];
-          if (choice?.finish_reason) finishReason = choice.finish_reason;
-          const delta = choice?.delta;
-          if (!delta) continue;
-          const rPiece = delta.reasoning_content || "";
-          const cPiece = delta.content || "";
-          if (rPiece || cPiece) {
-            if (ttft === null) ttft = Math.round(performance.now() - t0);
-            if (rPiece) reasoning += rPiece;
-            if (cPiece) content += cPiece;
-            tokens += 1;
-            scheduleFlush();
-          }
-        } catch {
-          // ignore partial JSON line
-        }
+        processSseLine(raw);
       }
+    }
+
+    // Flush trailing UTF-8 bytes and any final SSE line lacking a trailing newline
+    buf += decoder.decode();
+    if (buf.trim()) {
+      for (const raw of buf.split("\n")) {
+        processSseLine(raw);
+      }
+      buf = "";
     }
   } catch (err) {
     if (err?.name === "AbortError") {
@@ -432,7 +653,7 @@ async function streamCompletion(model, messages, card, signal) {
     }
     if (!failed) {
       dirty = true;
-      flushUi();
+      flushUi(true);
     }
   }
 
@@ -534,42 +755,31 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
       const valA = resA.status === "fulfilled" ? resA.value : { content: "", reasoning: "", metrics: "" };
       const valB = resB.status === "fulfilled" ? resB.value : { content: "", reasoning: "", metrics: "" };
 
-      // Add "Use Model A" / "Use Model B" continuation buttons
-      const assistantTurnIdx = session.turns.length;
-      session.turns.push({
+      const compare = {
+        modelA,
+        valA: {
+          content: valA.content || "",
+          reasoning: valA.reasoning || "",
+          metrics: valA.metrics || "",
+        },
+        modelB,
+        valB: {
+          content: valB.content || "",
+          reasoning: valB.reasoning || "",
+          metrics: valB.metrics || "",
+        },
+        picked: null,
+      };
+      const assistantTurn = {
         role: "assistant",
         text: valA.content || valB.content || "",
         reasoning: valA.reasoning || "",
         model: modelA,
         metrics: valA.metrics || "",
-      });
-
-      const addPickBtn = (card, labelKey, fallbackLbl, modelId, val) => {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "msg-action-btn is-pick";
-        btn.textContent = t(labelKey, fallbackLbl);
-        btn.addEventListener("click", () => {
-          session.turns[assistantTurnIdx] = {
-            role: "assistant",
-            text: val.content || "",
-            reasoning: val.reasoning || "",
-            model: modelId,
-            metrics: val.metrics || "",
-          };
-          rebuildChatHistoryFromSession(session);
-          saveSessionsToStorage();
-          showToast({
-            message: t("chat.picked_model", { model: modelId.split("/").pop() }, `已选用 ${modelId.split("/").pop()} 继续对话`),
-            type: "ok",
-            durationMs: 2200,
-          });
-        });
-        card.actionsEl.prepend(btn);
+        compare,
       };
-
-      addPickBtn(cardA, "chat.use_model_a", "采用模型 A", modelA, valA);
-      addPickBtn(cardB, "chat.use_model_b", "采用模型 B", modelB, valB);
+      session.turns.push(assistantTurn);
+      attachComparePickButtons(session, assistantTurn, cardA, cardB);
     } else {
       const turnIdx = session.turns.length;
       const card = createAssistantMessageCard(modelA, { turnIndex: turnIdx });
@@ -745,8 +955,7 @@ export function bindChatEvents() {
   $("chat-feed")?.addEventListener("click", async (e) => {
     const codeCopy = e.target.closest("button[data-copy-code]");
     if (codeCopy) {
-      const raw = codeCopy.getAttribute("data-copy-code") || "";
-      const txt = new DOMParser().parseFromString(raw, "text/html").documentElement.textContent || raw;
+      const txt = codeCopy.closest(".md-code-block, .md-code-wrap")?.querySelector("code")?.textContent || "";
       try {
         await navigator.clipboard.writeText(txt);
         const orig = codeCopy.textContent;

@@ -1,4 +1,4 @@
-import { escapeHtml, escapeAttr } from "./state.js";
+import { escapeHtml } from "./state.js";
 import { t } from "./i18n.js";
 
 function renderInline(rawEscaped) {
@@ -54,7 +54,7 @@ export function renderMarkdown(rawText) {
       const body = code.replace(/\n$/, "");
       const copyLbl = escapeHtml(t("chat.copy_code", "复制"));
       codeBlocks.push(
-        `<div class="md-code-wrap"><div class="md-code-head"><span>${escapeHtml(cleanLang)}</span><button type="button" class="md-code-copy" data-copy-code="${escapeAttr(body)}">${copyLbl}</button></div><pre><code>${body}</code></pre></div>`
+        `<div class="md-code-wrap md-code-block"><div class="md-code-head"><span>${escapeHtml(cleanLang)}</span><button type="button" class="md-code-copy" data-copy-code>${copyLbl}</button></div><pre><code>${body}</code></pre></div>`
       );
       return `\n\u0000CB${idx}\u0000\n`;
     }
@@ -152,4 +152,113 @@ export function renderMarkdown(rawText) {
   }
 
   return out.join("");
+}
+
+/**
+ * Split streaming Markdown into sealed prefix blocks (closed paragraphs / fenced code blocks)
+ * plus the active unclosed tail block, so streaming only re-parses and mutates the tail.
+ */
+export function splitMarkdownBlocks(rawText) {
+  const src = String(rawText ?? "").replace(/\r\n?/g, "\n");
+  if (!src) return { stableBlocks: [], tail: "" };
+
+  const lines = src.split("\n");
+  const stableBlocks = [];
+  let inFence = false;
+  let blockStart = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const isLastLine = i === lines.length - 1;
+    const trimmed = lines[i].trim();
+
+    if (!inFence) {
+      if (/^```[a-zA-Z0-9_+-]*$/.test(trimmed)) {
+        if (i > blockStart) {
+          const prev = lines.slice(blockStart, i).join("\n");
+          if (prev.trim()) stableBlocks.push(prev);
+        }
+        blockStart = i;
+        inFence = true;
+      } else if (!trimmed && !isLastLine) {
+        if (i > blockStart) {
+          const prev = lines.slice(blockStart, i).join("\n");
+          if (prev.trim()) stableBlocks.push(prev);
+        }
+        blockStart = i + 1;
+      }
+    } else if (trimmed === "```" && i > blockStart && !isLastLine) {
+      stableBlocks.push(lines.slice(blockStart, i + 1).join("\n"));
+      inFence = false;
+      blockStart = i + 1;
+    }
+  }
+
+  const tail = lines.slice(blockStart).join("\n");
+  return { stableBlocks, tail };
+}
+
+/**
+ * Incremental DOM renderer for streaming Markdown:
+ * - Frozen completed blocks are appended once into `.md-stream-stable` and never rebuilt,
+ *   preserving user text selection and one-click code copy during generation.
+ * - Only the active trailing block in `.md-stream-tail` is re-rendered per flush.
+ */
+export function createMarkdownStreamRenderer(container) {
+  let stableWrap = null;
+  let tailWrap = null;
+  let renderedStableCount = 0;
+  let lastStableBlocks = [];
+  let lastTail = null;
+
+  const ensureContainers = () => {
+    if (!stableWrap || !tailWrap || !container.contains(stableWrap) || !container.contains(tailWrap)) {
+      container.innerHTML = "";
+      stableWrap = document.createElement("div");
+      stableWrap.className = "md-stream-stable";
+      tailWrap = document.createElement("div");
+      tailWrap.className = "md-stream-tail";
+      container.appendChild(stableWrap);
+      container.appendChild(tailWrap);
+      renderedStableCount = 0;
+      lastStableBlocks = [];
+      lastTail = null;
+    }
+  };
+
+  return {
+    update(rawText) {
+      ensureContainers();
+      const { stableBlocks, tail } = splitMarkdownBlocks(rawText);
+
+      let prefixValid = renderedStableCount <= stableBlocks.length;
+      if (prefixValid) {
+        for (let i = 0; i < renderedStableCount; i++) {
+          if (lastStableBlocks[i] !== stableBlocks[i]) {
+            prefixValid = false;
+            break;
+          }
+        }
+      }
+      if (!prefixValid) {
+        stableWrap.innerHTML = "";
+        renderedStableCount = 0;
+        lastStableBlocks = [];
+      }
+
+      for (let i = renderedStableCount; i < stableBlocks.length; i++) {
+        const html = renderMarkdown(stableBlocks[i]);
+        if (html) stableWrap.insertAdjacentHTML("beforeend", html);
+      }
+      renderedStableCount = stableBlocks.length;
+      lastStableBlocks = stableBlocks;
+
+      if (tail !== lastTail) {
+        tailWrap.innerHTML = tail ? renderMarkdown(tail) : "";
+        lastTail = tail;
+      }
+    },
+    finalize(rawText) {
+      this.update(rawText);
+    },
+  };
 }

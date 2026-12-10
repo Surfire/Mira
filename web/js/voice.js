@@ -3,6 +3,73 @@ import { t } from "./i18n.js";
 import { apiJson, safeUrl } from "./api.js";
 import { showToast } from "./modal.js";
 
+let droppedAsrFile = null;
+
+function activateVoiceTab(tabName) {
+  $("voice-tabs")?.querySelectorAll(".seg-tab").forEach((x) => {
+    x.classList.toggle("active", x.dataset.vtab === tabName);
+  });
+  document.querySelectorAll(".voice-pane").forEach((p) => {
+    p.classList.toggle("active", p.id === `vtab-${tabName}`);
+  });
+}
+
+function dataUrlToFile(dataUrl, filename = "audio.wav") {
+  const src = String(dataUrl || "");
+  const commaIdx = src.indexOf(",");
+  if (!src.startsWith("data:") || commaIdx < 0) return null;
+  const header = src.slice(5, commaIdx);
+  const body = src.slice(commaIdx + 1);
+  const parts = header.split(";").map((s) => s.trim()).filter(Boolean);
+  const isBase64 = parts.includes("base64");
+  const mime = parts.find((p) => p !== "base64") || "application/octet-stream";
+
+  let bytes;
+  if (isBase64) {
+    const bin = atob(body);
+    bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  } else {
+    bytes = new TextEncoder().encode(decodeURIComponent(body));
+  }
+  const safeName = String(filename || "audio.wav").trim() || "audio.wav";
+  return new File([bytes], safeName, { type: mime });
+}
+
+function setAsrFile(file) {
+  if (!file) return false;
+  activateVoiceTab("asr");
+  droppedAsrFile = file;
+  const input = $("asr-file");
+  if (input && typeof DataTransfer === "function") {
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      input.files = dt.files;
+    } catch {
+      // Fallback to droppedAsrFile if WebKit disallows programmatic FileList assignment
+    }
+  }
+  const msg = t("voice.asr_file_loaded", { name: file.name }, `已载入 ${file.name}，点击“开始转写”`);
+  if ($("asr-status")) $("asr-status").textContent = msg;
+  showToast({ message: msg, type: "ok", durationMs: 2600 });
+  return true;
+}
+
+export function receiveDroppedAudio(dataUrl, filename = "audio.wav") {
+  try {
+    const file = dataUrlToFile(dataUrl, filename);
+    if (!file) {
+      showToast({ message: t("voice.asr_file_invalid", "无法读取该音视频文件"), type: "error" });
+      return false;
+    }
+    return setAsrFile(file);
+  } catch {
+    showToast({ message: t("voice.asr_file_invalid", "无法读取该音视频文件"), type: "error" });
+    return false;
+  }
+}
+
 export async function refreshVoices() {
   try {
     const data = await apiJson("/api/voices");
@@ -54,7 +121,7 @@ async function runTts() {
       const simPct = (Number(v.similarity || 0) * 100).toFixed(1);
       const badgeText = t("voice.asr_badge", { pct: simPct, attempts: v.attempts }, `复听 ${simPct}% (${v.attempts}x)`);
       const badge = `<span class="pill ${v.passed ? "pill-green" : "pill-amber"}">${escapeHtml(badgeText)}</span>`;
-      const allowedOps = new Set(["equal", "delete", "insert", "replace"]);
+      const allowedOps = new Set(["equal", "delete", "insert", "replace", "missing", "extra"]);
       const spans = (v.diff || [])
         .map((s) => `<span class="diff-${allowedOps.has(s.op) ? s.op : "equal"}">${escapeHtml(s.text)}</span>`)
         .join("");
@@ -73,7 +140,7 @@ async function runTts() {
 }
 
 async function runAsr() {
-  const file = $("asr-file").files?.[0];
+  const file = $("asr-file")?.files?.[0] || droppedAsrFile;
   if (!file) return;
   $("btn-asr-run").disabled = true;
   $("asr-status").textContent = t("voice.transcribing", "转写中...");
@@ -98,10 +165,37 @@ export function bindVoiceEvents() {
   $("voice-tabs")?.addEventListener("click", (e) => {
     const b = e.target.closest(".seg-tab");
     if (!b) return;
-    $("voice-tabs").querySelectorAll(".seg-tab").forEach((x) => x.classList.remove("active"));
-    b.classList.add("active");
-    document.querySelectorAll(".voice-pane").forEach((p) => p.classList.toggle("active", p.id === `vtab-${b.dataset.vtab}`));
+    activateVoiceTab(b.dataset.vtab);
   });
+
+  $("asr-file")?.addEventListener("change", () => {
+    const picked = $("asr-file")?.files?.[0] || null;
+    droppedAsrFile = picked;
+    if (picked && $("asr-status")) {
+      $("asr-status").textContent = t("voice.asr_file_loaded", { name: picked.name }, `已载入 ${picked.name}，点击“开始转写”`);
+    }
+  });
+
+  // Native drag-and-drop of audio/video files onto Voice view -> ASR tab
+  const voiceView = $("view-voice");
+  if (voiceView) {
+    voiceView.addEventListener("dragover", (e) => {
+      if (e.dataTransfer?.types?.includes("Files")) {
+        e.preventDefault();
+      }
+    });
+    voiceView.addEventListener("drop", (e) => {
+      const file = Array.from(e.dataTransfer?.files || []).find(
+        (f) =>
+          f.type.startsWith("audio/") ||
+          f.type.startsWith("video/") ||
+          /\.(wav|mp3|m4a|flac|ogg|aac|aiff?|opus|webm|mp4|mov)$/i.test(f.name || "")
+      );
+      if (!file) return;
+      e.preventDefault();
+      setAsrFile(file);
+    });
+  }
 
   $("btn-tts-opts")?.addEventListener("click", () => $("tts-opts-drawer")?.classList.toggle("hidden"));
   $("btn-tts-run")?.addEventListener("click", runTts);

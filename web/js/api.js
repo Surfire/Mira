@@ -58,6 +58,8 @@ export function watchJobEvents(jobId, handlers = {}) {
   let closed = false;
   let finished = false;
   let reconnectErrors = 0;
+  let pollErrors = 0;
+  let pollActive = false;
   let pollTimer = null;
 
   const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/events`);
@@ -85,9 +87,12 @@ export function watchJobEvents(jobId, handlers = {}) {
   };
 
   const pollFallback = async () => {
-    if (closed || finished) return;
+    pollTimer = null;
+    if (closed || finished || pollActive) return;
+    pollActive = true;
     try {
       const data = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`);
+      pollErrors = 0;
       const job = data?.job || data;
       const st = String(job?.status || "").toLowerCase();
       if (["succeeded", "failed", "cancelled"].includes(st)) {
@@ -98,42 +103,42 @@ export function watchJobEvents(jobId, handlers = {}) {
         });
         return;
       }
-      if (reconnectErrors >= 4) {
-        finalize({
-          kind: "error",
-          data: { status: "failed" },
-          message: "SSE disconnected",
-        });
-        return;
+      if (!closed && !finished) {
+        pollTimer = setTimeout(pollFallback, 2500);
       }
-      pollTimer = setTimeout(pollFallback, 2500);
     } catch {
-      if (reconnectErrors >= 3) {
+      pollErrors += 1;
+      if (pollErrors >= 4) {
         finalize({
           kind: "error",
           data: { status: "failed" },
           message: "SSE connection lost",
         });
-      } else {
+      } else if (!closed && !finished) {
         pollTimer = setTimeout(pollFallback, 3000);
       }
+    } finally {
+      pollActive = false;
     }
   };
 
   es.addEventListener("log", (ev) => {
     reconnectErrors = 0;
+    pollErrors = 0;
     const d = safeParseJson(ev.data);
     if (d && typeof onLog === "function") onLog(d);
   });
 
   es.addEventListener("status", (ev) => {
     reconnectErrors = 0;
+    pollErrors = 0;
     const d = safeParseJson(ev.data);
     if (d && typeof onStatus === "function") onStatus(d);
   });
 
   es.addEventListener("telemetry", (ev) => {
     reconnectErrors = 0;
+    pollErrors = 0;
     const d = safeParseJson(ev.data);
     if (d && typeof onTelemetry === "function") onTelemetry(d);
   });
@@ -151,7 +156,7 @@ export function watchJobEvents(jobId, handlers = {}) {
     }
     reconnectErrors += 1;
     if (es.readyState === EventSource.CLOSED || reconnectErrors >= 2) {
-      if (!pollTimer) pollTimer = setTimeout(pollFallback, 1200);
+      if (!pollTimer && !pollActive) pollTimer = setTimeout(pollFallback, 1200);
     }
   });
 
