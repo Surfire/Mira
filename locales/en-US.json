@@ -161,6 +161,8 @@
   "chat.thinking_label": "Reasoning",
   "chat.stop": "Stop",
   "chat.stopped": "Stopped",
+  "chat.truncated_limit": "length limit",
+  "chat.max_tokens_placeholder": "Auto (unlimited)",
   "chat.system_placeholder": "Optional system prompt...",
   "chat.copy_code": "Copy",
   "chat.copy_msg": "Copy",

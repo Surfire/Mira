@@ -161,6 +161,8 @@
   "chat.thinking_label": "思考过程",
   "chat.stop": "停止生成",
   "chat.stopped": "已停止",
+  "chat.truncated_limit": "达上限截断",
+  "chat.max_tokens_placeholder": "自动（不限）",
   "chat.system_placeholder": "可选系统提示词...",
   "chat.copy_code": "复制",
   "chat.copy_msg": "复制",

@@ -6,7 +6,8 @@ import { showToast } from "./modal.js";
 
 const SESSIONS_KEY = "mira.chatSessions.v2";
 const MAX_SESSIONS = 16;
-const MAX_PERSISTED_MSGS = 30;
+const MAX_PERSISTED_MSGS = 60;
+const MAX_CONTEXT_MESSAGES = 48;
 const MAX_HISTORY_IMAGES = 2;
 
 let activeControllers = [];
@@ -69,11 +70,11 @@ function saveSessionsToStorage() {
       updatedAt: s.updatedAt,
       turns: (s.turns || []).slice(-MAX_PERSISTED_MSGS).map((turn) => ({
         role: turn.role,
-        text: String(turn.text || "").slice(0, 12000),
+        text: String(turn.text || "").slice(0, 60000),
         thumb: turn.thumb ? String(turn.thumb).slice(0, 28000) : null,
         model: turn.model || null,
         metrics: turn.metrics || null,
-        reasoning: turn.reasoning ? String(turn.reasoning).slice(0, 4000) : null,
+        reasoning: turn.reasoning ? String(turn.reasoning).slice(0, 16000) : null,
       })),
     }));
     localStorage.setItem(SESSIONS_KEY, JSON.stringify(compact));
@@ -84,9 +85,9 @@ function saveSessionsToStorage() {
         id: s.id,
         title: s.title,
         updatedAt: s.updatedAt,
-        turns: (s.turns || []).slice(-12).map((turn) => ({
+        turns: (s.turns || []).slice(-16).map((turn) => ({
           role: turn.role,
-          text: String(turn.text || "").slice(0, 6000),
+          text: String(turn.text || "").slice(0, 20000),
           thumb: null,
           model: turn.model || null,
           metrics: turn.metrics || null,
@@ -134,7 +135,7 @@ function rebuildChatHistoryFromSession(session) {
       result.unshift({ role: "assistant", content: turn.text });
     }
   }
-  state.chatHistory = result.slice(-16);
+  state.chatHistory = result.slice(-MAX_CONTEXT_MESSAGES);
 }
 
 export function renderSessionSelect() {
@@ -181,7 +182,7 @@ function renderEmptyFeed() {
 
 export function refreshChatLocale() {
   renderSessionSelect();
-  if (!state.chatHistory.length && !activeAbortControllers.length) {
+  if (!state.chatHistory.length && !hasActiveStream()) {
     renderEmptyFeed();
   }
 }
@@ -285,47 +286,90 @@ async function streamCompletion(model, messages, card, signal) {
   let reasoning = "";
   let tokens = 0;
   let usageTokens = null;
+  let reportedTps = null;
+  let finishReason = null;
+  let aborted = false;
+  let failed = false;
   let rafId = null;
+  let throttleTimer = null;
+  let lastRenderAt = 0;
   let dirty = false;
+
+  const formatMetrics = () => {
+    const elapsedSec = Math.max(0.05, (performance.now() - t0) / 1000);
+    const decodeSec = Math.max(0.05, elapsedSec - (ttft || 0) / 1000);
+    const shown = usageTokens || tokens;
+    const speed = reportedTps && reportedTps > 0 ? reportedTps : shown / decodeSec;
+    const parts = [`TTFT ${ttft ?? "-"} ms`, `${speed.toFixed(1)} tok/s`, `${shown} tok`];
+    if (aborted) parts.push(t("chat.stopped", "已停止"));
+    else if (finishReason === "length") parts.push(t("chat.truncated_limit", "达上限截断"));
+    return parts.join(" · ");
+  };
 
   const flushUi = () => {
     rafId = null;
+    if (throttleTimer) {
+      clearTimeout(throttleTimer);
+      throttleTimer = null;
+    }
     if (!dirty) return;
     dirty = false;
+    lastRenderAt = performance.now();
     if (reasoning) {
       card.thinkingDetails.classList.remove("hidden");
       card.thinkingBody.textContent = reasoning;
     }
     card.bodyEl.innerHTML = renderMarkdown(content);
     card.box.dataset.rawText = content;
-    const elapsedSec = Math.max(0.05, (performance.now() - t0) / 1000);
-    const decodeSec = Math.max(0.05, elapsedSec - (ttft || 0) / 1000);
-    const shown = usageTokens || tokens;
-    card.metricsEl.textContent = `TTFT ${ttft ?? "-"} ms · ${(shown / decodeSec).toFixed(1)} tok/s · ${shown} tok`;
+    card.metricsEl.textContent = formatMetrics();
     scrollFeedToBottom(false);
   };
 
   const scheduleFlush = () => {
     dirty = true;
-    if (!rafId) rafId = requestAnimationFrame(flushUi);
+    const len = content.length + reasoning.length;
+    const minIntervalMs = len > 16000 ? 160 : len > 4000 ? 80 : 0;
+    if (minIntervalMs === 0) {
+      if (!rafId) rafId = requestAnimationFrame(flushUi);
+      return;
+    }
+    if (rafId || throttleTimer) return;
+    const waitMs = Math.max(0, minIntervalMs - (performance.now() - lastRenderAt));
+    if (waitMs === 0) {
+      rafId = requestAnimationFrame(flushUi);
+    } else {
+      throttleTimer = setTimeout(() => {
+        throttleTimer = null;
+        if (!rafId) rafId = requestAnimationFrame(flushUi);
+      }, waitMs);
+    }
   };
 
   try {
+    const reqPayload = {
+      model,
+      messages,
+      stream: true,
+      stream_options: { include_usage: true },
+      temperature: parseFloat($("chat-temp").value || "0.7"),
+      reasoning_effort: $("chat-reasoning").value,
+    };
+    const rawMaxTokens = $("chat-max-tokens")?.value?.trim();
+    if (rawMaxTokens) {
+      const parsedMaxTokens = parseInt(rawMaxTokens, 10);
+      if (Number.isFinite(parsedMaxTokens) && parsedMaxTokens > 0) {
+        reqPayload.max_tokens = parsedMaxTokens;
+      }
+    }
     const resp = await fetch("/v1/chat/completions", {
       method: "POST",
       credentials: "same-origin",
       signal,
       headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({
-        model,
-        messages,
-        stream: true,
-        temperature: parseFloat($("chat-temp").value || "0.7"),
-        max_tokens: parseInt($("chat-max-tokens").value || "1024", 10),
-        reasoning_effort: $("chat-reasoning").value,
-      }),
+      body: JSON.stringify(reqPayload),
     });
     if (!resp.ok) {
+      failed = true;
       const errTxt = await resp.text();
       card.bodyEl.textContent = `Error (${resp.status}): ${errTxt}`;
       return { content: "", reasoning: "", metrics: `HTTP ${resp.status}`, error: true };
@@ -349,7 +393,11 @@ async function streamCompletion(model, messages, card, signal) {
         try {
           const chunk = JSON.parse(payload);
           if (chunk.usage?.completion_tokens) usageTokens = chunk.usage.completion_tokens;
-          const delta = chunk.choices?.[0]?.delta;
+          const tps = chunk.timings?.predicted_per_second ?? chunk.timings?.tokens_per_second;
+          if (typeof tps === "number" && Number.isFinite(tps) && tps > 0) reportedTps = tps;
+          const choice = chunk.choices?.[0];
+          if (choice?.finish_reason) finishReason = choice.finish_reason;
+          const delta = choice?.delta;
           if (!delta) continue;
           const rPiece = delta.reasoning_content || "";
           const cPiece = delta.content || "";
@@ -367,18 +415,25 @@ async function streamCompletion(model, messages, card, signal) {
     }
   } catch (err) {
     if (err?.name === "AbortError") {
-      card.metricsEl.textContent = `${card.metricsEl.textContent} · ${t("chat.stopped", "已停止")}`;
+      aborted = true;
     } else {
+      failed = true;
       card.bodyEl.textContent = err?.message || "Stream error";
       return { content, reasoning, metrics: t("status.failed", "失败"), error: true };
     }
   } finally {
+    if (throttleTimer) {
+      clearTimeout(throttleTimer);
+      throttleTimer = null;
+    }
     if (rafId) {
       cancelAnimationFrame(rafId);
       rafId = null;
     }
-    dirty = true;
-    flushUi();
+    if (!failed) {
+      dirty = true;
+      flushUi();
+    }
   }
 
   return { content, reasoning, metrics: card.metricsEl.textContent, error: false };
@@ -449,7 +504,7 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
   const messages = [];
   const sys = $("chat-system")?.value.trim();
   if (sys) messages.push({ role: "system", content: sys });
-  for (const h of state.chatHistory.slice(-10)) messages.push(h);
+  for (const h of state.chatHistory.slice(-MAX_CONTEXT_MESSAGES)) messages.push(h);
   messages.push({ role: "user", content: userContent });
 
   setStreamingUi(true);
@@ -567,10 +622,10 @@ async function regenerateLastTurn() {
   }
   const lastUser = session.turns[session.turns.length - 1];
   if (!lastUser || lastUser.role !== "user") return;
-  // Build history excluding lastUser (runChatTurn appends it to messages)
+  // Render session with lastUser visible, then build history excluding lastUser (runChatTurn appends it)
+  renderActiveSessionFeed();
   const prevTurns = session.turns.slice(0, -1);
   rebuildChatHistoryFromSession({ turns: prevTurns });
-  renderActiveSessionFeed();
   await runChatTurn(lastUser.text, lastUser.fullImage || lastUser.thumb || null, { skipAppendUser: true });
 }
 
