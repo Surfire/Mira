@@ -1073,6 +1073,14 @@ pub async fn build_unified_catalog(
                     4,
                     "WSL RTX GGUF · 4步 Turbo 多参考图角色一致有声视频",
                 ),
+                (
+                    "wsl/sulphur-3",
+                    "Sulphur-3 Q4_K_M (WSL)",
+                    "video",
+                    10.77,
+                    8,
+                    "WSL RTX GGUF · 8步 Turbo 社区音画同步视频 (T2V/I2V)",
+                ),
             ] {
                 if !wsl_models
                     .iter()
