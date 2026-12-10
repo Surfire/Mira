@@ -961,6 +961,7 @@ pub(crate) fn is_hop_by_hop_req_header(name: &HeaderName, strip_content_type: bo
         || s.eq_ignore_ascii_case("referer")
         || s.eq_ignore_ascii_case("cookie")
         || s.eq_ignore_ascii_case("authorization")
+        || s.eq_ignore_ascii_case("x-api-key")
         || s.eq_ignore_ascii_case("proxy-authorization")
         || s.eq_ignore_ascii_case("content-length")
         || s.eq_ignore_ascii_case("connection")

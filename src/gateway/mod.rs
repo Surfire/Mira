@@ -231,10 +231,22 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             auth::v1_cors_auth_middleware,
         ));
 
+    let v1_slash_router = Router::new()
+        .route(
+            "/v1/",
+            post(proxy_llm::v1_chat_alias).options(auth::cors_preflight),
+        )
+        .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth::v1_cors_auth_middleware,
+        ));
+
     Router::new()
         .route("/", get(web::serve_index))
         .route("/assets/{*path}", get(web::serve_asset))
         .route("/health", get(api_system::health_handler))
+        .merge(v1_slash_router)
         .nest("/v1", v1_router)
         .nest("/api", api_router)
         .layer(DefaultBodyLimit::max(DEFAULT_CONTROL_BODY_LIMIT))
@@ -2538,6 +2550,57 @@ mod tests {
             .unwrap();
         assert_eq!(unauth_v1_root.status(), StatusCode::UNAUTHORIZED);
 
+        // Trailing-slash `/v1/` alias must also be routed (not 404) with auth + OPTIONS preflight.
+        let opt_v1_slash = client
+            .request(axum::http::Method::OPTIONS, format!("{base}/v1/"))
+            .header(header::ORIGIN, "http://localhost:3000")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opt_v1_slash.status(), StatusCode::NO_CONTENT);
+
+        let unauth_v1_slash = client
+            .post(format!("{base}/v1/"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_v1_slash.status(), StatusCode::UNAUTHORIZED);
+
+        let auth_v1_slash = client
+            .post(format!("{base}/v1/"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({ "model": "nonexistent-model" }))
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(auth_v1_slash.status(), StatusCode::UNAUTHORIZED);
+        let auth_v1_slash_body: serde_json::Value = auth_v1_slash.json().await.unwrap();
+        assert!(
+            auth_v1_slash_body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("nonexistent-model"),
+            "POST /v1/ must reach v1_chat_alias instead of 404 router miss: {auth_v1_slash_body}"
+        );
+
+        // Anthropic `x-api-key` header works without `Authorization: Bearer`, while invalid key fails 401.
+        let x_api_key_ok = client
+            .get(format!("{base}/v1/models"))
+            .header("x-api-key", &cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(x_api_key_ok.status(), StatusCode::OK);
+
+        let x_api_key_bad = client
+            .get(format!("{base}/v1/models"))
+            .header("x-api-key", "wrong-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(x_api_key_bad.status(), StatusCode::UNAUTHORIZED);
+
         // 6) Public routes (/health, /api/i18n/zh-CN) remain accessible without auth
         let health = client.get(format!("{base}/health")).send().await.unwrap();
         assert_eq!(health.status(), StatusCode::OK);
@@ -2558,6 +2621,10 @@ mod tests {
         for strip_ct in [false, true] {
             assert!(is_hop_by_hop_req_header(&header::COOKIE, strip_ct));
             assert!(is_hop_by_hop_req_header(&header::AUTHORIZATION, strip_ct));
+            assert!(is_hop_by_hop_req_header(
+                &axum::http::HeaderName::from_static("x-api-key"),
+                strip_ct
+            ));
             assert!(is_hop_by_hop_req_header(
                 &header::PROXY_AUTHORIZATION,
                 strip_ct

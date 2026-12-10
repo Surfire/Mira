@@ -127,7 +127,7 @@ pub(crate) fn cors_headers(req_headers: &HeaderMap, resp_headers: &mut HeaderMap
         );
         resp_headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("authorization, content-type"),
+            HeaderValue::from_static("authorization, x-api-key, content-type"),
         );
         resp_headers.insert(
             header::ACCESS_CONTROL_MAX_AGE,
@@ -165,14 +165,20 @@ fn check_bearer(headers: &HeaderMap, expected_key: &str) -> bool {
     if expected_key.is_empty() {
         return false;
     }
-    let Some(auth) = headers
+    if let Some(auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-    else {
-        return false;
-    };
-    auth.strip_prefix("Bearer ")
-        .is_some_and(|token| constant_time_eq(token.as_bytes(), expected_key.as_bytes()))
+        && auth
+            .strip_prefix("Bearer ")
+            .is_some_and(|token| constant_time_eq(token.as_bytes(), expected_key.as_bytes()))
+    {
+        return true;
+    }
+    // Also accept Anthropic-style `x-api-key: <api_key>` header for `/v1/messages` SDK compatibility.
+    headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|token| constant_time_eq(token.trim().as_bytes(), expected_key.as_bytes()))
 }
 
 /// Zero-trust local access guard for `/api/*` and `/v1/*`:
