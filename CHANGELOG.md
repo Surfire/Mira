@@ -4,6 +4,20 @@
 
 ---
 
+## v0.2.1
+
+### 安全边界收口、并发竞态消除与零拷贝热路径加固
+- **严格同端口同源会话 + 统一鉴权/CORS 中间件**：收紧 `mira_session` Cookie 仅在无 `Origin` 或严格同 `(scheme, host, port)` 时放行，移除跨端口 `Access-Control-Allow-Credentials: true` 并修复非 UTF-8 `Host`/`Origin` 的 Fail-Open 缺陷；为 `/api/*` 与 `/v1/*` 统一接入 `OPTIONS` 预检与鉴权中间件；代理转发到 Splash/Colab 前强制剥离 `Cookie` 与入站 `Authorization` 凭据。
+- **`Arbiter` 探活不变量与多节点状态一致性**：新增 `ArbiterCore::sync_probed_state` 防止无锁 3 秒探活将 `Releasing` 覆盖回 `Loaded` 或将活跃 `inflight` 覆盖回 `Released`；修复 SSH 探测失败早退漏写离线遥测导致 `fallback_node` 永不触发的问题；补齐 `WslRunner` 失败早退 SQLite 落库、Colab `stop`/`unload`/`sleep` 显存租约锁（忙返 `409 Conflict`）及排队/声明式取消监听；本机与远端模型拉取接入进程组回收，彻底杜绝孤儿下载进程。
+- **LLM/VLM 顶层 `RawValue` 零拷贝改写与全链路提速**：启用 `serde_json` `raw_value` 零拷贝透传 `messages` 大包体，短名/默认思考参数改写无需再反序列化数十 MB 多图请求；`VisionPartProbe` 仅慢路径扫描且首个命中即短路；`VoiceManager::compute_text_diff` 改用线性空间 Hirschberg LCS 并经 `spawn_blocking` 移出 Tokio 线程，同时为 ASR 补齐 `--idle-unload-secs`；SQLite 新增 `idx_jobs_status_modality` 索引并单锁合并 `/api/overview` 与 24h `today` 统计；远程 GPU 遥测升级为单条流式 `nvidia-smi -l 2` 管道 + 20s SQLite 节流；`wsl_comfy_h3.py` 改用零 PyTorch 导入的 `find_spec` 缓存探测 `sageattention` 并真实透传 `guidance`/`fps` 与画幅尺寸。
+
+### 长文对话、Web Studio 与 CLI / MCP / macOS 原生体验打磨
+- **解除长文截断与块级增量流式渲染**：Web Studio `Max Tokens` 默认改为留空（自动不限，最高支持 1M 原生上下文，手填上限扩至 `131072`），多轮上下文窗口扩至 48 条并支持 60k 字符落盘与 `1.8M` 预算渐进裁剪（保留深度思考与 A/B 对比记录）；实现块级增量 Markdown 渲染并去除 `data-copy-code` 双倍源码拷贝；修复 SSE 尾行冲刷、流内 `error` 帧捕获、`watchJobEvents` 闪断误杀后台任务及 ASR 核字 `missing`/`extra` 高亮；生图/生视频多参考图去重（体积减半）；内存趋势图升级为真实时间戳 X 轴对齐，模型中心支持多台 `remote_ssh` 动态选择。
+- **CLI / MCP 协议与节点编辑修复**：`mira cache --prune` 对齐 `POST /api/wsl/cache` 与 `size_mb`；`mira run --input` 与 MCP `mira_run_workflow` 自动将沙箱外本地文件编码为 `content_base64` 并透传自定义节点及错误状态；修复 `mira nodes probe`、`mira diagnose` 离线假绿与 `PUT /api/nodes/{id}` 部分更新抹除可选字段的问题。
+- **macOS 原生客户端与小组件**：`MiraStudioWebView` 就绪时原生放行 Web 多文件/分区拖拽并补齐 `mp4`/`mov` 音频与多图数组桥接；移除 `WKUserScript` 明文 Token 注入并收紧严格同端口站内导航；网关离线且菜单栏隐藏时改用单探针 10→60s 指数退避恢复 App Nap；桌面小组件与 `/api/overview` 统一近 24h `today` 口径（Swift Testing 增至 36 项全绿）。
+
+---
+
 ## v0.2.0
 
 ### 零信任本地边界、进程组生命周期与显存仲裁加固
