@@ -921,18 +921,40 @@ impl ColabClient {
 
             let (declarative_payload, graph, targets, mut meta_fields) = match &req {
                 ColabMediaRequest::Image(img_req) => {
-                    let width = align_32(img_req.width, 512, 4096);
-                    let height = align_32(img_req.height, 512, 4096);
                     let steps = img_req
                         .steps
                         .filter(|&s| s > 0)
                         .map(|s| s.clamp(1, 50))
                         .unwrap_or(6);
+                    for w in img_req.collect_guardrail_warnings(&model, steps) {
+                        self.jobs.push_log(&job_id, format!("[mira:warn] {w}"));
+                    }
+                    let explicit_req = img_req.effective_explicit_size();
+                    let (raw_w, raw_h, use_explicit) = if explicit_req {
+                        let (w, h) = img_req.resolved_dimensions();
+                        (w, h, true)
+                    } else if let Some(ref bytes) = input_bytes
+                        && let Some((rw, rh)) = crate::characters::inspect_image_dimensions(bytes)
+                    {
+                        let (aw, ah) = crate::characters::resolve_auto_single_ref_canvas(
+                            rw,
+                            rh,
+                            crate::characters::AUTO_SINGLE_REF_MIN_SHORT_EDGE,
+                            2048,
+                        );
+                        (aw, ah, true)
+                    } else {
+                        let (w, h) = img_req.resolved_dimensions();
+                        (w, h, input_bytes.is_none())
+                    };
+                    let width = align_32(raw_w, 512, 4096);
+                    let height = align_32(raw_h, 512, 4096);
                     let seed = resolve_seed(img_req.seed);
                     let params = ComfyImageGraphParams {
                         prompt: img_req.prompt.clone(),
                         width,
                         height,
+                        explicit_size: use_explicit,
                         steps,
                         seed,
                         clip_name: clip_name.clone(),
@@ -1595,8 +1617,9 @@ mod tests {
             node: Some("colab".to_string()),
             negative_prompt: None,
             model: None,
-            width: 1024,
-            height: 1024,
+            width: Some(1024),
+            height: Some(1024),
+            explicit_size: None,
             steps: None,
             guidance: None,
             seed: None,

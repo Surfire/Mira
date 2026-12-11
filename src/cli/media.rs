@@ -4,10 +4,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Args;
+use mira::characters::{
+    check_distilled_image_steps_warning, check_ref_resolution_warning, compose_consistency_prompt,
+    inspect_image_dimensions, resolve_character,
+};
+use mira::config::{MiraConfig, expand_tilde};
 
 use super::client::{
     CliContext, CliError, DaemonClient, JobStreamUpdate, build_transcription_multipart,
-    extract_last_frame_as_base64, pick_primary_artifact, read_file_as_base64, read_prompt_or_stdin,
+    encode_base64, extract_last_frame_as_base64, pick_primary_artifact, read_file_as_base64,
+    read_prompt_or_stdin,
 };
 
 #[derive(Args, Debug)]
@@ -42,6 +48,12 @@ pub struct ImageArgs {
     /// Optional reference image file(s) for editing/multi-ref (repeatable: --ref a.png --ref b.png)
     #[arg(long = "ref")]
     pub reference: Vec<PathBuf>,
+    /// Character profile ID (in ~/.local/share/mira/characters/) or local directory path; injects unique face anchor (<Picture 1>) and hard constraints
+    #[arg(long = "char")]
+    pub character: Option<String>,
+    /// Optional pose/composition reference image (<Picture 2>); explicitly instructs the model to borrow ONLY pose/framing and never the face
+    #[arg(long = "pose-ref")]
+    pub pose_ref: Option<PathBuf>,
     /// Text encoder mode for WSL MiniMax-H3 (auto, fast, 32b)
     #[arg(long)]
     pub encoder: Option<String>,
@@ -100,6 +112,9 @@ pub struct VideoArgs {
     /// Optional opening frame or reference image(s) (repeatable for Ref2V: --ref a.png --ref b.png)
     #[arg(long = "ref")]
     pub reference: Vec<PathBuf>,
+    /// Character profile ID or local directory path; prepends unique face anchor and injects hard constraints
+    #[arg(long = "char")]
+    pub character: Option<String>,
     /// Extract the last frame from an existing video file and use it as the I2V opening frame
     #[arg(long = "from-last-frame")]
     pub from_last_frame: Option<PathBuf>,
@@ -217,57 +232,323 @@ pub struct RunArgs {
     pub args: Vec<String>,
 }
 
-pub async fn run_image(ctx: &CliContext, args: ImageArgs) -> Result<()> {
-    let client = DaemonClient::from_context(ctx)?;
+pub struct ImagePayloadInput<'a> {
+    pub prompt: String,
+    pub node: Option<String>,
+    pub model: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub steps: Option<u32>,
+    pub guidance: Option<f32>,
+    pub seed: Option<i64>,
+    pub negative: Option<String>,
+    pub references: &'a [PathBuf],
+    pub character: Option<&'a str>,
+    pub pose_ref: Option<&'a Path>,
+    pub encoder: Option<String>,
+    pub strength: Option<f32>,
+    pub lora: Option<String>,
+    pub lora_scale: Option<f32>,
+}
+
+fn read_and_inspect_ref(path: &Path, label: &str, warnings: &mut Vec<String>) -> Result<String> {
+    let bytes = fs::read(path)
+        .with_context(|| format!("failed to read reference image {}", path.display()))?;
+    if let Some(dims) = inspect_image_dimensions(&bytes)
+        && let Some(w) = check_ref_resolution_warning(label, dims)
+    {
+        warnings.push(w);
+    }
+    Ok(encode_base64(&bytes))
+}
+
+/// Shared request builder for both `mira image` CLI and `mira_image` MCP tool.
+/// Enforces single face anchor ordering, explicit pose-only isolation, quantitative constraint
+/// injection, explicit_size propagation, and consistency warnings.
+pub fn prepare_image_request_body(
+    cfg: &MiraConfig,
+    input: ImagePayloadInput<'_>,
+) -> Result<(serde_json::Value, Vec<String>)> {
+    let mut warnings = Vec::new();
+    let chars_dir = expand_tilde(&cfg.storage.characters_dir);
+
+    let resolved_char = match input.character.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(target) => {
+            let ch = resolve_character(&chars_dir, target)
+                .map_err(|e| CliError::Usage(e.to_string()))?;
+            if ch.face_path.is_none() {
+                return Err(CliError::Usage(format!(
+                    "character '{}' has no face anchor image yet; run `mira char anchor {} --from <photo> --apply` or `mira char save {} --face <1024x1024.png>`",
+                    ch.profile.id, ch.profile.id, ch.profile.id
+                ))
+                .into());
+            }
+            Some(ch)
+        }
+        None => None,
+    };
+
+    if input.pose_ref.is_some() && resolved_char.is_none() && input.references.is_empty() {
+        return Err(CliError::Usage(
+            "--pose-ref requires an identity anchor via --char <role> or --ref <face.png>"
+                .to_string(),
+        )
+        .into());
+    }
+
+    // Build ordered reference list:
+    // <Picture 1> = character face anchor (or first --ref)
+    // <Picture 2> = --pose-ref when provided
+    // <Picture 3..> = any remaining --ref images
+    let mut encoded_refs: Vec<String> = Vec::new();
+    if let Some(ref ch) = resolved_char {
+        let face_path = ch.face_path.as_ref().expect("checked above");
+        encoded_refs.push(read_and_inspect_ref(
+            face_path,
+            &format!("character '{}' face anchor (<Picture 1>)", ch.profile.id),
+            &mut warnings,
+        )?);
+        if let Some(pose_path) = input.pose_ref {
+            let pose_bytes = fs::read(pose_path).with_context(|| {
+                format!("failed to read pose reference {}", pose_path.display())
+            })?;
+            encoded_refs.push(encode_base64(&pose_bytes));
+        }
+        if !input.references.is_empty() {
+            warnings.push(format!(
+                "character '{}' already supplies the unique face anchor (<Picture 1>); adding {} extra --ref image(s) may cause face drift if they contain faces. For pose/framing transfer, prefer --pose-ref.",
+                ch.profile.id,
+                input.references.len()
+            ));
+            for (idx, p) in input.references.iter().enumerate() {
+                let pic_num = encoded_refs.len() + 1;
+                encoded_refs.push(read_and_inspect_ref(
+                    p,
+                    &format!("extra --ref #{} (<Picture {pic_num}>)", idx + 1),
+                    &mut warnings,
+                )?);
+            }
+        }
+    } else if let Some(pose_path) = input.pose_ref {
+        encoded_refs.push(read_and_inspect_ref(
+            &input.references[0],
+            "identity anchor --ref #1 (<Picture 1>)",
+            &mut warnings,
+        )?);
+        let pose_bytes = fs::read(pose_path)
+            .with_context(|| format!("failed to read pose reference {}", pose_path.display()))?;
+        encoded_refs.push(encode_base64(&pose_bytes));
+        if input.references.len() > 1 {
+            warnings.push(
+                "multiple --ref images passed alongside --pose-ref; a single strong face anchor (<Picture 1>) preserves likeness better than multiple face refs."
+                    .to_string(),
+            );
+            for (idx, p) in input.references.iter().skip(1).enumerate() {
+                let pic_num = encoded_refs.len() + 1;
+                encoded_refs.push(read_and_inspect_ref(
+                    p,
+                    &format!("extra --ref #{} (<Picture {pic_num}>)", idx + 2),
+                    &mut warnings,
+                )?);
+            }
+        }
+    } else {
+        for (idx, p) in input.references.iter().enumerate() {
+            encoded_refs.push(read_and_inspect_ref(
+                p,
+                &format!("--ref #{} (<Picture {}>)", idx + 1, idx + 1),
+                &mut warnings,
+            )?);
+        }
+    }
+
+    let final_prompt = if resolved_char.is_some() || input.pose_ref.is_some() {
+        compose_consistency_prompt(
+            &input.prompt,
+            resolved_char.as_ref().map(|c| &c.profile),
+            input.pose_ref.is_some(),
+        )
+    } else {
+        input.prompt
+    };
+
+    let effective_model = input
+        .model
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            cfg.nodes
+                .get("wsl_cuda")
+                .and_then(|n| n.default_image_model.as_deref())
+        })
+        .unwrap_or("wsl/minimax-h3-image");
+    if let Some(steps) = input.steps
+        && let Some(w) = check_distilled_image_steps_warning(effective_model, steps)
+    {
+        warnings.push(w);
+    }
+
+    let effective_negative = input.negative.filter(|s| !s.trim().is_empty()).or_else(|| {
+        resolved_char
+            .as_ref()
+            .and_then(|c| c.profile.negative.clone())
+    });
+
     let mut body = serde_json::json!({
-        "prompt": args.prompt.join(" "),
+        "prompt": final_prompt,
     });
     let obj = body.as_object_mut().unwrap();
-    if let Some(v) = args.node {
+    if let Some(v) = input.node {
         obj.insert("node".into(), serde_json::json!(v));
     }
-    if let Some(v) = args.model {
+    if let Some(v) = input.model {
         obj.insert("model".into(), serde_json::json!(v));
     }
-    if let Some(v) = args.width {
+    if let Some(v) = input.width {
         obj.insert("width".into(), serde_json::json!(v));
     }
-    if let Some(v) = args.height {
+    if let Some(v) = input.height {
         obj.insert("height".into(), serde_json::json!(v));
     }
-    if let Some(v) = args.steps {
+    if input.width.is_some() || input.height.is_some() {
+        obj.insert("explicit_size".into(), serde_json::json!(true));
+    }
+    if let Some(v) = input.steps {
         obj.insert("steps".into(), serde_json::json!(v));
     }
-    if let Some(v) = args.guidance {
+    if let Some(v) = input.guidance {
         obj.insert("guidance".into(), serde_json::json!(v));
     }
-    if let Some(v) = args.seed {
+    if let Some(v) = input.seed {
         obj.insert("seed".into(), serde_json::json!(v));
     }
-    if let Some(v) = args.negative {
+    if let Some(v) = effective_negative {
         obj.insert("negative_prompt".into(), serde_json::json!(v));
     }
-    if !args.reference.is_empty() {
-        let mut encoded = Vec::with_capacity(args.reference.len());
-        for ref_path in &args.reference {
-            encoded.push(read_file_as_base64(ref_path)?);
-        }
-        obj.insert("input_image_base64".into(), serde_json::json!(encoded[0]));
-        if encoded.len() > 1 {
-            obj.insert("input_images_base64".into(), serde_json::json!(encoded));
+    if !encoded_refs.is_empty() {
+        obj.insert(
+            "input_image_base64".into(),
+            serde_json::json!(encoded_refs[0]),
+        );
+        if encoded_refs.len() > 1 {
+            obj.insert(
+                "input_images_base64".into(),
+                serde_json::json!(encoded_refs),
+            );
         }
     }
-    if let Some(v) = args.encoder {
+    if let Some(v) = input.encoder {
         obj.insert("encoder".into(), serde_json::json!(v));
     }
-    if let Some(v) = args.strength {
+    if let Some(v) = input.strength {
         obj.insert("strength".into(), serde_json::json!(v));
     }
-    if let Some(v) = args.lora {
+    if let Some(v) = input.lora {
         obj.insert("lora".into(), serde_json::json!(v));
     }
-    if let Some(v) = args.lora_scale {
+    if let Some(v) = input.lora_scale {
         obj.insert("lora_scale".into(), serde_json::json!(v));
+    }
+
+    Ok((body, warnings))
+}
+
+pub struct VideoCharacterInputs {
+    pub prompt: String,
+    pub encoded_refs: Vec<String>,
+    pub negative_prompt: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Shared character resolver for `mira video --char` (CLI) and `mira_video(character=...)` (MCP).
+pub fn prepare_video_character_inputs(
+    cfg: &MiraConfig,
+    character: Option<&str>,
+    prompt: &str,
+    from_last_frame: Option<&Path>,
+    references: &[PathBuf],
+    negative: Option<String>,
+) -> Result<VideoCharacterInputs> {
+    let mut warnings = Vec::new();
+    let chars_dir = expand_tilde(&cfg.storage.characters_dir);
+    let mut encoded_refs = Vec::new();
+    let mut final_prompt = prompt.to_string();
+    let mut effective_negative = negative;
+
+    if let Some(vid_path) = from_last_frame {
+        encoded_refs.push(extract_last_frame_as_base64(vid_path)?);
+    }
+
+    if let Some(target) = character.map(str::trim).filter(|s| !s.is_empty()) {
+        let ch =
+            resolve_character(&chars_dir, target).map_err(|e| CliError::Usage(e.to_string()))?;
+        let Some(ref face_path) = ch.face_path else {
+            return Err(CliError::Usage(format!(
+                "character '{}' has no face anchor image yet; run `mira char anchor {} --from <photo> --apply`",
+                ch.profile.id, ch.profile.id
+            ))
+            .into());
+        };
+        let pic_num = encoded_refs.len() + 1;
+        encoded_refs.push(read_and_inspect_ref(
+            face_path,
+            &format!(
+                "character '{}' face anchor (<Picture {pic_num}>)",
+                ch.profile.id
+            ),
+            &mut warnings,
+        )?);
+        final_prompt = compose_consistency_prompt(prompt, Some(&ch.profile), false);
+        if effective_negative
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            effective_negative = ch.profile.negative;
+        }
+    }
+
+    for (idx, ref_path) in references.iter().enumerate() {
+        encoded_refs.push(read_and_inspect_ref(
+            ref_path,
+            &format!("--ref #{}", idx + 1),
+            &mut warnings,
+        )?);
+    }
+
+    Ok(VideoCharacterInputs {
+        prompt: final_prompt,
+        encoded_refs,
+        negative_prompt: effective_negative,
+        warnings,
+    })
+}
+
+pub async fn run_image(ctx: &CliContext, args: ImageArgs) -> Result<()> {
+    let client = DaemonClient::from_context(ctx)?;
+    let (body, warnings) = prepare_image_request_body(
+        &client.cfg,
+        ImagePayloadInput {
+            prompt: args.prompt.join(" "),
+            node: args.node,
+            model: args.model,
+            width: args.width,
+            height: args.height,
+            steps: args.steps,
+            guidance: args.guidance,
+            seed: args.seed,
+            negative: args.negative,
+            references: &args.reference,
+            character: args.character.as_deref(),
+            pose_ref: args.pose_ref.as_deref(),
+            encoder: args.encoder,
+            strength: args.strength,
+            lora: args.lora,
+            lora_scale: args.lora_scale,
+        },
+    )?;
+    for w in &warnings {
+        eprintln!("[mira:warn] {w}");
     }
 
     let submitted = client
@@ -287,8 +568,20 @@ pub async fn run_image(ctx: &CliContext, args: ImageArgs) -> Result<()> {
 
 pub async fn run_video(ctx: &CliContext, args: VideoArgs) -> Result<()> {
     let client = DaemonClient::from_context(ctx)?;
+    let vid_inputs = prepare_video_character_inputs(
+        &client.cfg,
+        args.character.as_deref(),
+        &args.prompt.join(" "),
+        args.from_last_frame.as_deref(),
+        &args.reference,
+        args.negative,
+    )?;
+    for w in &vid_inputs.warnings {
+        eprintln!("[mira:warn] {w}");
+    }
+
     let mut body = serde_json::json!({
-        "prompt": args.prompt.join(" "),
+        "prompt": vid_inputs.prompt,
     });
     let obj = body.as_object_mut().unwrap();
     if let Some(v) = args.node {
@@ -318,25 +611,18 @@ pub async fn run_video(ctx: &CliContext, args: VideoArgs) -> Result<()> {
     if let Some(v) = args.seed {
         obj.insert("seed".into(), serde_json::json!(v));
     }
-    if let Some(v) = args.negative {
+    if let Some(v) = vid_inputs.negative_prompt {
         obj.insert("negative_prompt".into(), serde_json::json!(v));
     }
-    let mut encoded_refs = Vec::new();
-    if let Some(ref vid_path) = args.from_last_frame {
-        encoded_refs.push(extract_last_frame_as_base64(vid_path)?);
-    }
-    for ref_path in &args.reference {
-        encoded_refs.push(read_file_as_base64(ref_path)?);
-    }
-    if !encoded_refs.is_empty() {
+    if !vid_inputs.encoded_refs.is_empty() {
         obj.insert(
             "input_image_base64".into(),
-            serde_json::json!(encoded_refs[0]),
+            serde_json::json!(vid_inputs.encoded_refs[0]),
         );
-        if encoded_refs.len() > 1 {
+        if vid_inputs.encoded_refs.len() > 1 {
             obj.insert(
                 "input_images_base64".into(),
-                serde_json::json!(encoded_refs),
+                serde_json::json!(vid_inputs.encoded_refs),
             );
         }
     }
@@ -774,5 +1060,109 @@ mod tests {
         assert!(encoded.get("path").is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn sample_png(w: u32, h: u32) -> Vec<u8> {
+        let mut b = Vec::with_capacity(32);
+        b.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        b.extend_from_slice(&13u32.to_be_bytes());
+        b.extend_from_slice(b"IHDR");
+        b.extend_from_slice(&w.to_be_bytes());
+        b.extend_from_slice(&h.to_be_bytes());
+        b.extend_from_slice(&[8, 2, 0, 0, 0]);
+        b
+    }
+
+    #[test]
+    fn prepare_image_request_handles_char_pose_ref_explicit_size_and_warnings() {
+        let root = std::env::temp_dir().join(format!("mira-media-char-{}", uuid::Uuid::new_v4()));
+        let chars_dir = root.join("characters");
+        let assets = root.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+
+        let face_src = assets.join("face_hd.png");
+        fs::write(&face_src, sample_png(1024, 1024)).unwrap();
+        let pose_src = assets.join("pose.png");
+        fs::write(&pose_src, sample_png(960, 1280)).unwrap();
+        let tiny_src = assets.join("tiny.png");
+        fs::write(&tiny_src, sample_png(381, 500)).unwrap();
+
+        mira::characters::save_character(
+            &chars_dir,
+            "alice",
+            mira::characters::SaveCharacterParams {
+                name: Some("Alice"),
+                face_source: Some(&face_src),
+                add_constraints: &["approx 168 cm, slim athletic build".to_string()],
+                negative: Some("distorted hands"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut cfg = MiraConfig::default();
+        cfg.storage.characters_dir = chars_dir.to_string_lossy().into_owned();
+
+        // --pose-ref without identity anchor fails cleanly
+        let err = prepare_image_request_body(
+            &cfg,
+            ImagePayloadInput {
+                prompt: "street walk".into(),
+                node: None,
+                model: None,
+                width: None,
+                height: None,
+                steps: None,
+                guidance: None,
+                seed: None,
+                negative: None,
+                references: &[],
+                character: None,
+                pose_ref: Some(&pose_src),
+                encoder: None,
+                strength: None,
+                lora: None,
+                lora_scale: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--pose-ref requires"));
+
+        // --char + --pose-ref + explicit 1024x1024 + steps=40
+        let (body, warnings) = prepare_image_request_body(
+            &cfg,
+            ImagePayloadInput {
+                prompt: "walking in morning sunlight".into(),
+                node: None,
+                model: Some("wsl/minimax-h3-image".into()),
+                width: Some(1024),
+                height: Some(1024),
+                steps: Some(40),
+                guidance: None,
+                seed: None,
+                negative: None,
+                references: std::slice::from_ref(&tiny_src),
+                character: Some("alice"),
+                pose_ref: Some(&pose_src),
+                encoder: None,
+                strength: None,
+                lora: None,
+                lora_scale: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(body["explicit_size"], true);
+        assert_eq!(body["negative_prompt"], "distorted hands");
+        let refs = body["input_images_base64"].as_array().unwrap();
+        assert_eq!(refs.len(), 3);
+        let p = body["prompt"].as_str().unwrap();
+        assert!(p.contains("approx 168 cm, slim athletic build"));
+        assert!(p.contains("borrow ONLY the body pose"));
+        assert!(warnings.iter().any(|w| w.contains("6-step distilled")));
+        assert!(warnings.iter().any(|w| w.contains("381x500")));
+        assert!(warnings.iter().any(|w| w.contains("extra --ref")));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

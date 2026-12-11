@@ -14,6 +14,7 @@ mira.local.toml
 *.sqlite3
 outputs/
 voices/
+characters/
 models/
 logs/
 

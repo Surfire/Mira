@@ -5,6 +5,7 @@ import { openModal, closeModal, isModalOpen, showToast } from "./modal.js";
 import { renderMusicStage } from "./music.js";
 
 const MAX_REF_IMAGES = 9;
+const MIN_RECOMMENDED_REF_SHORT_EDGE = 768;
 const activeWatchers = { image: null, video: null };
 
 function readFileAsDataUrl(file) {
@@ -14,6 +15,41 @@ function readFileAsDataUrl(file) {
     reader.onerror = () => reject(new Error(t("toast.image_read_failed", "读取图片失败")));
     reader.readAsDataURL(file);
   });
+}
+
+function probeDataUrlDimensions(dataUrl) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve({ width: img.naturalWidth || 0, height: img.naturalHeight || 0 });
+    img.onerror = () => resolve({ width: 0, height: 0 });
+    img.src = dataUrl;
+  });
+}
+
+function recommendedDistilledImageSteps(modelId) {
+  const low = String(modelId || "").toLowerCase();
+  if (low.includes("minimax-h3-image") || low.includes("h3-image")) return 6;
+  if (low.includes("z-image-turbo")) return 8;
+  return null;
+}
+
+function updateImageStepsHint() {
+  const hint = $("img-steps-hint");
+  if (!hint) return;
+  const model = $("img-model")?.value || "";
+  const steps = parseInt($("img-steps")?.value || "0", 10);
+  const rec = recommendedDistilledImageSteps(model);
+  if (rec && Number.isFinite(steps) && steps > 12) {
+    hint.textContent = t(
+      "studio.distilled_steps_warn",
+      { rec },
+      `蒸馏模型推荐 ${rec} 步；高步数易变糊，请保持默认步数并放大画布`
+    );
+    hint.classList.remove("hidden");
+  } else {
+    hint.textContent = "";
+    hint.classList.add("hidden");
+  }
 }
 
 function getRefArray(kind) {
@@ -37,10 +73,20 @@ export function renderStudioRefs(kind) {
       const tag = isSingleVid
         ? escapeHtml(t("studio.first_frame_ref", "首帧 / 参考图"))
         : `&lt;Picture ${i + 1}&gt;`;
+      const hasDims = r.width > 0 && r.height > 0;
+      const isLowRes = kind === "image" && hasDims && Math.min(r.width, r.height) < MIN_RECOMMENDED_REF_SHORT_EDGE;
+      const dimBadge = hasDims
+        ? `<span class="ref-dim${isLowRes ? " is-lowres" : ""}" title="${escapeAttr(
+            isLowRes
+              ? t("studio.ref_low_res_tip", "短边低于 768px，全身景别可能掉脸；建议先生成 1024² 高清头脸锚")
+              : `${r.width}×${r.height}`
+          )}">${r.width}×${r.height}${isLowRes ? ` · ${escapeHtml(t("studio.ref_low_res_badge", "低清"))}` : ""}</span>`
+        : "";
       return `<div class="ref-item" data-ref-idx="${i}">
         <img src="${escapeAttr(safeUrl(r.dataUrl))}" alt="${escapeAttr(r.name)}" />
         <span class="pill pill-amber">${tag}</span>
         <span class="ref-item-name" title="${escapeAttr(r.name)}">${escapeHtml(r.name)}</span>
+        ${dimBadge}
         ${refs.length > 1 ? `<button type="button" class="ref-move-btn" data-ref-move="${kind}:${i}:-1" ${i === 0 ? "disabled" : ""} aria-label="Move left">‹</button>` : ""}
         ${refs.length > 1 ? `<button type="button" class="ref-move-btn" data-ref-move="${kind}:${i}:1" ${i === refs.length - 1 ? "disabled" : ""} aria-label="Move right">›</button>` : ""}
         <button type="button" class="link-btn" data-ref-rm="${kind}:${i}" aria-label="Remove">×</button>
@@ -75,8 +121,16 @@ export function addStudioRefDataUrl(kind, dataUrl, filename = "ref.png") {
     });
     return;
   }
-  refs.push({ name: filename || `ref-${refs.length + 1}.png`, dataUrl });
+  const item = { name: filename || `ref-${refs.length + 1}.png`, dataUrl, width: 0, height: 0 };
+  refs.push(item);
   renderStudioRefs(kind);
+  probeDataUrlDimensions(dataUrl).then(({ width, height }) => {
+    if (width && height) {
+      item.width = width;
+      item.height = height;
+      renderStudioRefs(kind);
+    }
+  });
 }
 
 async function addStudioRefFiles(kind, fileList) {
@@ -94,7 +148,8 @@ async function addStudioRefFiles(kind, fileList) {
   for (const f of files.slice(0, remaining)) {
     try {
       const dataUrl = await readFileAsDataUrl(f);
-      refs.push({ name: f.name || "pasted.png", dataUrl });
+      const dims = await probeDataUrlDimensions(dataUrl);
+      refs.push({ name: f.name || "pasted.png", dataUrl, width: dims.width, height: dims.height });
     } catch {
       showToast({ message: t("toast.image_read_failed", "读取图片失败"), type: "error" });
     }
@@ -411,6 +466,7 @@ export async function reuseJobParams(jobId) {
     if (normNode && Array.from($("img-node").options).some((o) => o.value === normNode)) $("img-node").value = normNode;
     if (it.steps) $("img-steps").value = it.steps;
     if (it.guidance != null) $("img-guidance").value = it.guidance;
+    updateImageStepsHint();
     if (it.seed != null) $("img-seed").value = it.seed;
     if (it.strength != null) $("img-strength").value = Number(it.strength).toFixed(2);
     $("img-lora").value = it.lora || "";
@@ -422,7 +478,8 @@ export async function reuseJobParams(jobId) {
     if (refUrl) {
       try {
         const dataUrl = await fetchUrlAsDataUrl(refUrl);
-        state.imgRefs = [{ name: `${jobId}-ref.png`, dataUrl }];
+        const dims = await probeDataUrlDimensions(dataUrl);
+        state.imgRefs = [{ name: `${jobId}-ref.png`, dataUrl, width: dims.width, height: dims.height }];
         renderStudioRefs("image");
       } catch {
         // non-fatal
@@ -626,6 +683,7 @@ async function runImageGen() {
         model: $("img-model").value.trim(),
         width: w,
         height: h,
+        explicit_size: true,
         steps: parseInt($("img-steps").value, 10),
         guidance: parseFloat($("img-guidance").value),
         seed: parseInt($("img-seed").value, 10),
@@ -638,6 +696,9 @@ async function runImageGen() {
       }),
     });
     state.activeJobs.image = res.job_id;
+    if (Array.isArray(res.warnings) && res.warnings.length) {
+      showToast({ message: res.warnings[0], type: "info", durationMs: 4500 });
+    }
     attachJobMonitor(
       "image",
       res.job_id,
@@ -758,7 +819,11 @@ export function bindStudioMediaEvents() {
     if (c.dataset.model) $("img-model").value = c.dataset.model;
     if (c.dataset.steps != null && c.dataset.steps !== "") $("img-steps").value = c.dataset.steps;
     if (c.dataset.guidance != null && c.dataset.guidance !== "") $("img-guidance").value = c.dataset.guidance;
+    updateImageStepsHint();
   });
+  $("img-steps")?.addEventListener("input", updateImageStepsHint);
+  $("img-model")?.addEventListener("input", updateImageStepsHint);
+  updateImageStepsHint();
 
   $("img-ratio-group")?.addEventListener("click", (e) => {
     const b = e.target.closest(".seg-btn");

@@ -383,6 +383,13 @@ pub(crate) fn build_prompt_enhancer_system(
          Describe continuous subject motion, camera trajectory, lighting evolution, atmospheric dynamics, and depth of field \
          in natural prose. Provide a concise negative_prompt preventing temporal flicker, morphing artifacts, extra limbs, \
          blurriness, and watermarks."
+    } else if is_minimax_or_s3 {
+        "Target model: MiniMax-H3-Image (6-step high-fidelity image generation and <Picture 1..9> reference editing). \
+         Write crisp, concrete visual prose covering subject, wardrobe, framing/camera angle, lighting, textures, and scene atmosphere. \
+         Avoid cliché tag-spam ('masterpiece, 8k, best quality'). \
+         CRITICAL: preserve EVERY quantitative physical constraint and explicit exclusion verbatim (such as heights, weights, build numbers, \
+         hairstyle specifics, and 'NOT ...' clauses) — never dilute quantitative constraints into vague words like 'slim'. \
+         Keep negative_prompt concise or empty unless explicit exclusion helps."
     } else if is_z_image_turbo {
         "Target model: Z-Image-Turbo (fast photorealistic/editorial image diffusion). \
          Write crisp, concrete visual prose covering subject details, composition/framing, lighting direction, material textures, \
@@ -399,8 +406,10 @@ pub(crate) fn build_prompt_enhancer_system(
             "A reference first-frame image is provided: focus on smooth motion, camera movement, lighting change, and sound/action \
              evolving naturally from that reference frame without contradicting its identity or layout."
         } else {
-            "A reference image is provided: preserve key subject identity/composition from the reference while clearly specifying \
-             the desired transformation, lighting, and styling."
+            "Reference image(s) are provided: preserve all <Picture 1>, <Picture 2>, ... tags and subject identity accurately. \
+             Keep face/identity anchored strictly to the primary portrait reference (<Picture 1>); if a secondary reference is used for pose or \
+             composition, explicitly state to borrow ONLY pose/framing and ignore any face or identity in that secondary image. \
+             Preserve all quantitative physical constraints and explicit 'NOT ...' exclusions verbatim."
         }
     } else {
         ""
@@ -567,5 +576,20 @@ pub(crate) fn parse_music_prompt_response(
             plain.to_string()
         };
         (style, String::new(), 30, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h3_image_enhancer_preserves_quantitative_constraints_and_pose_isolation() {
+        let sys =
+            build_prompt_enhancer_system("image", Some("wsl/minimax-h3-image"), true, Some("en"));
+        assert!(sys.contains("MiniMax-H3-Image"));
+        assert!(sys.contains("quantitative physical constraint"));
+        assert!(sys.contains("borrow ONLY pose/framing"));
+        assert!(sys.contains("<Picture 1>"));
     }
 }

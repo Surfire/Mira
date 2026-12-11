@@ -1098,6 +1098,24 @@ input[type="file"]::file-selector-button {
   white-space: nowrap;
   color: var(--text-secondary);
 }
+.ref-dim {
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+.ref-dim.is-lowres {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-weight: 500;
+}
+.field-hint {
+  margin-top: 4px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--amber);
+}
 .ref-move-btn {
   border: 0;
   background: transparent;

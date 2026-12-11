@@ -111,14 +111,17 @@ pub(crate) async fn dispatch_image_job(
     .await?;
     match decision.target {
         RouteTarget::Colab(_) => state.colab.spawn_image_job(req),
-        RouteTarget::MacLocal => state.mac_mlx.spawn_image_job(
-            req.prompt,
-            req.model,
-            req.width,
-            req.height,
-            req.steps.unwrap_or(8),
-            req.seed,
-        ),
+        RouteTarget::MacLocal => {
+            let (width, height) = req.resolved_dimensions();
+            state.mac_mlx.spawn_image_job(
+                req.prompt,
+                req.model,
+                width,
+                height,
+                req.steps.unwrap_or(8),
+                req.seed,
+            )
+        }
         RouteTarget::RemoteSsh(node_id) => state.wsl.spawn_image_job_on_node(Some(&node_id), req),
     }
 }
@@ -895,16 +898,24 @@ pub(crate) async fn api_generate_image(
     headers: HeaderMap,
     Json(req): Json<ImageGenRequest>,
 ) -> Response {
+    let preview_model = req
+        .model
+        .clone()
+        .unwrap_or_else(|| "wsl/minimax-h3-image".to_string());
+    let preview_steps = req.steps.unwrap_or(6);
+    let warnings = req.collect_guardrail_warnings(&preview_model, preview_steps);
     match dispatch_image_job(&state, req).await {
-        Ok(job_id) => json_with_cors(
-            &headers,
-            StatusCode::ACCEPTED,
-            serde_json::json!({
+        Ok(job_id) => {
+            let mut body = serde_json::json!({
                 "job_id": job_id,
                 "status": "running",
                 "events_url": format!("/api/jobs/{job_id}/events"),
-            }),
-        ),
+            });
+            if !warnings.is_empty() {
+                body["warnings"] = serde_json::json!(warnings);
+            }
+            json_with_cors(&headers, StatusCode::ACCEPTED, body)
+        }
         Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     }
 }

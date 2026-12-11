@@ -1,3 +1,4 @@
+pub mod char;
 pub mod chat;
 pub mod client;
 pub mod daemon;
@@ -16,6 +17,7 @@ use mira::diagnose::{
 };
 use mira::gateway;
 
+use self::char::CharAction;
 use self::chat::{ChatArgs, EnhanceArgs};
 use self::client::{CliContext, CliError};
 use self::daemon::DaemonAction;
@@ -115,6 +117,11 @@ pub enum Commands {
     Enhance(EnhanceArgs),
     /// Generate or edit an image (defaults to local WSL CUDA MiniMax-H3; pass --node colab only to wake Colab)
     Image(ImageArgs),
+    /// Manage local character profiles (unique face anchor, hard constraints, and one-step 1024x1024 head anchor)
+    Char {
+        #[command(subcommand)]
+        action: Option<CharAction>,
+    },
     /// Generate a video with native stereo audio (defaults to local WSL CUDA MiniMax-H3; pass --node colab only to wake Colab)
     Video(VideoArgs),
     /// Generate music locally on Apple Silicon MLX (ACE-Step)
@@ -164,6 +171,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Commands::Colab { action } => nodes::run_colab(&ctx, action).await?,
         Commands::Enhance(args) => chat::run_enhance(&ctx, args).await?,
         Commands::Image(args) => media::run_image(&ctx, args).await?,
+        Commands::Char { action } => char::run_char(&ctx, action).await?,
         Commands::Video(args) => media::run_video(&ctx, args).await?,
         Commands::Music(args) => media::run_music(&ctx, args).await?,
         Commands::Tts(args) => media::run_tts(&ctx, args).await?,
@@ -269,7 +277,7 @@ const ZSH_COMPLETIONS: &str = r#"#compdef mira
 # Mira CLI zsh completions — add via: eval "$(mira completions zsh)"
 
 _mira() {
-  local -a commands daemon_cmds nodes_cmds models_cmds colab_cmds skill_cmds shells
+  local -a commands daemon_cmds nodes_cmds models_cmds colab_cmds char_cmds skill_cmds shells
   commands=(
     'serve:Start the Mira control-plane daemon and Web Workbench'
     'status:Show live daemon status, models, and compute telemetry'
@@ -286,6 +294,7 @@ _mira() {
     'colab:Control elastic Colab GPU gateway and VLM'
     'enhance:Enhance an image or video prompt via local Splash LLM'
     'image:Generate or edit an image'
+    'char:Manage local character profiles and 1024x1024 face anchors'
     'video:Generate a video with native stereo audio'
     'music:Generate music locally on Apple Silicon MLX'
     'tts:Synthesize speech locally via Qwen3-TTS'
@@ -297,6 +306,7 @@ _mira() {
   nodes_cmds=('list:List compute nodes' 'probe:Probe a compute node')
   models_cmds=('list:List unified model catalog' 'add:Register a custom model' 'delete:Delete a custom model')
   colab_cmds=('status:Show Colab gate status' 'wake:Wake Colab GPU VM' 'stop:Stop Colab GPU VM' 'vlm:Control Colab VLM' 'prepare:Sync 0-CU Colab Drive cache')
+  char_cmds=('list:List saved characters' 'show:Inspect a character profile' 'save:Create or update a character profile' 'anchor:Generate a 1024x1024 head face anchor' 'delete:Delete a saved character')
   skill_cmds=('show:Print embedded SKILL.md' 'install:Install SKILL.md for agents')
   shells=('zsh' 'bash' 'fish')
 
@@ -318,6 +328,7 @@ _mira() {
         nodes) _describe -t nodes_cmds 'nodes subcommands' nodes_cmds ;;
         models) _describe -t models_cmds 'models subcommands' models_cmds ;;
         colab) _describe -t colab_cmds 'colab subcommands' colab_cmds ;;
+        char) _describe -t char_cmds 'char subcommands' char_cmds ;;
         skill) _describe -t skill_cmds 'skill subcommands' skill_cmds ;;
         completions) _values 'shell' $shells ;;
         diagnose) _arguments '--fix[Auto-repair config, storage, and workers]' '--network[Extended remote node probe timeout]' '--json[Output JSON]' ;;
@@ -340,7 +351,7 @@ _mira_completions() {
   cmd="${COMP_WORDS[1]}"
 
   local global_flags="--config --json --host --port --help --version"
-  local commands="serve status diagnose init-config daemon mcp completions run cache update nodes models colab enhance image video music tts asr chat skill"
+  local commands="serve status diagnose init-config daemon mcp completions run cache update nodes models colab enhance image char video music tts asr chat skill"
 
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${commands} ${global_flags}" -- "${cur}") )
@@ -359,6 +370,9 @@ _mira_completions() {
       ;;
     colab)
       COMPREPLY=( $(compgen -W "status wake stop vlm prepare --accelerator-order --fallback-timeout-secs --idle-timeout-min --profile ${global_flags}" -- "${cur}") )
+      ;;
+    char)
+      COMPREPLY=( $(compgen -W "list show save anchor delete --name --face --constraint --clear-constraints --negative --voice --force --from --crop --apply --out ${global_flags}" -- "${cur}") )
       ;;
     skill)
       COMPREPLY=( $(compgen -W "show install --target ${global_flags}" -- "${cur}") )
@@ -380,7 +394,7 @@ complete -o default -F _mira_completions mira
 
 const FISH_COMPLETIONS: &str = r#"# Mira CLI fish completions — add via: mira completions fish | source
 
-set -l mira_cmds serve status diagnose init-config daemon mcp completions run cache update nodes models colab enhance image video music tts asr chat skill
+set -l mira_cmds serve status diagnose init-config daemon mcp completions run cache update nodes models colab enhance image char video music tts asr chat skill
 
 complete -c mira -l config -r -d 'Path to mira.toml'
 complete -c mira -l json -d 'Output machine-readable JSON'
@@ -402,6 +416,7 @@ complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a models -d 'U
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a colab -d 'Control Colab GPU gateway and VLM'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a enhance -d 'Enhance prompt via local Splash LLM'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a image -d 'Generate or edit an image'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a char -d 'Manage local character profiles and face anchors'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a video -d 'Generate a video with stereo audio'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a music -d 'Generate music on Apple Silicon MLX'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a tts -d 'Synthesize speech via Qwen3-TTS'
@@ -413,6 +428,7 @@ complete -c mira -n "__fish_seen_subcommand_from daemon" -a "install uninstall s
 complete -c mira -n "__fish_seen_subcommand_from nodes" -a "list probe"
 complete -c mira -n "__fish_seen_subcommand_from models" -a "list add delete"
 complete -c mira -n "__fish_seen_subcommand_from colab" -a "status wake stop vlm prepare"
+complete -c mira -n "__fish_seen_subcommand_from char" -a "list show save anchor delete"
 complete -c mira -n "__fish_seen_subcommand_from skill" -a "show install"
 complete -c mira -n "__fish_seen_subcommand_from completions" -a "zsh bash fish"
 complete -c mira -n "__fish_seen_subcommand_from diagnose" -l fix -d 'Self-heal config, storage, and workers'
@@ -477,6 +493,29 @@ mod tests {
 
         let c8 = Cli::try_parse_from(["mira", "mcp"]).unwrap();
         assert!(matches!(c8.command, Commands::Mcp));
+
+        let c9 = Cli::try_parse_from([
+            "mira", "char", "anchor", "alice", "--from", "raw.jpg", "--crop", "upper", "--apply",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c9.command,
+            Commands::Char {
+                action: Some(CharAction::Anchor { apply: true, .. })
+            }
+        ));
+
+        let c10 = Cli::try_parse_from([
+            "mira",
+            "image",
+            "walking in sunlight",
+            "--char",
+            "alice",
+            "--pose-ref",
+            "pose.png",
+        ])
+        .unwrap();
+        assert!(matches!(c10.command, Commands::Image(_)));
     }
 
     #[test]

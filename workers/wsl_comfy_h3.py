@@ -351,7 +351,76 @@ def save_reference_audio(audio_bytes: bytes, filename: str) -> str:
 
 def align_32(v: int, lo: int, hi: int) -> int:
     v = max(lo, min(hi, int(v)))
-    return max(lo, (v // 32) * 32)
+    return max(lo, min(hi, ((v + 16) // 32) * 32))
+
+
+def inspect_image_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Zero-dependency PNG/JPEG/WebP/GIF header dimension reader."""
+    if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", data[16:24])
+        return (w, h) if w > 0 and h > 0 else None
+    if len(data) >= 10 and data[:6] in (b"GIF87a", b"GIF89a"):
+        w, h = struct.unpack("<HH", data[6:10])
+        return (w, h) if w > 0 and h > 0 else None
+    if len(data) >= 30 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        chunk = data[12:16]
+        if chunk == b"VP8X":
+            w = 1 + (data[24] | (data[25] << 8) | (data[26] << 16))
+            h = 1 + (data[27] | (data[28] << 8) | (data[29] << 16))
+            return (w, h) if w > 0 and h > 0 else None
+        if chunk == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+            w = struct.unpack("<H", data[26:28])[0] & 0x3FFF
+            h = struct.unpack("<H", data[28:30])[0] & 0x3FFF
+            return (w, h) if w > 0 and h > 0 else None
+        if chunk == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+            bits = struct.unpack("<I", data[21:25])[0]
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            return (w, h) if w > 0 and h > 0 else None
+    if len(data) >= 4 and data[:2] == b"\xff\xd8":
+        i = 2
+        n = len(data)
+        while i + 3 < n:
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            while i < n and data[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = data[i]
+            i += 1
+            if marker in (0xD9, 0xDA):
+                break
+            if 0xD0 <= marker <= 0xD7 or marker == 0x01:
+                continue
+            if i + 1 >= n:
+                break
+            seg_len = struct.unpack(">H", data[i : i + 2])[0]
+            if seg_len < 2 or i + seg_len > n:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF) and seg_len >= 7:
+                h, w = struct.unpack(">HH", data[i + 3 : i + 7])
+                return (w, h) if w > 0 and h > 0 else None
+            i += seg_len
+    return None
+
+
+def resolve_auto_single_ref_canvas(
+    ref_w: int, ref_h: int, min_short_edge: int = 1024, max_edge: int = 2048
+) -> tuple[int, int]:
+    """Preserve single-reference aspect ratio while guaranteeing short edge >= 1024px."""
+    if ref_w <= 0 or ref_h <= 0:
+        return (min_short_edge, min_short_edge)
+    short = float(min(ref_w, ref_h))
+    long_side = float(max(ref_w, ref_h))
+    scale = (min_short_edge / short) if short < min_short_edge else 1.0
+    if long_side * scale > max_edge:
+        scale = max_edge / long_side
+    return (
+        align_32(round(ref_w * scale), 512, max_edge),
+        align_32(round(ref_h * scale), 512, max_edge),
+    )
 
 
 def quantize_h3_frames(frames: int) -> int:
@@ -456,7 +525,9 @@ def resolve_unet_node(preferred_ggufs: list[str], preferred_safetensors: list[st
 
 
 def build_image_graph(
-    payload: dict, remote_input_images: list[str]
+    payload: dict,
+    remote_input_images: list[str],
+    ref_dims: list[tuple[int, int] | None] | None = None,
 ) -> tuple[dict, str, dict, dict[str, str]]:
     prompt = str(payload.get("prompt", "")).strip()
     steps = int(payload.get("steps") or 6)
@@ -466,8 +537,37 @@ def build_image_graph(
     seed = int(payload.get("seed", -1))
     if seed < 0:
         seed = random.randint(1, 2**31 - 1)
-    width = align_32(int(payload.get("width") or 1024), 512, 2048)
-    height = align_32(int(payload.get("height") or 1024), 512, 2048)
+    raw_w = payload.get("width")
+    raw_h = payload.get("height")
+    if "explicit_size" in payload:
+        explicit_size = bool(payload.get("explicit_size"))
+    else:
+        explicit_size = (raw_w is not None and int(raw_w) != 1024) or (
+            raw_h is not None and int(raw_h) != 1024
+        )
+    if (
+        len(remote_input_images) == 1
+        and not explicit_size
+        and ref_dims
+        and ref_dims[0] is not None
+    ):
+        width, height = resolve_auto_single_ref_canvas(ref_dims[0][0], ref_dims[0][1], 1024, 2048)
+    else:
+        width = align_32(int(raw_w or 1024), 512, 2048)
+        height = align_32(int(raw_h or 1024), 512, 2048)
+
+    if steps > 12:
+        print(
+            f"[mira-wsl-h3] WARNING: MiniMax-H3-Image is a 6-step distilled model; steps={steps} may blur faces/details. Use default 6 steps and increase canvas width/height instead.",
+            flush=True,
+        )
+    if ref_dims:
+        for idx, dims in enumerate(ref_dims, start=1):
+            if dims is not None and min(dims[0], dims[1]) < 768:
+                print(
+                    f"[mira-wsl-h3] WARNING: reference image #{idx} is {dims[0]}x{dims[1]} (short edge < 768px); face likeness may degrade on full-body shots.",
+                    flush=True,
+                )
 
     clip_cls, clip_inputs, clip_label = resolve_clip_node(str(payload.get("encoder") or "auto"))
     unet_cls, unet_inputs, chosen_unet = resolve_unet_node(
@@ -569,18 +669,6 @@ def build_image_graph(
         }
         cond_inputs[f"images.image_{idx}"] = [resize_id, 0]
         node_labels[load_id] = f"loading reference image {idx}"
-
-    # For single-image portrait edits when caller did not customize aspect, preserve image_1 size.
-    raw_w = payload.get("width")
-    raw_h = payload.get("height")
-    explicit_size = bool(payload.get("explicit_size")) or (
-        (raw_w is not None and int(raw_w) != 1024)
-        or (raw_h is not None and int(raw_h) != 1024)
-    )
-    if len(remote_input_images) == 1 and not explicit_size:
-        graph["50"] = {"class_type": "GetImageSize", "inputs": {"image": ["ref_resize_1", 0]}}
-        cond_inputs["width"] = ["50", 0]
-        cond_inputs["height"] = ["50", 1]
 
     return graph, "9", meta, node_labels
 
@@ -1118,10 +1206,12 @@ def main() -> int:
         raw_refs.insert(0, legacy_ref)
 
     remote_refs: list[str] = []
+    ref_dims: list[tuple[int, int] | None] = []
     if raw_refs:
         emit_progress(12, 100, 12.0, f"uploading {len(raw_refs)} reference image(s)")
         for idx, b64_img in enumerate(raw_refs[:9], start=1):
             img_bytes = decode_b64_payload(b64_img)
+            ref_dims.append(inspect_image_dimensions(img_bytes))
             remote_refs.append(
                 upload_reference_image(img_bytes, f"mira_ref_{idx}_{uuid.uuid4().hex[:8]}.png")
             )
@@ -1140,7 +1230,7 @@ def main() -> int:
             payload, remote_refs, remote_ref_audio
         )
     else:
-        graph, target_node, meta, node_labels = build_image_graph(payload, remote_refs)
+        graph, target_node, meta, node_labels = build_image_graph(payload, remote_refs, ref_dims)
 
     prompt_id = str(uuid.uuid4())
     client_id = f"mira-wsl-{uuid.uuid4().hex[:8]}"

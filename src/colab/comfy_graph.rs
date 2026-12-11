@@ -84,6 +84,7 @@ pub struct ComfyImageGraphParams {
     pub prompt: String,
     pub width: u32,
     pub height: u32,
+    pub explicit_size: bool,
     pub steps: u32,
     pub seed: u64,
     pub clip_name: String,
@@ -97,8 +98,10 @@ pub fn build_comfy_image_graph(params: &ComfyImageGraphParams) -> (serde_json::V
     } else {
         params.steps.clamp(1, 50)
     };
+    let width = align_32(params.width, 512, 4096);
+    let height = align_32(params.height, 512, 4096);
     if let Some(ref remote_image) = params.remote_input_image {
-        let graph = serde_json::json!({
+        let mut graph = serde_json::json!({
             "9": {
                 "class_type": "SaveImage",
                 "inputs": {
@@ -142,12 +145,6 @@ pub fn build_comfy_image_graph(params: &ComfyImageGraphParams) -> (serde_json::V
                     "input": ["45", 0]
                 }
             },
-            "50": {
-                "class_type": "GetImageSize",
-                "inputs": {
-                    "image": ["48", 0]
-                }
-            },
             "43": {
                 "class_type": "PrimitiveStringMultiline",
                 "inputs": {
@@ -158,8 +155,8 @@ pub fn build_comfy_image_graph(params: &ComfyImageGraphParams) -> (serde_json::V
                 "class_type": "MiniMaxH3ImageConditioning",
                 "inputs": {
                     "prompt": ["43", 0],
-                    "width": ["50", 0],
-                    "height": ["50", 1],
+                    "width": width,
+                    "height": height,
                     "clip": ["30", 0],
                     "vae": ["31", 0],
                     "images.image_1": ["48", 0]
@@ -194,10 +191,30 @@ pub fn build_comfy_image_graph(params: &ComfyImageGraphParams) -> (serde_json::V
                 }
             }
         });
+        // Only fall back to GetImageSize when caller did not resolve explicit or upscaled dims.
+        if !params.explicit_size
+            && let Some(root) = graph.as_object_mut()
+        {
+            root.insert(
+                "50".to_string(),
+                serde_json::json!({
+                    "class_type": "GetImageSize",
+                    "inputs": {
+                        "image": ["48", 0]
+                    }
+                }),
+            );
+            if let Some(cond_inputs) = root
+                .get_mut("32")
+                .and_then(|n| n.get_mut("inputs"))
+                .and_then(|v| v.as_object_mut())
+            {
+                cond_inputs.insert("width".to_string(), serde_json::json!(["50", 0]));
+                cond_inputs.insert("height".to_string(), serde_json::json!(["50", 1]));
+            }
+        }
         (graph, vec!["9".to_string()])
     } else {
-        let width = align_32(params.width, 512, 4096);
-        let height = align_32(params.height, 512, 4096);
         let graph = serde_json::json!({
             "9": {
                 "class_type": "SaveImage",

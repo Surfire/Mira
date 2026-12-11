@@ -102,10 +102,13 @@ pub struct ImageGenRequest {
     pub negative_prompt: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
-    #[serde(default = "default_img_width")]
-    pub width: u32,
-    #[serde(default = "default_img_height")]
-    pub height: u32,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// Explicitly preserve requested width/height even for single-reference 1024x1024 edits.
+    #[serde(default)]
+    pub explicit_size: Option<bool>,
     #[serde(default)]
     pub steps: Option<u32>,
     #[serde(default)]
@@ -130,12 +133,59 @@ pub struct ImageGenRequest {
     pub sync: Option<bool>,
 }
 
-fn default_img_width() -> u32 {
-    1024
+impl ImageGenRequest {
+    pub fn effective_explicit_size(&self) -> bool {
+        self.explicit_size
+            .unwrap_or_else(|| self.width.is_some() || self.height.is_some())
+    }
+
+    pub fn resolved_dimensions(&self) -> (u32, u32) {
+        (
+            self.width.filter(|&v| v > 0).unwrap_or(1024),
+            self.height.filter(|&v| v > 0).unwrap_or(1024),
+        )
+    }
+
+    /// Inspect requested steps and reference image dimensions for consistency warnings.
+    pub fn collect_guardrail_warnings(
+        &self,
+        resolved_model: &str,
+        resolved_steps: u32,
+    ) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let Some(w) =
+            crate::characters::check_distilled_image_steps_warning(resolved_model, resolved_steps)
+        {
+            warnings.push(w);
+        }
+        let mut refs: Vec<&str> = Vec::new();
+        if !self.input_images_base64.is_empty() {
+            for r in &self.input_images_base64 {
+                if !r.trim().is_empty() {
+                    refs.push(r.as_str());
+                }
+            }
+        }
+        if let Some(ref primary) = self.input_image_base64 {
+            let trimmed = primary.trim();
+            if !trimmed.is_empty() && !refs.iter().any(|r| r.trim() == trimmed) {
+                refs.insert(0, primary.as_str());
+            }
+        }
+        for (idx, b64) in refs.iter().enumerate() {
+            if let Some(dims) = crate::characters::inspect_base64_image_dimensions(b64)
+                && let Some(w) = crate::characters::check_ref_resolution_warning(
+                    &format!("reference image #{}", idx + 1),
+                    dims,
+                )
+            {
+                warnings.push(w);
+            }
+        }
+        warnings
+    }
 }
-fn default_img_height() -> u32 {
-    1024
-}
+
 fn default_lora_scale() -> f32 {
     1.0
 }
@@ -582,6 +632,9 @@ impl WslRunner {
             .or_else(|| cfg.default_image_model.clone())
             .unwrap_or_else(|| "Tongyi-MAI/Z-Image-Turbo".to_string());
         let steps = resolve_wsl_image_defaults(&model, req.steps);
+        let explicit_size = req.effective_explicit_size();
+        let (width, height) = req.resolved_dimensions();
+        let guardrail_warnings = req.collect_guardrail_warnings(&model, steps);
         let guidance = req.guidance.unwrap_or_else(|| {
             if is_wsl_h3_model(&model) {
                 1.0
@@ -620,8 +673,9 @@ impl WslRunner {
             "model": model,
             "prompt": req.prompt,
             "negative_prompt": req.negative_prompt.unwrap_or_default(),
-            "width": req.width,
-            "height": req.height,
+            "width": width,
+            "height": height,
+            "explicit_size": explicit_size,
             "steps": steps,
             "guidance": guidance,
             "seed": req.seed.unwrap_or(-1),
@@ -634,10 +688,15 @@ impl WslRunner {
             "quant": "auto",
             "offload": "auto",
         });
-        if is_wsl_h3_model(&model) {
-            return self.spawn_comfy_h3_job(&resolved_node_id, "image", model, payload, 1800);
+        let job_id = if is_wsl_h3_model(&model) {
+            self.spawn_comfy_h3_job(&resolved_node_id, "image", model, payload, 1800)?
+        } else {
+            self.spawn_warm_media_job(&resolved_node_id, "image", model, payload, 1800)?
+        };
+        for w in guardrail_warnings {
+            self.jobs.push_log(&job_id, format!("[mira:warn] {w}"));
         }
-        self.spawn_warm_media_job(&resolved_node_id, "image", model, payload, 1800)
+        Ok(job_id)
     }
 
     /// Spawn a standardized video job on the requested (or default) remote SSH CUDA node.

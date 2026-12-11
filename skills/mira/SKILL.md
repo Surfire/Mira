@@ -13,7 +13,7 @@ Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Musi
 
 ## Native MCP Server (`mira mcp`), Background Daemon & Self-Healing
 
-- **Native stdio MCP (2024-11-05)**: Expose `mira_status`, `mira_models`, `mira_nodes`, `mira_chat`, `mira_enhance`, `mira_image`, `mira_video`, `mira_music`, `mira_tts`, `mira_asr`, `mira_colab_control`, and `mira_run_workflow` directly to Claude Desktop, Cursor, Codex, or Antigravity:
+- **Native stdio MCP (2024-11-05)**: Expose `mira_status`, `mira_models`, `mira_nodes`, `mira_chat`, `mira_enhance`, `mira_image`, `mira_characters`, `mira_video`, `mira_music`, `mira_tts`, `mira_asr`, `mira_colab_control`, and `mira_run_workflow` directly to Claude Desktop, Cursor, Codex, or Antigravity:
   ```json
   {
     "mcpServers": {
@@ -62,6 +62,11 @@ mira image "warm editorial ceramic vase in morning sunlight" --out ./vase.png
 mira image "change outfit to black leather jacket on a rainy Tokyo neon street, keep face identical" --ref ./portrait.jpg --out ./edited.png
 # Multi-reference scene/two-person composite (<Picture 1>, <Picture 2>, ...):
 mira image "<Picture 1> man and <Picture 2> woman talking in a warm sunlit cafe, natural 35mm film" --ref ./man.jpg --ref ./woman.jpg --out ./scene.png
+# Character consistency workflow (single 1024x1024 face anchor + hard constraints + pose-only transfer):
+mira char anchor alice --from ./raw_photo.jpg --crop upper --out ./alice_anchor_preview.png
+mira char save alice --face ./alice_anchor_preview.png --constraint "approx 168 cm tall, slim athletic build, shoulder-length straight dark hair, NOT bulky"
+mira image "full-body editorial street portrait in morning sunlight, wearing a beige trench coat" --char alice --width 960 --height 1280 --out ./alice_street.png
+mira image "walking across a stone bridge, natural 35mm film" --char alice --pose-ref ./pose_ref.png --width 960 --height 1280 --out ./alice_pose.png
 # Fast non-editing alternative on WSL:
 mira image "minimalist poster" --model Tongyi-MAI/Z-Image-Turbo --out ./poster.png
 
@@ -96,11 +101,21 @@ mira skill install --target auto                         # Install this SKILL.md
 
 Every command supports global `--json` (machine-readable stdout + structured error stderr), real-time SSE job streaming via `/api/jobs/{id}/events`, stdin piping (`-` or piped stdin on `chat`, `enhance`, `tts`), and `--no-wait` on async media commands.
 
+## Character Consistency Rules (MiniMax-H3-Image & Ref2V)
+
+Follow these field-verified rules whenever generating multi-shot or full-body consistent characters:
+1. **One strong face anchor beats multiple face refs**: Keep exactly **one** primary face anchor per character (`mira char save <id> --face ...`). Passing 2–3 face photos of the same person introduces identity drift.
+2. **Isolate pose/composition references**: Secondary pose or framing photos can hijack the subject's face. Use `--pose-ref <pose.png>` (which pins identity to `<Picture 1>` and explicitly instructs borrowing ONLY pose/framing from `<Picture 2>`), or run complex composition transfers in a dedicated pass.
+3. **Reference resolution sets the likeness ceiling**: Avoid face anchors with a short edge `< 768px` for medium or full-body shots.
+4. **Never crank `--steps` to fix blurry faces**: `minimax-h3-image` (6 steps) and `Z-Image-Turbo` (8 steps) are distilled models — high step counts (e.g. `--steps 40`) degrade sharpness and slow generation. Keep default steps and enlarge the canvas instead (e.g. `--width 960 --height 1280` or `1280x1280`).
+5. **Two-pass upgrade from weak source photos**: Run `mira char anchor <role> --from <raw_photo> [--crop upper] [--apply]` to synthesize a crisp `1024x1024` close-up head anchor first, then use `--char <role>` (or `--char ./project/char_dir`) for full-body scenes.
+6. **Quantify hard physical constraints**: Store concrete, measurable traits and explicit exclusions in the character profile (`--constraint "approx 168 cm, slim build, ... NOT ..."`), as vague adjectives alone drift across angles and outfits.
+
 ## Short-Drama Production Pipeline (Zero Cloud Cost, Local Mac + WSL)
 
 When asked to produce an AI short drama / multi-shot story video with consistent characters and audio:
 1. **Script & Storyboard (`mira chat`)**: Use local Apple Silicon Splash (`Qwen4-35B-A3B-Splash`) to draft the shot list (3s per shot, camera angles, dialogue, ambient Foley/soundscape).
-2. **Character Sheets & Multi-Ref Keyframes (`mira image`)**: Generate character reference portraits first, then pass `--ref char1.png --ref char2.png --ref scene.png` using `<Picture 1>`, `<Picture 2>`, `<Picture 3>` tags to keep faces, outfits, and lighting consistent across every shot.
+2. **Character Profiles & Keyframes (`mira char` + `mira image`)**: Lock one `1024x1024` face anchor + hard constraints per role via `mira char anchor` / `mira char save`, then render shots with `--char <role>` (and `--pose-ref` when borrowing framing) or multi-character `<Picture 1>`, `<Picture 2>` tags.
 3. **Animated Shots with Native 32 kHz Stereo Audio (`mira video`)**: Animate each keyframe via `--ref shot_keyframe.png`, and chain continuous shots via `--from-last-frame shot_prev.mp4`. Pass `--encoder 32b` only if a complex prompt needs the full 32B text encoder instead of the fast default Plato's Key vision encoder.
 4. **Locked Character Voice & BGM (`mira tts` + `mira music`)**: Synthesize dialogue with a fixed cloned voice (`--voice <name> --verify-asr`) for multi-line consistency, generate mood-matched instrumental BGM (`--instrumental --duration 30`), and assemble final cuts + subtitles (`mira asr --srt`) with `ffmpeg`.
 5. **Batch Queue Safety**: Submitting multiple `--no-wait` jobs is safe — WSL serializes GPU jobs cleanly in a cancellable queue and only starts the execution timeout after a job acquires the GPU.
@@ -173,11 +188,12 @@ Control-plane `/api/*` routes accept either Bearer token or loopback same-origin
 mira --json status                                       # Live multi-node telemetry + model residency (global --json/--host/--port)
 mira diagnose [--fix] [--network] [--json]               # Toolchain, API key, daemon, node readiness & self-healing
 mira daemon [install|uninstall|status|logs [-f]]         # Manage macOS LaunchAgent (local.mira.gateway)
-mira mcp                                                 # Native stdio MCP JSON-RPC 2.0 server (12 multimodal tools)
+mira mcp                                                 # Native stdio MCP JSON-RPC 2.0 server (13 multimodal tools)
 mira completions <zsh|bash|fish>                         # Lightweight shell completions
 mira chat ["<prompt>"|-] [--model ...] [--image FILE]    # Local Splash or Colab LLM/VLM chat (supports piped stdin)
-mira image "<prompt>" [--node ...] [--ref FILE] [-o OUT] # Generate or edit an image (SSE progress stream)
-mira video "<prompt>" [--node ...] [--ref FILE] [-o OUT] # Generate T2V or I2V video (SSE progress stream)
+mira char [list|show|save|anchor|delete]                 # Manage local character profiles & 1024x1024 head anchors
+mira image "<prompt>" [--char ID] [--pose-ref FILE] [-o] # Generate or edit an image (SSE progress stream)
+mira video "<prompt>" [--char ID] [--ref FILE] [-o OUT]  # Generate T2V or I2V video (SSE progress stream)
 mira music "<style>" [--lyrics ...] [-o OUT.flac]        # Local MLX music + FLAC/MP3/M4A/WAV export
 mira tts ["<text>"|-] [--voice ...] [--verify-asr] [-o]  # Local voice-clone TTS (supports piped stdin)
 mira asr <file> [--srt] [-o OUT]                         # Local Qwen3-ASR audio/video transcription

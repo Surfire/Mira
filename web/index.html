@@ -361,7 +361,8 @@
                 <button type="button" class="seg-btn active" data-size="1024x1024">1:1</button>
                 <button type="button" class="seg-btn" data-size="1280x720">16:9</button>
                 <button type="button" class="seg-btn" data-size="768x1024">3:4</button>
-                <button type="button" class="seg-btn" data-size="768x768">768px</button>
+                <button type="button" class="seg-btn" data-size="960x1280">3:4 HD</button>
+                <button type="button" class="seg-btn" data-size="1280x1280">1:1 HD</button>
               </div>
               <button type="button" class="chip-btn chip-enhance" id="btn-img-enhance" data-i18n="enhance.btn">✨ 优化提示词</button>
               <button type="button" class="chip-btn hidden" id="btn-img-undo-enhance" data-i18n="enhance.undo">撤销优化</button>
@@ -376,7 +377,7 @@
           <div class="inline-drawer hidden" id="img-opts-drawer">
             <div class="mini-field wide"><label data-i18n="studio.custom_model">自定义模型（HF / ModelScope / 自定义权重）</label><input id="img-model" type="text" value="wsl/minimax-h3-image" /></div>
             <div class="mini-field"><label data-i18n="col.node">节点</label><select id="img-node"><option value="wsl_cuda" data-i18n="catalog.add_node_wsl">远端 WSL CUDA</option><option value="mac_local" data-i18n="node.mac_mlx">本机 Mac MLX</option><option value="colab" data-i18n="node.colab_gpu">Colab 弹性云端 GPU</option></select></div>
-            <div class="mini-field"><label>Steps</label><input id="img-steps" type="number" value="6" min="1" max="60" /></div>
+            <div class="mini-field"><label>Steps</label><input id="img-steps" type="number" value="6" min="1" max="60" /><div class="field-hint hidden" id="img-steps-hint"></div></div>
             <div class="mini-field"><label>Guidance</label><input id="img-guidance" type="number" step="0.5" value="1.0" /></div>
             <div class="mini-field"><label data-i18n="studio.seed">Seed (-1 随机)</label><input id="img-seed" type="number" value="-1" /></div>
             <div class="mini-field"><label data-i18n="studio.ref_strength">参考图重绘强度</label><input id="img-strength" type="number" step="0.05" min="0.1" max="1.0" value="0.65" /></div>

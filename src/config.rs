@@ -44,6 +44,8 @@ pub struct StorageConfig {
     pub outputs_dir: String,
     #[serde(default = "default_voices_dir")]
     pub voices_dir: String,
+    #[serde(default = "default_characters_dir")]
+    pub characters_dir: String,
     #[serde(default = "default_ledger_db")]
     pub ledger_db: String,
     #[serde(default)]
@@ -211,6 +213,10 @@ fn default_voices_dir() -> String {
     "~/.local/share/mira/voices".to_string()
 }
 
+fn default_characters_dir() -> String {
+    "~/.local/share/mira/characters".to_string()
+}
+
 fn default_ledger_db() -> String {
     "~/.local/share/mira/mira.db".to_string()
 }
@@ -264,6 +270,7 @@ impl Default for StorageConfig {
             data_dir: default_data_dir(),
             outputs_dir: default_outputs_dir(),
             voices_dir: default_voices_dir(),
+            characters_dir: default_characters_dir(),
             ledger_db: default_ledger_db(),
             workers_dir: None,
         }
@@ -439,6 +446,7 @@ impl MiraConfig {
             &self.storage.data_dir,
             &self.storage.outputs_dir,
             &self.storage.voices_dir,
+            &self.storage.characters_dir,
         ] {
             fs::create_dir_all(expand_tilde(raw))?;
         }

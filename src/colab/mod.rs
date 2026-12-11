@@ -142,6 +142,7 @@ mod tests {
             prompt: "warm editorial ceramic vase".to_string(),
             width: 1024,
             height: 768,
+            explicit_size: true,
             steps: 6,
             seed: 42,
             clip_name: H3_CLIP_INT8.to_string(),
@@ -164,6 +165,7 @@ mod tests {
             prompt: "turn the vase cobalt blue".to_string(),
             width: 1024,
             height: 1024,
+            explicit_size: true,
             steps: 6,
             seed: 99,
             clip_name: H3_CLIP_NVFP4.to_string(),
@@ -177,6 +179,8 @@ mod tests {
             edit["32"]["inputs"]["images.image_1"],
             serde_json::json!(["48", 0])
         );
+        assert_eq!(edit["32"]["inputs"]["width"], 1024);
+        assert_eq!(edit["32"]["inputs"]["height"], 1024);
         assert_eq!(edit["43"]["inputs"]["value"], "turn the vase cobalt blue");
     }
 

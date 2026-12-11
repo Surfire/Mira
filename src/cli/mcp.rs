@@ -8,12 +8,20 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 
+use mira::characters::{
+    SaveCharacterParams, delete_character, list_characters, resolve_character, save_character,
+};
+use mira::config::expand_tilde;
+
+use super::char::{AnchorExecParams, execute_char_anchor};
 use super::chat::{execute_chat, execute_enhance};
 use super::client::{
-    CliContext, CliError, DaemonClient, build_transcription_multipart,
-    extract_last_frame_as_base64, read_file_as_base64,
+    CliContext, CliError, DaemonClient, build_transcription_multipart, read_file_as_base64,
 };
-use super::media::finish_async_media_job;
+use super::media::{
+    ImagePayloadInput, finish_async_media_job, prepare_image_request_body,
+    prepare_video_character_inputs,
+};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_CONTENT_LENGTH: usize = 32 * 1024 * 1024;
@@ -312,7 +320,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "mira_image",
-            "description": "Generate or edit an image (defaults to local WSL CUDA wsl/minimax-h3-image). Supports single/multi-reference editing.",
+            "description": "Generate or edit an image (defaults to local WSL CUDA wsl/minimax-h3-image, 6 steps). Supports character profiles (unique face anchor + hard constraints), explicit pose_reference_path isolation (<Picture 2>), and multi-reference editing.",
             "inputSchema": {
                 "type": "object",
                 "required": ["prompt"],
@@ -322,10 +330,12 @@ pub fn tool_definitions() -> Vec<Value> {
                     "model": { "type": "string" },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
-                    "steps": { "type": "integer" },
+                    "steps": { "type": "integer", "description": "Diffusion steps (keep default 6 for minimax-h3-image; higher steps degrade sharpness)" },
                     "guidance": { "type": "number" },
                     "seed": { "type": "integer" },
                     "negative_prompt": { "type": "string" },
+                    "character": { "type": "string", "description": "Character ID (in ~/.local/share/mira/characters/) or local directory path; injects unique face anchor (<Picture 1>) and hard constraints" },
+                    "pose_reference_path": { "type": "string", "description": "Optional pose/composition reference image (<Picture 2>); borrows ONLY pose/framing and ignores faces" },
                     "reference_paths": { "type": "array", "items": { "type": "string" } },
                     "encoder": { "type": "string" },
                     "strength": { "type": "number" },
@@ -337,8 +347,39 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "mira_characters",
+            "description": "Manage local character profiles (single high-res face anchor + quantitative hard constraints) and generate 1024x1024 head anchors (two-pass consistency workflow).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "show", "save", "anchor", "delete"],
+                        "description": "Operation to perform (default: list)"
+                    },
+                    "target": { "type": "string", "description": "Character ID or local project directory path (required for show/save/anchor/delete)" },
+                    "name": { "type": "string", "description": "Display name (for save)" },
+                    "face_path": { "type": "string", "description": "Primary face anchor image path (>=768px short edge recommended, for save)" },
+                    "constraints": { "type": "array", "items": { "type": "string" }, "description": "Quantitative hard constraints (for save)" },
+                    "clear_constraints": { "type": "boolean", "description": "Clear previous constraints before adding new ones (for save)" },
+                    "negative": { "type": "string", "description": "Default negative prompt (for save)" },
+                    "voice": { "type": "string", "description": "Linked voice ID (for save)" },
+                    "force": { "type": "boolean", "description": "Allow saving face anchor with short edge < 768px (for save)" },
+                    "from_path": { "type": "string", "description": "Source photo path to generate 1024x1024 face anchor from (for anchor)" },
+                    "crop": { "type": "string", "description": "Optional pre-crop for anchor: none (default), upper, or x,y,w,h" },
+                    "prompt": { "type": "string", "description": "Optional extra prompt guidance (for anchor)" },
+                    "apply": { "type": "boolean", "description": "Lock generated 1024x1024 portrait as character face anchor (default: false preview)" },
+                    "node": { "type": "string", "description": "Optional compute node override (for anchor)" },
+                    "model": { "type": "string", "description": "Optional image model override (for anchor)" },
+                    "seed": { "type": "integer", "description": "Optional seed (for anchor)" },
+                    "encoder": { "type": "string", "description": "Optional WSL encoder override (for anchor)" },
+                    "out_path": { "type": "string", "description": "Optional output path for preview image (for anchor)" }
+                }
+            }
+        }),
+        json!({
             "name": "mira_video",
-            "description": "Generate a video with native stereo audio (defaults to local WSL CUDA wsl/minimax-h3-video). Supports I2V, Ref2V, and --from-last-frame continuation.",
+            "description": "Generate a video with native stereo audio (defaults to local WSL CUDA wsl/minimax-h3-video). Supports I2V, Ref2V, character profiles, and --from-last-frame continuation.",
             "inputSchema": {
                 "type": "object",
                 "required": ["prompt"],
@@ -354,6 +395,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "guidance": { "type": "number" },
                     "seed": { "type": "integer" },
                     "negative_prompt": { "type": "string" },
+                    "character": { "type": "string", "description": "Optional character ID or local directory path (prepends face anchor and hard constraints)" },
                     "reference_paths": { "type": "array", "items": { "type": "string" } },
                     "from_last_frame": { "type": "string", "description": "Path to video whose last frame becomes the opening frame" },
                     "ref_audio_path": { "type": "string", "description": "Optional WAV voice anchor for Ref2V" },
@@ -462,6 +504,7 @@ fn is_known_tool(name: &str) -> bool {
             | "mira_chat"
             | "mira_enhance"
             | "mira_image"
+            | "mira_characters"
             | "mira_video"
             | "mira_music"
             | "mira_tts"
@@ -583,50 +626,159 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
             .await
         }
         "mira_image" => {
-            let prompt = req_str(args, "prompt")?;
-            let mut body = json!({ "prompt": prompt });
-            let obj = body.as_object_mut().unwrap();
-            for key in [
-                "node",
-                "model",
-                "width",
-                "height",
-                "steps",
-                "guidance",
-                "seed",
-                "negative_prompt",
-                "encoder",
-                "strength",
-                "lora",
-                "lora_scale",
-            ] {
-                if let Some(v) = args.get(key)
-                    && !v.is_null()
-                {
-                    obj.insert(key.to_string(), v.clone());
-                }
-            }
-            let refs = opt_str_list(args, "reference_paths");
-            if !refs.is_empty() {
-                let mut encoded = Vec::with_capacity(refs.len());
-                for p in &refs {
-                    encoded.push(read_file_as_base64(Path::new(p))?);
-                }
-                obj.insert("input_image_base64".into(), json!(encoded[0]));
-                if encoded.len() > 1 {
-                    obj.insert("input_images_base64".into(), json!(encoded));
-                }
-            }
+            let prompt = req_str(args, "prompt")?.to_string();
+            let refs: Vec<PathBuf> = opt_str_list(args, "reference_paths")
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+            let character = opt_str(args, "character");
+            let pose_ref = opt_str(args, "pose_reference_path").map(PathBuf::from);
+            let (body, warnings) = prepare_image_request_body(
+                &client.cfg,
+                ImagePayloadInput {
+                    prompt,
+                    node: opt_str(args, "node"),
+                    model: opt_str(args, "model"),
+                    width: args.get("width").and_then(|v| v.as_u64()).map(|v| v as u32),
+                    height: args
+                        .get("height")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32),
+                    steps: args.get("steps").and_then(|v| v.as_u64()).map(|v| v as u32),
+                    guidance: args
+                        .get("guidance")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32),
+                    seed: args.get("seed").and_then(|v| v.as_i64()),
+                    negative: opt_str(args, "negative_prompt"),
+                    references: &refs,
+                    character: character.as_deref(),
+                    pose_ref: pose_ref.as_deref(),
+                    encoder: opt_str(args, "encoder"),
+                    strength: args
+                        .get("strength")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32),
+                    lora: opt_str(args, "lora"),
+                    lora_scale: args
+                        .get("lora_scale")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32),
+                },
+            )?;
             let submitted = client
                 .post_json("/api/images/generate", Some(&body), Duration::from_secs(30))
                 .await?;
             let out_path = opt_str(args, "out_path").map(PathBuf::from);
             let wait = opt_bool(args, "wait", true);
-            finish_async_media_job(client, submitted, out_path.as_deref(), None, wait, false).await
+            let mut result =
+                finish_async_media_job(client, submitted, out_path.as_deref(), None, wait, false)
+                    .await?;
+            if !warnings.is_empty() {
+                result["warnings"] = json!(warnings);
+            }
+            Ok(result)
+        }
+        "mira_characters" => {
+            let chars_dir = expand_tilde(&client.cfg.storage.characters_dir);
+            let action = opt_str(args, "action")
+                .unwrap_or_else(|| "list".to_string())
+                .trim()
+                .to_ascii_lowercase();
+            match action.as_str() {
+                "list" => {
+                    let chars = list_characters(&chars_dir);
+                    Ok(json!({
+                        "characters_dir": chars_dir.display().to_string(),
+                        "characters": chars,
+                    }))
+                }
+                "show" => {
+                    let target = req_str(args, "target")?;
+                    let resolved = resolve_character(&chars_dir, target)
+                        .map_err(|e| CliError::Usage(e.to_string()))?;
+                    Ok(serde_json::to_value(resolved)?)
+                }
+                "save" => {
+                    let target = req_str(args, "target")?;
+                    let name = opt_str(args, "name");
+                    let face = opt_str(args, "face_path").map(PathBuf::from);
+                    let constraints = opt_str_list(args, "constraints");
+                    let clear_constraints = opt_bool(args, "clear_constraints", false);
+                    let negative = opt_str(args, "negative");
+                    let voice = opt_str(args, "voice");
+                    let force_low_res = opt_bool(args, "force", false);
+                    let saved = save_character(
+                        &chars_dir,
+                        target,
+                        SaveCharacterParams {
+                            name: name.as_deref(),
+                            face_source: face.as_deref(),
+                            add_constraints: &constraints,
+                            clear_constraints,
+                            negative: negative.as_deref(),
+                            voice: voice.as_deref(),
+                            force_low_res,
+                        },
+                    )
+                    .map_err(|e| CliError::Usage(e.to_string()))?;
+                    Ok(serde_json::to_value(saved)?)
+                }
+                "anchor" => {
+                    let target = req_str(args, "target")?.to_string();
+                    let from = PathBuf::from(req_str(args, "from_path")?);
+                    let crop = opt_str(args, "crop").unwrap_or_else(|| "none".to_string());
+                    execute_char_anchor(
+                        client,
+                        AnchorExecParams {
+                            target,
+                            from,
+                            crop,
+                            prompt: opt_str(args, "prompt"),
+                            apply: opt_bool(args, "apply", false),
+                            node: opt_str(args, "node"),
+                            model: opt_str(args, "model"),
+                            seed: args.get("seed").and_then(|v| v.as_i64()),
+                            encoder: opt_str(args, "encoder"),
+                            out: opt_str(args, "out_path").map(PathBuf::from),
+                        },
+                        false,
+                    )
+                    .await
+                }
+                "delete" => {
+                    let target = req_str(args, "target")?;
+                    let removed = delete_character(&chars_dir, target)
+                        .map_err(|e| CliError::Usage(e.to_string()))?;
+                    Ok(json!({
+                        "ok": true,
+                        "id": target,
+                        "removed_dir": removed.display().to_string(),
+                    }))
+                }
+                other => Err(CliError::Usage(format!(
+                    "unsupported mira_characters action '{other}' (expected list, show, save, anchor, or delete)"
+                ))
+                .into()),
+            }
         }
         "mira_video" => {
             let prompt = req_str(args, "prompt")?;
-            let mut body = json!({ "prompt": prompt });
+            let refs: Vec<PathBuf> = opt_str_list(args, "reference_paths")
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+            let from_last = opt_str(args, "from_last_frame").map(PathBuf::from);
+            let character = opt_str(args, "character");
+            let vid_inputs = prepare_video_character_inputs(
+                &client.cfg,
+                character.as_deref(),
+                prompt,
+                from_last.as_deref(),
+                &refs,
+                opt_str(args, "negative_prompt"),
+            )?;
+            let mut body = json!({ "prompt": vid_inputs.prompt });
             let obj = body.as_object_mut().unwrap();
             for key in [
                 "node",
@@ -638,7 +790,6 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                 "steps",
                 "guidance",
                 "seed",
-                "negative_prompt",
                 "encoder",
                 "lora",
                 "lora_scale",
@@ -649,17 +800,16 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                     obj.insert(key.to_string(), v.clone());
                 }
             }
-            let mut encoded_refs = Vec::new();
-            if let Some(vid) = opt_str(args, "from_last_frame") {
-                encoded_refs.push(extract_last_frame_as_base64(Path::new(&vid))?);
+            if let Some(neg) = vid_inputs.negative_prompt {
+                obj.insert("negative_prompt".into(), json!(neg));
             }
-            for p in opt_str_list(args, "reference_paths") {
-                encoded_refs.push(read_file_as_base64(Path::new(&p))?);
-            }
-            if !encoded_refs.is_empty() {
-                obj.insert("input_image_base64".into(), json!(encoded_refs[0]));
-                if encoded_refs.len() > 1 {
-                    obj.insert("input_images_base64".into(), json!(encoded_refs));
+            if !vid_inputs.encoded_refs.is_empty() {
+                obj.insert(
+                    "input_image_base64".into(),
+                    json!(vid_inputs.encoded_refs[0]),
+                );
+                if vid_inputs.encoded_refs.len() > 1 {
+                    obj.insert("input_images_base64".into(), json!(vid_inputs.encoded_refs));
                 }
             }
             if let Some(audio) = opt_str(args, "ref_audio_path") {
@@ -673,7 +823,13 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                 .await?;
             let out_path = opt_str(args, "out_path").map(PathBuf::from);
             let wait = opt_bool(args, "wait", true);
-            finish_async_media_job(client, submitted, out_path.as_deref(), None, wait, false).await
+            let mut result =
+                finish_async_media_job(client, submitted, out_path.as_deref(), None, wait, false)
+                    .await?;
+            if !vid_inputs.warnings.is_empty() {
+                result["warnings"] = json!(vid_inputs.warnings);
+            }
+            Ok(result)
         }
         "mira_music" => {
             let prompt = req_str(args, "prompt")?;
@@ -1014,10 +1170,10 @@ mod tests {
         assert_eq!(responses[1]["id"], 2);
         assert_eq!(responses[1]["result"], json!({}));
 
-        // 3. tools/list has all 12 tools
+        // 3. tools/list has all 13 tools
         assert_eq!(responses[2]["id"], 3);
         let tools = responses[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
             "mira_status",
@@ -1026,6 +1182,7 @@ mod tests {
             "mira_chat",
             "mira_enhance",
             "mira_image",
+            "mira_characters",
             "mira_video",
             "mira_music",
             "mira_tts",
@@ -1188,6 +1345,110 @@ mod tests {
         assert_eq!(sent["input_files"][0]["content_base64"], "aGVsbG8=");
 
         let _ = fs::remove_dir_all(&dir);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_characters_crud_and_image_with_character_and_pose_ref() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let cap_clone = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/api/images/generate",
+            post(move |Json(body): Json<Value>| {
+                let cap = Arc::clone(&cap_clone);
+                async move {
+                    *cap.lock().unwrap() = Some(body);
+                    Json(json!({ "job_id": "img-char-1", "status": "running" }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let root = std::env::temp_dir().join(format!("mira-mcp-char-{}", uuid::Uuid::new_v4()));
+        let chars_dir = root.join("characters");
+        let assets = root.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+
+        let mut png_1024 = Vec::with_capacity(32);
+        png_1024.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png_1024.extend_from_slice(&13u32.to_be_bytes());
+        png_1024.extend_from_slice(b"IHDR");
+        png_1024.extend_from_slice(&1024u32.to_be_bytes());
+        png_1024.extend_from_slice(&1024u32.to_be_bytes());
+        png_1024.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let face_file = assets.join("face.png");
+        let pose_file = assets.join("pose.png");
+        fs::write(&face_file, &png_1024).unwrap();
+        fs::write(&pose_file, &png_1024).unwrap();
+
+        let mut cfg = MiraConfig::default();
+        cfg.storage.characters_dir = chars_dir.to_string_lossy().into_owned();
+        let client = DaemonClient::new(format!("http://{addr}"), "test-key".into(), cfg).unwrap();
+
+        // Save character via MCP
+        let save_resp = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_characters",
+                    "arguments": {
+                        "action": "save",
+                        "target": "hero",
+                        "name": "Hero",
+                        "face_path": face_file.to_string_lossy(),
+                        "constraints": ["approx 175 cm, lean build, short dark hair"]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(save_resp["result"]["isError"], false);
+
+        // Call mira_image with character + pose_reference_path
+        let img_resp = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_image",
+                    "arguments": {
+                        "prompt": "standing on a sunlit bridge",
+                        "character": "hero",
+                        "pose_reference_path": pose_file.to_string_lossy(),
+                        "width": 960,
+                        "height": 1280,
+                        "wait": false
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(img_resp["result"]["isError"], false);
+
+        let sent = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(sent["explicit_size"], true);
+        assert_eq!(sent["width"], 960);
+        assert_eq!(sent["height"], 1280);
+        assert_eq!(sent["input_images_base64"].as_array().unwrap().len(), 2);
+        let p = sent["prompt"].as_str().unwrap();
+        assert!(p.contains("approx 175 cm, lean build"));
+        assert!(p.contains("borrow ONLY the body pose"));
+
+        let _ = fs::remove_dir_all(&root);
         server.abort();
     }
 }
