@@ -967,6 +967,28 @@ struct StudioWindowControllerTests {
         let hasClass = try await webView.evaluateJavaScript("document.documentElement.classList.contains('mira-macos-app')") as? Bool
         #expect(hasClass == true)
     }
+
+    @Test("Grants WebKit media capture permission only for microphone on loopback origins")
+    func mediaCapturePermissionLoopbackMicrophoneOnly() {
+        // Loopback origins + microphone -> grant
+        #expect(AppWindowManager.shouldGrantMediaCapturePermission(host: "127.0.0.1", type: .microphone))
+        #expect(AppWindowManager.shouldGrantMediaCapturePermission(host: "localhost", type: .microphone))
+        #expect(AppWindowManager.shouldGrantMediaCapturePermission(host: "::1", type: .microphone))
+        #expect(AppWindowManager.shouldGrantMediaCapturePermission(host: "[::1]", type: .microphone))
+        #expect(AppWindowManager.shouldGrantMediaCapturePermission(host: "LOCALHOST", type: .microphone))
+
+        // Camera and camera+microphone -> deny even on loopback
+        #expect(!AppWindowManager.shouldGrantMediaCapturePermission(host: "127.0.0.1", type: .camera))
+        #expect(!AppWindowManager.shouldGrantMediaCapturePermission(host: "127.0.0.1", type: .cameraAndMicrophone))
+        #expect(!AppWindowManager.shouldGrantMediaCapturePermission(host: "localhost", type: .camera))
+        #expect(!AppWindowManager.shouldGrantMediaCapturePermission(host: "::1", type: .cameraAndMicrophone))
+
+        // External, non-loopback, empty, and nil hosts -> deny even for microphone
+        #expect(!AppWindowManager.shouldGrantMediaCapturePermission(host: "example.com", type: .microphone))
+        #expect(!AppWindowManager.shouldGrantMediaCapturePermission(host: "198.51.100.2", type: .microphone))
+        #expect(!AppWindowManager.shouldGrantMediaCapturePermission(host: "", type: .microphone))
+        #expect(!AppWindowManager.shouldGrantMediaCapturePermission(host: nil, type: .microphone))
+    }
 }
 
 // MARK: - 8. WidgetSnapshot Suite

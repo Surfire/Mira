@@ -177,6 +177,22 @@ public final class AppWindowManager: NSObject {
         return isStudioURL(url, matching: baseURL)
     }
 
+    /// Returns `true` only when WebKit requests microphone-only capture from a loopback origin
+    /// (`127.0.0.1`, `localhost`, or `::1`). Camera access and non-loopback origins are always denied.
+    nonisolated public static func shouldGrantMediaCapturePermission(
+        host: String?,
+        type: WKMediaCaptureType
+    ) -> Bool {
+        guard type == .microphone, let rawHost = host else {
+            return false
+        }
+        var normalized = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized.hasPrefix("[") && normalized.hasSuffix("]") {
+            normalized = String(normalized.dropFirst().dropLast())
+        }
+        return normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1"
+    }
+
     // MARK: - Studio Window (On-Demand WKWebView + 30s Warm Grace Period)
 
     public func toggleStudio() {
@@ -834,6 +850,16 @@ extension AppWindowManager: WKUIDelegate {
         alert.addButton(withTitle: store.strings.text(.alertConfirm))
         alert.addButton(withTitle: store.strings.text(.alertCancel))
         return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void
+    ) {
+        decisionHandler(Self.shouldGrantMediaCapturePermission(host: origin.host, type: type) ? .grant : .deny)
     }
 }
 
