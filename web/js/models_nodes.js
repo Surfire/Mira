@@ -40,10 +40,125 @@ export function catalogNodeMeta(node, nodesList = state.nodes) {
   return { key: raw, filterKey: "wsl_cuda", cls: "is-wsl", label: raw, short: raw };
 }
 
+export function findNodeRecord(nodeId, nodesList = state.nodes) {
+  const raw = String(nodeId || "").trim();
+  const low = raw.toLowerCase();
+  const nodes = Array.isArray(nodesList) ? nodesList : [];
+  if (!nodes.length || !low) return null;
+  const exact = nodes.find((n) => String(n.id || "").toLowerCase() === low);
+  if (exact) return exact;
+  if (low === "mac_local" || low === "local_mac") {
+    return nodes.find((n) => canonicalNodeKind(n.kind) === "local_mac") || null;
+  }
+  if (low === "colab" || low === "colab_gate") {
+    return nodes.find((n) => canonicalNodeKind(n.kind) === "colab_gate") || null;
+  }
+  if (low === "wsl_cuda") {
+    return (
+      nodes.find((n) => canonicalNodeKind(n.kind) === "remote_ssh" && n.enabled !== false) ||
+      nodes.find((n) => canonicalNodeKind(n.kind) === "remote_ssh") ||
+      null
+    );
+  }
+  return null;
+}
+
+export function getNodeReadiness(nodeId) {
+  const low = String(nodeId || "").trim().toLowerCase();
+  const rec = findNodeRecord(nodeId);
+  if (rec) {
+    if (rec.enabled === false) {
+      return {
+        enabled: false,
+        state: "disabled",
+        label: t("studio.readiness_disabled", "未启用"),
+        node: rec,
+      };
+    }
+    const st = normalizeStatusKey(rec.status || "online");
+    const ready = ["online", "ready", "running", "loaded"].includes(st);
+    return {
+      enabled: true,
+      state: ready ? "ready" : "prepare",
+      label: ready ? t("studio.readiness_ready", "可运行") : t("studio.readiness_prepare", "需准备"),
+      node: rec,
+    };
+  }
+  // Fallback before /api/nodes completes using live telemetry snapshot
+  if (low === "mac_local" || low === "local_mac") {
+    return { enabled: true, state: "ready", label: t("studio.readiness_ready", "可运行"), node: null };
+  }
+  const snap = state.lastTelemetrySnap;
+  if (low === "colab" || low === "colab_gate") {
+    const enabled = Boolean(state.colabEnabled || snap?.colab?.enabled);
+    if (!enabled) {
+      return { enabled: false, state: "disabled", label: t("studio.readiness_disabled", "未启用"), node: null };
+    }
+    const ready = normalizeStatusKey(snap?.colab?.state || "") === "ready";
+    return {
+      enabled: true,
+      state: ready ? "ready" : "prepare",
+      label: ready ? t("studio.readiness_ready", "可运行") : t("studio.readiness_prepare", "需准备"),
+      node: null,
+    };
+  }
+  if (snap?.wsl && snap.wsl.enabled === false) {
+    return { enabled: false, state: "disabled", label: t("studio.readiness_disabled", "未启用"), node: null };
+  }
+  if (snap?.wsl?.enabled) {
+    const ready = Boolean(snap.wsl.reachable);
+    return {
+      enabled: true,
+      state: ready ? "ready" : "prepare",
+      label: ready ? t("studio.readiness_ready", "可运行") : t("studio.readiness_prepare", "需准备"),
+      node: null,
+    };
+  }
+  return { enabled: true, state: "prepare", label: t("studio.readiness_prepare", "需准备"), node: null };
+}
+
+function hasEnabledRemoteSshNode() {
+  if (Array.isArray(state.nodes) && state.nodes.length) {
+    return state.nodes.some((n) => canonicalNodeKind(n.kind) === "remote_ssh" && n.enabled !== false);
+  }
+  return Boolean(state.lastTelemetrySnap?.wsl?.enabled);
+}
+
 function isColabNodeEnabled() {
+  if (Array.isArray(state.nodes) && state.nodes.length) {
+    return state.nodes.some((n) => canonicalNodeKind(n.kind) === "colab_gate" && n.enabled !== false);
+  }
   if (state.colabEnabled) return true;
   if (state.v1Models.some((m) => m.owned_by === "colab-vlm" || String(m.id || "").startsWith("colab/"))) return true;
-  return state.nodes.some((n) => canonicalNodeKind(n.kind) === "colab_gate" && n.enabled !== false);
+  return false;
+}
+
+export function syncCatalogToolbarButtons() {
+  const wslEnabled = hasEnabledRemoteSshNode();
+  const colabEnabled = isColabNodeEnabled();
+
+  const wslRefreshBtn = $("btn-catalog-refresh-wsl");
+  if (wslRefreshBtn) {
+    wslRefreshBtn.disabled = !wslEnabled;
+    wslRefreshBtn.title = wslEnabled
+      ? ""
+      : t("catalog.wsl_disabled_tip", "远端 WSL 节点未启用，请先在算力节点中配置并启用");
+  }
+  for (const id of ["btn-cache-refresh", "btn-cache-prune"]) {
+    const b = $(id);
+    if (!b) continue;
+    b.disabled = !wslEnabled;
+    b.title = wslEnabled
+      ? ""
+      : t("catalog.wsl_disabled_tip", "远端 WSL 节点未启用，请先在算力节点中配置并启用");
+  }
+  const colabBtn = $("btn-colab-prepare");
+  if (colabBtn) {
+    colabBtn.disabled = !colabEnabled;
+    colabBtn.title = colabEnabled
+      ? t("catalog.sync_gdrive_tip", "免算力单元同步模型权重至 Google Drive")
+      : t("catalog.colab_disabled_tip", "Colab 云端节点未启用，请先在算力节点中配置并启用");
+  }
 }
 
 /**
@@ -268,6 +383,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
 
   const filter = state.catalogFilter || "all";
   $("wsl-cache-inline")?.classList.toggle("hidden", filter !== "wsl_cuda");
+  syncCatalogToolbarButtons();
 
   // Skip offscreen table rebuild if patchOnly and Models view isn't visible
   if (patchOnly && state.activeView !== "models") return;
@@ -281,7 +397,29 @@ export function renderModelsTable({ patchOnly = false } = {}) {
         });
 
   if (!visible.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-row">${escapeHtml(t("catalog.empty", "当前筛选下暂无模型"))}</td></tr>`;
+    if (items.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-row">
+        <div class="catalog-empty-state">
+          <div class="catalog-empty-title">${escapeHtml(t("catalog.empty_no_models", "尚未发现本机或远端模型"))}</div>
+          <div class="catalog-empty-sub">${escapeHtml(t("catalog.empty_no_models_sub", "扫描本机已缓存的 MLX / Splash 权重，或直接添加新模型后即可开始对话与创作。"))}</div>
+          <div class="inline-actions catalog-empty-actions">
+            <button type="button" class="btn-cta" data-empty-act="scan">${escapeHtml(t("catalog.action_scan_local", "扫描本机模型"))}</button>
+            <button type="button" class="btn-soft" data-empty-act="add">${escapeHtml(t("catalog.add_model", "+ 添加新模型"))}</button>
+            <button type="button" class="btn-soft" data-empty-act="chat">${escapeHtml(t("catalog.action_back_chat", "返回对话"))}</button>
+          </div>
+        </div>
+      </td></tr>`;
+    } else {
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-row">
+        <div class="catalog-empty-state">
+          <div class="catalog-empty-title">${escapeHtml(t("catalog.empty", "当前筛选下暂无模型"))}</div>
+          <div class="inline-actions catalog-empty-actions">
+            <button type="button" class="btn-soft" data-empty-act="show-all">${escapeHtml(t("catalog.action_show_all", "查看全部模型"))}</button>
+            <button type="button" class="btn-soft" data-empty-act="add">${escapeHtml(t("catalog.add_model", "+ 添加新模型"))}</button>
+          </div>
+        </div>
+      </td></tr>`;
+    }
     return;
   }
 
@@ -372,6 +510,7 @@ export function renderCustomStudioChips() {
       }
     }
   }
+  syncStudioNodeSelects();
 }
 
 export async function refreshV1Models() {
@@ -467,6 +606,7 @@ function watchCatalogJob(jobId, opts = {}) {
     state.activeCatalogWatch = null;
   }
   state.activeCatalogJobId = jobId;
+  hooks.updateGlobalJobsBadge?.();
 
   const targets = [
     {
@@ -522,6 +662,7 @@ function watchCatalogJob(jobId, opts = {}) {
       }
       refreshCatalog(false);
       hooks.markOverviewDirty();
+      hooks.updateGlobalJobsBadge?.();
       if (typeof opts.onDone === "function") opts.onDone(d);
     },
   });
@@ -833,10 +974,13 @@ export async function refreshNodes() {
   try {
     const data = await apiJson("/api/nodes");
     state.nodes = data.nodes || [];
-    const hasColab = state.nodes.some((n) => canonicalNodeKind(n.kind) === "colab_gate");
-    if (hasColab) await refreshColabWorkbench();
+    const hasColab = state.nodes.some((n) => canonicalNodeKind(n.kind) === "colab_gate" && n.enabled !== false);
+    if (hasColab && state.activeView === "models") {
+      await refreshColabWorkbench();
+    }
     renderComputeNodes();
     syncStudioNodeSelects();
+    syncCatalogToolbarButtons();
     renderAddModelNodeCards();
     populateModelSelects();
     if (state.catalogLoaded) {
@@ -850,44 +994,117 @@ export async function refreshNodes() {
   }
 }
 
+function applyStudioPresetChip(chip, kind) {
+  if (!chip) return;
+  const presetsId = kind === "image" ? "img-presets" : "vid-presets";
+  const nodeSelId = kind === "image" ? "img-node" : "vid-node";
+  const modelId = kind === "image" ? "img-model" : "vid-model";
+  const stepsId = kind === "image" ? "img-steps" : "vid-steps";
+  const guidanceId = kind === "image" ? "img-guidance" : "vid-guidance";
+
+  $(presetsId)?.querySelectorAll(".chip").forEach((x) => x.classList.remove("active"));
+  chip.classList.add("active");
+
+  const sel = $(nodeSelId);
+  if (sel && chip.dataset.node) {
+    const match = Array.from(sel.options).find(
+      (o) => !o.disabled && (o.value === chip.dataset.node || (chip.dataset.node === "wsl_cuda" && o.dataset.kind === "remote_ssh"))
+    );
+    if (match) sel.value = match.value;
+  }
+  if (chip.dataset.model && $(modelId)) $(modelId).value = chip.dataset.model;
+  if (chip.dataset.steps != null && chip.dataset.steps !== "" && $(stepsId)) $(stepsId).value = chip.dataset.steps;
+  if (chip.dataset.guidance != null && chip.dataset.guidance !== "" && $(guidanceId)) {
+    $(guidanceId).value = chip.dataset.guidance;
+  }
+  if (kind === "video") {
+    if (chip.dataset.frames && $("vid-frames")) $("vid-frames").value = chip.dataset.frames;
+    if (chip.dataset.fps && $("vid-fps")) $("vid-fps").value = chip.dataset.fps;
+    if (chip.dataset.size) {
+      state.vidSize = chip.dataset.size;
+      $("vid-ratio-group")?.querySelectorAll(".seg-btn").forEach((x) => {
+        x.classList.toggle("active", x.dataset.size === state.vidSize);
+      });
+    }
+  }
+}
+
+function decorateStudioPresetChips(presetsId, kind) {
+  const row = $(presetsId);
+  if (!row) return;
+  const chips = Array.from(row.querySelectorAll(".chip"));
+  for (const chip of chips) {
+    if (!chip.dataset.baseLabel) {
+      chip.dataset.baseLabel = chip.textContent.trim();
+    }
+    const nodeId = chip.dataset.node || "mac_local";
+    const r = getNodeReadiness(nodeId);
+    chip.classList.toggle("is-disabled", !r.enabled);
+    chip.classList.toggle("is-prepare", r.enabled && r.state === "prepare");
+    chip.setAttribute("aria-disabled", r.enabled ? "false" : "true");
+    const base = escapeHtml(chip.dataset.baseLabel);
+    if (!r.enabled) {
+      chip.innerHTML = `<span>${base}</span><span class="chip-status-badge is-disabled">${escapeHtml(r.label)}</span>`;
+    } else if (r.state === "prepare") {
+      chip.innerHTML = `<span>${base}</span><span class="chip-status-badge is-prepare">${escapeHtml(r.label)}</span>`;
+    } else {
+      chip.textContent = chip.dataset.baseLabel;
+    }
+  }
+
+  // Auto-select first enabled preset if currently selected preset or node targets a disabled node
+  const nodeSel = $(kind === "image" ? "img-node" : "vid-node");
+  const activeChip = row.querySelector(".chip.active");
+  const activeDisabled = !activeChip || activeChip.classList.contains("is-disabled");
+  const curNodeDisabled = nodeSel?.value ? !getNodeReadiness(nodeSel.value).enabled : true;
+
+  if (activeDisabled || curNodeDisabled) {
+    const firstEnabled = chips.find((c) => !c.classList.contains("is-disabled"));
+    if (firstEnabled) {
+      applyStudioPresetChip(firstEnabled, kind);
+    }
+  }
+}
+
 export function syncStudioNodeSelects() {
   const nodes = Array.isArray(state.nodes) ? state.nodes : [];
-  if (!nodes.length) return;
-
-  const desired = [];
+  const options = [];
   const seen = new Set();
 
-  for (const n of nodes) {
-    if (n.enabled === false || canonicalNodeKind(n.kind) !== "remote_ssh") continue;
-    if (!n.id || seen.has(n.id)) continue;
-    seen.add(n.id);
-    desired.push({ value: n.id, label: n.label || n.id });
+  if (nodes.length) {
+    const order = { remote_ssh: 0, local_mac: 1, colab_gate: 2 };
+    const sorted = [...nodes].sort((a, b) => {
+      const enDiff = Number(b.enabled !== false) - Number(a.enabled !== false);
+      if (enDiff !== 0) return enDiff;
+      return (order[canonicalNodeKind(a.kind)] ?? 9) - (order[canonicalNodeKind(b.kind)] ?? 9);
+    });
+    for (const n of sorted) {
+      const kind = canonicalNodeKind(n.kind);
+      const val = kind === "colab_gate" ? n.id || "colab" : n.id || (kind === "local_mac" ? "mac_local" : "");
+      if (!val || seen.has(val)) continue;
+      seen.add(val);
+      const r = getNodeReadiness(val);
+      const baseLabel =
+        n.label || (kind === "local_mac" ? t("node.mac_mlx", "本机 Mac MLX") : kind === "colab_gate" ? t("node.colab_gpu", "Colab 弹性云端 GPU") : val);
+      options.push({
+        value: val,
+        kind,
+        enabled: r.enabled,
+        readiness: r.state,
+        label: `${baseLabel} · ${r.label}`,
+      });
+    }
   }
 
-  for (const n of nodes) {
-    if (n.enabled === false || canonicalNodeKind(n.kind) !== "local_mac") continue;
-    const val = n.id || "mac_local";
-    if (seen.has(val)) continue;
-    seen.add(val);
-    desired.push({ value: val, label: n.label || t("node.mac_mlx", "本机 Mac MLX") });
-  }
-
-  let addedColab = false;
-  for (const n of nodes) {
-    if (n.enabled === false || canonicalNodeKind(n.kind) !== "colab_gate") continue;
-    const val = n.id || "colab";
-    if (seen.has(val)) continue;
-    seen.add(val);
-    addedColab = true;
-    desired.push({ value: val, label: n.label || val });
-  }
-  if (!addedColab && state.colabEnabled && !seen.has("colab")) {
-    seen.add("colab");
-    desired.push({ value: "colab", label: t("node.colab_gpu", "Colab 弹性云端 GPU") });
-  }
-
-  if (!desired.length) {
-    desired.push({ value: "mac_local", label: t("node.mac_mlx", "本机 Mac MLX") });
+  if (!options.some((o) => o.enabled)) {
+    const fallbackMac = {
+      value: "mac_local",
+      kind: "local_mac",
+      enabled: true,
+      readiness: "ready",
+      label: `${t("node.mac_mlx", "本机 Mac MLX")} · ${t("studio.readiness_ready", "可运行")}`,
+    };
+    if (!seen.has("mac_local")) options.unshift(fallbackMac);
   }
 
   for (const id of ["img-node", "vid-node"]) {
@@ -895,18 +1112,26 @@ export function syncStudioNodeSelects() {
     if (!sel) continue;
     const prev = sel.value;
     sel.innerHTML = "";
-    for (const item of desired) {
+    for (const item of options) {
       const opt = document.createElement("option");
       opt.value = item.value;
       opt.textContent = item.label;
+      opt.disabled = !item.enabled;
+      opt.dataset.kind = item.kind;
       sel.appendChild(opt);
     }
-    if (prev && desired.some((item) => item.value === prev)) {
+    const prevValid = prev && options.some((item) => item.value === prev && item.enabled);
+    if (prevValid) {
       sel.value = prev;
-    } else if (desired.length) {
-      sel.value = desired[0].value;
+    } else {
+      const firstEnabled = options.find((item) => item.enabled);
+      if (firstEnabled) sel.value = firstEnabled.value;
     }
   }
+
+  decorateStudioPresetChips("img-presets", "image");
+  decorateStudioPresetChips("vid-presets", "video");
+  hooks.syncStudioCapabilities?.();
 }
 
 const COLAB_PRIORITY_PRESETS = ["A100", "G4,A100", "G4,H100,A100"];
@@ -1007,8 +1232,7 @@ function renderColabWorkbenchHtml(node) {
       </summary>
       <div class="colab-wf-list">${wfListHtml}</div>
     </details>
-    <div class="node-foot-row" style="padding-top:2px">
-      <span class="node-foot">${escapeHtml(workbenchUrl)}</span>
+    <div class="node-foot-row colab-workbench-foot">
       <a class="link-btn" href="${escapeAttr(safeUrl(workbenchUrl, { allowExternal: true }))}" target="_blank" rel="noopener">${escapeHtml(t("colab.open_workbench", "打开工作台 ↗"))}</a>
     </div>
   </div>`;
@@ -1088,7 +1312,11 @@ export function renderComputeNodes() {
           </div>
           <div class="node-meta-item">
             <span class="node-meta-k">${escapeHtml(t("nodes.field.cache", "缓存与策略"))}</span>
-            <span class="node-meta-v">${escapeHtml(cacheParts.join(" · ") || "-")}</span>
+            <span class="node-meta-v node-meta-tokens">${
+              cacheParts.length
+                ? cacheParts.map((part) => `<span class="meta-token">${escapeHtml(part)}</span>`).join('<span class="meta-sep">·</span>')
+                : "-"
+            }</span>
           </div>
           ${defaultModels ? `<div class="node-meta-item wide"><span class="node-meta-k">${escapeHtml(t("nodes.field.defaults", "默认模型"))}</span><span class="node-meta-v">${escapeHtml(defaultModels)}</span></div>` : ""}
           ${n.detail ? `<div class="node-meta-item wide"><span class="node-meta-v" style="color:var(--text-secondary);font-weight:400">${escapeHtml(n.detail)}</span></div>` : ""}
@@ -1591,13 +1819,50 @@ export function bindModelsNodesEvents() {
     if (!pillBtn) return;
     state.catalogFilter = pillBtn.dataset.catalogFilter || "all";
     $("catalog-filter-pills").querySelectorAll("button[data-catalog-filter]").forEach((b) => {
-      b.classList.toggle("active", b.dataset.catalogFilter === state.catalogFilter);
+      const isSelected = b.dataset.catalogFilter === state.catalogFilter;
+      b.classList.toggle("active", isSelected);
+      b.setAttribute("aria-selected", isSelected ? "true" : "false");
     });
     renderModelsTable();
-    if (state.catalogFilter === "wsl_cuda") refreshWslCache(false);
+    if (state.catalogFilter === "wsl_cuda" && hasEnabledRemoteSshNode()) refreshWslCache(false);
   });
 
   $("models-tbody")?.addEventListener("click", async (e) => {
+    const emptyAct = e.target.closest("button[data-empty-act]");
+    if (emptyAct) {
+      const act = emptyAct.dataset.emptyAct;
+      if (act === "scan") {
+        emptyAct.disabled = true;
+        try {
+          const data = await apiJson("/api/models?refresh=true");
+          state.models = data.models || [];
+          state.lastModelsFingerprint = modelsFingerprint(state.models);
+          await Promise.all([refreshCatalog(false), refreshV1Models()]);
+          renderModelsTable();
+          showToast({
+            message: t("catalog.scan_done", { count: state.models.length }, `扫描完成，发现 ${state.models.length} 个本机模型`),
+            type: "ok",
+          });
+        } catch (err) {
+          showToast({ message: err.message, type: "error" });
+        } finally {
+          if (emptyAct.isConnected) emptyAct.disabled = false;
+        }
+      } else if (act === "add") {
+        openAddModelModal();
+      } else if (act === "chat") {
+        hooks.switchView("chat");
+      } else if (act === "show-all") {
+        state.catalogFilter = "all";
+        $("catalog-filter-pills")?.querySelectorAll("button[data-catalog-filter]").forEach((b) => {
+          const isAll = b.dataset.catalogFilter === "all";
+          b.classList.toggle("active", isAll);
+          b.setAttribute("aria-selected", isAll ? "true" : "false");
+        });
+        renderModelsTable();
+      }
+      return;
+    }
     const delBtn = e.target.closest("button[data-cat-del-id]");
     if (delBtn) {
       delBtn.disabled = true;

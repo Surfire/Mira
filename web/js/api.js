@@ -1,4 +1,5 @@
 import { $ } from "./state.js";
+import { t } from "./i18n.js";
 
 export function authHeaders(extra = {}) {
   const h = { ...extra };
@@ -15,7 +16,12 @@ export async function apiJson(url, opts = {}) {
     headers: authHeaders(opts.headers || {}),
   });
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(data?.error?.message || `HTTP ${resp.status}`);
+  if (!resp.ok) {
+    const err = new Error(data?.error?.message || data?.message || `HTTP ${resp.status}`);
+    err.status = resp.status;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -49,9 +55,28 @@ function safeParseJson(raw) {
   }
 }
 
+export function isTerminalJobStatus(st) {
+  const norm = String(st || "").toLowerCase();
+  return norm === "succeeded" || norm === "failed" || norm === "cancelled";
+}
+
+export function extractJobErrorMessage(job) {
+  if (!job || typeof job !== "object") return "";
+  return String(job.error || job.error_message || job.message || "").trim();
+}
+
+const QUIET_STREAM_RECONCILE_MS = 10_000;
+
 /**
- * Unified job SSE watcher with safe JSON parsing, reconnect/error fallback,
- * and guaranteed single-fire `onFinish` so action buttons never get stuck disabled.
+ * Resilient job SSE watcher:
+ * - Immediately reconciles once via `GET /api/jobs/{id}` after opening EventSource
+ *   so fast or already-finished jobs never hang.
+ * - Runs a periodic quiet-stream safety reconcile every ~10s in case an intermediate
+ *   proxy swallows SSE close.
+ * - On network disconnect while the job is active, emits an honest localized
+ *   "connection lost; checking job status" update and keeps polling instead of
+ *   falsely marking a server job failed.
+ * - Guarantees `onFinish` fires at most once.
  */
 export function watchJobEvents(jobId, handlers = {}) {
   const { onLog, onStatus, onTelemetry, onFinish } = handlers;
@@ -59,19 +84,35 @@ export function watchJobEvents(jobId, handlers = {}) {
   let finished = false;
   let reconnectErrors = 0;
   let pollErrors = 0;
-  let pollActive = false;
+  let reconcileInFlight = false;
   let pollTimer = null;
+  let initTimer = null;
+  let safetyTimer = null;
+  let lastEventAt = Date.now();
+  let connectionDegraded = false;
 
   const es = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/events`);
+
+  const clearTimers = () => {
+    if (initTimer) {
+      clearTimeout(initTimer);
+      initTimer = null;
+    }
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (safetyTimer) {
+      clearInterval(safetyTimer);
+      safetyTimer = null;
+    }
+  };
 
   const finalize = (payload) => {
     if (finished) return;
     finished = true;
     closed = true;
-    if (pollTimer) {
-      clearTimeout(pollTimer);
-      pollTimer = null;
-    }
+    clearTimers();
     try {
       es.close();
     } catch {
@@ -86,45 +127,85 @@ export function watchJobEvents(jobId, handlers = {}) {
     }
   };
 
-  const pollFallback = async () => {
-    pollTimer = null;
-    if (closed || finished || pollActive) return;
-    pollActive = true;
+  const emitConnectionLost = () => {
+    connectionDegraded = true;
+    if (typeof onStatus === "function") {
+      onStatus({
+        message: t("job.connection_lost", "连接中断，任务状态待确认"),
+        data: { connection_lost: true },
+      });
+    }
+  };
+
+  const schedulePoll = (delayMs) => {
+    if (closed || finished || pollTimer) return;
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      reconcileOnce("poll");
+    }, delayMs);
+  };
+
+  const reconcileOnce = async (reason = "poll") => {
+    if (closed || finished || reconcileInFlight) return;
+    reconcileInFlight = true;
     try {
       const data = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`);
+      if (closed || finished) return;
       pollErrors = 0;
+      reconnectErrors = 0;
+      lastEventAt = Date.now();
+
       const job = data?.job || data;
       const st = String(job?.status || "").toLowerCase();
-      if (["succeeded", "failed", "cancelled"].includes(st)) {
+      if (isTerminalJobStatus(st)) {
         finalize({
           kind: st === "succeeded" ? "done" : "error",
-          data: { status: st },
-          message: job?.error_message || job?.message || st,
+          data: {
+            status: st,
+            delivery_state: job?.delivery_state || null,
+            fetch_retryable: Boolean(job?.fetch_retryable),
+            artifact_missing: Boolean(job?.artifact_missing),
+            progress_pct: job?.progress_pct ?? (st === "succeeded" ? 100 : null),
+            job,
+          },
+          message: extractJobErrorMessage(job) || job?.step_info || st,
         });
         return;
       }
-      if (!closed && !finished) {
-        pollTimer = setTimeout(pollFallback, 2500);
+
+      const wasDegraded = connectionDegraded;
+      connectionDegraded = false;
+      if (typeof onStatus === "function" && (wasDegraded || job?.step_info || job?.progress_pct != null)) {
+        onStatus({
+          message: job?.step_info || t("studio.job_running", { id: jobId }, `任务 ${jobId} 运行中...`),
+          data: {
+            status: st || "running",
+            progress_pct: job?.progress_pct ?? undefined,
+            reconciled: true,
+          },
+        });
+      }
+
+      if (reason === "poll" && es.readyState === EventSource.CLOSED) {
+        schedulePoll(3000);
       }
     } catch {
+      if (closed || finished) return;
       pollErrors += 1;
-      if (pollErrors >= 4) {
-        finalize({
-          kind: "error",
-          data: { status: "failed" },
-          message: "SSE connection lost",
-        });
-      } else if (!closed && !finished) {
-        pollTimer = setTimeout(pollFallback, 3000);
-      }
+      // Never declare a server job failed solely because a browser fetch/SSE failed!
+      emitConnectionLost();
+      const backoffMs = Math.min(15_000, Math.round(2500 * Math.pow(1.4, Math.min(pollErrors - 1, 5))));
+      schedulePoll(backoffMs);
     } finally {
-      pollActive = false;
+      reconcileInFlight = false;
     }
   };
 
   es.addEventListener("log", (ev) => {
     reconnectErrors = 0;
     pollErrors = 0;
+    connectionDegraded = false;
+    lastEventAt = Date.now();
     const d = safeParseJson(ev.data);
     if (d && typeof onLog === "function") onLog(d);
   });
@@ -132,6 +213,8 @@ export function watchJobEvents(jobId, handlers = {}) {
   es.addEventListener("status", (ev) => {
     reconnectErrors = 0;
     pollErrors = 0;
+    connectionDegraded = false;
+    lastEventAt = Date.now();
     const d = safeParseJson(ev.data);
     if (d && typeof onStatus === "function") onStatus(d);
   });
@@ -139,6 +222,8 @@ export function watchJobEvents(jobId, handlers = {}) {
   es.addEventListener("telemetry", (ev) => {
     reconnectErrors = 0;
     pollErrors = 0;
+    connectionDegraded = false;
+    lastEventAt = Date.now();
     const d = safeParseJson(ev.data);
     if (d && typeof onTelemetry === "function") onTelemetry(d);
   });
@@ -155,18 +240,29 @@ export function watchJobEvents(jobId, handlers = {}) {
       return;
     }
     reconnectErrors += 1;
-    if (es.readyState === EventSource.CLOSED || reconnectErrors >= 2) {
-      if (!pollTimer && !pollActive) pollTimer = setTimeout(pollFallback, 1200);
+    emitConnectionLost();
+    if (es.readyState === EventSource.CLOSED || reconnectErrors >= 1) {
+      schedulePoll(1200);
     }
   });
+
+  // Immediate post-subscribe reconciliation + 10s quiet-stream safety reconciliation
+  initTimer = setTimeout(() => {
+    initTimer = null;
+    reconcileOnce("initial");
+  }, 50);
+
+  safetyTimer = setInterval(() => {
+    if (closed || finished || reconcileInFlight) return;
+    if (Date.now() - lastEventAt >= QUIET_STREAM_RECONCILE_MS - 500) {
+      reconcileOnce("safety");
+    }
+  }, QUIET_STREAM_RECONCILE_MS);
 
   return {
     close() {
       closed = true;
-      if (pollTimer) {
-        clearTimeout(pollTimer);
-        pollTimer = null;
-      }
+      clearTimers();
       try {
         es.close();
       } catch {

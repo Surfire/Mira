@@ -479,6 +479,7 @@ function clearCardErrorBanner(card) {
 }
 
 function renderCardErrorBanner(card, errorMessage, { retryAction = "regen", compareSide = null } = {}) {
+  card.box.classList.add("is-streaming");
   clearCardErrorBanner(card);
   card.box.classList.add("is-error");
   const banner = document.createElement("div");
@@ -511,7 +512,8 @@ function populateAssistantCard(card, val, { retryAction = "regen", compareSide =
       compareSide,
     });
   } else {
-    clearCardErrorBanner(card);
+    card.box.classList.add("is-streaming");
+  clearCardErrorBanner(card);
   }
 }
 
@@ -576,9 +578,23 @@ function attachComparePickButtons(session, turn, cardA, cardB) {
   syncPickedUi();
 }
 
-function createAssistantMessageCard(modelId, { turnIndex = -1, showRegenerate = true } = {}) {
+export function extractCleanPromptFromMessage(rawText) {
+  let text = String(rawText ?? "");
+  // Strip <think>...</think> blocks and any unclosed trailing <think>... block
+  text = text.replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, "");
+  text = text.replace(/<think\b[^>]*>[\s\S]*$/gi, "");
+  text = text.trim();
+  // Unwrap a single outer fenced code block (``` or ~~~)
+  const fenceMatch = text.match(/^(?:`{3,}|~{3,})[^\n]*\r?\n([\s\S]*?)\r?\n(?:`{3,}|~{3,})[ \t]*$/);
+  if (fenceMatch) {
+    text = fenceMatch[1].trim();
+  }
+  return text.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function createAssistantMessageCard(modelId, { turnIndex = -1, showRegenerate = true, streaming = false } = {}) {
   const box = document.createElement("div");
-  box.className = "msg";
+  box.className = streaming ? "msg is-streaming" : "msg";
   box.dataset.turnIndex = String(turnIndex);
   const shortName = String(modelId || "Model").split("/").pop();
   box.innerHTML = `
@@ -594,6 +610,11 @@ function createAssistantMessageCard(modelId, { turnIndex = -1, showRegenerate = 
     <div class="msg-actions">
       <button type="button" class="msg-action-btn" data-chat-copy>${escapeHtml(t("chat.copy_msg", "复制"))}</button>
       ${showRegenerate ? `<button type="button" class="msg-action-btn" data-chat-regen>${escapeHtml(t("chat.regenerate", "重新生成"))}</button>` : ""}
+      <span class="msg-handoff-group">
+        <button type="button" class="msg-action-btn is-handoff" data-chat-to-studio="image">${escapeHtml(t("chat.send_to_image", "生图"))}</button>
+        <button type="button" class="msg-action-btn is-handoff" data-chat-to-studio="video">${escapeHtml(t("chat.send_to_video", "视频"))}</button>
+        <button type="button" class="msg-action-btn is-handoff" data-chat-to-studio="music">${escapeHtml(t("chat.send_to_music", "音乐"))}</button>
+      </span>
     </div>`;
   return {
     box,
@@ -651,7 +672,7 @@ export function setAttachedImage(dataUrl, filename = "image.png") {
   const p = $("chat-image-preview");
   if (!p) return;
   p.classList.remove("hidden");
-  p.innerHTML = `<img src="${escapeAttr(dataUrl)}" alt="preview" /><span>${escapeHtml(filename)}</span><button type="button" class="link-btn" id="btn-rm-img">${escapeHtml(t("action.remove", "移除"))}</button>`;
+  p.innerHTML = `<img src="${escapeAttr(dataUrl)}" alt="preview" /><span>${escapeHtml(filename)}</span><button type="button" class="link-btn" id="btn-rm-img" data-i18n="action.remove">${escapeHtml(t("action.remove", "移除"))}</button>`;
   $("btn-rm-img")?.addEventListener("click", clearAttachedImage);
 }
 
@@ -700,13 +721,18 @@ export async function streamCompletion(
   const formatMetrics = () => {
     const elapsedSec = Math.max(0.05, (performance.now() - t0) / 1000);
     const decodeSec = Math.max(0.05, elapsedSec - (ttft || 0) / 1000);
-    const shown = usageTokens || tokens;
+    const hasExactUsage = typeof usageTokens === "number" && usageTokens > 0;
+    const hasReportedTps = typeof reportedTps === "number" && reportedTps > 0;
+    const shown = hasExactUsage ? usageTokens : tokens;
+    const estPrefix = hasExactUsage ? "" : "~";
+    const speedPrefix = hasReportedTps || hasExactUsage ? "" : "~";
     const parts = [`TTFT ${ttft ?? "-"} ms`];
-    if (shown > 0 || (reportedTps && reportedTps > 0)) {
-      const speed = reportedTps && reportedTps > 0 ? reportedTps : shown / decodeSec;
-      parts.push(`${speed.toFixed(1)} tok/s`);
+    if (shown > 0 || hasReportedTps) {
+      const speed = hasReportedTps ? reportedTps : shown / decodeSec;
+      parts.push(`${speedPrefix}${speed.toFixed(1)} tok/s`);
     }
-    parts.push(`${shown} tok`);
+    const estSuffix = !hasExactUsage && shown > 0 ? ` (${t("chat.estimated", "估算")})` : "";
+    parts.push(`${estPrefix}${shown} tok${estSuffix}`);
     if (aborted) parts.push(t("chat.stopped", "已停止"));
     else if (finishReason === "length") parts.push(t("chat.truncated_limit", "达上限截断"));
     return parts.join(" · ");
@@ -816,9 +842,15 @@ export async function streamCompletion(
             : chunk.error.message || JSON.stringify(chunk.error);
         throw new Error(errMsg);
       }
-      if (chunk.usage?.completion_tokens) usageTokens = chunk.usage.completion_tokens;
+      if (chunk.usage?.completion_tokens) {
+        usageTokens = chunk.usage.completion_tokens;
+        dirty = true;
+      }
       const tps = chunk.timings?.predicted_per_second ?? chunk.timings?.tokens_per_second;
-      if (typeof tps === "number" && Number.isFinite(tps) && tps > 0) reportedTps = tps;
+      if (typeof tps === "number" && Number.isFinite(tps) && tps > 0) {
+        reportedTps = tps;
+        dirty = true;
+      }
       const choice = chunk.choices?.[0];
       if (choice?.finish_reason) finishReason = choice.finish_reason;
       const delta = choice?.delta;
@@ -896,6 +928,7 @@ export async function streamCompletion(
       dirty = true;
       flushUi(true);
     }
+    card.box.classList.remove("is-streaming");
   }
 
   return { content, reasoning, metrics: card.metricsEl.textContent, error: false, errorMessage: "", partial: false };
@@ -978,8 +1011,8 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
       const turnIdx = session.turns.length;
       const wrap = document.createElement("div");
       wrap.className = "compare-grid";
-      const cardA = createAssistantMessageCard(modelA, { turnIndex: turnIdx, showRegenerate: true });
-      const cardB = createAssistantMessageCard(modelB, { turnIndex: turnIdx, showRegenerate: true });
+      const cardA = createAssistantMessageCard(modelA, { turnIndex: turnIdx, showRegenerate: true, streaming: true });
+      const cardB = createAssistantMessageCard(modelB, { turnIndex: turnIdx, showRegenerate: true, streaming: true });
       cardA.box.dataset.compareSide = "A";
       cardB.box.dataset.compareSide = "B";
       wrap.appendChild(cardA.box);
@@ -1052,7 +1085,7 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
       }
     } else {
       const turnIdx = session.turns.length;
-      const card = createAssistantMessageCard(modelA, { turnIndex: turnIdx });
+      const card = createAssistantMessageCard(modelA, { turnIndex: turnIdx, streaming: true });
       feed.appendChild(card.box);
       scrollFeedToBottom(true);
 
@@ -1114,6 +1147,7 @@ async function retryCompareSide(turnIndex, side, cardBox) {
     bodyEl: cardBox.querySelector(".msg-body"),
     actionsEl: cardBox.querySelector(".msg-actions"),
   };
+  card.box.classList.add("is-streaming");
   clearCardErrorBanner(card);
   card.bodyEl.innerHTML = "";
   card.metricsEl.textContent = "...";
@@ -1302,7 +1336,20 @@ export function bindChatEvents() {
     clearAttachedImage();
   });
 
-  $("btn-chat-opts")?.addEventListener("click", () => $("chat-opts-drawer")?.classList.toggle("hidden"));
+  $("btn-chat-opts")?.addEventListener("click", () => {
+    const drawer = $("chat-opts-drawer");
+    if (!drawer) return;
+    const isNowHidden = drawer.classList.toggle("hidden");
+    $("btn-chat-opts")?.setAttribute("aria-expanded", isNowHidden ? "false" : "true");
+  });
+
+  $("btn-chat-mobile-controls")?.addEventListener("click", () => {
+    const extra = $("chat-secondary-controls");
+    const btn = $("btn-chat-mobile-controls");
+    if (!extra || !btn) return;
+    const open = extra.classList.toggle("is-mobile-open");
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+  });
 
   $("chat-input")?.addEventListener("keydown", (e) => {
     if (e.isComposing) return;
@@ -1413,6 +1460,35 @@ export function bindChatEvents() {
         }
       }
       await regenerateLastTurn();
+      return;
+    }
+
+    const handoffBtn = e.target.closest("button[data-chat-to-studio]");
+    if (handoffBtn) {
+      const target = handoffBtn.dataset.chatToStudio;
+      const card = handoffBtn.closest(".msg");
+      const raw = card?.dataset.rawText || card?.querySelector(".msg-body")?.textContent || "";
+      const cleanPrompt = extractCleanPromptFromMessage(raw);
+      if (!cleanPrompt) {
+        showToast({ message: t("chat.handoff_empty", "该回复没有可发送的提示词内容"), type: "info" });
+        return;
+      }
+      const promptId = target === "image" ? "img-prompt" : target === "video" ? "vid-prompt" : "music-prompt";
+      const promptEl = $(promptId);
+      if (promptEl) promptEl.value = cleanPrompt;
+      hooks.switchView(target);
+      requestAnimationFrame(() => promptEl?.focus());
+      const targetName =
+        target === "image"
+          ? t("nav.image", "生图")
+          : target === "video"
+          ? t("nav.video", "生视频")
+          : t("nav.music", "音乐");
+      showToast({
+        message: t("chat.handoff_ready", { target: targetName }, `已填入「${targetName}」提示词，可直接生成`),
+        type: "ok",
+        durationMs: 2400,
+      });
       return;
     }
 

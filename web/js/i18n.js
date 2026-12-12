@@ -41,13 +41,13 @@ export function normalizeStatusKey(st) {
 export function pill(st) {
   const norm = normalizeStatusKey(st);
   const label = t(`status.${norm}`, norm);
-  if (["loaded", "succeeded", "online", "ready", "drive_verified", "cached"].includes(norm)) {
+  if (["loaded", "succeeded", "online", "ready", "drive_verified", "cached", "local"].includes(norm)) {
     return `<span class="pill pill-green">${escapeHtml(label)}</span>`;
   }
-  if (["released", "running", "waking", "sleeping", "remote"].includes(norm)) {
+  if (["released", "running", "queued", "cancelling", "waking", "sleeping", "remote", "fetch_failed"].includes(norm)) {
     return `<span class="pill pill-amber">${escapeHtml(label)}</span>`;
   }
-  if (["failed", "offline"].includes(norm)) {
+  if (["failed", "offline", "expired"].includes(norm)) {
     return `<span class="pill pill-red">${escapeHtml(label)}</span>`;
   }
   return `<span class="pill">${escapeHtml(label)}</span>`;
@@ -76,6 +76,10 @@ export function applyTranslations(root = document) {
   root.querySelectorAll("[data-i18n-title]").forEach((el) => {
     const k = el.dataset.i18nTitle;
     if (state.dict[k]) el.title = state.dict[k];
+  });
+  root.querySelectorAll("[data-i18n-aria-label]").forEach((el) => {
+    const k = el.dataset.i18nAriaLabel;
+    if (state.dict[k]) el.setAttribute("aria-label", state.dict[k]);
   });
 }
 

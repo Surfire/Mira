@@ -1,4 +1,4 @@
-import { $, escapeHtml } from "./state.js";
+import { $, escapeHtml, hooks } from "./state.js";
 import { t } from "./i18n.js";
 
 const FOCUSABLE_SELECTOR = [
@@ -14,6 +14,8 @@ const FOCUSABLE_SELECTOR = [
 const modalStack = [];
 const closeCallbacks = new Map();
 const pendingSoftDeletes = new Map();
+const activeToasts = new Map();
+const MAX_VISIBLE_TOASTS = 4;
 
 let confirmResolve = null;
 
@@ -104,27 +106,56 @@ export function closeAllModals() {
 }
 
 /**
- * Non-blocking Toast notification with optional Undo action.
+ * Non-blocking Toast notification with deduplication and optional Undo action.
  */
 export function showToast({ message, type = "info", undoLabel = null, onUndo = null, durationMs = 3600 } = {}) {
   const stack = $("toast-stack");
-  if (!stack || !message) return null;
+  const text = String(message ?? "").trim();
+  if (!stack || !text) return null;
+
+  const ttl = Math.max(1500, durationMs);
+  const dedupKey = typeof onUndo === "function" ? null : `${type}:${text}`;
+
+  if (dedupKey && activeToasts.has(dedupKey)) {
+    const existing = activeToasts.get(dedupKey);
+    if (existing && existing.el.isConnected) {
+      clearTimeout(existing.timer);
+      existing.timer = setTimeout(existing.dismiss, ttl);
+      existing.el.classList.remove("is-refreshed");
+      void existing.el.offsetWidth;
+      existing.el.classList.add("is-refreshed");
+      return { dismiss: existing.dismiss };
+    }
+    activeToasts.delete(dedupKey);
+  }
+
+  // Cap stack height by evicting oldest non-undo toast if crowded
+  while (stack.children.length >= MAX_VISIBLE_TOASTS) {
+    const candidate = Array.from(stack.children).find((node) => !node.classList.contains("is-undo"));
+    if (!candidate) break;
+    candidate.remove();
+  }
 
   const el = document.createElement("div");
   el.className = `toast-item${type === "error" ? " is-error" : type === "ok" ? " is-ok" : type === "undo" ? " is-undo" : ""}`;
   el.setAttribute("role", type === "error" ? "alert" : "status");
 
   const msgSpan = document.createElement("span");
-  msgSpan.textContent = String(message);
+  msgSpan.textContent = text;
   el.appendChild(msgSpan);
 
   let dismissed = false;
+  const entry = { el, timer: null, dismiss: null };
   const dismiss = () => {
     if (dismissed) return;
     dismissed = true;
-    clearTimeout(timer);
+    clearTimeout(entry.timer);
+    if (dedupKey && activeToasts.get(dedupKey) === entry) {
+      activeToasts.delete(dedupKey);
+    }
     el.remove();
   };
+  entry.dismiss = dismiss;
 
   if (typeof onUndo === "function") {
     const btn = document.createElement("button");
@@ -139,7 +170,8 @@ export function showToast({ message, type = "info", undoLabel = null, onUndo = n
   }
 
   stack.appendChild(el);
-  const timer = setTimeout(dismiss, Math.max(1500, durationMs));
+  entry.timer = setTimeout(dismiss, ttl);
+  if (dedupKey) activeToasts.set(dedupKey, entry);
   return { dismiss };
 }
 
@@ -232,6 +264,7 @@ export function initModalManager() {
     if (!pop || pop.classList.contains("hidden")) return;
     if (pop.contains(e.target) || btn?.contains(e.target)) return;
     pop.classList.add("hidden");
+    btn?.setAttribute("aria-expanded", "false");
   });
 
   // Focus trap (Tab / Shift+Tab cycling) & Escape handling
@@ -240,13 +273,16 @@ export function initModalManager() {
       const pop = $("settings-popover");
       if (pop && !pop.classList.contains("hidden")) {
         pop.classList.add("hidden");
+        $("btn-settings")?.setAttribute("aria-expanded", "false");
         $("btn-settings")?.focus();
         return;
       }
       if (modalStack.length > 0) {
         e.preventDefault();
         closeTopModal();
+        return;
       }
+      hooks.closeMobileNav?.();
       return;
     }
     if (e.key === "Tab" && modalStack.length > 0) {

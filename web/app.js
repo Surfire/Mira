@@ -11,19 +11,27 @@ import {
   softDeleteJobAsset,
   connectTelemetrySse,
   bindOverviewEvents,
+  updateGlobalJobsBadge,
+  openTaskDrawer,
+  refreshTaskDrawer,
+  syncOverviewOnboarding,
 } from "./js/overview.js";
 import { bindChatEvents, hasActiveStream, setAttachedImage, renderSessionSelect, refreshChatLocale } from "./js/chat.js";
 import {
   refreshGallery,
   openMetaModal,
+  openJobDetailModal,
+  retryFetchJob,
   openImageLightbox,
   openVideoLightbox,
   stepImageLightbox,
   useJobImageAsRef,
+  sendJobImageToChat,
   continueFromVideoLastFrame,
   reuseJobParams,
   openJobById,
   addStudioRefDataUrl,
+  syncStudioCapabilities,
   bindStudioMediaEvents,
 } from "./js/studio_media.js";
 import { bindMusicEvents } from "./js/music.js";
@@ -52,11 +60,48 @@ function setTheme(theme) {
   localStorage.setItem("mira.theme", theme);
 }
 
+function syncMobileTopbarTitle() {
+  const titleEl = $("mobile-view-title");
+  if (!titleEl) return;
+  titleEl.textContent = t(`nav.${state.activeView}`, state.activeView);
+}
+
+function openMobileNav() {
+  const sidebar = $("app-sidebar");
+  const backdrop = $("sidebar-backdrop");
+  const toggleBtn = $("btn-mobile-nav");
+  if (!sidebar) return;
+  sidebar.classList.add("is-mobile-open");
+  backdrop?.classList.remove("hidden");
+  toggleBtn?.setAttribute("aria-expanded", "true");
+  document.body.classList.add("mobile-nav-open");
+}
+
+function closeMobileNav() {
+  const sidebar = $("app-sidebar");
+  const backdrop = $("sidebar-backdrop");
+  const toggleBtn = $("btn-mobile-nav");
+  if (!sidebar || !sidebar.classList.contains("is-mobile-open")) return;
+  sidebar.classList.remove("is-mobile-open");
+  backdrop?.classList.add("hidden");
+  toggleBtn?.setAttribute("aria-expanded", "false");
+  document.body.classList.remove("mobile-nav-open");
+}
+
+function toggleMobileNav() {
+  const sidebar = $("app-sidebar");
+  if (sidebar?.classList.contains("is-mobile-open")) closeMobileNav();
+  else openMobileNav();
+}
+
 function switchView(name) {
   if (!VIEWS.includes(name)) return;
   state.activeView = name;
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
+  document.querySelector(".canvas")?.classList.toggle("is-chat-view", name === "chat");
+  syncMobileTopbarTitle();
+  closeMobileNav();
 
   if (name === "overview") {
     if (state.overviewDirty) refreshOverview(true);
@@ -68,7 +113,10 @@ function switchView(name) {
   } else if (name === "voice" && state.voices.length === 0) {
     refreshVoices();
   } else if (name === "image" || name === "video" || name === "music") {
+    if (!state.nodes.length) refreshNodes();
+    if (!state.catalogLoaded) refreshCatalog(false);
     refreshGallery(name);
+    if (name === "image" || name === "video") syncStudioCapabilities();
   }
 }
 
@@ -93,6 +141,22 @@ function renderAboutModal() {
   }
   if ($("about-repo-link") && info.repo) {
     $("about-repo-link").href = safeUrl(info.repo, { allowExternal: true });
+  }
+  const fpEl = $("about-build-fingerprint");
+  if (fpEl) {
+    const cleanVal = (v) => {
+      const s = String(v || "").trim();
+      return s && s.toLowerCase() !== "unknown" ? s : "";
+    };
+    const commit = cleanVal(info.git_commit);
+    const webHash = cleanVal(info.web_hash);
+    const buildTime = cleanVal(info.build_time);
+    const parts = [];
+    if (commit) parts.push(`commit ${commit.slice(0, 8)}`);
+    if (webHash) parts.push(`web ${webHash.slice(0, 8)}`);
+    fpEl.textContent = parts.join(" · ");
+    fpEl.title = buildTime ? `${t("about.build_time", "构建时间")}: ${buildTime}` : "";
+    fpEl.classList.toggle("hidden", parts.length === 0);
   }
 }
 
@@ -185,6 +249,9 @@ function openAboutModal() {
   renderAboutModal();
   renderUpdateStatus(state.updateInfo || null);
   openModal("about-modal", { focusEl: $("btn-about-close") });
+  if (!state.versionInfo?.web_hash) {
+    loadVersionInfo();
+  }
 }
 
 /* --- Wire Cross-Module Hooks --- */
@@ -203,6 +270,9 @@ Object.assign(hooks, {
   populateModelSelects,
   renderModelsTable,
   openMetaModal,
+  openJobDetailModal,
+  openJobById,
+  retryFetchJob,
   openAboutModal,
   openAddModelModal,
   openNodeModal,
@@ -212,8 +282,15 @@ Object.assign(hooks, {
   renderCustomStudioChips,
   renderComputeNodes,
   syncStudioNodeSelects,
+  syncStudioCapabilities,
   renderAddModelExamples,
   applyLedgerCollapseState,
+  setAttachedImage,
+  updateGlobalJobsBadge,
+  openTaskDrawer,
+  refreshTaskDrawer,
+  syncMobileTopbarTitle,
+  closeMobileNav,
 });
 
 /* --- Expose Mira.app WKWebView Bridge Globals --- */
@@ -290,6 +367,13 @@ function bindShellEvents() {
     if (btn) switchView(btn.dataset.view);
   });
 
+  $("btn-mobile-nav")?.addEventListener("click", toggleMobileNav);
+  $("btn-mobile-nav-close")?.addEventListener("click", closeMobileNav);
+  $("sidebar-backdrop")?.addEventListener("click", closeMobileNav);
+  window.addEventListener("resize", () => {
+    if (window.innerWidth > 780) closeMobileNav();
+  });
+
   window.addEventListener("keydown", (e) => {
     // ⌘K / Ctrl+K Command Palette
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -321,17 +405,38 @@ function bindShellEvents() {
   $("btn-locale")?.addEventListener("click", () => loadLocale(state.locale === "zh-CN" ? "en-US" : "zh-CN"));
   $("btn-settings")?.addEventListener("click", (e) => {
     e.stopPropagation();
-    $("settings-popover")?.classList.toggle("hidden");
+    const pop = $("settings-popover");
+    if (!pop) return;
+    const isHidden = pop.classList.toggle("hidden");
+    $("btn-settings")?.setAttribute("aria-expanded", isHidden ? "false" : "true");
   });
-  $("btn-about-mira")?.addEventListener("click", openAboutModal);
+  $("btn-about-mira")?.addEventListener("click", () => {
+    closeMobileNav();
+    openAboutModal();
+  });
   $("btn-about-close")?.addEventListener("click", () => closeModal("about-modal"));
   $("about-modal")?.addEventListener("click", (e) => {
     if (e.target.id === "about-modal") closeModal("about-modal");
   });
   $("btn-check-update")?.addEventListener("click", () => checkForUpdates(true));
 
-  // Global delegated gallery/ledger actions (Lightbox, Quick Ref, Remix, Meta, Soft-Delete + 5s Undo)
+  // Global delegated gallery/ledger actions (Lightbox, Quick Ref, Cross-Modal Chain, Remix, Meta, Fetch Retry, Soft-Delete + 5s Undo)
   document.addEventListener("click", async (e) => {
+    const openJobBtn = e.target.closest("button[data-open-job]");
+    if (openJobBtn) {
+      await openJobById(openJobBtn.dataset.openJob);
+      return;
+    }
+    const retryFetchBtn = e.target.closest("button[data-retry-fetch]");
+    if (retryFetchBtn) {
+      retryFetchBtn.disabled = true;
+      try {
+        await retryFetchJob(retryFetchBtn.dataset.retryFetch);
+      } finally {
+        if (retryFetchBtn.isConnected) retryFetchBtn.disabled = false;
+      }
+      return;
+    }
     const imgLbBtn = e.target.closest("[data-image-lightbox]");
     if (imgLbBtn) {
       openImageLightbox(imgLbBtn.dataset.imageLightbox);
@@ -340,6 +445,16 @@ function bindShellEvents() {
     const quickRefBtn = e.target.closest("button[data-quick-ref]");
     if (quickRefBtn) {
       await useJobImageAsRef(quickRefBtn.dataset.quickRef, "image");
+      return;
+    }
+    const quickVidRefBtn = e.target.closest("button[data-quick-vid-ref]");
+    if (quickVidRefBtn) {
+      await useJobImageAsRef(quickVidRefBtn.dataset.quickVidRef, "video");
+      return;
+    }
+    const sendChatImgBtn = e.target.closest("button[data-send-chat-img]");
+    if (sendChatImgBtn) {
+      await sendJobImageToChat(sendChatImgBtn.dataset.sendChatImg);
       return;
     }
     const quickRemixBtn = e.target.closest("button[data-quick-remix]");
@@ -352,7 +467,7 @@ function bindShellEvents() {
       await continueFromVideoLastFrame(contBtn.dataset.continueVideo);
       return;
     }
-    const lbBtn = e.target.closest("button[data-video-lightbox]");
+    const lbBtn = e.target.closest("[data-video-lightbox]");
     if (lbBtn) {
       openVideoLightbox(lbBtn.dataset.videoLightbox);
       return;
@@ -379,6 +494,7 @@ function bindShellEvents() {
 }
 
 onLocaleChange(() => {
+  syncMobileTopbarTitle();
   populateModelSelects();
   renderOverviewLocaleRefresh();
   renderAboutModal();
@@ -389,6 +505,8 @@ onLocaleChange(() => {
   if (state.nodes.length) {
     renderComputeNodes();
     syncStudioNodeSelects();
+  } else {
+    syncStudioCapabilities();
   }
   renderAddModelExamples();
   if (["image", "video", "music"].includes(state.activeView)) {
@@ -396,7 +514,7 @@ onLocaleChange(() => {
   }
 });
 
-(async function init() {
+(async function boot() {
   setTheme(state.theme);
   const apiInput = $("api-key-input");
   if (apiInput) {
@@ -419,14 +537,20 @@ onLocaleChange(() => {
   bindCmdkEvents();
   applyLedgerCollapseState();
 
+  // Task J-web: Non-blocking boot — load locale, immediately render initial view + SSE,
+  // and fire overview & v1 models without stalling first-paint interactivity on secondary APIs.
   await loadLocale(state.locale);
-  await Promise.all([
-    refreshOverview(true),
-    refreshVoices(),
-    refreshNodes(),
-    refreshV1Models(),
-    refreshCatalog(false),
-    loadVersionInfo(),
-  ]);
+  syncMobileTopbarTitle();
+  updateGlobalJobsBadge();
+  syncStudioCapabilities();
   connectTelemetrySse();
+
+  refreshOverview(true);
+  refreshV1Models().then(() => syncOverviewOnboarding());
+
+  // Defer low-priority background metadata after initial paint (voices & catalog load lazily on view switch)
+  setTimeout(() => {
+    refreshNodes();
+    loadVersionInfo();
+  }, 80);
 })();
