@@ -146,6 +146,45 @@ impl ImageGenRequest {
         )
     }
 
+    /// Count unique non-empty reference images supplied via `input_image_base64` / `input_images_base64`.
+    pub fn reference_image_count(&self) -> usize {
+        let mut refs: Vec<&str> = Vec::new();
+        if let Some(ref primary) = self.input_image_base64 {
+            let trimmed = primary.trim();
+            if !trimmed.is_empty() {
+                refs.push(trimmed);
+            }
+        }
+        for r in &self.input_images_base64 {
+            let trimmed = r.trim();
+            if !trimmed.is_empty() && !refs.contains(&trimmed) {
+                refs.push(trimmed);
+            }
+        }
+        refs.len()
+    }
+
+    pub fn has_reference_images(&self) -> bool {
+        self.reference_image_count() > 0
+    }
+
+    pub fn has_lora(&self) -> bool {
+        self.lora.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn has_negative_prompt(&self) -> bool {
+        self.negative_prompt
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn has_explicit_encoder(&self) -> bool {
+        self.encoder
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    }
+
     /// Inspect requested steps and reference image dimensions for consistency warnings.
     pub fn collect_guardrail_warnings(
         &self,

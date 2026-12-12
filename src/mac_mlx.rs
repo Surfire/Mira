@@ -66,7 +66,7 @@ pub struct MacMlxRunner {
     ledger: Arc<Ledger>,
     http: reqwest::Client,
     /// Serialize heavy Mac MLX generative jobs so unified memory never thrashes.
-    mlx_lock: AsyncMutex<()>,
+    pub(crate) mlx_lock: AsyncMutex<()>,
     /// Warm loopback `mac_mlx_runner.py --serve` daemon (auto-exits on idle TTL).
     warm_worker: AsyncMutex<Option<ManagedMacMlxWorker>>,
     /// Active child process group ID for clean SIGTERM teardown.

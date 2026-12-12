@@ -306,6 +306,8 @@
   "voice.download_wav": "下载 WAV",
   "voice.asr_diff_title": "ASR 核字对比",
   "voice.asr_badge": "复听 {pct}% ({attempts}x)",
+  "voice.asr_unverified": "未核验",
+  "voice.asr_unverified_hint": "ASR 复听失败，已返回原始合成音频",
   "lang.zh": "中文",
   "lang.en": "English",
   "lang.auto": "自动识别",

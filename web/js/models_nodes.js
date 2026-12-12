@@ -872,12 +872,18 @@ export function syncStudioNodeSelects() {
     desired.push({ value: val, label: n.label || t("node.mac_mlx", "本机 Mac MLX") });
   }
 
-  const colabNode = nodes.find((n) => canonicalNodeKind(n.kind) === "colab_gate" && n.enabled !== false);
-  if (colabNode || state.colabEnabled) {
-    if (!seen.has("colab")) {
-      seen.add("colab");
-      desired.push({ value: "colab", label: colabNode?.label || t("node.colab_gpu", "Colab 弹性云端 GPU") });
-    }
+  let addedColab = false;
+  for (const n of nodes) {
+    if (n.enabled === false || canonicalNodeKind(n.kind) !== "colab_gate") continue;
+    const val = n.id || "colab";
+    if (seen.has(val)) continue;
+    seen.add(val);
+    addedColab = true;
+    desired.push({ value: val, label: n.label || val });
+  }
+  if (!addedColab && state.colabEnabled && !seen.has("colab")) {
+    seen.add("colab");
+    desired.push({ value: "colab", label: t("node.colab_gpu", "Colab 弹性云端 GPU") });
   }
 
   if (!desired.length) {

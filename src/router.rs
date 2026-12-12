@@ -213,10 +213,16 @@ impl CapabilityRouter {
                             })
                             .map(|(id, n)| (id.clone(), n))
                     } else if matches!(lower.as_str(), "colab" | "colab_gate" | "colab-gate") {
-                        cfg.nodes
-                            .iter()
-                            .find(|(_, n)| canonical_node_kind(&n.kind) == Some(KIND_COLAB_GATE))
-                            .map(|(id, n)| (id.clone(), n))
+                        active_colab_gate_node(cfg)
+                            .and_then(|(id, _)| cfg.nodes.get(&id).map(|n| (id, n)))
+                            .or_else(|| {
+                                cfg.nodes
+                                    .iter()
+                                    .find(|(_, n)| {
+                                        canonical_node_kind(&n.kind) == Some(KIND_COLAB_GATE)
+                                    })
+                                    .map(|(id, n)| (id.clone(), n))
+                            })
                     } else {
                         None
                     }
@@ -621,5 +627,54 @@ mod tests {
         let by_cfg =
             CapabilityRouter::resolve(&cfg, RouteModality::Video, None, None, &health).unwrap();
         assert_eq!(by_cfg.target, RouteTarget::Colab("colab".into()));
+    }
+
+    #[test]
+    fn routes_explicit_multi_colab_nodes_without_crosstalk_and_keeps_cu_policy() {
+        let mut cfg = MiraConfig::default();
+        cfg.nodes
+            .insert("wsl_cuda".into(), ssh_node("wsl-box", true, None));
+        cfg.nodes.insert("colab_a".into(), colab_node(true, None));
+        cfg.nodes.insert("colab_b".into(), colab_node(true, None));
+        cfg.routing.image_default = vec!["colab_a".into(), "colab_b".into(), "wsl_cuda".into()];
+        let health = HashMap::new();
+
+        // Implicit routing still skips ALL colab_gate nodes so CU is never spent silently
+        let implicit =
+            CapabilityRouter::resolve(&cfg, RouteModality::Image, None, None, &health).unwrap();
+        assert_eq!(implicit.target, RouteTarget::RemoteSsh("wsl_cuda".into()));
+
+        // Explicit targeting A vs B preserves exact node ID
+        let to_a =
+            CapabilityRouter::resolve(&cfg, RouteModality::Image, Some("colab_a"), None, &health)
+                .unwrap();
+        assert_eq!(to_a.target, RouteTarget::Colab("colab_a".into()));
+
+        let to_b =
+            CapabilityRouter::resolve(&cfg, RouteModality::Video, Some("colab_b"), None, &health)
+                .unwrap();
+        assert_eq!(to_b.target, RouteTarget::Colab("colab_b".into()));
+
+        // Disabling colab_a makes implicit `colab/...` model alias pick enabled colab_b,
+        // while explicitly requesting disabled colab_a fails cleanly instead of silently hopping
+        cfg.nodes.get_mut("colab_a").unwrap().enabled = false;
+        let by_prefix = CapabilityRouter::resolve(
+            &cfg,
+            RouteModality::Image,
+            None,
+            Some("colab/minimax-h3-image"),
+            &health,
+        )
+        .unwrap();
+        assert_eq!(by_prefix.target, RouteTarget::Colab("colab_b".into()));
+
+        let disabled_a =
+            CapabilityRouter::resolve(&cfg, RouteModality::Image, Some("colab_a"), None, &health)
+                .unwrap_err();
+        assert!(
+            disabled_a.to_string().contains("colab_a")
+                && disabled_a.to_string().contains("disabled"),
+            "got: {disabled_a}"
+        );
     }
 }

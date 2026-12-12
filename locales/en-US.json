@@ -306,6 +306,8 @@
   "voice.download_wav": "Download WAV",
   "voice.asr_diff_title": "ASR Verification Diff",
   "voice.asr_badge": "Match {pct}% ({attempts}x)",
+  "voice.asr_unverified": "Unverified",
+  "voice.asr_unverified_hint": "ASR verification failed; raw synthesized audio returned",
   "lang.zh": "Chinese",
   "lang.en": "English",
   "lang.auto": "Auto Detect",

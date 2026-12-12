@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,8 @@ use crate::config::{MiraConfig, NodeConfig, expand_tilde};
 use crate::jobs::JobRegistry;
 use crate::ledger::Ledger;
 use crate::nodes::{
-    DEFAULT_COLAB_FALLBACK_TIMEOUT_SECS, DEFAULT_COLAB_IDLE_TIMEOUT_MIN, active_colab_gate_node,
+    DEFAULT_COLAB_FALLBACK_TIMEOUT_SECS, DEFAULT_COLAB_IDLE_TIMEOUT_MIN, KIND_COLAB_GATE,
+    active_colab_gate_node, canonical_node_kind, colab_gate_node_by_id,
     deserialize_opt_string_vec_flexible, deserialize_opt_u32_flexible,
     deserialize_opt_u64_flexible, normalize_accelerator_order,
 };
@@ -83,10 +85,10 @@ pub struct ColabClient {
     pub(crate) outputs_dir: PathBuf,
     cached_usage: Mutex<Option<CachedUsage>>,
     pub(crate) runtime_cache: RwLock<ColabRuntimeCache>,
-    pub(crate) wake_lock: tokio::sync::Mutex<()>,
-    /// Single-source GPU VRAM lease: shared read guards for concurrent VLM streams,
+    wake_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-node GPU VRAM leases: shared read guards for concurrent VLM streams,
     /// exclusive write guard for ComfyUI image/video runs. Strict lock order: gpu_lease -> wake_lock.
-    pub(crate) gpu_lease: Arc<tokio::sync::RwLock<()>>,
+    gpu_leases: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
     pub(crate) poll_interval: Duration,
 }
 
@@ -130,10 +132,28 @@ impl ColabClient {
             outputs_dir,
             cached_usage: Mutex::new(None),
             runtime_cache: RwLock::new(ColabRuntimeCache::default()),
-            wake_lock: tokio::sync::Mutex::new(()),
-            gpu_lease: Arc::new(tokio::sync::RwLock::new(())),
+            wake_locks: Mutex::new(HashMap::new()),
+            gpu_leases: Mutex::new(HashMap::new()),
             poll_interval,
         })
+    }
+
+    pub(crate) fn wake_lock_for(&self, node_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = node_id.trim().to_ascii_lowercase();
+        let mut map = self.wake_locks.lock().unwrap();
+        Arc::clone(
+            map.entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    pub(crate) fn gpu_lease_for(&self, node_id: &str) -> Arc<tokio::sync::RwLock<()>> {
+        let key = node_id.trim().to_ascii_lowercase();
+        let mut map = self.gpu_leases.lock().unwrap();
+        Arc::clone(
+            map.entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(()))),
+        )
     }
 
     pub fn http_client(&self) -> &reqwest::Client {
@@ -149,10 +169,68 @@ impl ColabClient {
         active_colab_gate_node(&guard).map(|(_, cfg)| cfg)
     }
 
+    pub(crate) fn resolve_node(&self, node_id: Option<&str>) -> Result<(String, NodeConfig)> {
+        let guard = self.config.read().unwrap();
+        if let Some(raw) = node_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(pair) = colab_gate_node_by_id(&guard, raw) {
+                return Ok(pair);
+            }
+            if let Some((id, n)) = guard
+                .nodes
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(raw))
+                && canonical_node_kind(&n.kind) == Some(KIND_COLAB_GATE)
+                && !n.enabled
+            {
+                return Err(anyhow!("Colab gate node '{id}' is disabled in mira.toml"));
+            }
+            return Err(anyhow!(
+                "Colab gate node '{raw}' is not configured or not enabled in mira.toml"
+            ));
+        }
+        active_colab_gate_node(&guard)
+            .ok_or_else(|| anyhow!("Colab gate node is disabled in mira.toml"))
+    }
+
+    pub(crate) fn node_config_by_id(&self, node_id: &str) -> Option<NodeConfig> {
+        let guard = self.config.read().unwrap();
+        guard.nodes.get(node_id).cloned().or_else(|| {
+            guard
+                .nodes
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(node_id))
+                .map(|(_, n)| n.clone())
+        })
+    }
+
+    pub(crate) fn is_primary_active_node(&self, node_id: &str) -> bool {
+        let guard = self.config.read().unwrap();
+        active_colab_gate_node(&guard)
+            .is_some_and(|(active_id, _)| active_id.eq_ignore_ascii_case(node_id))
+    }
+
+    pub(crate) fn base_url_from_node(cfg: &NodeConfig) -> String {
+        cfg.base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("http://127.0.0.1:18788")
+            .trim_end_matches('/')
+            .to_string()
+    }
+
+    pub(crate) fn state_dir_for_node(cfg: &NodeConfig) -> PathBuf {
+        cfg.model_cache_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(expand_tilde)
+            .unwrap_or_else(|| expand_tilde("~/.local/share/vpipe-colab"))
+    }
+
     pub fn state_dir(&self) -> PathBuf {
         self.active_node()
-            .and_then(|c| c.model_cache_dir)
-            .map(|p| expand_tilde(&p))
+            .map(|c| Self::state_dir_for_node(&c))
             .unwrap_or_else(|| expand_tilde("~/.local/share/vpipe-colab"))
     }
 
@@ -160,16 +238,13 @@ impl ColabClient {
         self.active_node().is_some_and(|c| c.enabled)
     }
 
+    pub fn base_url_for(&self, node_id: Option<&str>) -> Result<String> {
+        let (_, cfg) = self.resolve_node(node_id)?;
+        Ok(Self::base_url_from_node(&cfg))
+    }
+
     pub fn base_url(&self) -> Result<String> {
-        let cfg = self
-            .active_node()
-            .filter(|c| c.enabled)
-            .ok_or_else(|| anyhow!("Colab gate node is disabled in mira.toml"))?;
-        Ok(cfg
-            .base_url
-            .unwrap_or_else(|| "http://127.0.0.1:18788".to_string())
-            .trim_end_matches('/')
-            .to_string())
+        self.base_url_for(None)
     }
 
     pub(crate) fn update_runtime_from_status(
@@ -263,15 +338,19 @@ impl ColabClient {
         guard.as_ref().and_then(|c| c.balance)
     }
 
-    pub(crate) async fn session_log_len(&self) -> u64 {
-        tokio::fs::metadata(self.state_dir().join("session.log"))
+    pub(crate) async fn session_log_len_in(&self, state_dir: &Path) -> u64 {
+        tokio::fs::metadata(state_dir.join("session.log"))
             .await
             .map(|m| m.len())
             .unwrap_or(0)
     }
 
-    pub(crate) async fn read_session_log_since(&self, offset: &mut u64) -> Vec<String> {
-        let path = self.state_dir().join("session.log");
+    pub(crate) async fn read_session_log_since_in(
+        &self,
+        state_dir: &Path,
+        offset: &mut u64,
+    ) -> Vec<String> {
+        let path = state_dir.join("session.log");
         let start_offset = *offset;
         let res = tokio::task::spawn_blocking(move || -> (u64, Vec<String>) {
             let Ok(mut file) = fs::File::open(&path) else {
@@ -312,8 +391,12 @@ impl ColabClient {
         }
     }
 
-    pub(crate) async fn read_session_log_tail(&self, max_lines: usize) -> Vec<String> {
-        let path = self.state_dir().join("session.log");
+    pub(crate) async fn read_session_log_tail_in(
+        &self,
+        state_dir: &Path,
+        max_lines: usize,
+    ) -> Vec<String> {
+        let path = state_dir.join("session.log");
         let Ok(raw) = tokio::fs::read_to_string(&path).await else {
             return Vec::new();
         };
@@ -596,7 +679,11 @@ impl ColabClient {
         })
     }
 
-    pub(crate) async fn fetch_gate_status(&self, base: &str) -> Result<serde_json::Value> {
+    pub(crate) async fn fetch_gate_status_for(
+        &self,
+        node_id: Option<&str>,
+        base: &str,
+    ) -> Result<serde_json::Value> {
         let resp = self
             .http
             .get(format!("{base}/_gate/status"))
@@ -614,33 +701,39 @@ impl ColabClient {
             .get("state")
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
-        self.update_runtime_from_status(true, st, Some(&data), None);
+        if node_id.is_none_or(|id| self.is_primary_active_node(id)) {
+            self.update_runtime_from_status(true, st, Some(&data), None);
+        }
         Ok(data)
     }
 
-    pub(crate) async fn wake_inner(
+    pub(crate) async fn fetch_gate_status(&self, base: &str) -> Result<serde_json::Value> {
+        self.fetch_gate_status_for(None, base).await
+    }
+
+    pub(crate) async fn wake_inner_for(
         &self,
+        node_id: Option<&str>,
         opts: ColabWakeOptions,
         refresh_probe: bool,
     ) -> Result<serde_json::Value> {
-        let base = self.base_url()?;
-        let node = self.active_node();
+        let (resolved_id, node) = self.resolve_node(node_id)?;
+        let base = Self::base_url_from_node(&node);
         let norm_order = normalize_accelerator_order(opts.accelerator_order)?;
-        let accelerator_order = norm_order.or_else(|| {
-            node.as_ref()
-                .and_then(|n| n.accelerator_order.clone())
-                .filter(|v| !v.is_empty())
-        });
+        let accelerator_order =
+            norm_order.or_else(|| node.accelerator_order.clone().filter(|v| !v.is_empty()));
         let fallback_timeout_secs = opts
             .fallback_timeout_secs
-            .or_else(|| node.as_ref().and_then(|n| n.fallback_timeout_secs))
+            .or(node.fallback_timeout_secs)
             .unwrap_or(DEFAULT_COLAB_FALLBACK_TIMEOUT_SECS);
         let idle_timeout_min = opts
             .idle_timeout_min
-            .or_else(|| node.as_ref().and_then(|n| n.idle_timeout_min))
+            .or(node.idle_timeout_min)
             .unwrap_or(DEFAULT_COLAB_IDLE_TIMEOUT_MIN);
 
         info!(
+            node_id = %resolved_id,
+            base = %base,
             profile = ?opts.profile,
             accelerator_order = ?accelerator_order,
             fallback_timeout_secs,
@@ -666,29 +759,33 @@ impl ColabClient {
             .await?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        if refresh_probe {
+        if refresh_probe && self.is_primary_active_node(&resolved_id) {
             let _ = self.probe(false).await;
         }
         if status.is_success() {
             Ok(serde_json::from_str(&text)
                 .unwrap_or_else(|_| serde_json::json!({ "ok": true, "raw": text })))
         } else {
-            Err(anyhow!("Colab gate wake failed ({status}): {text}"))
+            Err(anyhow!(
+                "Colab gate '{resolved_id}' wake failed ({status}): {text}"
+            ))
         }
     }
 
     pub async fn wake(&self, opts: ColabWakeOptions) -> Result<serde_json::Value> {
-        self.wake_inner(opts, true).await
+        self.wake_inner_for(None, opts, true).await
     }
 
     pub async fn stop(&self) -> Result<serde_json::Value> {
-        let _gpu_guard = self.gpu_lease.try_write().map_err(|_| {
+        let (active_id, node_cfg) = self.resolve_node(None)?;
+        let gpu_lease = self.gpu_lease_for(&active_id);
+        let _gpu_guard = gpu_lease.try_write().map_err(|_| {
             anyhow!(
                 "409 Conflict: Colab GPU is busy with an active job; wait for completion or cancel it before stopping"
             )
         })?;
-        let base = self.base_url()?;
-        info!("sending stop to Colab gate");
+        let base = Self::base_url_from_node(&node_cfg);
+        info!(node_id = %active_id, base = %base, "sending stop to Colab gate");
         let resp = self
             .http
             .post(format!("{base}/_gate/stop"))
@@ -854,7 +951,8 @@ mod tests {
         );
 
         // Simulate an active VLM stream holding a shared read lease.
-        let read_guard = client.gpu_lease.read().await;
+        let gpu_lease = client.gpu_lease_for("colab");
+        let read_guard = gpu_lease.read().await;
         for res in [
             client.stop().await,
             client.vlm_action("unload").await,
@@ -869,7 +967,7 @@ mod tests {
         drop(read_guard);
 
         // Simulate an active ComfyUI media job holding an exclusive write lease.
-        let write_guard = client.gpu_lease.write().await;
+        let write_guard = gpu_lease.write().await;
         let stop_err = client.stop().await.unwrap_err();
         assert!(stop_err.to_string().contains("409 Conflict"));
         drop(write_guard);

@@ -98,10 +98,74 @@ async fn resolve_route_with_health(
     Ok(initial)
 }
 
+/// Validate that the resolved execution backend can fulfill every requested image parameter.
+/// Rejects unsupported parameters upfront instead of silently degrading img2img/LoRA/negative_prompt
+/// requests (both on explicit node selection and on unreachable-remote fallback).
+pub(crate) fn validate_image_request_for_target(
+    req: &ImageGenRequest,
+    decision: &RouteDecision,
+) -> anyhow::Result<()> {
+    let mut unsupported: Vec<&'static str> = Vec::new();
+    match &decision.target {
+        RouteTarget::MacLocal => {
+            if req.has_reference_images() {
+                unsupported.push("reference image (input_image_base64 / input_images_base64)");
+            }
+            if req.has_lora() {
+                unsupported.push("lora");
+            }
+            if req.has_negative_prompt() {
+                unsupported.push("negative_prompt");
+            }
+            if req.has_explicit_encoder() {
+                unsupported.push("encoder");
+            }
+        }
+        RouteTarget::Colab(_) => {
+            if req.reference_image_count() > 1 {
+                unsupported.push("multiple reference images (Colab supports at most 1)");
+            }
+            if req.has_lora() {
+                unsupported.push("lora");
+            }
+            if req.has_negative_prompt() {
+                unsupported.push("negative_prompt");
+            }
+            if req.has_explicit_encoder() {
+                unsupported.push("encoder");
+            }
+        }
+        RouteTarget::RemoteSsh(_) => {}
+    }
+
+    if unsupported.is_empty() {
+        return Ok(());
+    }
+
+    let params = unsupported.join(", ");
+    let target_id = decision.target.node_id();
+    if decision.used_fallback {
+        let from = decision
+            .fallback_from
+            .as_deref()
+            .unwrap_or("primary remote node");
+        return Err(anyhow::anyhow!(
+            "primary node '{from}' is unavailable and fallback node '{target_id}' does not support requested image parameter(s): {params}; refusing to silently degrade request"
+        ));
+    }
+
+    Err(anyhow::anyhow!(
+        "target node '{target_id}' does not support requested image parameter(s): {params}; use a remote SSH CUDA node or remove unsupported parameter(s)"
+    ))
+}
+
 pub(crate) async fn dispatch_image_job(
     state: &AppState,
     req: ImageGenRequest,
 ) -> anyhow::Result<String> {
+    if req.prompt.trim().is_empty() {
+        return Err(anyhow::anyhow!("prompt must not be empty"));
+    }
     let decision = resolve_route_with_health(
         state,
         RouteModality::Image,
@@ -109,8 +173,9 @@ pub(crate) async fn dispatch_image_job(
         req.model.as_deref(),
     )
     .await?;
+    validate_image_request_for_target(&req, &decision)?;
     match decision.target {
-        RouteTarget::Colab(_) => state.colab.spawn_image_job(req),
+        RouteTarget::Colab(node_id) => state.colab.spawn_image_job_on_node(Some(&node_id), req),
         RouteTarget::MacLocal => {
             let (width, height) = req.resolved_dimensions();
             state.mac_mlx.spawn_image_job(
@@ -138,7 +203,7 @@ pub(crate) async fn dispatch_video_job(
     )
     .await?;
     match decision.target {
-        RouteTarget::Colab(_) => state.colab.spawn_video_job(req),
+        RouteTarget::Colab(node_id) => state.colab.spawn_video_job_on_node(Some(&node_id), req),
         RouteTarget::MacLocal => state.mac_mlx.spawn_video_job(
             req.prompt,
             req.model,
