@@ -1027,13 +1027,17 @@ function applyStudioPresetChip(chip, kind) {
       });
     }
   }
+  chip.scrollIntoView?.({ inline: "nearest", block: "nearest" });
 }
 
 function decorateStudioPresetChips(presetsId, kind) {
   const row = $(presetsId);
   if (!row) return;
   const chips = Array.from(row.querySelectorAll(".chip"));
-  for (const chip of chips) {
+  chips.forEach((chip, idx) => {
+    if (!chip.dataset.origOrder) {
+      chip.dataset.origOrder = String(idx);
+    }
     if (!chip.dataset.baseLabel) {
       chip.dataset.baseLabel = chip.textContent.trim();
     }
@@ -1050,6 +1054,18 @@ function decorateStudioPresetChips(presetsId, kind) {
     } else {
       chip.textContent = chip.dataset.baseLabel;
     }
+  });
+
+  // Order enabled chips ahead of disabled chips (preserving original order within each group)
+  // so active enabled targets sit immediately visible at the left on mobile viewports.
+  const ordered = [...chips].sort((a, b) => {
+    const da = a.classList.contains("is-disabled") ? 1 : 0;
+    const db = b.classList.contains("is-disabled") ? 1 : 0;
+    if (da !== db) return da - db;
+    return Number(a.dataset.origOrder || 0) - Number(b.dataset.origOrder || 0);
+  });
+  for (const chip of ordered) {
+    row.appendChild(chip);
   }
 
   // Auto-select first enabled preset if currently selected preset or node targets a disabled node
@@ -1059,10 +1075,12 @@ function decorateStudioPresetChips(presetsId, kind) {
   const curNodeDisabled = nodeSel?.value ? !getNodeReadiness(nodeSel.value).enabled : true;
 
   if (activeDisabled || curNodeDisabled) {
-    const firstEnabled = chips.find((c) => !c.classList.contains("is-disabled"));
+    const firstEnabled = ordered.find((c) => !c.classList.contains("is-disabled"));
     if (firstEnabled) {
       applyStudioPresetChip(firstEnabled, kind);
     }
+  } else if (activeChip) {
+    activeChip.scrollIntoView?.({ inline: "nearest", block: "nearest" });
   }
 }
 
@@ -1319,7 +1337,7 @@ export function renderComputeNodes() {
             }</span>
           </div>
           ${defaultModels ? `<div class="node-meta-item wide"><span class="node-meta-k">${escapeHtml(t("nodes.field.defaults", "默认模型"))}</span><span class="node-meta-v">${escapeHtml(defaultModels)}</span></div>` : ""}
-          ${n.detail ? `<div class="node-meta-item wide"><span class="node-meta-v" style="color:var(--text-secondary);font-weight:400">${escapeHtml(n.detail)}</span></div>` : ""}
+          ${n.detail && String(n.detail).trim() !== String(endpoint).trim() ? `<div class="node-meta-item wide"><span class="node-meta-v" style="color:var(--text-secondary);font-weight:400">${escapeHtml(n.detail)}</span></div>` : ""}
         </div>
 
         ${caps.length ? `<div class="cap-row">${caps.map((c) => `<span class="cap-tag">${escapeHtml(c)}</span>`).join("")}</div>` : ""}

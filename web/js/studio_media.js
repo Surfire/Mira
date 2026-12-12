@@ -307,6 +307,7 @@ function selectVideoChipForCapabilities(predicate) {
     state.vidSize = found.dataset.size;
     $("vid-ratio-group")?.querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.size === state.vidSize));
   }
+  found.scrollIntoView?.({ inline: "nearest", block: "nearest" });
   return true;
 }
 

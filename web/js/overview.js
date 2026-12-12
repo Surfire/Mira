@@ -465,7 +465,9 @@ function renderTaskDrawerItem(job, mode) {
   const isRetryable = Boolean(job.fetch_retryable || job.delivery_state === "fetch_failed");
   const isActive = mode === "active";
   const subParts = [job.node, job.duration_ms ? `${(job.duration_ms / 1000).toFixed(1)}s` : ""].filter(Boolean);
-  const subLine = job.step_info || job.error || subParts.join(" · ");
+  const metaRight = subParts.join(" · ");
+  const rawSub = String(job.step_info || job.error || "").trim();
+  const subLine = rawSub && rawSub !== metaRight ? rawSub : "";
 
   return `<div class="task-drawer-item${isRetryable ? " is-retryable" : ""}" data-drawer-job="${escapeAttr(job.id)}">
     <div class="task-drawer-item-top">
