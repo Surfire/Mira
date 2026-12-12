@@ -250,7 +250,7 @@ fn default_scan_ttl_secs() -> u64 {
 }
 
 fn default_tts_temperature() -> f32 {
-    0.55
+    0.78
 }
 
 impl Default for ServerConfig {
@@ -610,6 +610,7 @@ mod tests {
         assert_eq!(cfg.server.port, 8003);
         assert_eq!(cfg.llm.engine, "splash");
         assert_eq!(cfg.llm.hf_cache, "~/.cache/huggingface/hub");
+        assert!((cfg.voice.tts.default_temperature - 0.78).abs() < 1e-6);
     }
 
     #[test]
