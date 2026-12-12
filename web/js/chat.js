@@ -14,9 +14,142 @@ const MAX_THUMB_CHARS = 160_000;
 
 let activeControllers = [];
 let autoScrollLocked = false;
+let isSyncingModelSelect = false;
+let pendingComposerFocusOnReturn = false;
 
 export function hasActiveStream() {
   return activeControllers.length > 0;
+}
+
+function hasAvailableChatModel(selA = $("chat-model-a")) {
+  if (!selA || !selA.options) return false;
+  return Array.from(selA.options).some((opt) => Boolean(String(opt.value || "").trim()) && !opt.dataset?.emptyPlaceholder);
+}
+
+export function validateChatPreflight({
+  requireInput = false,
+  text = "",
+  imageDataUrl = null,
+  modelA,
+  modelB,
+} = {}) {
+  if (requireInput && !String(text || "").trim() && !imageDataUrl) {
+    return { ok: false, reason: "empty_input", message: "" };
+  }
+
+  const selA = $("chat-model-a");
+  const selB = $("chat-model-b");
+  const resolvedA =
+    modelA !== undefined ? String(modelA || "").trim() : String(selA?.value || "").trim();
+  const resolvedB =
+    modelB !== undefined ? String(modelB || "").trim() : String(selB?.value || "").trim();
+
+  if (!resolvedA) {
+    return {
+      ok: false,
+      reason: "no_model",
+      message: t("chat.no_model", "请先选择一个对话模型"),
+    };
+  }
+
+  if (resolvedB) {
+    if (resolvedB === resolvedA) {
+      return {
+        ok: false,
+        reason: "same_compare_model",
+        message: t("chat.compare_same_model", "对比模型不能与主模型相同，请选择不同的模型或切回单模型"),
+      };
+    }
+    if (modelB === undefined && selB?.options) {
+      const hasOptionB = Array.from(selB.options).some((opt) => String(opt.value || "").trim() === resolvedB);
+      if (!hasOptionB) {
+        return {
+          ok: false,
+          reason: "invalid_compare_model",
+          message: t("chat.no_model", "请先选择一个对话模型"),
+        };
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    modelA: resolvedA,
+    modelB: resolvedB,
+    isCompare: Boolean(resolvedB),
+  };
+}
+
+function handlePreflightFailure(check) {
+  if (!check || check.ok || check.reason === "empty_input") return;
+  if (check.reason === "no_model") {
+    syncChatModelReadiness();
+  }
+  if (check.message) {
+    showToast({ message: check.message, type: "error" });
+  }
+}
+
+export function syncChatModelReadiness() {
+  if (isSyncingModelSelect) return;
+  const selA = $("chat-model-a");
+  const notice = $("chat-empty-model-notice");
+  const noticeText = $("chat-empty-model-notice-text");
+  const noticeCta = $("btn-chat-configure-models");
+  if (!selA) return;
+
+  isSyncingModelSelect = true;
+  try {
+    const hasModels = hasAvailableChatModel(selA);
+    const placeholderText = t("chat.no_models_option", "暂无可用对话模型");
+    if (!hasModels) {
+      const existing = selA.querySelector("option[data-empty-placeholder='1']");
+      if (!existing || selA.options.length !== 1) {
+        selA.innerHTML = "";
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.disabled = true;
+        opt.selected = true;
+        opt.dataset.emptyPlaceholder = "1";
+        opt.textContent = placeholderText;
+        selA.appendChild(opt);
+      } else if (existing.textContent !== placeholderText) {
+        existing.textContent = placeholderText;
+      }
+      selA.value = "";
+      selA.dataset.empty = "true";
+    } else {
+      selA.querySelectorAll("option[data-empty-placeholder='1']").forEach((opt) => opt.remove());
+      delete selA.dataset.empty;
+    }
+
+    if (notice) {
+      notice.classList.toggle("hidden", hasModels);
+      if (noticeText) {
+        noticeText.textContent = t(
+          "chat.no_model_notice",
+          "当前暂无可用对话模型，暂时无法发送消息。请先前往模型中心加载或添加模型。"
+        );
+      }
+      if (noticeCta) {
+        noticeCta.textContent = t("chat.configure_models", "配置模型");
+      }
+    }
+  } finally {
+    isSyncingModelSelect = false;
+  }
+
+  const feed = $("chat-feed");
+  if (feed?.querySelector(".empty-canvas") && !hasActiveStream()) {
+    renderEmptyFeed();
+  }
+}
+
+function openModelCatalogFromChat() {
+  pendingComposerFocusOnReturn = true;
+  hooks.switchView("models");
+  const localTab = document.querySelector('#models-tabs .seg-tab[data-mtab="local"]');
+  if (localTab) localTab.click();
 }
 
 function makeSessionId() {
@@ -55,11 +188,18 @@ async function createLightThumbnail(dataUrl, maxDim = 640, quality = 0.78) {
 
 function compactComparePayload(compare, maxText, maxReasoning) {
   if (!compare || typeof compare !== "object") return null;
-  const compactSide = (val) => ({
-    content: String(val?.content || "").slice(0, maxText),
-    reasoning: val?.reasoning ? String(val.reasoning).slice(0, maxReasoning) : "",
-    metrics: val?.metrics ? String(val.metrics) : "",
-  });
+  const compactSide = (val) => {
+    const side = {
+      content: String(val?.content || "").slice(0, maxText),
+      reasoning: val?.reasoning ? String(val.reasoning).slice(0, maxReasoning) : "",
+      metrics: val?.metrics ? String(val.metrics) : "",
+    };
+    if (val?.error) {
+      side.error = true;
+      side.errorMessage = val.errorMessage ? String(val.errorMessage).slice(0, 500) : "";
+    }
+    return side;
+  };
   return {
     modelA: compare.modelA || null,
     valA: compactSide(compare.valA),
@@ -80,6 +220,10 @@ function compactTurnForStorage(turn, { maxText, maxReasoning, keepThumb }) {
     metrics: turn.metrics || null,
     reasoning: turn.reasoning ? String(turn.reasoning).slice(0, maxReasoning) : null,
   };
+  if (turn.error) {
+    out.error = true;
+    out.errorMessage = turn.errorMessage ? String(turn.errorMessage).slice(0, 500) : "";
+  }
   if (turn.compare) {
     out.compare = compactComparePayload(turn.compare, maxText, maxReasoning);
   }
@@ -236,13 +380,13 @@ function getActiveSession() {
   return s;
 }
 
-function rebuildChatHistoryFromSession(session) {
+export function buildHistoryMessagesFromTurns(turns) {
   // Keep text history clean; cap embedded images to last MAX_HISTORY_IMAGES turns to prevent memory bloat
-  const turns = session.turns || [];
+  const list = Array.isArray(turns) ? turns : [];
   let imgCount = 0;
   const result = [];
-  for (let i = turns.length - 1; i >= 0; i--) {
-    const turn = turns[i];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const turn = list[i];
     if (turn.role === "user") {
       const imgUrl = turn.fullImage || turn.thumb;
       if (imgUrl && imgCount < MAX_HISTORY_IMAGES) {
@@ -257,12 +401,17 @@ function rebuildChatHistoryFromSession(session) {
       } else {
         result.unshift({ role: "user", content: turn.text || "[image]" });
       }
-    } else if (turn.role === "assistant" && turn.text) {
-      // NEVER mix reasoning into chatHistory!
+    } else if (turn.role === "assistant" && turn.text && !turn.error) {
+      // NEVER mix reasoning into chatHistory, and never include broken/failed turns!
       result.unshift({ role: "assistant", content: turn.text });
     }
   }
-  state.chatHistory = result.slice(-MAX_CONTEXT_MESSAGES);
+  return result.slice(-MAX_CONTEXT_MESSAGES);
+}
+
+export function rebuildChatHistoryFromSession(session) {
+  state.chatHistory = buildHistoryMessagesFromTurns(session?.turns || []);
+  return state.chatHistory;
 }
 
 export function renderSessionSelect() {
@@ -301,28 +450,69 @@ function scrollFeedToBottom(force = false) {
 function renderEmptyFeed() {
   const feed = $("chat-feed");
   if (!feed) return;
+  const selA = $("chat-model-a");
+  const activeModel = hasAvailableChatModel(selA) ? String(selA?.value || "").trim() : "";
+  const shortModel = activeModel ? activeModel.split("/").pop() : "";
+  const title = activeModel
+    ? t("chat.empty_title_ready", { model: shortModel }, `对话已就绪 · ${shortModel}`)
+    : t("chat.empty_title_unconfigured", "尚未加载可用对话模型");
+  const sub = activeModel
+    ? t("chat.empty_sub", "输入问题、粘贴或拖入图片开始对话，也可在右上角选择第二个模型并行测速对比。")
+    : t("chat.empty_sub_unconfigured", "请先前往「模型中心」加载本地模型或配置远端对话节点，返回后即可开始对话。");
   feed.innerHTML = `<div class="empty-canvas">
-    <div class="empty-title" data-i18n="chat.empty_title">${escapeHtml(t("chat.empty_title", "本地 Splash 200+ tok/s 极速直连"))}</div>
-    <div class="empty-sub" data-i18n="chat.empty_sub">${escapeHtml(t("chat.empty_sub", "输入问题、粘贴或拖入图片开始对话，也可在右上角选择第二个模型并行测速对比。"))}</div>
+    <div class="empty-title">${escapeHtml(title)}</div>
+    <div class="empty-sub">${escapeHtml(sub)}</div>
   </div>`;
 }
 
 export function refreshChatLocale() {
   renderSessionSelect();
+  syncChatModelReadiness();
   if (!hasActiveStream()) {
     renderActiveSessionFeed();
   }
 }
 
-function populateAssistantCard(card, val) {
+function clearCardErrorBanner(card) {
+  card.box.classList.remove("is-error");
+  card.box.querySelector(".msg-error-banner")?.remove();
+}
+
+function renderCardErrorBanner(card, errorMessage, { retryAction = "regen", compareSide = null } = {}) {
+  clearCardErrorBanner(card);
+  card.box.classList.add("is-error");
+  const banner = document.createElement("div");
+  banner.className = "msg-error-banner";
+  banner.setAttribute("role", "alert");
+  const sideAttr = compareSide ? ` data-compare-side="${escapeAttr(compareSide)}"` : "";
+  banner.innerHTML = `<span class="msg-error-text">${escapeHtml(errorMessage || t("status.failed", "失败"))}</span><button type="button" class="msg-action-btn is-retry" data-chat-retry="${escapeAttr(retryAction)}"${sideAttr}>${escapeHtml(t("chat.retry", "重试"))}</button>`;
+  if (card.actionsEl && card.actionsEl.parentNode === card.box) {
+    card.box.insertBefore(banner, card.actionsEl);
+  } else {
+    card.box.appendChild(banner);
+  }
+}
+
+function populateAssistantCard(card, val, { retryAction = "regen", compareSide = null } = {}) {
   card.metricsEl.textContent = val?.metrics || "";
   if (val?.reasoning) {
     card.thinkingDetails.classList.remove("hidden");
     card.thinkingBody.textContent = val.reasoning;
+  } else {
+    card.thinkingDetails.classList.add("hidden");
+    card.thinkingBody.textContent = "";
   }
   const text = val?.content ?? val?.text ?? "";
-  card.bodyEl.innerHTML = renderMarkdown(text);
+  card.bodyEl.innerHTML = text ? renderMarkdown(text) : "";
   card.box.dataset.rawText = text;
+  if (val?.error) {
+    renderCardErrorBanner(card, val.errorMessage || t("status.failed", "失败"), {
+      retryAction,
+      compareSide,
+    });
+  } else {
+    clearCardErrorBanner(card);
+  }
 }
 
 function attachComparePickButtons(session, turn, cardA, cardB) {
@@ -332,13 +522,19 @@ function attachComparePickButtons(session, turn, cardA, cardB) {
   const btnA = document.createElement("button");
   btnA.type = "button";
   btnA.className = "msg-action-btn is-pick";
+  btnA.dataset.pickSide = "A";
 
   const btnB = document.createElement("button");
   btnB.type = "button";
   btnB.className = "msg-action-btn is-pick";
+  btnB.dataset.pickSide = "B";
 
   const syncPickedUi = () => {
     const picked = cmp.picked;
+    const canPickA = Boolean(cmp.valA?.content);
+    const canPickB = Boolean(cmp.valB?.content);
+    btnA.disabled = !canPickA;
+    btnB.disabled = !canPickB;
     cardA.box.classList.toggle("is-picked", picked === "A");
     cardB.box.classList.toggle("is-picked", picked === "B");
     btnA.classList.toggle("is-selected", picked === "A");
@@ -354,11 +550,13 @@ function attachComparePickButtons(session, turn, cardA, cardB) {
   };
 
   const applyPick = (side, modelId, val) => {
+    if (!val?.content) return;
     cmp.picked = side;
-    turn.text = val?.content || "";
-    turn.reasoning = val?.reasoning || "";
+    turn.text = val.content || "";
+    turn.reasoning = val.reasoning || "";
     turn.model = modelId;
-    turn.metrics = val?.metrics || "";
+    turn.metrics = val.metrics || "";
+    turn.error = Boolean(val.error && !val.content);
     session.updatedAt = Date.now();
     syncPickedUi();
     rebuildChatHistoryFromSession(session);
@@ -428,17 +626,19 @@ function renderActiveSessionFeed() {
     } else if (turn.compare && turn.compare.modelA && turn.compare.modelB) {
       const wrap = document.createElement("div");
       wrap.className = "compare-grid";
-      const cardA = createAssistantMessageCard(turn.compare.modelA, { turnIndex: idx, showRegenerate: false });
-      const cardB = createAssistantMessageCard(turn.compare.modelB, { turnIndex: idx, showRegenerate: false });
-      populateAssistantCard(cardA, turn.compare.valA);
-      populateAssistantCard(cardB, turn.compare.valB);
+      const cardA = createAssistantMessageCard(turn.compare.modelA, { turnIndex: idx, showRegenerate: true });
+      const cardB = createAssistantMessageCard(turn.compare.modelB, { turnIndex: idx, showRegenerate: true });
+      cardA.box.dataset.compareSide = "A";
+      cardB.box.dataset.compareSide = "B";
+      populateAssistantCard(cardA, turn.compare.valA, { retryAction: "compare", compareSide: "A" });
+      populateAssistantCard(cardB, turn.compare.valB, { retryAction: "compare", compareSide: "B" });
       attachComparePickButtons(session, turn, cardA, cardB);
       wrap.appendChild(cardA.box);
       wrap.appendChild(cardB.box);
       feed.appendChild(wrap);
     } else {
       const card = createAssistantMessageCard(turn.model || "Assistant", { turnIndex: idx });
-      populateAssistantCard(card, turn);
+      populateAssistantCard(card, turn, { retryAction: "regen" });
       feed.appendChild(card.box);
     }
   });
@@ -475,7 +675,13 @@ function readImageFile(file) {
   });
 }
 
-async function streamCompletion(model, messages, card, signal) {
+export async function streamCompletion(
+  model,
+  messages,
+  card,
+  signal,
+  { retryAction = "regen", compareSide = null } = {}
+) {
   const t0 = performance.now();
   let ttft = null;
   let content = "";
@@ -495,8 +701,12 @@ async function streamCompletion(model, messages, card, signal) {
     const elapsedSec = Math.max(0.05, (performance.now() - t0) / 1000);
     const decodeSec = Math.max(0.05, elapsedSec - (ttft || 0) / 1000);
     const shown = usageTokens || tokens;
-    const speed = reportedTps && reportedTps > 0 ? reportedTps : shown / decodeSec;
-    const parts = [`TTFT ${ttft ?? "-"} ms`, `${speed.toFixed(1)} tok/s`, `${shown} tok`];
+    const parts = [`TTFT ${ttft ?? "-"} ms`];
+    if (shown > 0 || (reportedTps && reportedTps > 0)) {
+      const speed = reportedTps && reportedTps > 0 ? reportedTps : shown / decodeSec;
+      parts.push(`${speed.toFixed(1)} tok/s`);
+    }
+    parts.push(`${shown} tok`);
     if (aborted) parts.push(t("chat.stopped", "已停止"));
     else if (finishReason === "length") parts.push(t("chat.truncated_limit", "达上限截断"));
     return parts.join(" · ");
@@ -550,8 +760,8 @@ async function streamCompletion(model, messages, card, signal) {
       messages,
       stream: true,
       stream_options: { include_usage: true },
-      temperature: parseFloat($("chat-temp").value || "0.7"),
-      reasoning_effort: $("chat-reasoning").value,
+      temperature: parseFloat($("chat-temp")?.value || "0.7"),
+      reasoning_effort: $("chat-reasoning")?.value || "none",
     };
     const rawMaxTokens = $("chat-max-tokens")?.value?.trim();
     if (rawMaxTokens) {
@@ -570,8 +780,17 @@ async function streamCompletion(model, messages, card, signal) {
     if (!resp.ok) {
       failed = true;
       const errTxt = await resp.text();
-      card.bodyEl.textContent = `Error (${resp.status}): ${errTxt}`;
-      return { content: "", reasoning: "", metrics: `HTTP ${resp.status}`, error: true };
+      const errorMessage = `Error (${resp.status}): ${errTxt || resp.statusText || "Request failed"}`;
+      card.metricsEl.textContent = `HTTP ${resp.status}`;
+      renderCardErrorBanner(card, errorMessage, { retryAction, compareSide });
+      return {
+        content: "",
+        reasoning: "",
+        metrics: `HTTP ${resp.status}`,
+        error: true,
+        errorMessage,
+        partial: false,
+      };
     }
 
     const reader = resp.body.getReader();
@@ -639,8 +858,30 @@ async function streamCompletion(model, messages, card, signal) {
       aborted = true;
     } else {
       failed = true;
-      card.bodyEl.textContent = err?.message || "Stream error";
-      return { content, reasoning, metrics: t("status.failed", "失败"), error: true };
+      const errorMessage = err?.message || "Stream error";
+      const hasPartial = content.length > 0;
+      if (hasPartial || reasoning.length > 0) {
+        if (reasoning) {
+          card.thinkingDetails.classList.remove("hidden");
+          card.thinkingBody.textContent = reasoning;
+        }
+        mdStream.finalize(content);
+        card.box.dataset.rawText = content;
+        card.metricsEl.textContent = hasPartial
+          ? `${formatMetrics()} · ${t("chat.stream_interrupted", "输出中断")}`
+          : t("status.failed", "失败");
+      } else {
+        card.metricsEl.textContent = t("status.failed", "失败");
+      }
+      renderCardErrorBanner(card, errorMessage, { retryAction, compareSide });
+      return {
+        content,
+        reasoning,
+        metrics: card.metricsEl.textContent,
+        error: true,
+        errorMessage,
+        partial: hasPartial,
+      };
     }
   } finally {
     if (throttleTimer) {
@@ -657,7 +898,7 @@ async function streamCompletion(model, messages, card, signal) {
     }
   }
 
-  return { content, reasoning, metrics: card.metricsEl.textContent, error: false };
+  return { content, reasoning, metrics: card.metricsEl.textContent, error: false, errorMessage: "", partial: false };
 }
 
 function setStreamingUi(isStreaming) {
@@ -678,12 +919,12 @@ export function stopActiveStreams() {
 }
 
 async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) {
-  const modelA = $("chat-model-a")?.value;
-  const modelB = $("chat-model-b")?.value;
-  if (!modelA) {
-    showToast({ message: t("chat.no_model", "请先选择一个对话模型"), type: "error" });
-    return;
+  const preflight = validateChatPreflight();
+  if (!preflight.ok) {
+    handlePreflightFailure(preflight);
+    return false;
   }
+  const { modelA, modelB, isCompare } = preflight;
 
   const session = getActiveSession();
   const feed = $("chat-feed");
@@ -732,12 +973,15 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
   scrollFeedToBottom(true);
 
   try {
-    if (modelB && modelB !== modelA) {
+    if (isCompare) {
       // True parallel A/B dual-model compare via Promise.allSettled
+      const turnIdx = session.turns.length;
       const wrap = document.createElement("div");
       wrap.className = "compare-grid";
-      const cardA = createAssistantMessageCard(modelA, { showRegenerate: false });
-      const cardB = createAssistantMessageCard(modelB, { showRegenerate: false });
+      const cardA = createAssistantMessageCard(modelA, { turnIndex: turnIdx, showRegenerate: true });
+      const cardB = createAssistantMessageCard(modelB, { turnIndex: turnIdx, showRegenerate: true });
+      cardA.box.dataset.compareSide = "A";
+      cardB.box.dataset.compareSide = "B";
       wrap.appendChild(cardA.box);
       wrap.appendChild(cardB.box);
       feed.appendChild(wrap);
@@ -748,38 +992,64 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
       activeControllers = [ctrlA, ctrlB];
 
       const [resA, resB] = await Promise.allSettled([
-        streamCompletion(modelA, messages, cardA, ctrlA.signal),
-        streamCompletion(modelB, messages, cardB, ctrlB.signal),
+        streamCompletion(modelA, messages, cardA, ctrlA.signal, {
+          retryAction: "compare",
+          compareSide: "A",
+        }),
+        streamCompletion(modelB, messages, cardB, ctrlB.signal, {
+          retryAction: "compare",
+          compareSide: "B",
+        }),
       ]);
 
-      const valA = resA.status === "fulfilled" ? resA.value : { content: "", reasoning: "", metrics: "" };
-      const valB = resB.status === "fulfilled" ? resB.value : { content: "", reasoning: "", metrics: "" };
+      const valA =
+        resA.status === "fulfilled"
+          ? resA.value
+          : { content: "", reasoning: "", metrics: t("status.failed", "失败"), error: true, errorMessage: "Stream error" };
+      const valB =
+        resB.status === "fulfilled"
+          ? resB.value
+          : { content: "", reasoning: "", metrics: t("status.failed", "失败"), error: true, errorMessage: "Stream error" };
 
-      const compare = {
-        modelA,
-        valA: {
-          content: valA.content || "",
-          reasoning: valA.reasoning || "",
-          metrics: valA.metrics || "",
-        },
-        modelB,
-        valB: {
-          content: valB.content || "",
-          reasoning: valB.reasoning || "",
-          metrics: valB.metrics || "",
-        },
-        picked: null,
-      };
-      const assistantTurn = {
-        role: "assistant",
-        text: valA.content || valB.content || "",
-        reasoning: valA.reasoning || "",
-        model: modelA,
-        metrics: valA.metrics || "",
-        compare,
-      };
-      session.turns.push(assistantTurn);
-      attachComparePickButtons(session, assistantTurn, cardA, cardB);
+      const bothEmptyFailed = Boolean(valA.error && !valA.content && valB.error && !valB.content);
+      if (bothEmptyFailed) {
+        // Do not store broken empty assistant turn; switch both error banners to full-turn retry
+        cardA.box.dataset.turnIndex = "-1";
+        cardB.box.dataset.turnIndex = "-1";
+        renderCardErrorBanner(cardA, valA.errorMessage || t("status.failed", "失败"), { retryAction: "regen" });
+        renderCardErrorBanner(cardB, valB.errorMessage || t("status.failed", "失败"), { retryAction: "regen" });
+      } else {
+        const compare = {
+          modelA,
+          valA: {
+            content: valA.content || "",
+            reasoning: valA.reasoning || "",
+            metrics: valA.metrics || "",
+            ...(valA.error ? { error: true, errorMessage: valA.errorMessage || "" } : {}),
+          },
+          modelB,
+          valB: {
+            content: valB.content || "",
+            reasoning: valB.reasoning || "",
+            metrics: valB.metrics || "",
+            ...(valB.error ? { error: true, errorMessage: valB.errorMessage || "" } : {}),
+          },
+          picked: null,
+        };
+        const primaryVal = !valA.error && valA.content ? valA : !valB.error && valB.content ? valB : valA;
+        const primaryModel = primaryVal === valB ? modelB : modelA;
+        const assistantTurn = {
+          role: "assistant",
+          text: primaryVal.content || valA.content || valB.content || "",
+          reasoning: primaryVal.reasoning || "",
+          model: primaryModel,
+          metrics: primaryVal.metrics || "",
+          ...(valA.error && valB.error ? { error: true, errorMessage: valA.errorMessage || valB.errorMessage || "" } : {}),
+          compare,
+        };
+        session.turns.push(assistantTurn);
+        attachComparePickButtons(session, assistantTurn, cardA, cardB);
+      }
     } else {
       const turnIdx = session.turns.length;
       const card = createAssistantMessageCard(modelA, { turnIndex: turnIdx });
@@ -788,15 +1058,124 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
 
       const ctrl = new AbortController();
       activeControllers = [ctrl];
-      const res = await streamCompletion(modelA, messages, card, ctrl.signal);
-      session.turns.push({
-        role: "assistant",
-        text: res.content || "",
-        reasoning: res.reasoning || "",
-        model: modelA,
-        metrics: res.metrics || "",
-      });
+      const res = await streamCompletion(modelA, messages, card, ctrl.signal, { retryAction: "regen" });
+      if (res.error && !res.content) {
+        // Failed before any tokens arrived: do not store broken empty assistant turn
+        card.box.dataset.turnIndex = "-1";
+      } else {
+        session.turns.push({
+          role: "assistant",
+          text: res.content || "",
+          reasoning: res.reasoning || "",
+          model: modelA,
+          metrics: res.metrics || "",
+          ...(res.error ? { error: true, errorMessage: res.errorMessage || "" } : {}),
+        });
+      }
     }
+
+    session.updatedAt = Date.now();
+    rebuildChatHistoryFromSession(session);
+    saveSessionsToStorage();
+    hooks.markOverviewDirty();
+    return true;
+  } finally {
+    activeControllers = [];
+    setStreamingUi(false);
+    scrollFeedToBottom(false);
+  }
+}
+
+async function retryCompareSide(turnIndex, side, cardBox) {
+  if (hasActiveStream()) return;
+  const session = getActiveSession();
+  const turn = session.turns[turnIndex];
+  if (!turn?.compare) {
+    await regenerateLastTurn();
+    return;
+  }
+  const userTurn = session.turns[turnIndex - 1];
+  if (!userTurn || userTurn.role !== "user") {
+    await regenerateLastTurn();
+    return;
+  }
+  const targetModel = side === "B" ? turn.compare.modelB : turn.compare.modelA;
+  const preflight = validateChatPreflight({ modelA: targetModel, modelB: "" });
+  if (!preflight.ok) {
+    handlePreflightFailure(preflight);
+    return;
+  }
+
+  const card = {
+    box: cardBox,
+    metricsEl: cardBox.querySelector(".msg-metrics"),
+    thinkingDetails: cardBox.querySelector(".thinking-block"),
+    thinkingBody: cardBox.querySelector(".thinking-body"),
+    bodyEl: cardBox.querySelector(".msg-body"),
+    actionsEl: cardBox.querySelector(".msg-actions"),
+  };
+  clearCardErrorBanner(card);
+  card.bodyEl.innerHTML = "";
+  card.metricsEl.textContent = "...";
+  card.thinkingDetails.classList.add("hidden");
+  card.thinkingBody.textContent = "";
+  card.box.dataset.rawText = "";
+
+  const priorHistory = buildHistoryMessagesFromTurns(session.turns.slice(0, turnIndex - 1));
+  const messages = [];
+  const sys = $("chat-system")?.value.trim();
+  if (sys) messages.push({ role: "system", content: sys });
+  for (const h of priorHistory) messages.push(h);
+  const imgUrl = userTurn.fullImage || userTurn.thumb || null;
+  messages.push({
+    role: "user",
+    content: imgUrl
+      ? [
+          { type: "text", text: userTurn.text || "Describe this image." },
+          { type: "image_url", image_url: { url: imgUrl } },
+        ]
+      : userTurn.text,
+  });
+
+  setStreamingUi(true);
+  const ctrl = new AbortController();
+  activeControllers = [ctrl];
+  try {
+    const res = await streamCompletion(targetModel, messages, card, ctrl.signal, {
+      retryAction: "compare",
+      compareSide: side,
+    });
+    const nextVal = {
+      content: res.content || "",
+      reasoning: res.reasoning || "",
+      metrics: res.metrics || "",
+      ...(res.error ? { error: true, errorMessage: res.errorMessage || "" } : {}),
+    };
+    if (side === "B") turn.compare.valB = nextVal;
+    else turn.compare.valA = nextVal;
+
+    const valA = turn.compare.valA;
+    const valB = turn.compare.valB;
+    if (turn.compare.picked === side || (!turn.compare.picked && (!turn.text || turn.error))) {
+      const chosen =
+        turn.compare.picked === "B"
+          ? valB
+          : turn.compare.picked === "A"
+            ? valA
+            : !valA.error && valA.content
+              ? valA
+              : !valB.error && valB.content
+                ? valB
+                : nextVal;
+      turn.text = chosen.content || "";
+      turn.reasoning = chosen.reasoning || "";
+      turn.metrics = chosen.metrics || "";
+      turn.model = chosen === valB ? turn.compare.modelB : turn.compare.modelA;
+    }
+    turn.error = Boolean(valA.error && valB.error);
+
+    const pickBtn = cardBox.querySelector(`button[data-pick-side="${side}"]`);
+    if (pickBtn) pickBtn.disabled = !nextVal.content;
 
     session.updatedAt = Date.now();
     rebuildChatHistoryFromSession(session);
@@ -813,9 +1192,13 @@ async function handleChatSubmit(e) {
   e.preventDefault();
   if (hasActiveStream()) return;
   const input = $("chat-input");
-  const text = input.value.trim();
+  const text = input?.value?.trim() || "";
   const imgData = state.attachedImageDataUrl;
-  if (!text && !imgData) return;
+  const preflight = validateChatPreflight({ requireInput: true, text, imageDataUrl: imgData });
+  if (!preflight.ok) {
+    handlePreflightFailure(preflight);
+    return;
+  }
 
   input.value = "";
   clearAttachedImage();
@@ -826,13 +1209,21 @@ async function regenerateLastTurn() {
   if (hasActiveStream()) return;
   const session = getActiveSession();
   if (!session.turns.length) return;
-  // Drop trailing assistant turn(s) and re-run last user message
-  while (session.turns.length && session.turns[session.turns.length - 1].role === "assistant") {
-    session.turns.pop();
+  const preflight = validateChatPreflight();
+  if (!preflight.ok) {
+    handlePreflightFailure(preflight);
+    return;
   }
-  const lastUser = session.turns[session.turns.length - 1];
+
+  let lastUserIdx = session.turns.length - 1;
+  while (lastUserIdx >= 0 && session.turns[lastUserIdx].role === "assistant") {
+    lastUserIdx -= 1;
+  }
+  const lastUser = lastUserIdx >= 0 ? session.turns[lastUserIdx] : null;
   if (!lastUser || lastUser.role !== "user") return;
-  // Render session with lastUser visible, then build history excluding lastUser (runChatTurn appends it)
+
+  // Drop trailing assistant turn(s) only after preflight and user-turn lookup succeed
+  session.turns.length = lastUserIdx + 1;
   renderActiveSessionFeed();
   const prevTurns = session.turns.slice(0, -1);
   rebuildChatHistoryFromSession({ turns: prevTurns });
@@ -855,12 +1246,40 @@ export function startNewChatSession() {
 export function bindChatEvents() {
   loadSessionsFromStorage();
   renderSessionSelect();
+  syncChatModelReadiness();
   renderActiveSessionFeed();
 
   $("chat-form")?.addEventListener("submit", handleChatSubmit);
   $("btn-chat-stop")?.addEventListener("click", stopActiveStreams);
   $("btn-chat-jump")?.addEventListener("click", () => scrollFeedToBottom(true));
   $("chat-feed")?.addEventListener("scroll", updateJumpPill, { passive: true });
+  $("btn-chat-configure-models")?.addEventListener("click", openModelCatalogFromChat);
+
+  const selA = $("chat-model-a");
+  if (selA) {
+    selA.addEventListener("change", () => {
+      if ($("chat-feed")?.querySelector(".empty-canvas") && !hasActiveStream()) {
+        renderEmptyFeed();
+      }
+    });
+    if (typeof MutationObserver !== "undefined") {
+      const modelObserver = new MutationObserver(() => syncChatModelReadiness());
+      modelObserver.observe(selA, { childList: true });
+    }
+  }
+
+  const chatViewEl = $("view-chat");
+  if (chatViewEl && typeof MutationObserver !== "undefined") {
+    const viewObserver = new MutationObserver(() => {
+      if (!chatViewEl.classList.contains("active")) return;
+      syncChatModelReadiness();
+      if (pendingComposerFocusOnReturn) {
+        pendingComposerFocusOnReturn = false;
+        requestAnimationFrame(() => $("chat-input")?.focus());
+      }
+    });
+    viewObserver.observe(chatViewEl, { attributes: true, attributeFilter: ["class"] });
+  }
 
   $("chat-session-select")?.addEventListener("change", (e) => {
     if (hasActiveStream()) stopActiveStreams();
@@ -979,6 +1398,21 @@ export function bindChatEvents() {
       } catch {
         showToast({ message: t("toast.copy_failed", "复制失败"), type: "error" });
       }
+      return;
+    }
+
+    const retryBtn = e.target.closest("button[data-chat-retry]");
+    if (retryBtn) {
+      if (retryBtn.dataset.chatRetry === "compare") {
+        const cardBox = retryBtn.closest(".msg");
+        const turnIdx = Number(cardBox?.dataset.turnIndex ?? -1);
+        const side = retryBtn.dataset.compareSide || cardBox?.dataset.compareSide;
+        if (Number.isInteger(turnIdx) && turnIdx >= 0 && (side === "A" || side === "B")) {
+          await retryCompareSide(turnIdx, side, cardBox);
+          return;
+        }
+      }
+      await regenerateLastTurn();
       return;
     }
 

@@ -283,7 +283,7 @@
           <div class="inline-actions">
             <select class="pill-select subtle" id="chat-session-select" aria-label="Chat session"></select>
             <button type="button" class="btn-soft" id="btn-chat-new-session" data-i18n="chat.new_session">新对话</button>
-            <select class="pill-select" id="chat-model-a" aria-label="Primary model"></select>
+            <select class="pill-select" id="chat-model-a" aria-label="Primary model"><option value="" disabled selected data-empty-placeholder="1" data-i18n="chat.no_models_option">暂无可用对话模型</option></select>
             <select class="pill-select subtle" id="chat-model-b" aria-label="Compare model"><option value="" data-i18n="chat.single_model">单模型</option></select>
             <button type="button" class="btn-soft" id="btn-chat-clear" data-i18n="action.clear">清空</button>
           </div>
@@ -292,7 +292,7 @@
         <div class="chat-stage-wrap">
           <div class="chat-stage" id="chat-feed">
             <div class="empty-canvas">
-              <div class="empty-title" data-i18n="chat.empty_title">本地 Splash 200+ tok/s 极速直连</div>
+              <div class="empty-title" data-i18n="chat.empty_title">本地多模态对话与识图</div>
               <div class="empty-sub" data-i18n="chat.empty_sub">输入问题、粘贴或拖入图片开始对话，也可在右上角选择第二个模型并行测速对比。</div>
             </div>
           </div>
@@ -300,6 +300,14 @@
         </div>
 
         <div id="chat-image-preview" class="attach-bar hidden"></div>
+
+        <div id="chat-empty-model-notice" class="chat-inline-notice hidden" role="alert" aria-live="polite">
+          <div class="chat-inline-notice-body">
+            <svg class="chat-inline-notice-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r="0.8" fill="currentColor"/></svg>
+            <span id="chat-empty-model-notice-text" data-i18n="chat.no_model_notice">当前暂无可用对话模型，暂时无法发送消息。请先前往模型中心加载或添加模型。</span>
+          </div>
+          <button type="button" class="btn-soft chat-notice-cta" id="btn-chat-configure-models" data-i18n="chat.configure_models">配置模型</button>
+        </div>
 
         <form class="composer-shell" id="chat-form" novalidate>
           <textarea id="chat-input" rows="2" data-i18n-placeholder="chat.input_placeholder" placeholder="输入问题、粘贴 (⌘V) 或拖入图片... (Enter 发送，Shift+Enter 换行)"></textarea>
