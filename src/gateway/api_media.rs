@@ -10,7 +10,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use futures_util::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::{info, warn};
 
@@ -21,7 +21,10 @@ use crate::voice::SpeechRequest;
 use crate::wsl::{ImageGenRequest, VideoGenRequest, WorkflowRunRequest};
 
 use super::AppState;
-use super::artifacts::{AudioExportFormat, ensure_transcoded_audio, pick_primary_media_file};
+use super::artifacts::{
+    AudioExportFormat, collect_job_artifacts, ensure_transcoded_audio, pick_primary_media_url,
+    resolve_job_artifact_readonly,
+};
 use super::auth::{cors_headers, json_error, json_with_cors};
 use super::error::MiraError;
 
@@ -448,18 +451,7 @@ pub(crate) async fn v1_images_generations(
         return MiraError::bad_gateway(msg).into_response_with_cors(&headers);
     }
 
-    let primary_url = job
-        .artifacts
-        .iter()
-        .find(|a| {
-            let low = a.to_ascii_lowercase();
-            !low.ends_with("/ref.png")
-                && (low.ends_with(".png")
-                    || low.ends_with(".jpg")
-                    || low.ends_with(".jpeg")
-                    || low.ends_with(".webp"))
-        })
-        .cloned();
+    let primary_url = pick_primary_media_url("image", &job.artifacts);
     let Some(artifact_url) = primary_url else {
         return MiraError::bad_gateway(format!(
             "image job '{job_id}' succeeded but produced no image artifact"
@@ -692,6 +684,14 @@ pub(crate) async fn api_voice_unload(
     json_with_cors(&headers, StatusCode::OK, serde_json::json!({ "ok": true }))
 }
 
+#[derive(Serialize)]
+struct ResolvedJobHistoryRecord {
+    #[serde(flatten)]
+    record: crate::ledger::JobRecord,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    artifact_missing: bool,
+}
+
 pub(crate) async fn api_list_jobs(
     State(state): State<Arc<AppState>>,
     Query(q): Query<JobsQuery>,
@@ -703,13 +703,29 @@ pub(crate) async fn api_list_jobs(
         .list_jobs_async(limit, q.modality)
         .await
         .unwrap_or_default();
+    let outputs_dir = state.outputs_dir.clone();
+    let resolved_history = tokio::task::spawn_blocking(move || {
+        ledger_jobs
+            .into_iter()
+            .map(|mut rec| {
+                let resolved = resolve_job_artifact_readonly(&outputs_dir, &rec);
+                rec.artifact_path = resolved.artifact_path;
+                ResolvedJobHistoryRecord {
+                    record: rec,
+                    artifact_missing: resolved.artifact_missing,
+                }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
     let active_jobs = state.jobs.list_summaries();
     json_with_cors(
         &headers,
         StatusCode::OK,
         serde_json::json!({
             "active": active_jobs,
-            "history": ledger_jobs,
+            "history": resolved_history,
         }),
     )
 }
@@ -725,6 +741,66 @@ pub(crate) async fn api_get_job(
             StatusCode::OK,
             serde_json::to_value(job).unwrap_or_default(),
         );
+    }
+    if let Ok(Some(rec)) = state.ledger.get_job_async(id.clone()).await {
+        let outputs_dir = state.outputs_dir.clone();
+        let payload = tokio::task::spawn_blocking(move || {
+            let resolved = resolve_job_artifact_readonly(&outputs_dir, &rec);
+            let dir = outputs_dir.join(&rec.id);
+            let artifacts = if !rec.id.contains("..")
+                && !rec.id.contains('/')
+                && !rec.id.contains('\\')
+                && dir.is_dir()
+            {
+                let (mut collected, primary) = collect_job_artifacts(&rec.id, &rec.modality, &dir);
+                if primary.is_none()
+                    && let Some(ref ap) = resolved.artifact_path
+                    && ap.starts_with("/api/artifacts/")
+                    && !resolved.artifact_missing
+                    && !collected.contains(ap)
+                {
+                    collected.insert(0, ap.clone());
+                }
+                collected
+            } else {
+                Vec::new()
+            };
+            let progress_pct: Option<f64> = if rec.status == "succeeded" {
+                Some(100.0)
+            } else {
+                None
+            };
+            let mut obj = serde_json::json!({
+                "id": rec.id,
+                "modality": rec.modality,
+                "node": rec.node,
+                "model": rec.model,
+                "status": rec.status,
+                "created_at": rec.created_at,
+                "finished_at": rec.finished_at,
+                "duration_ms": rec.duration_ms,
+                "progress_pct": progress_pct,
+                "step_info": rec.summary,
+                "artifacts": artifacts,
+                "artifact_path": resolved.artifact_path,
+                "logs": serde_json::Value::Array(Vec::new()),
+                "error": rec.error,
+                "summary": rec.summary,
+            });
+            if resolved.artifact_missing
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert(
+                    "artifact_missing".to_string(),
+                    serde_json::Value::Bool(true),
+                );
+            }
+            obj
+        })
+        .await;
+        if let Ok(body) = payload {
+            return json_with_cors(&headers, StatusCode::OK, body);
+        }
     }
     json_error(
         &headers,
@@ -828,21 +904,11 @@ pub(crate) async fn api_gallery(
             if job.status != "succeeded" {
                 continue;
             }
-            let dir = outputs_dir.join(&job.id);
-            if !dir.is_dir() {
-                continue;
-            }
-            let entries: Vec<String> = std::fs::read_dir(&dir)
-                .ok()
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().is_file())
-                .filter_map(|e| e.file_name().to_str().map(ToString::to_string))
-                .collect();
-            let Some(fname) = pick_primary_media_file(&entries) else {
+            let resolved = resolve_job_artifact_readonly(&outputs_dir, &job);
+            let Some(fname) = resolved.primary_filename else {
                 continue;
             };
+            let dir = outputs_dir.join(&job.id);
             let meta: serde_json::Value = std::fs::read_to_string(dir.join("metadata.json"))
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())

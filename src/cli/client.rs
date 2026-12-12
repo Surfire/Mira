@@ -587,20 +587,112 @@ pub fn resolve_text_input(
     Ok(args.join(" "))
 }
 
+fn cli_artifact_basename(raw: &str) -> &str {
+    let without_frag = raw.split('#').next().unwrap_or(raw);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    without_query
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(without_query)
+}
+
+fn cli_is_excluded_artifact(name: &str) -> bool {
+    let base = cli_artifact_basename(name);
+    if base.is_empty() || base.starts_with('.') {
+        return true;
+    }
+    let low = base.to_ascii_lowercase();
+    if matches!(low.as_str(), "metadata.json" | "workflow.py") {
+        return true;
+    }
+    const EXCLUDED_PREFIXES: &[&str] = &[
+        "ref.",
+        "ref_",
+        "first_frame.",
+        "first_frame_",
+        "last_frame.",
+        "last_frame_",
+        "pose.",
+        "pose_",
+        "char_",
+        "preview.",
+        "preview_",
+        "thumb.",
+        "thumb_",
+        "poster.",
+        "poster_",
+    ];
+    EXCLUDED_PREFIXES.iter().any(|p| low.starts_with(p))
+}
+
+fn cli_media_rank(modality: &str, candidate: &str) -> Option<u8> {
+    if cli_is_excluded_artifact(candidate) {
+        return None;
+    }
+    let base = cli_artifact_basename(candidate);
+    let ext = Path::new(base)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())?;
+    let video = match ext.as_str() {
+        "mp4" | "webm" => Some(0u8),
+        "mov" | "mkv" => Some(1u8),
+        _ => None,
+    };
+    let image = match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" => Some(0u8),
+        "gif" => Some(1u8),
+        _ => None,
+    };
+    let audio = match ext.as_str() {
+        "wav" => Some(0u8),
+        "flac" => Some(1u8),
+        "m4a" => Some(2u8),
+        "mp3" | "ogg" | "aac" => Some(3u8),
+        _ => None,
+    };
+    match modality.trim().to_ascii_lowercase().as_str() {
+        "video" => video,
+        "image" => image,
+        "music" | "tts" | "voice" => audio,
+        "chat" | "vision" | "asr" | "sync" | "download" => None,
+        _ => video
+            .or_else(|| image.map(|r| r + 2))
+            .or_else(|| audio.map(|r| r + 4)),
+    }
+}
+
 pub fn pick_primary_artifact(job: &serde_json::Value) -> Option<String> {
-    let arts = job.get("artifacts").and_then(|v| v.as_array())?;
-    for preferred in [".mp4", ".png", ".jpg", ".webp", ".wav", ".flac", ".mp3"] {
-        if let Some(found) = arts
-            .iter()
-            .filter_map(|v| v.as_str())
-            .find(|a| a.to_ascii_lowercase().ends_with(preferred))
-        {
-            return Some(found.to_string());
+    let modality = job.get("modality").and_then(|v| v.as_str()).unwrap_or("");
+    let mut best: Option<(u8, &str, &str)> = None;
+    if let Some(arts) = job.get("artifacts").and_then(|v| v.as_array()) {
+        for cand in arts.iter().filter_map(|v| v.as_str()) {
+            let Some(rank) = cli_media_rank(modality, cand) else {
+                continue;
+            };
+            let base = cli_artifact_basename(cand);
+            match best {
+                None => best = Some((rank, base, cand)),
+                Some((cur_rank, cur_base, cur_cand))
+                    if rank < cur_rank
+                        || (rank == cur_rank
+                            && (base < cur_base || (base == cur_base && cand < cur_cand))) =>
+                {
+                    best = Some((rank, base, cand));
+                }
+                _ => {}
+            }
         }
     }
-    arts.first()
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string)
+    if let Some((_, _, picked)) = best {
+        return Some(picked.to_string());
+    }
+    if let Some(ap) = job.get("artifact_path").and_then(|v| v.as_str())
+        && cli_media_rank(modality, ap).is_some()
+    {
+        return Some(ap.to_string());
+    }
+    None
 }
 
 pub fn read_file_as_base64(path: &Path) -> Result<String> {
@@ -732,6 +824,58 @@ mod tests {
             "artifacts": ["metadata.json", "output.png"]
         });
         assert_eq!(pick_primary_artifact(&job).as_deref(), Some("output.png"));
+
+        let music_with_cover = serde_json::json!({
+            "modality": "music",
+            "artifacts": [
+                "/api/artifacts/mus-1/metadata.json",
+                "/api/artifacts/mus-1/cover.png",
+                "/api/artifacts/mus-1/music.mp3",
+                "/api/artifacts/mus-1/music.wav"
+            ]
+        });
+        assert_eq!(
+            pick_primary_artifact(&music_with_cover).as_deref(),
+            Some("/api/artifacts/mus-1/music.wav")
+        );
+
+        let music_cover_only = serde_json::json!({
+            "modality": "music",
+            "artifacts": ["/api/artifacts/mus-2/cover.png", "/api/artifacts/mus-2/metadata.json"]
+        });
+        assert_eq!(pick_primary_artifact(&music_cover_only), None);
+
+        let image_with_refs = serde_json::json!({
+            "modality": "image",
+            "artifacts": [
+                "/api/artifacts/img-1/ref.png",
+                "/api/artifacts/img-1/ref_2.png",
+                "/api/artifacts/img-1/output.webp"
+            ]
+        });
+        assert_eq!(
+            pick_primary_artifact(&image_with_refs).as_deref(),
+            Some("/api/artifacts/img-1/output.webp")
+        );
+
+        let video_with_frames = serde_json::json!({
+            "modality": "video",
+            "artifacts": [
+                "/api/artifacts/vid-1/first_frame.png",
+                "/api/artifacts/vid-1/last_frame.png",
+                "/api/artifacts/vid-1/output.mp4"
+            ]
+        });
+        assert_eq!(
+            pick_primary_artifact(&video_with_frames).as_deref(),
+            Some("/api/artifacts/vid-1/output.mp4")
+        );
+
+        let meta_only = serde_json::json!({
+            "modality": "workflow",
+            "artifacts": ["workflow.py", "metadata.json"]
+        });
+        assert_eq!(pick_primary_artifact(&meta_only), None);
     }
 
     #[test]

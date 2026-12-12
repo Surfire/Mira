@@ -288,6 +288,11 @@ impl Ledger {
         query_list_jobs(&conn, limit, modality)
     }
 
+    pub fn get_job(&self, id: &str) -> Result<Option<JobRecord>> {
+        let conn = self.read_conn.lock();
+        query_get_job(&conn, id)
+    }
+
     pub fn list_workflows(&self, limit: usize) -> Result<Vec<WorkflowRecord>> {
         let conn = self.read_conn.lock();
         let limit = limit.clamp(1, 200) as i64;
@@ -522,6 +527,13 @@ impl Ledger {
             .context("ledger list_jobs blocking task failed")?
     }
 
+    pub async fn get_job_async(self: &Arc<Self>, id: String) -> Result<Option<JobRecord>> {
+        let ledger = Arc::clone(self);
+        tokio::task::spawn_blocking(move || ledger.get_job(&id))
+            .await
+            .context("ledger get_job blocking task failed")?
+    }
+
     pub async fn list_workflows_async(
         self: &Arc<Self>,
         limit: usize,
@@ -578,6 +590,42 @@ fn downsample_memory_series(
     out
 }
 
+fn row_to_job_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
+    Ok(JobRecord {
+        id: row.get(0)?,
+        modality: row.get(1)?,
+        node: row.get(2)?,
+        model: row.get(3)?,
+        status: row.get(4)?,
+        created_at: row.get(5)?,
+        finished_at: row.get(6)?,
+        duration_ms: row.get(7)?,
+        ttft_ms: row.get(8)?,
+        prompt_tokens: row.get(9)?,
+        completion_tokens: row.get(10)?,
+        tok_per_sec: row.get(11)?,
+        rtf: row.get(12)?,
+        peak_vram_mb: row.get(13)?,
+        avg_power_w: row.get(14)?,
+        gpu_seconds: row.get(15)?,
+        estimated_cu: row.get(16)?,
+        artifact_path: row.get(17)?,
+        summary: row.get(18)?,
+        error: row.get(19)?,
+    })
+}
+
+fn query_get_job(conn: &Connection, id: &str) -> Result<Option<JobRecord>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, modality, node, model, status, created_at, finished_at, duration_ms, \
+         ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb, \
+         avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error \
+         FROM jobs WHERE id = ?1 LIMIT 1",
+    )?;
+    let rec = stmt.query_row(params![id], row_to_job_record).optional()?;
+    Ok(rec)
+}
+
 fn query_list_jobs(
     conn: &Connection,
     limit: usize,
@@ -603,28 +651,7 @@ fn query_list_jobs(
     };
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        out.push(JobRecord {
-            id: row.get(0)?,
-            modality: row.get(1)?,
-            node: row.get(2)?,
-            model: row.get(3)?,
-            status: row.get(4)?,
-            created_at: row.get(5)?,
-            finished_at: row.get(6)?,
-            duration_ms: row.get(7)?,
-            ttft_ms: row.get(8)?,
-            prompt_tokens: row.get(9)?,
-            completion_tokens: row.get(10)?,
-            tok_per_sec: row.get(11)?,
-            rtf: row.get(12)?,
-            peak_vram_mb: row.get(13)?,
-            avg_power_w: row.get(14)?,
-            gpu_seconds: row.get(15)?,
-            estimated_cu: row.get(16)?,
-            artifact_path: row.get(17)?,
-            summary: row.get(18)?,
-            error: row.get(19)?,
-        });
+        out.push(row_to_job_record(row)?);
     }
     Ok(out)
 }
@@ -1581,6 +1608,61 @@ mod tests {
                 "expected idx_telemetry_ts in query plan, got {plan:?}"
             );
         }
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+    }
+
+    #[tokio::test]
+    async fn get_job_and_get_job_async_fetch_single_record_or_none() {
+        let tmp = std::env::temp_dir().join(format!("mira-ledger-get-{}.db", uuid::Uuid::new_v4()));
+        let ledger = Ledger::open(&tmp).unwrap();
+        ledger
+            .record_job(JobRecord {
+                id: "mus-lookup".into(),
+                modality: "music".into(),
+                node: "mac_local".into(),
+                model: "music3".into(),
+                status: "succeeded".into(),
+                created_at: Utc::now().to_rfc3339(),
+                finished_at: Some(Utc::now().to_rfc3339()),
+                duration_ms: Some(900),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: Some(0.9),
+                estimated_cu: None,
+                artifact_path: Some("/api/artifacts/mus-lookup/music.wav".into()),
+                summary: Some("mac-mlx".into()),
+                error: None,
+            })
+            .await;
+        ledger.shutdown().await;
+
+        let found = ledger.get_job("mus-lookup").unwrap().unwrap();
+        assert_eq!(found.modality, "music");
+        assert_eq!(
+            found.artifact_path.as_deref(),
+            Some("/api/artifacts/mus-lookup/music.wav")
+        );
+        let found_async = ledger
+            .get_job_async("mus-lookup".to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found_async.id, "mus-lookup");
+        assert!(
+            ledger
+                .get_job_async("does-not-exist".to_string())
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(tmp.with_extension("db-wal"));

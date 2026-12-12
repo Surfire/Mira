@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 
@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use uuid::Uuid;
 
 use crate::config::{NodeConfig, expand_tilde};
 use crate::telemetry::WslGpuTelemetry;
@@ -46,13 +47,118 @@ pub(crate) fn ssh_command(host: &str, connect_timeout_secs: u64, remote_cmd: &st
     cmd
 }
 
+struct StagingDirGuard(PathBuf);
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn create_sibling_staging_dir(local_out_dir: &Path) -> Result<StagingDirGuard> {
+    fs::create_dir_all(local_out_dir)
+        .with_context(|| format!("failed to ensure output dir {}", local_out_dir.display()))?;
+    let parent = local_out_dir.parent().unwrap_or(local_out_dir);
+    let job_slug = local_out_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("job");
+    let staging_dir = parent.join(format!(
+        ".staging-{job_slug}-{}",
+        &Uuid::new_v4().to_string()[..8]
+    ));
+    fs::create_dir_all(&staging_dir)
+        .with_context(|| format!("failed to create staging dir {}", staging_dir.display()))?;
+    Ok(StagingDirGuard(staging_dir))
+}
+
+fn verify_staged_tree(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(anyhow!(
+                "refusing to publish symlink from remote archive: {}",
+                entry.file_name().to_string_lossy()
+            ));
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        if meta.is_dir() {
+            verify_staged_tree(&path)?;
+        } else if meta.is_file()
+            && crate::gateway::artifacts::is_recognized_media_filename(&name)
+            && !crate::gateway::artifacts::is_valid_media_file(&path)
+        {
+            return Err(anyhow!(
+                "staged media artifact '{name}' is empty or failed header sanity validation"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_and_publish_staged_dir(
+    staging_dir: &Path,
+    local_out_dir: &Path,
+) -> Result<()> {
+    verify_staged_tree(staging_dir)?;
+
+    let mut entries: Vec<(String, PathBuf)> = fs::read_dir(staging_dir)?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            if name.starts_with('.') {
+                return None;
+            }
+            Some((name, e.path()))
+        })
+        .collect();
+
+    // Publish primary/secondary media files first and metadata.json last.
+    entries.sort_by(|a, b| {
+        let a_meta = a.0.eq_ignore_ascii_case("metadata.json");
+        let b_meta = b.0.eq_ignore_ascii_case("metadata.json");
+        a_meta.cmp(&b_meta).then_with(|| a.0.cmp(&b.0))
+    });
+
+    for (name, src) in entries {
+        let dst = local_out_dir.join(&name);
+        if let Ok(dst_meta) = fs::symlink_metadata(&dst) {
+            if dst_meta.is_dir() {
+                fs::remove_dir_all(&dst)?;
+            } else {
+                fs::remove_file(&dst)?;
+            }
+        }
+        fs::rename(&src, &dst).with_context(|| {
+            format!(
+                "failed to atomically publish staged artifact '{}' into {}",
+                name,
+                local_out_dir.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Stream remote artifacts directly from `ssh ... "tar -C <remote_out> -cf - ."`
-/// into local `tar -C <local_out_dir> -xf -` using `tokio::io::copy` (zero full-file RAM buffering).
+/// into a sibling `.staging-*` directory using `tar --no-same-owner --no-same-permissions`,
+/// verify extracted media integrity, and atomically publish into `local_out_dir`.
 pub(crate) async fn stream_remote_artifacts(
     host: &str,
     remote_out: &str,
-    local_out_dir: &std::path::Path,
+    local_out_dir: &Path,
 ) -> Result<()> {
+    let staging_guard = create_sibling_staging_dir(local_out_dir)?;
+    let staging_dir = staging_guard.0.clone();
+
     let remote_tar = format!("tar -C {} -cf - .", shell_quote(remote_out));
     let mut ssh_child = ssh_command(host, 10, &remote_tar)
         .stdin(Stdio::null())
@@ -63,7 +169,14 @@ pub(crate) async fn stream_remote_artifacts(
         .context("failed to spawn ssh artifact stream")?;
 
     let mut tar_child = Command::new("tar")
-        .args(["-C", &local_out_dir.to_string_lossy(), "-xf", "-"])
+        .args([
+            "--no-same-owner",
+            "--no-same-permissions",
+            "-C",
+            &staging_dir.to_string_lossy(),
+            "-xf",
+            "-",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -103,6 +216,16 @@ pub(crate) async fn stream_remote_artifacts(
             String::from_utf8_lossy(&tar_out.stderr).trim()
         ));
     }
+
+    let out_dir_owned = local_out_dir.to_path_buf();
+    let staging_owned = staging_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        verify_and_publish_staged_dir(&staging_owned, &out_dir_owned)
+    })
+    .await
+    .context("artifact staging publish task panicked")??;
+
+    drop(staging_guard);
     Ok(())
 }
 
@@ -246,5 +369,84 @@ pub fn parse_nvidia_smi_csv(line: &str, active_job_id: Option<String>) -> WslGpu
         temp_c: parse_f(parts[4]),
         power_w: parse_f(parts[5]),
         updated_at: Some(Utc::now().to_rfc3339()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_staging_publishes_valid_media_preserves_workflow_and_cleans_staging_dir() {
+        let root = std::env::temp_dir().join(format!("mira-ssh-stage-{}", Uuid::new_v4()));
+        let out_dir = root.join("job-ok");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(out_dir.join("workflow.py"), b"print('keep')").unwrap();
+
+        let guard = create_sibling_staging_dir(&out_dir).unwrap();
+        let staging_path = guard.0.clone();
+        assert!(staging_path.is_dir());
+        assert!(
+            staging_path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(".staging-job-ok-")
+        );
+
+        fs::write(
+            staging_path.join("output.png"),
+            b"\x89PNG\r\n\x1a\nvalid-png-bytes",
+        )
+        .unwrap();
+        fs::write(staging_path.join("metadata.json"), b"{\"ok\":true}").unwrap();
+        fs::write(staging_path.join(".tmp-leftover.png"), b"partial").unwrap();
+
+        verify_and_publish_staged_dir(&staging_path, &out_dir).unwrap();
+        drop(guard);
+
+        assert!(!staging_path.exists(), "staging dir must be cleaned up");
+        assert!(out_dir.join("workflow.py").is_file());
+        assert!(out_dir.join("output.png").is_file());
+        assert!(out_dir.join("metadata.json").is_file());
+        assert!(
+            !out_dir.join(".tmp-leftover.png").exists(),
+            "hidden temp files must not be published"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_staging_rejects_corrupt_or_empty_media_and_cleans_up_without_publishing() {
+        let root = std::env::temp_dir().join(format!("mira-ssh-bad-{}", Uuid::new_v4()));
+        let out_dir = root.join("job-corrupt");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let staging_path = {
+            let guard = create_sibling_staging_dir(&out_dir).unwrap();
+            let p = guard.0.clone();
+            fs::write(p.join("output.png"), b"").unwrap();
+            fs::write(p.join("metadata.json"), b"{}").unwrap();
+            let err = verify_and_publish_staged_dir(&p, &out_dir).unwrap_err();
+            assert!(err.to_string().contains("output.png"));
+            p
+        };
+
+        assert!(
+            !staging_path.exists(),
+            "staging dir must be cleaned up on error"
+        );
+        assert!(
+            !out_dir.join("output.png").exists(),
+            "corrupt media must never be published into local_out_dir"
+        );
+        assert!(
+            !out_dir.join("metadata.json").exists(),
+            "metadata.json must not be published when media validation fails"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

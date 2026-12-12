@@ -57,6 +57,19 @@ def emit_progress(step: int, total: int, phase: str, emit: EmitFn = default_emit
     )
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    tmp_path = path.parent / f".tmp-{path.name}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fp:
+            fp.write(content)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def clear_mlx_cache() -> None:
     gc.collect()
     if mx is None:
@@ -203,7 +216,7 @@ def ensure_isolated_venv(name: str, packages: list[str], emit: EmitFn = default_
 
 
 _MUSIC3_WARM_SUBWORKER = r"""
-import gc, json, sys, time
+import gc, json, os, sys, time
 from pathlib import Path
 import mlx.core as mx
 from mlx_audio.music.utils import load_model
@@ -254,16 +267,23 @@ for raw in sys.stdin:
         t_gen = time.monotonic()
         seed = int(req.get("seed", -1))
         eff_seed = seed if seed >= 0 else int(time.time() * 1000) % (2**31 - 1)
-        generate_music(
-            caption=str(req["prompt"]),
-            lyrics=str(req.get("lyrics") or "[Instrumental]"),
-            model=cached_model,
-            duration=float(req.get("duration", 30)),
-            steps=int(req.get("steps", 30)),
-            seed=eff_seed,
-            output_path=Path(str(req["out_wav"])),
-            verbose=False,
-        )
+        out_wav = Path(str(req["out_wav"]))
+        tmp_wav = out_wav.parent / f".tmp-{out_wav.name}"
+        try:
+            generate_music(
+                caption=str(req["prompt"]),
+                lyrics=str(req.get("lyrics") or "[Instrumental]"),
+                model=cached_model,
+                duration=float(req.get("duration", 30)),
+                steps=int(req.get("steps", 30)),
+                seed=eff_seed,
+                output_path=tmp_wav,
+                verbose=False,
+            )
+            os.replace(tmp_wav, out_wav)
+        except Exception:
+            tmp_wav.unlink(missing_ok=True)
+            raise
         gen_sec = round(time.monotonic() - t_gen, 2)
         print(
             "MIRA_SUB_DONE " + json.dumps({"load_sec": load_sec, "gen_sec": gen_sec, "warm_hit": warm_hit, "seed": eff_seed}),
@@ -274,7 +294,7 @@ for raw in sys.stdin:
 """
 
 _MFLUX_WARM_SUBWORKER = r"""
-import gc, inspect, json, subprocess, sys, time
+import gc, inspect, json, os, subprocess, sys, time
 from pathlib import Path
 try:
     import mlx.core as mx
@@ -347,7 +367,9 @@ for raw in sys.stdin:
         steps = int(req.get("steps", 8))
         seed = int(req.get("seed", -1))
         eff_seed = seed if seed >= 0 else int(time.time() * 1000) % (2**31 - 1)
-        out_png = str(req["out_png"])
+        out_png_path = Path(str(req["out_png"]))
+        tmp_png_path = out_png_path.parent / f".tmp-{out_png_path.name}"
+        tmp_png = str(tmp_png_path)
 
         used_inproc = False
         load_sec = 0.0
@@ -380,11 +402,13 @@ for raw in sys.stdin:
             filtered = {k: v for k, v in kw.items() if k in sig.parameters}
             image = cached_pipe.generate_image(**filtered)
             if hasattr(image, "save"):
-                image.save(path=out_png) if "path" in inspect.signature(image.save).parameters else image.save(out_png)
+                image.save(path=tmp_png) if "path" in inspect.signature(image.save).parameters else image.save(tmp_png)
             else:
                 raise NotImplementedError("unexpected mflux image output object")
+            os.replace(tmp_png_path, out_png_path)
             used_inproc = True
         except Exception as inproc_exc:
+            tmp_png_path.unlink(missing_ok=True)
             print(f"[mac-mlx] mflux in-memory cache fallback to mflux.cli ({inproc_exc})", flush=True)
             cached_pipe = None
             cached_key = None
@@ -404,12 +428,17 @@ for raw in sys.stdin:
                 "--steps",
                 str(steps),
                 "--output",
-                out_png,
+                tmp_png,
             ]
             if seed >= 0:
                 cli_cmd.extend(["--seed", str(seed)])
             t_gen = time.monotonic()
-            subprocess.run(cli_cmd, check=True)
+            try:
+                subprocess.run(cli_cmd, check=True)
+                os.replace(tmp_png_path, out_png_path)
+            except Exception:
+                tmp_png_path.unlink(missing_ok=True)
+                raise
 
         gen_sec = round(time.monotonic() - t_gen, 2)
         print(
@@ -687,6 +716,7 @@ class WarmMacMlxEngine:
             except Exception as exc:
                 emit(f"[mac-mlx] warm Music3 subworker fallback to CLI ({exc})")
                 self._unload_locked()
+                tmp_wav = out_dir / f".tmp-{out_wav.name}"
                 cmd = [
                     str(py_bin),
                     "-m",
@@ -702,13 +732,19 @@ class WarmMacMlxEngine:
                     "--steps",
                     str(steps),
                     "--output",
-                    str(out_wav),
+                    str(tmp_wav),
                 ]
                 if seed >= 0:
                     cmd.extend(["--seed", str(seed)])
-                _run_subprocess_streaming(cmd, emit)
+                try:
+                    _run_subprocess_streaming(cmd, emit)
+                    os.replace(tmp_wav, out_wav)
+                except Exception:
+                    tmp_wav.unlink(missing_ok=True)
+                    raise
                 gen_sec = round(time.monotonic() - t0, 2)
         else:
+            tmp_wav = out_dir / f".tmp-{out_wav.name}"
             cmd = [
                 str(py_bin),
                 "-m",
@@ -724,11 +760,16 @@ class WarmMacMlxEngine:
                 "--steps",
                 str(steps),
                 "--output",
-                str(out_wav),
+                str(tmp_wav),
             ]
             if seed >= 0:
                 cmd.extend(["--seed", str(seed)])
-            _run_subprocess_streaming(cmd, emit)
+            try:
+                _run_subprocess_streaming(cmd, emit)
+                os.replace(tmp_wav, out_wav)
+            except Exception:
+                tmp_wav.unlink(missing_ok=True)
+                raise
             gen_sec = round(time.monotonic() - t0, 2)
 
         meta = {
@@ -744,7 +785,10 @@ class WarmMacMlxEngine:
             "gen_sec": gen_sec,
             "artifact": out_wav.name,
         }
-        (out_dir / "metadata.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
+        _atomic_write_text(
+            out_dir / "metadata.json",
+            json.dumps(meta, ensure_ascii=False, indent=2),
+        )
         emit_progress(100, 100, "completed", emit)
         emit(
             f"[mac-mlx] music saved to {out_wav} in {gen_sec}s (load={load_sec}s, warm_hit={warm_hit})"
@@ -783,6 +827,7 @@ class WarmMacMlxEngine:
             )
             emit_progress(25, 100, f"generating with {model} on Apple Silicon MLX", emit)
             cli_bin = py_bin.parent / "minimax-h3-mlx"
+            tmp_png = out_dir / f".tmp-{out_png.name}"
             cmd = [
                 str(cli_bin),
                 prompt,
@@ -791,11 +836,16 @@ class WarmMacMlxEngine:
                 "--weights",
                 model,
                 "-o",
-                str(out_png),
+                str(tmp_png),
             ]
             if seed >= 0:
                 cmd.extend(["--seed", str(seed)])
-            _run_subprocess_streaming(cmd, emit)
+            try:
+                _run_subprocess_streaming(cmd, emit)
+                os.replace(tmp_png, out_png)
+            except Exception:
+                tmp_png.unlink(missing_ok=True)
+                raise
             gen_sec = round(time.monotonic() - t0, 2)
         else:
             py_bin = ensure_isolated_venv("mflux", ["mflux>=0.10.0"], emit)
@@ -825,6 +875,7 @@ class WarmMacMlxEngine:
                 except Exception as exc:
                     emit(f"[mac-mlx] warm mflux subworker fallback to CLI ({exc})")
                     self._unload_locked()
+                    tmp_png = out_dir / f".tmp-{out_png.name}"
                     cmd = [
                         str(py_bin),
                         "-m",
@@ -840,13 +891,19 @@ class WarmMacMlxEngine:
                         "--steps",
                         str(steps),
                         "--output",
-                        str(out_png),
+                        str(tmp_png),
                     ]
                     if seed >= 0:
                         cmd.extend(["--seed", str(seed)])
-                    _run_subprocess_streaming(cmd, emit)
+                    try:
+                        _run_subprocess_streaming(cmd, emit)
+                        os.replace(tmp_png, out_png)
+                    except Exception:
+                        tmp_png.unlink(missing_ok=True)
+                        raise
                     gen_sec = round(time.monotonic() - t0, 2)
             else:
+                tmp_png = out_dir / f".tmp-{out_png.name}"
                 cmd = [
                     str(py_bin),
                     "-m",
@@ -862,11 +919,16 @@ class WarmMacMlxEngine:
                     "--steps",
                     str(steps),
                     "--output",
-                    str(out_png),
+                    str(tmp_png),
                 ]
                 if seed >= 0:
                     cmd.extend(["--seed", str(seed)])
-                _run_subprocess_streaming(cmd, emit)
+                try:
+                    _run_subprocess_streaming(cmd, emit)
+                    os.replace(tmp_png, out_png)
+                except Exception:
+                    tmp_png.unlink(missing_ok=True)
+                    raise
                 gen_sec = round(time.monotonic() - t0, 2)
 
         meta: dict[str, Any] = {
@@ -898,7 +960,10 @@ class WarmMacMlxEngine:
         if ignored_params:
             meta["ignored_params"] = ignored_params
 
-        (out_dir / "metadata.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
+        _atomic_write_text(
+            out_dir / "metadata.json",
+            json.dumps(meta, ensure_ascii=False, indent=2),
+        )
         emit_progress(100, 100, "completed", emit)
         emit(
             f"[mac-mlx] image saved to {out_png} in {gen_sec}s (load={load_sec}s, warm_hit={warm_hit})"
@@ -932,6 +997,7 @@ class WarmMacMlxEngine:
             pkgs = ["-r", str(req_file)]
         py_bin = ensure_isolated_venv("minimax-h3-mlx", pkgs, emit)
         out_mp4 = out_dir / "output.mp4"
+        tmp_mp4 = out_dir / f".tmp-{out_mp4.name}"
         emit_progress(25, 100, f"generating video+audio with {model} on Apple Silicon MLX", emit)
 
         t0 = time.monotonic()
@@ -940,11 +1006,16 @@ class WarmMacMlxEngine:
             str(repo_dir / "scripts" / "generate.py"),
             prompt,
             "-o",
-            str(out_mp4),
+            str(tmp_mp4),
         ]
         env = os.environ.copy()
         env["MINIMAX_H3_WEIGHTS"] = model_path
-        _run_subprocess_streaming(cmd, emit, cwd=str(repo_dir), env=env)
+        try:
+            _run_subprocess_streaming(cmd, emit, cwd=str(repo_dir), env=env)
+            os.replace(tmp_mp4, out_mp4)
+        except Exception:
+            tmp_mp4.unlink(missing_ok=True)
+            raise
         gen_sec = round(time.monotonic() - t0, 2)
         meta: dict[str, Any] = {
             "modality": "video",
@@ -960,7 +1031,10 @@ class WarmMacMlxEngine:
         }
         if ignored_params:
             meta["ignored_params"] = ignored_params
-        (out_dir / "metadata.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
+        _atomic_write_text(
+            out_dir / "metadata.json",
+            json.dumps(meta, ensure_ascii=False, indent=2),
+        )
         emit_progress(100, 100, "completed", emit)
         emit(f"[mac-mlx] video saved to {out_mp4} in {gen_sec}s")
         return meta

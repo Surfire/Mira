@@ -1155,6 +1155,11 @@ impl ColabClient {
                 .observe_cu_delta(Some(&node_id), &base, start_cu_used)
                 .await;
 
+            if !crate::gateway::artifacts::is_valid_media_bytes(artifact_name, &media_bytes) {
+                return Err(anyhow!(
+                    "Colab returned invalid or corrupted {modality} artifact ({artifact_name})"
+                ));
+            }
             atomic_write_bytes_async(local_out_dir.join(artifact_name), media_bytes).await?;
 
             if let Some(obj) = meta_fields.as_object_mut() {
@@ -1171,11 +1176,16 @@ impl ColabClient {
             )
             .await?;
 
-            let mut artifacts = vec![format!("/api/artifacts/{job_id}/{artifact_name}")];
-            if has_input {
-                artifacts.push(format!("/api/artifacts/{job_id}/ref.png"));
+            let (artifacts, primary_art) = crate::gateway::artifacts::collect_job_artifacts(
+                &job_id,
+                modality,
+                &local_out_dir,
+            );
+            if primary_art.is_none() {
+                return Err(anyhow!(
+                    "Colab {modality} job produced no valid primary media artifact"
+                ));
             }
-            artifacts.push(format!("/api/artifacts/{job_id}/metadata.json"));
             Ok((
                 accelerator.unwrap_or_else(|| node_id.clone()),
                 meta_fields,
@@ -1281,11 +1291,7 @@ impl ColabClient {
         );
         self.jobs
             .finish_job(&job_id, &status, artifacts.clone(), error.clone());
-        let primary_art = artifacts
-            .iter()
-            .find(|a| a.ends_with(".png") || a.ends_with(".mp4"))
-            .cloned()
-            .or_else(|| artifacts.first().cloned());
+        let primary_art = crate::gateway::artifacts::pick_primary_media_url(&modality, &artifacts);
 
         self.ledger
             .record_job(JobRecord {

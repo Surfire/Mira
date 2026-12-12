@@ -552,7 +552,7 @@ impl MacMlxRunner {
                 avg_power_w: None,
                 gpu_seconds: None,
                 estimated_cu: None,
-                artifact_path: Some(out_dir.to_string_lossy().into_owned()),
+                artifact_path: None,
                 summary: Some(format!("mac-mlx {}", task.modality)),
                 error: None,
             })
@@ -678,19 +678,18 @@ impl MacMlxRunner {
             break 'attempt;
         }
 
-        let succeeded = !cancelled && !timed_out && done_ok && run_err.is_none();
-        let mut artifacts = Vec::new();
-        if succeeded && let Ok(entries) = fs::read_dir(&out_dir) {
-            let mut names: Vec<String> = entries
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().is_file())
-                .filter_map(|e| e.file_name().to_str().map(ToString::to_string))
-                .collect();
-            names.sort();
-            artifacts = names
-                .into_iter()
-                .map(|n| format!("/api/artifacts/{job_id}/{n}"))
-                .collect();
+        let mut succeeded = !cancelled && !timed_out && done_ok && run_err.is_none();
+        let (artifacts, primary_art) = if succeeded {
+            crate::gateway::artifacts::collect_job_artifacts(&job_id, &task.modality, &out_dir)
+        } else {
+            (Vec::new(), None)
+        };
+        if succeeded && primary_art.is_none() {
+            succeeded = false;
+            run_err = Some(format!(
+                "Mac MLX worker finished without a valid {} media artifact",
+                task.modality
+            ));
         }
 
         let elapsed = started.elapsed().as_secs_f64();
@@ -738,10 +737,7 @@ impl MacMlxRunner {
                 avg_power_w: None,
                 gpu_seconds: Some((elapsed * 100.0).round() / 100.0),
                 estimated_cu: None,
-                artifact_path: artifacts
-                    .first()
-                    .cloned()
-                    .or_else(|| Some(out_dir.to_string_lossy().into_owned())),
+                artifact_path: primary_art,
                 summary: Some("mac-mlx".to_string()),
                 error: err_msg,
             })

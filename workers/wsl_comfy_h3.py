@@ -345,7 +345,16 @@ def save_reference_audio(audio_bytes: bytes, filename: str) -> str:
     input_dir = COMFY_DIR / "input"
     input_dir.mkdir(parents=True, exist_ok=True)
     target = input_dir / filename
-    target.write_bytes(audio_bytes)
+    tmp_target = input_dir / f".tmp-{filename}"
+    try:
+        with open(tmp_target, "wb") as fp:
+            fp.write(audio_bytes)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_target, target)
+    except Exception:
+        tmp_target.unlink(missing_ok=True)
+        raise
     return filename
 
 
@@ -1294,16 +1303,32 @@ def main() -> int:
     filename, subfolder, ftype = extract_output_file(entry, target_node)
     ext = Path(filename).suffix.lower() or (".mp4" if task == "video" else ".png")
     out_file = out_dir / f"output{ext}"
+    tmp_file = out_dir / f".tmp-{out_file.name}"
 
     qs = urllib.parse.urlencode({"filename": filename, "subfolder": subfolder, "type": ftype})
-    with urllib.request.urlopen(f"{COMFY_BASE}/view?{qs}", timeout=120) as r, open(out_file, "wb") as f:
-        shutil.copyfileobj(r, f)
+    try:
+        with urllib.request.urlopen(f"{COMFY_BASE}/view?{qs}", timeout=120) as r, open(tmp_file, "wb") as f:
+            shutil.copyfileobj(r, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_file, out_file)
+    except Exception:
+        tmp_file.unlink(missing_ok=True)
+        raise
 
     meta["elapsed_sec"] = round(time.time() - started, 2)
     meta["output_file"] = out_file.name
-    (out_dir / "metadata.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    meta_file = out_dir / "metadata.json"
+    tmp_meta = out_dir / f".tmp-{meta_file.name}"
+    try:
+        with open(tmp_meta, "w", encoding="utf-8") as mf:
+            mf.write(json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+            mf.flush()
+            os.fsync(mf.fileno())
+        os.replace(tmp_meta, meta_file)
+    except Exception:
+        tmp_meta.unlink(missing_ok=True)
+        raise
     touch_last_used()
     emit_progress(100, 100, 100.0, "completed")
     print(

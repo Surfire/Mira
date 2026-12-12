@@ -4,7 +4,7 @@ mod api_models;
 mod api_nodes;
 mod api_prompts;
 mod api_system;
-mod artifacts;
+pub(crate) mod artifacts;
 mod auth;
 mod error;
 mod proxy_llm;
@@ -1428,16 +1428,26 @@ mod tests {
             )
             .route(
                 "/view",
-                get(|| async {
-                    (
-                        StatusCode::OK,
-                        [(
-                            header::CONTENT_TYPE,
-                            HeaderValue::from_static("application/octet-stream"),
-                        )],
-                        b"\x89PNG\r\n\x1a\nmock-media-bytes".to_vec(),
-                    )
-                }),
+                get(
+                    |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| async move {
+                        let body = if q
+                            .get("filename")
+                            .is_some_and(|f| f.to_ascii_lowercase().ends_with(".mp4"))
+                        {
+                            b"\x00\x00\x00\x18ftypisommock-mp4-bytes".to_vec()
+                        } else {
+                            b"\x89PNG\r\n\x1a\nmock-media-bytes".to_vec()
+                        };
+                        (
+                            StatusCode::OK,
+                            [(
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("application/octet-stream"),
+                            )],
+                            body,
+                        )
+                    },
+                ),
             );
 
         let gate_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3218,19 +3228,30 @@ mod tests {
                 )
                 .route(
                     "/view",
-                    get(move || {
-                        let bytes = g_vw.payload_bytes.to_vec();
-                        async move {
-                            (
-                                StatusCode::OK,
-                                [(
-                                    header::CONTENT_TYPE,
-                                    HeaderValue::from_static("application/octet-stream"),
-                                )],
-                                bytes,
-                            )
-                        }
-                    }),
+                    get(
+                        move |axum::extract::Query(q): axum::extract::Query<
+                            HashMap<String, String>,
+                        >| {
+                            let bytes = if q
+                                .get("filename")
+                                .is_some_and(|f| f.to_ascii_lowercase().ends_with(".mp4"))
+                            {
+                                b"\x00\x00\x00\x18ftypisomFROM-COLAB".to_vec()
+                            } else {
+                                g_vw.payload_bytes.to_vec()
+                            };
+                            async move {
+                                (
+                                    StatusCode::OK,
+                                    [(
+                                        header::CONTENT_TYPE,
+                                        HeaderValue::from_static("application/octet-stream"),
+                                    )],
+                                    bytes,
+                                )
+                            }
+                        },
+                    ),
                 );
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3241,8 +3262,8 @@ mod tests {
             (gate, addr, handle)
         }
 
-        let (gate_a, addr_a, srv_a) = spawn_gate("G4", b"\x89PNG-FROM-COLAB-A").await;
-        let (gate_b, addr_b, srv_b) = spawn_gate("H100", b"\x89PNG-FROM-COLAB-B").await;
+        let (gate_a, addr_a, srv_a) = spawn_gate("G4", b"\x89PNG\r\n\x1a\nFROM-COLAB-A").await;
+        let (gate_b, addr_b, srv_b) = spawn_gate("H100", b"\x89PNG\r\n\x1a\nFROM-COLAB-B").await;
 
         let dir = std::env::temp_dir().join(format!("mira-multi-colab-{}", Uuid::new_v4()));
         let outputs_dir = dir.join("outputs");
@@ -3363,7 +3384,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read(outputs_dir.join(&job_a_id).join("output.png")).unwrap(),
-            b"\x89PNG-FROM-COLAB-A"
+            b"\x89PNG\r\n\x1a\nFROM-COLAB-A"
         );
         let meta_a: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(outputs_dir.join(&job_a_id).join("metadata.json")).unwrap(),
@@ -3421,7 +3442,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read(outputs_dir.join(&job_b_id).join("output.png")).unwrap(),
-            b"\x89PNG-FROM-COLAB-B"
+            b"\x89PNG\r\n\x1a\nFROM-COLAB-B"
         );
         let meta_b: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(outputs_dir.join(&job_b_id).join("metadata.json")).unwrap(),
@@ -3486,6 +3507,441 @@ mod tests {
         srv.abort();
         srv_a.abort();
         srv_b.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn primary_artifact_selector_is_modality_aware_and_validates_media_headers() {
+        use super::artifacts::{
+            collect_job_artifacts, is_valid_media_file, pick_primary_media_file_for_modality,
+            pick_primary_media_url,
+        };
+
+        // 1. music: metadata.json + music.wav -> music.wav
+        let music_meta = vec!["metadata.json".to_string(), "music.wav".to_string()];
+        assert_eq!(
+            pick_primary_media_file_for_modality("music", &music_meta).as_deref(),
+            Some("music.wav")
+        );
+
+        // 2. music: cover.png + music.wav -> music.wav (never cover.png!)
+        let music_cover = vec!["cover.png".to_string(), "music.wav".to_string()];
+        assert_eq!(
+            pick_primary_media_file_for_modality("music", &music_cover).as_deref(),
+            Some("music.wav")
+        );
+        // music with ONLY cover.png + metadata.json -> None
+        let music_cover_only = vec!["cover.png".to_string(), "metadata.json".to_string()];
+        assert_eq!(
+            pick_primary_media_file_for_modality("music", &music_cover_only),
+            None
+        );
+        // tts / voice prefer lossless .wav over lazily transcoded siblings and never pick PNG
+        let voice_mix = vec![
+            "cover.png".to_string(),
+            "speech.mp3".to_string(),
+            "speech.m4a".to_string(),
+            "speech.flac".to_string(),
+            "speech.wav".to_string(),
+        ];
+        assert_eq!(
+            pick_primary_media_file_for_modality("tts", &voice_mix).as_deref(),
+            Some("speech.wav")
+        );
+        assert_eq!(
+            pick_primary_media_file_for_modality("voice", &music_cover_only),
+            None
+        );
+
+        // 3. image: ref.png + output.webp -> output.webp
+        let img_entries = vec![
+            "ref.png".to_string(),
+            "ref_02.png".to_string(),
+            "pose_1.png".to_string(),
+            "char_alice.png".to_string(),
+            "preview.png".to_string(),
+            "thumb.jpg".to_string(),
+            "poster.png".to_string(),
+            ".tmp-output.png".to_string(),
+            "output.webp".to_string(),
+        ];
+        assert_eq!(
+            pick_primary_media_file_for_modality("image", &img_entries).as_deref(),
+            Some("output.webp")
+        );
+
+        // 4. video: first_frame.png + output.mp4 -> output.mp4; never image-only
+        let vid_entries = vec![
+            "first_frame.png".to_string(),
+            "last_frame.png".to_string(),
+            "poster.jpg".to_string(),
+            "output.mp4".to_string(),
+        ];
+        assert_eq!(
+            pick_primary_media_file_for_modality("video", &vid_entries).as_deref(),
+            Some("output.mp4")
+        );
+        assert_eq!(
+            pick_primary_media_file_for_modality(
+                "video",
+                &["first_frame.png".to_string(), "poster.jpg".to_string()]
+            ),
+            None
+        );
+
+        // 5. script-only & metadata-only -> None (never falls back to first entry)
+        assert_eq!(
+            pick_primary_media_file_for_modality("workflow", &["workflow.py".to_string()]),
+            None
+        );
+        assert_eq!(
+            pick_primary_media_file_for_modality("workflow", &["metadata.json".to_string()]),
+            None
+        );
+        assert_eq!(
+            pick_primary_media_url(
+                "music",
+                &[
+                    "/api/artifacts/mus-1/metadata.json".to_string(),
+                    "/api/artifacts/mus-1/cover.png".to_string(),
+                    "/api/artifacts/mus-1/music.wav".to_string(),
+                ]
+            )
+            .as_deref(),
+            Some("/api/artifacts/mus-1/music.wav")
+        );
+
+        // 6. On-disk file sanity check: 0-byte / truncated / bogus magic rejected; valid magic accepted
+        let dir = std::env::temp_dir().join(format!("mira-art-sanity-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let empty_png = dir.join("empty.png");
+        std::fs::write(&empty_png, b"").unwrap();
+        assert!(!is_valid_media_file(&empty_png));
+
+        let truncated_png = dir.join("trunc.png");
+        std::fs::write(&truncated_png, b"\x89PNG").unwrap();
+        assert!(!is_valid_media_file(&truncated_png));
+
+        let bogus_wav = dir.join("bogus.wav");
+        std::fs::write(&bogus_wav, b"<html>502 Bad Gateway</html>").unwrap();
+        assert!(!is_valid_media_file(&bogus_wav));
+
+        let valid_wav = dir.join("valid.wav");
+        std::fs::write(&valid_wav, b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+        assert!(is_valid_media_file(&valid_wav));
+
+        let valid_webp = dir.join("valid.webp");
+        std::fs::write(&valid_webp, b"RIFF\x10\x00\x00\x00WEBPVP8 ").unwrap();
+        assert!(is_valid_media_file(&valid_webp));
+
+        let valid_jpg = dir.join("valid.jpg");
+        std::fs::write(&valid_jpg, b"\xFF\xD8\xFF\xE0JFIF").unwrap();
+        assert!(is_valid_media_file(&valid_jpg));
+
+        let valid_flac = dir.join("valid.flac");
+        std::fs::write(&valid_flac, b"fLaC\x00\x00\x00\x22").unwrap();
+        assert!(is_valid_media_file(&valid_flac));
+
+        let valid_mp4 = dir.join("valid.mp4");
+        std::fs::write(&valid_mp4, b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00").unwrap();
+        assert!(is_valid_media_file(&valid_mp4));
+
+        let valid_webm = dir.join("valid.webm");
+        std::fs::write(&valid_webm, b"\x1A\x45\xDF\xA3\x9F\x42\x86\x81").unwrap();
+        assert!(is_valid_media_file(&valid_webm));
+
+        // collect_job_artifacts places primary media URL at index 0 and drops corrupt/0-byte media
+        let job_dir = dir.join("mus-collect");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        std::fs::write(job_dir.join("metadata.json"), b"{}").unwrap();
+        std::fs::write(
+            job_dir.join(".tmp-music.wav"),
+            b"RIFF\x24\x00\x00\x00WAVEfmt ",
+        )
+        .unwrap();
+        std::fs::write(job_dir.join("a_corrupt.wav"), b"not-a-wav-file").unwrap();
+        std::fs::write(job_dir.join("music.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+        std::fs::write(job_dir.join("cover.png"), b"\x89PNG\r\n\x1a\ncover").unwrap();
+        let (urls, primary) = collect_job_artifacts("mus-collect", "music", &job_dir);
+        assert_eq!(
+            primary.as_deref(),
+            Some("/api/artifacts/mus-collect/music.wav")
+        );
+        assert_eq!(urls[0], "/api/artifacts/mus-collect/music.wav");
+        assert!(urls.contains(&"/api/artifacts/mus-collect/metadata.json".to_string()));
+        assert!(!urls.iter().any(|u| u.contains(".tmp-")));
+        assert!(!urls.iter().any(|u| u.contains("a_corrupt.wav")));
+
+        // Generic workflow with 0 media files succeeds cleanly with primary == None
+        let wf_dir = dir.join("wf-nomedia");
+        std::fs::create_dir_all(&wf_dir).unwrap();
+        std::fs::write(wf_dir.join("workflow.py"), b"print('hi')").unwrap();
+        std::fs::write(wf_dir.join("report.json"), b"{\"ok\":true}").unwrap();
+        let (wf_urls, wf_primary) = collect_job_artifacts("wf-nomedia", "workflow", &wf_dir);
+        assert_eq!(wf_primary, None);
+        assert_eq!(wf_urls, vec!["/api/artifacts/wf-nomedia/report.json"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_readonly_resolution_handles_metadata_dir_and_missing_without_mutating_db() {
+        use crate::ledger::JobRecord;
+
+        let dir = std::env::temp_dir().join(format!("mira-legacy-compat-{}", Uuid::new_v4()));
+        let outputs_dir = dir.join("outputs");
+        std::fs::create_dir_all(&outputs_dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "legacy-test-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+
+        let state = make_test_state(&dir, cfg.clone(), cfg_path, None);
+
+        // 1. Legacy music job whose DB artifact_path erroneously points to metadata.json,
+        // while disk has metadata.json + cover.png + valid music.wav.
+        let mus_dir = outputs_dir.join("mus-legacy1");
+        std::fs::create_dir_all(&mus_dir).unwrap();
+        std::fs::write(mus_dir.join("metadata.json"), r#"{"prompt":"lofi rain"}"#).unwrap();
+        std::fs::write(mus_dir.join("cover.png"), b"\x89PNG\r\n\x1a\ncoverdata").unwrap();
+        std::fs::write(mus_dir.join("music.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+
+        let make_rec = |id: &str, modality: &str, artifact_path: Option<String>| JobRecord {
+            id: id.to_string(),
+            modality: modality.to_string(),
+            node: "mac_local".to_string(),
+            model: "test-model".to_string(),
+            status: "succeeded".to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            finished_at: Some(Utc::now().to_rfc3339()),
+            duration_ms: Some(1200),
+            ttft_ms: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            tok_per_sec: None,
+            rtf: None,
+            peak_vram_mb: None,
+            avg_power_w: None,
+            gpu_seconds: Some(1.2),
+            estimated_cu: None,
+            artifact_path,
+            summary: Some("legacy".to_string()),
+            error: None,
+        };
+
+        state
+            .ledger
+            .record_job(make_rec(
+                "mus-legacy1",
+                "music",
+                Some("/api/artifacts/mus-legacy1/metadata.json".to_string()),
+            ))
+            .await;
+
+        // 2. Legacy image job whose DB artifact_path points to raw directory, disk has ref.png + output.webp
+        let img_dir = outputs_dir.join("img-legacy2");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        std::fs::write(img_dir.join("ref.png"), b"\x89PNG\r\n\x1a\nrefdata").unwrap();
+        std::fs::write(img_dir.join("output.webp"), b"RIFF\x10\x00\x00\x00WEBPVP8 ").unwrap();
+        state
+            .ledger
+            .record_job(make_rec(
+                "img-legacy2",
+                "image",
+                Some(img_dir.to_string_lossy().into_owned()),
+            ))
+            .await;
+
+        // 3. Legacy music job whose disk artifact was deleted (truly missing on disk)
+        state
+            .ledger
+            .record_job(make_rec(
+                "mus-missing3",
+                "music",
+                Some("/api/artifacts/mus-missing3/music.wav".to_string()),
+            ))
+            .await;
+
+        // 4. Generic workflow job with 0 media files -> must NOT be marked artifact_missing
+        let wf_dir = outputs_dir.join("wf-empty4");
+        std::fs::create_dir_all(&wf_dir).unwrap();
+        std::fs::write(wf_dir.join("workflow.py"), b"print(1)").unwrap();
+        state
+            .ledger
+            .record_job(make_rec("wf-empty4", "workflow", None))
+            .await;
+
+        // 5. Voice TTS job using local path convention (must stay compatible)
+        let tts_dir = outputs_dir.join("tts-voice5");
+        std::fs::create_dir_all(&tts_dir).unwrap();
+        let tts_wav = tts_dir.join("speech.wav");
+        std::fs::write(&tts_wav, b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+        state
+            .ledger
+            .record_job(make_rec(
+                "tts-voice5",
+                "tts",
+                Some(tts_wav.to_string_lossy().into_owned()),
+            ))
+            .await;
+
+        state.ledger.shutdown().await;
+
+        let router = build_router(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Check GET /api/jobs
+        let list_json: serde_json::Value = client
+            .get(format!("{base}/api/jobs?limit=20"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let history = list_json["history"].as_array().unwrap();
+        let find_h = |id: &str| {
+            history
+                .iter()
+                .find(|j| j["id"].as_str() == Some(id))
+                .cloned()
+                .unwrap()
+        };
+
+        let h_mus = find_h("mus-legacy1");
+        assert_eq!(
+            h_mus["artifact_path"].as_str(),
+            Some("/api/artifacts/mus-legacy1/music.wav")
+        );
+        assert!(h_mus.get("artifact_missing").is_none());
+
+        let h_img = find_h("img-legacy2");
+        assert_eq!(
+            h_img["artifact_path"].as_str(),
+            Some("/api/artifacts/img-legacy2/output.webp")
+        );
+        assert!(h_img.get("artifact_missing").is_none());
+
+        let h_miss = find_h("mus-missing3");
+        assert_eq!(
+            h_miss["artifact_path"].as_str(),
+            Some("/api/artifacts/mus-missing3/music.wav")
+        );
+        assert_eq!(h_miss["artifact_missing"].as_bool(), Some(true));
+
+        let h_wf = find_h("wf-empty4");
+        assert!(h_wf["artifact_path"].is_null());
+        assert!(h_wf.get("artifact_missing").is_none());
+
+        let h_tts = find_h("tts-voice5");
+        assert_eq!(
+            h_tts["artifact_path"].as_str(),
+            Some(tts_wav.to_string_lossy().as_ref())
+        );
+        assert!(h_tts.get("artifact_missing").is_none());
+
+        // Check GET /api/jobs/{id} ledger fallback (none of these are in in-memory JobRegistry!)
+        let get_mus: serde_json::Value = client
+            .get(format!("{base}/api/jobs/mus-legacy1"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(get_mus["id"], "mus-legacy1");
+        assert_eq!(get_mus["status"], "succeeded");
+        assert_eq!(
+            get_mus["artifact_path"],
+            "/api/artifacts/mus-legacy1/music.wav"
+        );
+        assert_eq!(
+            get_mus["artifacts"][0],
+            "/api/artifacts/mus-legacy1/music.wav"
+        );
+        assert!(get_mus.get("artifact_missing").is_none());
+
+        let get_miss: serde_json::Value = client
+            .get(format!("{base}/api/jobs/mus-missing3"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(get_miss["id"], "mus-missing3");
+        assert_eq!(get_miss["artifact_missing"], true);
+        assert_eq!(
+            get_miss["artifact_path"],
+            "/api/artifacts/mus-missing3/music.wav"
+        );
+
+        // Check GET /api/gallery
+        let gallery_json: serde_json::Value = client
+            .get(format!("{base}/api/gallery?limit=20"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let items = gallery_json["items"].as_array().unwrap();
+        let g_mus = items
+            .iter()
+            .find(|i| i["job_id"] == "mus-legacy1")
+            .expect("mus-legacy1 should appear in gallery");
+        assert_eq!(g_mus["media_url"], "/api/artifacts/mus-legacy1/music.wav");
+        let g_img = items
+            .iter()
+            .find(|i| i["job_id"] == "img-legacy2")
+            .expect("img-legacy2 should appear in gallery");
+        assert_eq!(g_img["media_url"], "/api/artifacts/img-legacy2/output.webp");
+        let g_tts = items
+            .iter()
+            .find(|i| i["job_id"] == "tts-voice5")
+            .expect("tts-voice5 should appear in gallery");
+        assert_eq!(g_tts["media_url"], "/api/artifacts/tts-voice5/speech.wav");
+        assert!(
+            !items.iter().any(|i| i["job_id"] == "mus-missing3"),
+            "missing artifact must not appear as broken gallery item"
+        );
+        assert!(
+            !items.iter().any(|i| i["job_id"] == "wf-empty4"),
+            "0-media workflow must not appear in gallery"
+        );
+
+        // Verify SQLite rows were NEVER mutated by read-only resolution!
+        let db_mus = state.ledger.get_job("mus-legacy1").unwrap().unwrap();
+        assert_eq!(
+            db_mus.artifact_path.as_deref(),
+            Some("/api/artifacts/mus-legacy1/metadata.json")
+        );
+        let db_img = state.ledger.get_job("img-legacy2").unwrap().unwrap();
+        assert_eq!(
+            db_img.artifact_path.as_deref(),
+            Some(img_dir.to_string_lossy().as_ref())
+        );
+        let db_miss = state.ledger.get_job("mus-missing3").unwrap().unwrap();
+        assert_eq!(
+            db_miss.artifact_path.as_deref(),
+            Some("/api/artifacts/mus-missing3/music.wav")
+        );
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

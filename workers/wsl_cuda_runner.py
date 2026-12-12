@@ -73,6 +73,19 @@ def emit_progress(step: int, total: int, phase: str, emit: EmitFn = default_emit
     )
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    tmp_path = path.parent / f".tmp-{path.name}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fp:
+            fp.write(content)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def resolve_model_source(model_id: str, emit: EmitFn = default_emit) -> tuple[str, bool]:
     """Resolve local path or download via ModelScope CDN first, falling back to HF.
     Returns (resolved_path_or_repo, downloaded_new)."""
@@ -422,16 +435,28 @@ class WarmCudaEngine:
                     raw_b64 = input_image_b64.split(",", 1)[1] if "," in input_image_b64 else input_image_b64
                     img_bytes = base64.b64decode(raw_b64)
                     ref_path = out_dir / "ref.png"
+                    tmp_ref = out_dir / f".tmp-{ref_path.name}"
                     from io import BytesIO
                     from PIL import Image
 
-                    Image.open(BytesIO(img_bytes)).convert("RGB").save(ref_path)
+                    try:
+                        Image.open(BytesIO(img_bytes)).convert("RGB").save(tmp_ref)
+                        os.replace(tmp_ref, ref_path)
+                    except Exception:
+                        tmp_ref.unlink(missing_ok=True)
+                        raise
                     input_image = str(ref_path)
                 elif input_image and Path(input_image).is_file():
                     ref_path = out_dir / "ref.png"
+                    tmp_ref = out_dir / f".tmp-{ref_path.name}"
                     from PIL import Image
 
-                    Image.open(input_image).convert("RGB").save(ref_path)
+                    try:
+                        Image.open(input_image).convert("RGB").save(tmp_ref)
+                        os.replace(tmp_ref, ref_path)
+                    except Exception:
+                        tmp_ref.unlink(missing_ok=True)
+                        raise
 
                 if not torch.cuda.is_available():
                     raise RuntimeError("CUDA GPU is not available")
@@ -485,12 +510,24 @@ class WarmCudaEngine:
 
                 if task == "image":
                     out_file = out_dir / "output.png"
-                    result.images[0].save(out_file)
+                    tmp_file = out_dir / f".tmp-{out_file.name}"
+                    try:
+                        result.images[0].save(tmp_file)
+                        os.replace(tmp_file, out_file)
+                    except Exception:
+                        tmp_file.unlink(missing_ok=True)
+                        raise
                 else:
                     from diffusers.utils import export_to_video
 
                     out_file = out_dir / "output.mp4"
-                    export_to_video(result.frames[0], str(out_file), fps=fps)
+                    tmp_file = out_dir / f".tmp-{out_file.name}"
+                    try:
+                        export_to_video(result.frames[0], str(tmp_file), fps=fps)
+                        os.replace(tmp_file, out_file)
+                    except Exception:
+                        tmp_file.unlink(missing_ok=True)
+                        raise
 
                 peak_vram_mb = round(torch.cuda.max_memory_allocated() / (1024**2), 1)
                 meta = {
@@ -520,7 +557,10 @@ class WarmCudaEngine:
                 if task == "video":
                     meta["num_frames"] = num_frames
                     meta["fps"] = fps
-                (out_dir / "metadata.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
+                _atomic_write_text(
+                    out_dir / "metadata.json",
+                    json.dumps(meta, ensure_ascii=False, indent=2),
+                )
                 emit_progress(steps, steps, "completed", emit)
                 emit(
                     f"[mira-cuda] {task} saved to {out_file} in {gen_sec}s "

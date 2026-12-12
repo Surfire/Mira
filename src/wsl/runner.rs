@@ -1250,7 +1250,7 @@ impl WslRunner {
                 avg_power_w: None,
                 gpu_seconds: None,
                 estimated_cu: None,
-                artifact_path: Some(local_out_dir.to_string_lossy().into_owned()),
+                artifact_path: None,
                 summary: Some(format!("warm-ssh {modality}")),
                 error: None,
             })
@@ -1418,23 +1418,29 @@ impl WslRunner {
         let _ = t_out.await;
         let (pk, avg_pw) = poller.stop().await;
 
-        let succeeded = !cancelled && !timed_out && *done_ok.lock().await;
+        let mut succeeded = !cancelled && !timed_out && *done_ok.lock().await;
+        let mut stream_err: Option<String> = None;
         let mut artifacts = Vec::new();
+        let mut primary_art: Option<String> = None;
         if succeeded {
             if let Err(err) = stream_remote_artifacts(&host, &remote_out, &local_out_dir).await {
                 warn!(job_id, node = %node_name, %err, "streaming remote warm artifacts failed");
-            }
-            if let Ok(entries) = fs::read_dir(&local_out_dir) {
-                let mut names: Vec<String> = entries
-                    .filter_map(|e| e.ok())
-                    .filter(|e| e.path().is_file())
-                    .filter_map(|e| e.file_name().to_str().map(ToString::to_string))
-                    .collect();
-                names.sort();
-                artifacts = names
-                    .into_iter()
-                    .map(|n| format!("/api/artifacts/{job_id}/{n}"))
-                    .collect();
+                stream_err = Some(format!("failed to retrieve remote artifacts: {err}"));
+                succeeded = false;
+            } else {
+                let (collected, primary) = crate::gateway::artifacts::collect_job_artifacts(
+                    &job_id,
+                    &modality,
+                    &local_out_dir,
+                );
+                artifacts = collected;
+                primary_art = primary;
+                if primary_art.is_none() {
+                    stream_err = Some(format!(
+                        "remote warm worker finished without a valid {modality} media artifact"
+                    ));
+                    succeeded = false;
+                }
             }
         }
 
@@ -1460,8 +1466,8 @@ impl WslRunner {
         } else if timed_out {
             Some(format!("timed out after {timeout_secs}s"))
         } else if !succeeded {
-            r_err_clone(&run_err)
-                .await
+            stream_err
+                .or(r_err_clone(&run_err).await)
                 .or_else(|| Some("remote warm worker failed".to_string()))
         } else {
             None
@@ -1485,11 +1491,6 @@ impl WslRunner {
         );
         self.jobs
             .finish_job(&job_id, final_status, artifacts.clone(), err_msg.clone());
-        let primary_art = artifacts
-            .iter()
-            .find(|a| a.ends_with(".png") || a.ends_with(".mp4") || a.ends_with(".wav"))
-            .cloned()
-            .or_else(|| artifacts.first().cloned());
 
         self.ledger
             .record_job(JobRecord {
@@ -1633,7 +1634,7 @@ impl WslRunner {
                 avg_power_w: None,
                 gpu_seconds: None,
                 estimated_cu: None,
-                artifact_path: Some(local_out_dir.to_string_lossy().into_owned()),
+                artifact_path: None,
                 summary: Some(req.name.clone()),
                 error: None,
             })
@@ -1878,22 +1879,22 @@ impl WslRunner {
         );
 
         let mut artifacts: Vec<String> = Vec::new();
+        let mut primary_art: Option<String> = None;
+        let mut stream_err: Option<String> = None;
         if !cancelled && !timed_out && exit_status.is_some_and(|s| s.success()) {
             if let Err(err) = stream_remote_artifacts(&host, &remote_out, &local_out_dir).await {
                 warn!(job_id, node = %node_name, %err, "streaming remote workflow artifacts failed");
-            }
-            if let Ok(entries) = fs::read_dir(&local_out_dir) {
-                let mut names: Vec<String> = entries
-                    .filter_map(|e| e.ok())
-                    .filter(|e| e.path().is_file())
-                    .filter_map(|e| e.file_name().to_str().map(ToString::to_string))
-                    .filter(|n| n != "workflow.py")
-                    .collect();
-                names.sort();
-                artifacts = names
-                    .into_iter()
-                    .map(|n| format!("/api/artifacts/{job_id}/{n}"))
-                    .collect();
+                stream_err = Some(format!(
+                    "failed to retrieve remote workflow artifacts: {err}"
+                ));
+            } else {
+                let (collected, primary) = crate::gateway::artifacts::collect_job_artifacts(
+                    &job_id,
+                    &req.modality,
+                    &local_out_dir,
+                );
+                artifacts = collected;
+                primary_art = primary;
             }
         }
 
@@ -1910,6 +1911,8 @@ impl WslRunner {
                 "failed",
                 Some(format!("timed out after {}s", req.timeout_secs)),
             )
+        } else if let Some(err) = stream_err {
+            ("failed", Some(err))
         } else if exit_status.is_some_and(|s| s.success()) {
             ("succeeded", None)
         } else {
@@ -1921,17 +1924,6 @@ impl WslRunner {
                 )),
             )
         };
-
-        let primary_art = artifacts
-            .iter()
-            .find(|a| {
-                a.ends_with(".png")
-                    || a.ends_with(".jpg")
-                    || a.ends_with(".mp4")
-                    || a.ends_with(".wav")
-            })
-            .cloned()
-            .or_else(|| artifacts.first().cloned());
 
         self.jobs
             .finish_job(&job_id, final_status, artifacts.clone(), err_msg.clone());
