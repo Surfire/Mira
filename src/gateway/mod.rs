@@ -5464,4 +5464,637 @@ mod tests {
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Build a spec-compliant uncompressed-DEFLATE RGB PNG of `(width, height)` in pure Rust.
+    fn build_test_rgb_png(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            let crc = crc32(&out[start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+
+        let row_bytes = 1 + (width as usize) * 3;
+        let mut raw = Vec::with_capacity(row_bytes * (height as usize));
+        for y in 0..height {
+            raw.push(0); // filter = None
+            for x in 0..width {
+                raw.push(((x ^ y) & 0xFF) as u8);
+                raw.push(((x.wrapping_mul(3).wrapping_add(y)) & 0xFF) as u8);
+                raw.push(((y.wrapping_mul(5).wrapping_add(x)) & 0xFF) as u8);
+            }
+        }
+
+        let mut adler_a: u32 = 1;
+        let mut adler_b: u32 = 0;
+        for &b in &raw {
+            adler_a = (adler_a + b as u32) % 65521;
+            adler_b = (adler_b + adler_a) % 65521;
+        }
+        let adler = (adler_b << 16) | adler_a;
+
+        let mut zlib = Vec::with_capacity(raw.len() + 64);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        let chunks: Vec<&[u8]> = raw.chunks(65535).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let is_last = idx + 1 == chunks.len();
+            zlib.push(if is_last { 0x01 } else { 0x00 });
+            let len = chunk.len() as u16;
+            let nlen = !len;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&nlen.to_le_bytes());
+            zlib.extend_from_slice(chunk);
+        }
+        zlib.extend_from_slice(&adler.to_be_bytes());
+
+        let mut png = Vec::with_capacity(zlib.len() + 128);
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    fn find_test_ffmpeg() -> Option<&'static str> {
+        [
+            "/opt/homebrew/bin/ffmpeg",
+            "/usr/local/bin/ffmpeg",
+            "ffmpeg",
+        ]
+        .into_iter()
+        .find(|&cand| {
+            std::process::Command::new(cand)
+                .arg("-version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    }
+
+    #[tokio::test]
+    async fn discovery_endpoints_use_coalesced_cache_and_support_refresh_query() {
+        let dir = std::env::temp_dir().join(format!("mira-gw-discovery-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "test-discovery-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("hf").to_string_lossy().into_owned();
+        cfg.llm.scan_ttl_secs = 60;
+
+        let state = make_test_state(&dir, cfg.clone(), dir.join("mira.toml"), None);
+        let arbiter_ref = Arc::clone(&state.arbiter);
+        arbiter_ref.reset_test_scan_count();
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Default calls hit TTL cache -> 0 disk rescans
+        for path in ["/v1/models", "/api/models", "/health"] {
+            let resp = client
+                .get(format!("{base}{path}"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "path {path} must succeed");
+        }
+        assert_eq!(
+            arbiter_ref.test_scan_count(),
+            0,
+            "default /v1/models, /api/models, /health must use TTL-cached discovery"
+        );
+
+        // Explicit ?refresh=true forces an immediate rescan on each endpoint
+        for (idx, path) in [
+            "/v1/models?refresh=true",
+            "/api/models?refresh=true",
+            "/health?refresh=true",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = client
+                .get(format!("{base}{path}"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                arbiter_ref.test_scan_count(),
+                idx + 1,
+                "{path} must force a discovery rescan"
+            );
+        }
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn artifact_thumbnails_generate_cached_jpeg_fallback_on_audio_and_expose_gallery_thumb_url()
+     {
+        let dir = std::env::temp_dir().join(format!("mira-gw-thumb-{}", Uuid::new_v4()));
+        let outputs_dir = dir.join("outputs");
+        std::fs::create_dir_all(outputs_dir.join("job-thumb-img")).unwrap();
+        std::fs::create_dir_all(outputs_dir.join("job-thumb-audio")).unwrap();
+        std::fs::create_dir_all(outputs_dir.join("job-thumb-vid")).unwrap();
+
+        // 1. Real 1024x1024 PNG (~3.1 MB uncompressed DEFLATE)
+        let large_png = build_test_rgb_png(1024, 1024);
+        assert!(large_png.len() > 1_000_000);
+        std::fs::write(outputs_dir.join("job-thumb-img/out.png"), &large_png).unwrap();
+
+        // 2. Valid WAV audio artifact
+        let wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00";
+        std::fs::write(outputs_dir.join("job-thumb-audio/speech.wav"), wav_bytes).unwrap();
+
+        // 3. Real short MP4 if ffmpeg is present, else valid MP4 magic stub for gallery URL check
+        let vid_path = outputs_dir.join("job-thumb-vid/out.mp4");
+        let has_real_mp4 = if let Some(ffmpeg) = find_test_ffmpeg() {
+            let ok = std::process::Command::new(ffmpeg)
+                .args([
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=s=640x360:d=0.4:r=10",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(&vid_path)
+                .status()
+                .is_ok_and(|s| s.success());
+            ok && vid_path.is_file()
+        } else {
+            false
+        };
+        if !has_real_mp4 {
+            std::fs::write(&vid_path, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42").unwrap();
+        }
+
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "test-thumb-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+
+        let state = make_test_state(&dir, cfg.clone(), dir.join("mira.toml"), None);
+        let ledger_ref = Arc::clone(&state.ledger);
+        let now = Utc::now();
+        for (idx, (jid, modality, fname)) in [
+            ("job-thumb-img", "image", "out.png"),
+            ("job-thumb-vid", "video", "out.mp4"),
+            ("job-thumb-audio", "music", "speech.wav"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ts = (now + chrono::Duration::seconds(idx as i64)).to_rfc3339();
+            ledger_ref
+                .record_job_commit(crate::ledger::JobRecord {
+                    id: jid.into(),
+                    modality: modality.into(),
+                    node: "mac_local".into(),
+                    model: "test".into(),
+                    status: "succeeded".into(),
+                    created_at: ts.clone(),
+                    finished_at: Some(ts),
+                    duration_ms: Some(120),
+                    ttft_ms: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    tok_per_sec: None,
+                    rtf: None,
+                    peak_vram_mb: None,
+                    avg_power_w: None,
+                    gpu_seconds: None,
+                    estimated_cu: None,
+                    artifact_path: Some(format!("/api/artifacts/{jid}/{fname}")),
+                    summary: None,
+                    error: None,
+                    delivery_state: Some("local".into()),
+                    remote_handle: None,
+                    request_mode: None,
+                    queue_load_ms: None,
+                    first_visible_ms: None,
+                    output_chars: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Image ?thumb=1 produces valid cached .thumb-out.jpg < 1/10 size of 1024x1024 PNG
+        let img_resp = client
+            .get(format!(
+                "{base}/api/artifacts/job-thumb-img/out.png?thumb=1"
+            ))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(img_resp.status(), StatusCode::OK);
+        assert_eq!(
+            img_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            img_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, max-age=86400")
+        );
+        let thumb_bytes = img_resp.bytes().await.unwrap();
+        assert!(thumb_bytes.len() >= 3 && thumb_bytes[..3] == [0xFF, 0xD8, 0xFF]);
+        assert!(
+            thumb_bytes.len() * 10 < large_png.len(),
+            "thumbnail ({} bytes) must be < 1/10 original ({} bytes)",
+            thumb_bytes.len(),
+            large_png.len()
+        );
+        assert!(outputs_dir.join("job-thumb-img/.thumb-out.jpg").is_file());
+
+        // Dot-prefixed thumbnail is ignored by pick_primary_media_file_for_modality
+        assert_eq!(
+            artifacts::pick_primary_media_file_for_modality(
+                "image",
+                &[".thumb-out.jpg".into(), "out.png".into()]
+            )
+            .as_deref(),
+            Some("out.png")
+        );
+        assert_eq!(
+            artifacts::pick_primary_media_file_for_modality("image", &[".thumb-out.jpg".into()]),
+            None
+        );
+
+        // Video ?thumb=1 produces valid cached JPEG when real MP4 + ffmpeg available
+        if has_real_mp4 {
+            let vid_resp = client
+                .get(format!(
+                    "{base}/api/artifacts/job-thumb-vid/out.mp4?thumb=1"
+                ))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(vid_resp.status(), StatusCode::OK);
+            assert_eq!(
+                vid_resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("image/jpeg")
+            );
+            let vbytes = vid_resp.bytes().await.unwrap();
+            assert!(vbytes.len() >= 3 && vbytes[..3] == [0xFF, 0xD8, 0xFF]);
+            assert!(outputs_dir.join("job-thumb-vid/.thumb-out.jpg").is_file());
+        }
+
+        // Audio ?thumb=1 falls back gracefully to original file without 500
+        let audio_resp = client
+            .get(format!(
+                "{base}/api/artifacts/job-thumb-audio/speech.wav?thumb=1"
+            ))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(audio_resp.status(), StatusCode::OK);
+        assert_eq!(audio_resp.bytes().await.unwrap().as_ref(), wav_bytes);
+
+        // GET /api/gallery emits thumb_url for image and video only, omitting for audio/music
+        let gal: serde_json::Value = client
+            .get(format!("{base}/api/gallery?limit=10"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let items = gal["items"].as_array().unwrap();
+        let find_item = |id: &str| {
+            items
+                .iter()
+                .find(|it| it["job_id"].as_str() == Some(id))
+                .expect("expected gallery item")
+        };
+        let img_item = find_item("job-thumb-img");
+        assert_eq!(
+            img_item["media_url"].as_str(),
+            Some("/api/artifacts/job-thumb-img/out.png")
+        );
+        assert_eq!(
+            img_item["thumb_url"].as_str(),
+            Some("/api/artifacts/job-thumb-img/out.png?thumb=1")
+        );
+        let vid_item = find_item("job-thumb-vid");
+        assert_eq!(
+            vid_item["media_url"].as_str(),
+            Some("/api/artifacts/job-thumb-vid/out.mp4")
+        );
+        assert_eq!(
+            vid_item["thumb_url"].as_str(),
+            Some("/api/artifacts/job-thumb-vid/out.mp4?thumb=1")
+        );
+        let audio_item = find_item("job-thumb-audio");
+        assert_eq!(
+            audio_item["media_url"].as_str(),
+            Some("/api/artifacts/job-thumb-audio/speech.wav")
+        );
+        assert!(
+            audio_item
+                .get("thumb_url")
+                .and_then(|v| v.as_str())
+                .is_none(),
+            "audio/music gallery item must not emit thumb_url: {audio_item}"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ref_artifacts_enforces_security_boundaries_capability_guards_and_last_frame() {
+        let dir = std::env::temp_dir().join(format!("mira-gw-refart-{}", Uuid::new_v4()));
+        let outputs_dir = dir.join("outputs");
+        std::fs::create_dir_all(outputs_dir.join("job-ref-ok")).unwrap();
+        std::fs::create_dir_all(outputs_dir.join("job-thumb-only")).unwrap();
+        std::fs::create_dir_all(outputs_dir.join("job-vid-chain")).unwrap();
+
+        let small_png = build_test_rgb_png(32, 32);
+        std::fs::write(outputs_dir.join("job-ref-ok/out.png"), &small_png).unwrap();
+        let fake_jpeg = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+        std::fs::write(outputs_dir.join("job-ref-ok/.thumb-out.jpg"), fake_jpeg).unwrap();
+        // job-thumb-only has ONLY a derived .thumb-* file and NO original image
+        std::fs::write(outputs_dir.join("job-thumb-only/.thumb-out.jpg"), fake_jpeg).unwrap();
+
+        // 1. Direct resolution: valid image ref populates input_images_base64 with exact original PNG
+        let mut resolved_imgs: Vec<String> = Vec::new();
+        api_media::resolve_ref_artifacts_into_images(
+            &outputs_dir,
+            &[crate::wsl::ArtifactRef {
+                job_id: "job-ref-ok".into(),
+                filename: None,
+                role: Some("image".into()),
+            }],
+            None,
+            &mut resolved_imgs,
+        )
+        .await
+        .expect("valid original image artifact must resolve");
+        assert_eq!(resolved_imgs.len(), 1);
+        assert_eq!(
+            resolved_imgs[0],
+            api_media::encode_base64_standard(&small_png)
+        );
+
+        // Resolved request passes validation on capable remote_ssh node and fails on mac_local
+        let mut img_req: crate::wsl::ImageGenRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "restyle portrait",
+            "ref_artifacts": [{ "job_id": "job-ref-ok", "role": "image" }]
+        }))
+        .unwrap();
+        img_req.input_images_base64 = resolved_imgs.clone();
+        let ssh_decision = crate::router::RouteDecision {
+            target: crate::router::RouteTarget::RemoteSsh("wsl_cuda".into()),
+            used_fallback: false,
+            fallback_from: None,
+        };
+        assert!(api_media::validate_image_request_for_target(&img_req, &ssh_decision).is_ok());
+        let mac_decision = crate::router::RouteDecision {
+            target: crate::router::RouteTarget::MacLocal,
+            used_fallback: false,
+            fallback_from: None,
+        };
+        assert!(api_media::validate_image_request_for_target(&img_req, &mac_decision).is_err());
+
+        // Unconditional last_frame path/type guards
+        let err_wrong_type = artifacts::resolve_artifact_file_strict(
+            &outputs_dir,
+            "job-ref-ok",
+            Some("out.png"),
+            "last_frame",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_wrong_type.0, StatusCode::BAD_REQUEST);
+        let err_no_vid =
+            artifacts::resolve_artifact_file_strict(&outputs_dir, "job-ref-ok", None, "last_frame")
+                .await
+                .unwrap_err();
+        assert_eq!(err_no_vid.0, StatusCode::NOT_FOUND);
+        let err_trav =
+            artifacts::resolve_artifact_file_strict(&outputs_dir, "../escape", None, "last_frame")
+                .await
+                .unwrap_err();
+        assert_eq!(err_trav.0, StatusCode::BAD_REQUEST);
+
+        // Real last_frame extraction from tiny test MP4 when ffmpeg is available
+        let vid_path = outputs_dir.join("job-vid-chain/out.mp4");
+        let has_test_mp4 = if let Some(ffmpeg) = find_test_ffmpeg() {
+            let ok = std::process::Command::new(ffmpeg)
+                .args([
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=blue:s=64x64:d=0.3:r=10",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(&vid_path)
+                .status()
+                .is_ok_and(|s| s.success());
+            ok && vid_path.is_file()
+        } else {
+            false
+        };
+        if has_test_mp4 {
+            let mut last_frames = Vec::new();
+            api_media::resolve_ref_artifacts_into_images(
+                &outputs_dir,
+                &[crate::wsl::ArtifactRef {
+                    job_id: "job-vid-chain".into(),
+                    filename: None,
+                    role: Some("last_frame".into()),
+                }],
+                None,
+                &mut last_frames,
+            )
+            .await
+            .expect("last_frame extraction must succeed on valid mp4");
+            assert_eq!(last_frames.len(), 1);
+            // Base64 of PNG signature `\x89PNG\r\n\x1a\n` always starts with `iVBORw0KGgo`
+            assert!(
+                last_frames[0].starts_with("iVBORw0KGgo"),
+                "extracted last frame must be a valid PNG"
+            );
+        }
+
+        // 2. End-to-end HTTP checks on POST /api/images/generate and /api/videos/generate
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "test-refart-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.nodes.insert(
+            "mac_local".into(),
+            crate::config::NodeConfig {
+                enabled: true,
+                kind: crate::nodes::KIND_LOCAL_MAC.into(),
+                ..Default::default()
+            },
+        );
+
+        let state = make_test_state(&dir, cfg.clone(), dir.join("mira.toml"), None);
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Valid ref_artifact on mac_local -> resolved then rejected by MacLocal capability guard (400)
+        let resp_mac = client
+            .post(format!("{base}/api/images/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "prompt": "edit image",
+                "node": "mac_local",
+                "ref_artifacts": [{ "job_id": "job-ref-ok", "role": "image" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_mac.status(), StatusCode::BAD_REQUEST);
+        let body_mac = resp_mac.text().await.unwrap();
+        assert!(
+            body_mac.contains("reference image"),
+            "MacLocal capability guard must reject resolved ref_artifact: {body_mac}"
+        );
+
+        // Path traversal & dot-prefixed .thumb-* refs rejected with 400
+        for bad_ref in [
+            serde_json::json!({ "job_id": "../etc", "role": "image" }),
+            serde_json::json!({ "job_id": "job-ref-ok", "filename": "../secret.png", "role": "image" }),
+            serde_json::json!({ "job_id": "job-ref-ok", "filename": ".thumb-out.jpg", "role": "image" }),
+        ] {
+            let resp = client
+                .post(format!("{base}/api/images/generate"))
+                .bearer_auth(&cfg.server.api_key)
+                .json(&serde_json::json!({
+                    "prompt": "bad ref",
+                    "node": "mac_local",
+                    "ref_artifacts": [bad_ref]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "traversal/.thumb ref must return 400"
+            );
+        }
+
+        // Missing original (even when .thumb-* exists!) MUST return 404, NEVER substitute .thumb-*
+        for missing_ref in [
+            serde_json::json!({ "job_id": "job-thumb-only", "role": "image" }),
+            serde_json::json!({ "job_id": "job-does-not-exist", "role": "image" }),
+            serde_json::json!({ "job_id": "job-ref-ok", "filename": "missing.png", "role": "image" }),
+        ] {
+            let resp = client
+                .post(format!("{base}/api/images/generate"))
+                .bearer_auth(&cfg.server.api_key)
+                .json(&serde_json::json!({
+                    "prompt": "missing ref",
+                    "node": "mac_local",
+                    "ref_artifacts": [missing_ref]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "missing original artifact must return 404 (never fall back to .thumb-*)"
+            );
+        }
+
+        // Video endpoint with last_frame ref on mac_local also resolves and triggers capability guard (400)
+        if has_test_mp4 {
+            let resp_vid = client
+                .post(format!("{base}/api/videos/generate"))
+                .bearer_auth(&cfg.server.api_key)
+                .json(&serde_json::json!({
+                    "prompt": "continue scene",
+                    "node": "mac_local",
+                    "ref_artifacts": [{ "job_id": "job-vid-chain", "role": "last_frame" }]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp_vid.status(), StatusCode::BAD_REQUEST);
+            let body_vid = resp_vid.text().await.unwrap();
+            assert!(
+                body_vid.contains("reference image"),
+                "video MacLocal capability guard must reject resolved last_frame ref: {body_vid}"
+            );
+        }
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

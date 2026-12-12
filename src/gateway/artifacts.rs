@@ -18,6 +18,197 @@ use super::auth::{check_access, cors_headers, json_error};
 #[derive(Deserialize)]
 pub(crate) struct ArtifactQuery {
     format: Option<String>,
+    thumb: Option<String>,
+}
+
+const MAX_REF_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn is_truthy_param(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+pub(crate) fn is_thumbnailable_media_filename(filename: &str) -> bool {
+    let Some(ext) = filename_ext_lower(filename) else {
+        return false;
+    };
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "mp4" | "webm" | "mov" | "mkv"
+    )
+}
+
+fn sanitize_thumb_stem(filename: &str) -> String {
+    let stem = StdPath::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("artifact");
+    let safe: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = safe.trim_matches('_');
+    if trimmed.is_empty() {
+        "artifact".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+async fn is_nonempty_jpeg(path: &StdPath) -> bool {
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return false;
+    };
+    let mut head = [0u8; 3];
+    file.read_exact(&mut head).await.is_ok() && has_valid_media_magic("jpg", &head)
+}
+
+async fn generate_image_thumb(canon_src: &StdPath, tmp: &StdPath) -> Result<(), String> {
+    if StdPath::new("/usr/bin/sips").is_file() {
+        let out = Command::new("/usr/bin/sips")
+            .args([
+                "-s",
+                "format",
+                "jpeg",
+                "-s",
+                "formatOptions",
+                "78",
+                "-Z",
+                "512",
+            ])
+            .arg(canon_src)
+            .arg("--out")
+            .arg(tmp)
+            .output()
+            .await;
+        if let Ok(o) = out
+            && o.status.success()
+            && is_nonempty_jpeg(tmp).await
+        {
+            return Ok(());
+        }
+        let _ = tokio::fs::remove_file(tmp).await;
+    }
+
+    let out = Command::new(resolve_ffmpeg_bin())
+        .args(["-y", "-v", "error", "-i"])
+        .arg(canon_src)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale='min(512,iw)':'min(512,ih)':force_original_aspect_ratio=decrease",
+            "-q:v",
+            "4",
+        ])
+        .arg(tmp)
+        .output()
+        .await
+        .map_err(|err| format!("failed to spawn ffmpeg for image thumbnail: {err}"))?;
+    if out.status.success() && is_nonempty_jpeg(tmp).await {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let _ = tokio::fs::remove_file(tmp).await;
+    Err(format!("ffmpeg image thumbnail failed: {stderr}"))
+}
+
+async fn generate_video_thumb(canon_src: &StdPath, tmp: &StdPath) -> Result<(), String> {
+    let ffmpeg = resolve_ffmpeg_bin();
+    for seek in ["0.2", "0"] {
+        let out = Command::new(ffmpeg)
+            .args(["-y", "-v", "error", "-ss", seek, "-i"])
+            .arg(canon_src)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale='min(512,iw)':-2",
+                "-q:v",
+                "4",
+            ])
+            .arg(tmp)
+            .output()
+            .await;
+        match out {
+            Ok(o) if o.status.success() && is_nonempty_jpeg(tmp).await => {
+                return Ok(());
+            }
+            Ok(_) | Err(_) => {
+                let _ = tokio::fs::remove_file(tmp).await;
+            }
+        }
+    }
+    Err("ffmpeg video poster thumbnail failed".to_string())
+}
+
+/// Lazily generate and cache a dot-prefixed `.thumb-{safe_stem}.jpg` thumbnail inside `job_dir`,
+/// protected by singleflight lock in `AppState::transcode_locks`.
+async fn ensure_artifact_thumbnail(
+    state: &AppState,
+    job_id: &str,
+    filename: &str,
+    canon_src: &StdPath,
+    job_dir: &StdPath,
+) -> Result<PathBuf, String> {
+    let src_ext = canon_src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_image = matches!(src_ext.as_str(), "png" | "jpg" | "jpeg" | "webp");
+    let is_video = matches!(src_ext.as_str(), "mp4" | "webm" | "mov" | "mkv");
+    if !is_image && !is_video {
+        return Err(format!("thumbnails unsupported for '.{src_ext}'"));
+    }
+
+    let safe_stem = sanitize_thumb_stem(filename);
+    let cached = job_dir.join(format!(".thumb-{safe_stem}.jpg"));
+    if is_nonempty_jpeg(&cached).await {
+        return Ok(cached);
+    }
+
+    let lock = {
+        let mut locks = state.transcode_locks.lock();
+        locks.retain(|_, v| Arc::strong_count(v) > 1);
+        Arc::clone(
+            locks
+                .entry((job_id.to_string(), filename.to_string(), "thumb"))
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+    let _flight_guard = lock.lock().await;
+    if is_nonempty_jpeg(&cached).await {
+        return Ok(cached);
+    }
+
+    let tmp = job_dir.join(format!(
+        ".tmp-thumb-{}.jpg",
+        &Uuid::new_v4().to_string()[..8]
+    ));
+    let gen_res = if is_image {
+        generate_image_thumb(canon_src, &tmp).await
+    } else {
+        generate_video_thumb(canon_src, &tmp).await
+    };
+    if let Err(err) = gen_res {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(err);
+    }
+    if let Err(err) = tokio::fs::rename(&tmp, &cached).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        if !is_nonempty_jpeg(&cached).await {
+            return Err(format!("failed to commit thumbnail cache: {err}"));
+        }
+    }
+    Ok(cached)
 }
 
 enum ByteRangeParse {
@@ -305,6 +496,35 @@ pub(crate) async fn api_serve_artifact(
             &headers,
         )
         .await;
+    }
+
+    if is_truthy_param(q.thumb.as_deref()) {
+        match ensure_artifact_thumbnail(&state, &job_id, &filename, &canon_src, &job_dir).await {
+            Ok(thumb_path) => {
+                let mut resp = serve_file_streaming(
+                    &thumb_path,
+                    Some(HeaderValue::from_static("image/jpeg")),
+                    None,
+                    &headers,
+                )
+                .await;
+                if resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT {
+                    resp.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("private, max-age=86400"),
+                    );
+                }
+                return resp;
+            }
+            Err(err) => {
+                tracing::debug!(
+                    job_id = %job_id,
+                    filename = %filename,
+                    error = %err,
+                    "thumbnail unavailable; falling back to original artifact"
+                );
+            }
+        }
     }
 
     let mime = mime_guess::from_path(&canon_src).first_or_octet_stream();
@@ -707,6 +927,264 @@ fn is_non_media_modality(modality: &str) -> bool {
 
 fn is_safe_path_segment(s: &str) -> bool {
     !s.is_empty() && !s.contains("..") && !s.contains('/') && !s.contains('\\')
+}
+
+/// Strictly resolve an original artifact inside `outputs_dir/{job_id}` for cross-modal chaining.
+/// Rejects path traversal (`..`, `/`, `\`), dot-prefixed derived files (`.thumb-*`), symlinks
+/// escaping `outputs_dir`, wrong-modality files, and corrupt/empty files. Never substitutes `.thumb-*`.
+pub(crate) async fn resolve_artifact_file_strict(
+    outputs_dir: &StdPath,
+    job_id: &str,
+    filename_opt: Option<&str>,
+    expected_role: &str,
+) -> Result<PathBuf, (StatusCode, String)> {
+    if !is_safe_path_segment(job_id) || job_id.starts_with('.') || job_id.contains('\0') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("invalid artifact job_id '{job_id}'"),
+        ));
+    }
+    let role_trimmed = expected_role.trim().to_ascii_lowercase();
+    let role = if role_trimmed.is_empty() {
+        "image"
+    } else {
+        role_trimmed.as_str()
+    };
+    if !matches!(role, "image" | "last_frame") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "unsupported ref_artifact role '{expected_role}'; expected 'image' or 'last_frame'"
+            ),
+        ));
+    }
+
+    let explicit_filename = filename_opt.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(fname) = explicit_filename {
+        if !is_safe_path_segment(fname) || fname.contains('\0') {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("invalid artifact filename '{fname}'"),
+            ));
+        }
+        if fname.starts_with('.') {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "hidden or thumbnail artifact '{fname}' cannot be used as a reference source"
+                ),
+            ));
+        }
+    }
+
+    let canon_root = tokio::fs::canonicalize(outputs_dir).await.map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("artifact job '{job_id}' not found"),
+        )
+    })?;
+    let canon_job_dir = tokio::fs::canonicalize(outputs_dir.join(job_id))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("artifact job '{job_id}' not found"),
+            )
+        })?;
+    if !canon_job_dir.starts_with(&canon_root) || canon_job_dir == canon_root {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("artifact job '{job_id}' escapes outputs directory"),
+        ));
+    }
+    if !tokio::fs::metadata(&canon_job_dir)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("artifact job '{job_id}' directory not found"),
+        ));
+    }
+
+    if let Some(fname) = explicit_filename {
+        let canon_src = tokio::fs::canonicalize(canon_job_dir.join(fname))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("artifact '{job_id}/{fname}' not found"),
+                )
+            })?;
+        if !canon_src.starts_with(&canon_job_dir) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("artifact '{job_id}/{fname}' escapes job directory"),
+            ));
+        }
+        if !tokio::fs::metadata(&canon_src)
+            .await
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+        {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("artifact '{job_id}/{fname}' is not a regular file"),
+            ));
+        }
+        let ext = filename_ext_lower(fname).unwrap_or_default();
+        if role == "last_frame" {
+            if video_ext_rank(&ext).is_none() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("role 'last_frame' requires a video artifact, got '{fname}'"),
+                ));
+            }
+        } else if image_ext_rank(&ext).is_none() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("role 'image' requires an image artifact, got '{fname}'"),
+            ));
+        }
+        let check_path = canon_src.clone();
+        let valid = tokio::task::spawn_blocking(move || is_valid_media_file(&check_path))
+            .await
+            .unwrap_or(false);
+        if !valid {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("artifact '{job_id}/{fname}' is empty or corrupted"),
+            ));
+        }
+        return Ok(canon_src);
+    }
+
+    let modality = if role == "last_frame" {
+        "video"
+    } else {
+        "image"
+    };
+    let dir_scan = canon_job_dir.clone();
+    let picked = tokio::task::spawn_blocking(move || {
+        if let Some(valid) = pick_valid_primary_media_file(modality, &dir_scan) {
+            return Ok(valid);
+        }
+        let has_corrupt_original = std::fs::read_dir(&dir_scan)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .filter_map(|e| e.file_name().to_str().map(ToString::to_string))
+            .any(|name| media_rank_for_modality(modality, &name).is_some());
+        Err(has_corrupt_original)
+    })
+    .await
+    .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+
+    let fname = match picked {
+        Ok(name) => name,
+        Err(true) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("original {modality} artifact for job '{job_id}' is empty or corrupted"),
+            ));
+        }
+        Err(false) => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("original {modality} artifact for job '{job_id}' not found"),
+            ));
+        }
+    };
+
+    let canon_src = tokio::fs::canonicalize(canon_job_dir.join(&fname))
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("artifact '{job_id}/{fname}' not found"),
+            )
+        })?;
+    if !canon_src.starts_with(&canon_job_dir) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("artifact '{job_id}/{fname}' escapes job directory"),
+        ));
+    }
+    Ok(canon_src)
+}
+
+/// Extract the final frame of a video artifact as a base64-encoded PNG using `ffmpeg`.
+pub(crate) async fn extract_video_last_frame_png_base64(
+    video_path: &StdPath,
+) -> Result<String, String> {
+    let ffmpeg = resolve_ffmpeg_bin();
+    let mut last_err = String::new();
+    for seek_args in [["-sseof", "-0.15"], ["-ss", "0"]] {
+        let out = Command::new(ffmpeg)
+            .args(["-v", "error"])
+            .args(seek_args)
+            .arg("-i")
+            .arg(video_path)
+            .args([
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "pipe:1",
+            ])
+            .output()
+            .await
+            .map_err(|err| format!("failed to execute ffmpeg for last_frame extraction: {err}"))?;
+        if out.status.success() && is_valid_media_bytes("frame.png", &out.stdout) {
+            return Ok(super::api_media::encode_base64_standard(&out.stdout));
+        }
+        last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    }
+    if last_err.is_empty() {
+        Err(format!(
+            "ffmpeg failed extracting last frame from {}",
+            video_path.display()
+        ))
+    } else {
+        Err(format!(
+            "ffmpeg failed extracting last frame from {}: {last_err}",
+            video_path.display()
+        ))
+    }
+}
+
+/// Read an original image artifact (capped at 32 MB) and encode as standard base64.
+pub(crate) async fn encode_image_file_as_base64(path: &StdPath) -> Result<String, String> {
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|err| format!("failed to stat reference image: {err}"))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err("reference image file is empty or invalid".to_string());
+    }
+    if meta.len() > MAX_REF_IMAGE_BYTES {
+        return Err(format!(
+            "reference image exceeds {} MB size limit",
+            MAX_REF_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|err| format!("failed to read reference image: {err}"))?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image.png");
+    if !is_valid_media_bytes(fname, &bytes) {
+        return Err(format!(
+            "reference image '{fname}' has invalid or corrupt header"
+        ));
+    }
+    Ok(super::api_media::encode_base64_standard(&bytes))
 }
 
 /// Read-only compatibility resolver for historical SQLite `JobRecord` rows.

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
@@ -98,6 +98,15 @@ pub fn is_ref2v_model(model: &str) -> bool {
     low.contains("ref2v") || low.contains("r2v")
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactRef {
+    pub job_id: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>, // "image" (default) | "last_frame"
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImageGenRequest {
     pub prompt: String,
@@ -128,6 +137,8 @@ pub struct ImageGenRequest {
     pub input_image_base64: Option<String>,
     #[serde(default)]
     pub input_images_base64: Vec<String>,
+    #[serde(default)]
+    pub ref_artifacts: Vec<ArtifactRef>,
     #[serde(default)]
     pub strength: Option<f32>,
     #[serde(default)]
@@ -265,6 +276,8 @@ pub struct VideoGenRequest {
     pub input_image_base64: Option<String>,
     #[serde(default)]
     pub input_images_base64: Vec<String>,
+    #[serde(default)]
+    pub ref_artifacts: Vec<ArtifactRef>,
     #[serde(default)]
     pub input_audio_base64: Option<String>,
     #[serde(default)]
@@ -2816,6 +2829,7 @@ mod tests {
                     lora_scale: 1.0,
                     input_image_base64: None,
                     input_images_base64: Vec::new(),
+                    ref_artifacts: Vec::new(),
                     strength: None,
                     encoder: None,
                     response_format: None,
@@ -2919,6 +2933,7 @@ mod tests {
                     lora_scale: 1.0,
                     input_image_base64: None,
                     input_images_base64: Vec::new(),
+                    ref_artifacts: Vec::new(),
                     strength: None,
                     encoder: None,
                     response_format: None,

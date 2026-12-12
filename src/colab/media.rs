@@ -2162,6 +2162,7 @@ mod tests {
             lora_scale: 1.0,
             input_image_base64: None,
             input_images_base64: vec!["SGVsbG8=".to_string()],
+            ref_artifacts: Vec::new(),
             strength: None,
             encoder: None,
             response_format: None,

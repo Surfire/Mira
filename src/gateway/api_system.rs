@@ -40,11 +40,23 @@ pub(crate) struct UpdateCheckQuery {
     force: Option<bool>,
 }
 
+#[derive(Deserialize, Default)]
+pub(crate) struct HealthQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
 pub(crate) async fn health_handler(
     State(state): State<Arc<AppState>>,
+    Query(q): Query<HealthQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let snap = state.arbiter.health_snapshot(true).await;
+    let force = q
+        .refresh
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let snap = state.arbiter.health_snapshot(force).await;
     json_with_cors(
         &headers,
         StatusCode::OK,

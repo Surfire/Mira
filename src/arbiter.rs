@@ -3,6 +3,8 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_SPLASH_LOG_BYTES: u64 = 10 * 1024 * 1024;
@@ -460,8 +462,13 @@ pub struct Arbiter {
     logs_dir: Mutex<PathBuf>,
     http: reqwest::Client,
     inner: Mutex<ArbiterInner>,
+    scan_lock: AsyncMutex<()>,
     switch_lock: AsyncMutex<()>,
     children: AsyncMutex<HashMap<String, Child>>,
+    #[cfg(test)]
+    test_scan_count: AtomicUsize,
+    #[cfg(test)]
+    test_scan_delay_ms: AtomicU64,
 }
 
 impl Arbiter {
@@ -494,8 +501,13 @@ impl Arbiter {
                 #[cfg(test)]
                 test_catalog_override: None,
             }),
+            scan_lock: AsyncMutex::new(()),
             switch_lock: AsyncMutex::new(()),
             children: AsyncMutex::new(HashMap::new()),
+            #[cfg(test)]
+            test_scan_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_scan_delay_ms: AtomicU64::new(0),
         });
         arbiter.refresh_models_sync(true);
         arbiter
@@ -509,15 +521,54 @@ impl Arbiter {
         *self.logs_dir.lock() = dir;
     }
 
+    fn cache_ttl_for(&self, is_empty: bool) -> Duration {
+        let base = self.cfg.scan_ttl_secs.max(1);
+        let secs = if is_empty { base.min(5) } else { base };
+        Duration::from_secs(secs)
+    }
+
+    fn cached_catalog_if_fresh(&self) -> Option<(BTreeMap<String, ModelSpec>, Vec<String>)> {
+        let guard = self.inner.lock();
+        let ttl = self.cache_ttl_for(guard.specs.is_empty());
+        if guard.last_scan.is_some_and(|t| t.elapsed() < ttl) {
+            Some((guard.specs.clone(), guard.ordered_ids.clone()))
+        } else {
+            None
+        }
+    }
+
+    fn apply_catalog_scan(
+        &self,
+        specs: BTreeMap<String, ModelSpec>,
+        ordered_ids: Vec<String>,
+        skipped: Vec<SkippedModel>,
+    ) -> (BTreeMap<String, ModelSpec>, Vec<String>) {
+        let mut guard = self.inner.lock();
+        let prev_specs = std::mem::replace(&mut guard.specs, specs.clone());
+        let _removed = guard.core.sync_catalog(&ordered_ids);
+        for (id, spec) in prev_specs {
+            if guard.core.retiring.contains(&id) {
+                guard.retiring_specs.insert(id, spec);
+            }
+        }
+        guard.prune_retiring_specs();
+        guard.ordered_ids = ordered_ids.clone();
+        guard.skipped = skipped;
+        guard.last_scan = Some(Instant::now());
+        (specs, ordered_ids)
+    }
+
     pub fn refresh_models_sync(&self, force: bool) -> (BTreeMap<String, ModelSpec>, Vec<String>) {
-        let ttl = Duration::from_secs(self.cfg.scan_ttl_secs.max(1));
+        if !force && let Some(cached) = self.cached_catalog_if_fresh() {
+            return cached;
+        }
+
+        #[cfg(test)]
         {
-            let guard = self.inner.lock();
-            if !force
-                && !guard.specs.is_empty()
-                && guard.last_scan.map(|t| t.elapsed() < ttl).unwrap_or(false)
-            {
-                return (guard.specs.clone(), guard.ordered_ids.clone());
+            self.test_scan_count.fetch_add(1, Ordering::SeqCst);
+            let delay_ms = self.test_scan_delay_ms.load(Ordering::SeqCst);
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
             }
         }
 
@@ -528,35 +579,64 @@ impl Arbiter {
         };
         #[cfg(test)]
         if let Some((specs, ordered_ids)) = test_override {
-            let mut guard = self.inner.lock();
-            let prev_specs = std::mem::replace(&mut guard.specs, specs.clone());
-            let _removed = guard.core.sync_catalog(&ordered_ids);
-            for (id, spec) in prev_specs {
-                if guard.core.retiring.contains(&id) {
-                    guard.retiring_specs.insert(id, spec);
-                }
-            }
-            guard.prune_retiring_specs();
-            guard.ordered_ids = ordered_ids.clone();
-            guard.skipped = Vec::new();
-            guard.last_scan = Some(Instant::now());
-            return (specs, ordered_ids);
+            return self.apply_catalog_scan(specs, ordered_ids, Vec::new());
         }
 
         let res = discover_models(&self.models_root, &self.hf_cache);
-        let mut guard = self.inner.lock();
-        let prev_specs = std::mem::replace(&mut guard.specs, res.specs.clone());
-        let _removed = guard.core.sync_catalog(&res.ordered_ids);
-        for (id, spec) in prev_specs {
-            if guard.core.retiring.contains(&id) {
-                guard.retiring_specs.insert(id, spec);
+        self.apply_catalog_scan(res.specs, res.ordered_ids, res.skipped)
+    }
+
+    /// Coalesced, non-blocking async model discovery.
+    /// Concurrent callers share a single off-Tokio-worker `spawn_blocking` disk scan via `scan_lock`.
+    pub async fn refresh_models_async(
+        &self,
+        force: bool,
+    ) -> (BTreeMap<String, ModelSpec>, Vec<String>) {
+        if !force && let Some(cached) = self.cached_catalog_if_fresh() {
+            return cached;
+        }
+
+        let _scan_guard = self.scan_lock.lock().await;
+        if !force && let Some(cached) = self.cached_catalog_if_fresh() {
+            return cached;
+        }
+
+        let models_root = self.models_root.clone();
+        let hf_cache = self.hf_cache.clone();
+        #[cfg(test)]
+        let (test_override, delay_ms) = {
+            self.test_scan_count.fetch_add(1, Ordering::SeqCst);
+            let guard = self.inner.lock();
+            (
+                guard.test_catalog_override.clone(),
+                self.test_scan_delay_ms.load(Ordering::SeqCst),
+            )
+        };
+
+        let scanned = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            {
+                if delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+                if let Some((specs, ordered_ids)) = test_override {
+                    return (specs, ordered_ids, Vec::new());
+                }
+            }
+            let res = discover_models(&models_root, &hf_cache);
+            (res.specs, res.ordered_ids, res.skipped)
+        })
+        .await;
+
+        match scanned {
+            Ok((specs, ordered_ids, skipped)) => {
+                self.apply_catalog_scan(specs, ordered_ids, skipped)
+            }
+            Err(err) => {
+                warn!(%err, "background model discovery task failed; returning cached catalog");
+                self.current_specs()
             }
         }
-        guard.prune_retiring_specs();
-        guard.ordered_ids = res.ordered_ids.clone();
-        guard.skipped = res.skipped;
-        guard.last_scan = Some(Instant::now());
-        (res.specs, res.ordered_ids)
     }
 
     pub fn current_specs(&self) -> (BTreeMap<String, ModelSpec>, Vec<String>) {
@@ -606,14 +686,24 @@ impl Arbiter {
         None
     }
 
+    pub(crate) fn lookup_spec_cached(&self, model: &str) -> Option<ModelSpec> {
+        let guard = self.inner.lock();
+        Self::lookup_spec_in(&guard.specs, model)
+    }
+
     pub fn resolve_spec(&self, model: &str) -> Option<ModelSpec> {
-        {
-            let guard = self.inner.lock();
-            if let Some(spec) = Self::lookup_spec_in(&guard.specs, model) {
-                return Some(spec);
-            }
+        if let Some(spec) = self.lookup_spec_cached(model) {
+            return Some(spec);
         }
         let (specs, _) = self.refresh_models_sync(true);
+        Self::lookup_spec_in(&specs, model)
+    }
+
+    pub async fn resolve_spec_async(&self, model: &str) -> Option<ModelSpec> {
+        if let Some(spec) = self.lookup_spec_cached(model) {
+            return Some(spec);
+        }
+        let (specs, _) = self.refresh_models_async(true).await;
         Self::lookup_spec_in(&specs, model)
     }
 
@@ -886,11 +976,11 @@ impl Arbiter {
         }
 
         let _switch = self.switch_lock.lock().await;
-        let (specs, _) = self.refresh_models_sync(force_check);
+        let (specs, _) = self.refresh_models_async(force_check).await;
         let spec = match specs.get(model).cloned() {
             Some(s) => s,
             None => {
-                let (specs2, _) = self.refresh_models_sync(true);
+                let (specs2, _) = self.refresh_models_async(true).await;
                 specs2
                     .get(model)
                     .cloned()
@@ -1112,8 +1202,8 @@ impl Arbiter {
         Ok(spec)
     }
 
-    pub async fn model_snapshots(&self, force_refresh: bool) -> Vec<ModelStatusSnapshot> {
-        let (specs, ordered_ids) = self.refresh_models_sync(force_refresh);
+    pub async fn model_snapshots_async(&self, force: bool) -> Vec<ModelStatusSnapshot> {
+        let (specs, ordered_ids) = self.refresh_models_async(force).await;
         let targets: Vec<ModelSpec> = ordered_ids
             .into_iter()
             .filter_map(|id| specs.get(&id).cloned())
@@ -1151,11 +1241,22 @@ impl Arbiter {
         out
     }
 
+    pub async fn model_snapshots(&self, force_refresh: bool) -> Vec<ModelStatusSnapshot> {
+        self.model_snapshots_async(force_refresh).await
+    }
+
     pub async fn health_snapshot(&self, force_refresh: bool) -> HealthSnapshot {
-        let snaps = self.model_snapshots(force_refresh).await;
-        let skipped = {
+        let snaps = self.model_snapshots_async(force_refresh).await;
+        let (skipped, default_model) = {
             let guard = self.inner.lock();
-            guard.skipped.clone()
+            let default_model = if let Some(pref) = &self.cfg.default_model
+                && guard.specs.contains_key(pref)
+            {
+                Some(pref.clone())
+            } else {
+                guard.ordered_ids.first().cloned()
+            };
+            (guard.skipped.clone(), default_model)
         };
         let mut models = BTreeMap::new();
         let mut model_states = BTreeMap::new();
@@ -1178,7 +1279,7 @@ impl Arbiter {
             status: "ok",
             engine: self.cfg.engine.clone(),
             adaptive: true,
-            default_model: self.default_model(),
+            default_model,
             max_hot: self.cfg.max_hot,
             models,
             model_states,
@@ -1245,6 +1346,27 @@ impl Arbiter {
     pub(crate) fn test_retiring_spec_present(&self, model: &str) -> bool {
         let guard = self.inner.lock();
         guard.retiring_specs.contains_key(model)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_scan_count(&self) -> usize {
+        self.test_scan_count.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_test_scan_count(&self) {
+        self.test_scan_count.store(0, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_scan_delay_ms(&self, ms: u64) {
+        self.test_scan_delay_ms.store(ms, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_last_scan(&self, ts: Option<Instant>) {
+        let mut guard = self.inner.lock();
+        guard.last_scan = ts;
     }
 }
 
@@ -1984,5 +2106,58 @@ mod tests {
         assert_eq!(arbiter.test_residency_state(&spec.model_id), None);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn discovery_coalesces_concurrent_async_scans_and_honors_empty_dir_short_ttl() {
+        let arbiter = make_test_arbiter(2, Vec::new(), "off");
+        // Arbiter::new ran the initial scan once.
+        assert_eq!(arbiter.test_scan_count(), 1);
+        arbiter.reset_test_scan_count();
+
+        // Empty models dir must honor the short TTL (<=5s) instead of rescanning every call.
+        let (specs_sync, _) = arbiter.refresh_models_sync(false);
+        assert!(specs_sync.is_empty());
+        let (specs_async, _) = arbiter.refresh_models_async(false).await;
+        assert!(specs_async.is_empty());
+        assert_eq!(
+            arbiter.test_scan_count(),
+            0,
+            "empty models dir within short TTL must not rescan disk"
+        );
+
+        // Once short TTL (5s) expires, concurrent refresh_models_async(false) calls coalesce into ONE scan.
+        arbiter.set_test_last_scan(Some(Instant::now() - Duration::from_secs(6)));
+        arbiter.set_test_scan_delay_ms(60);
+        let concurrent = join_all((0..8).map(|_| arbiter.refresh_models_async(false))).await;
+        assert_eq!(concurrent.len(), 8);
+        assert_eq!(
+            arbiter.test_scan_count(),
+            1,
+            "8 concurrent async discovery callers must coalesce onto a single scan"
+        );
+
+        // Explicit force=true triggers an immediate rescan.
+        arbiter.set_test_scan_delay_ms(0);
+        let _ = arbiter.refresh_models_async(true).await;
+        assert_eq!(arbiter.test_scan_count(), 2);
+
+        // Non-empty catalog honors full scan_ttl_secs (60s), not just the 5s empty-dir TTL.
+        let spec = make_mock_spec("test/cached-model", 18999);
+        let mut specs = BTreeMap::new();
+        specs.insert(spec.model_id.clone(), spec.clone());
+        arbiter.set_test_catalog_deferred(specs, vec![spec.model_id.clone()]);
+        let (loaded_specs, _) = arbiter.refresh_models_async(true).await;
+        assert_eq!(loaded_specs.len(), 1);
+        assert_eq!(arbiter.test_scan_count(), 3);
+
+        arbiter.set_test_last_scan(Some(Instant::now() - Duration::from_secs(10)));
+        let (cached_specs, _) = arbiter.refresh_models_async(false).await;
+        assert_eq!(cached_specs.len(), 1);
+        assert_eq!(
+            arbiter.test_scan_count(),
+            3,
+            "non-empty catalog within full scan_ttl_secs must remain cached"
+        );
     }
 }

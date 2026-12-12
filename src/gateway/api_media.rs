@@ -25,14 +25,16 @@ use crate::nodes::{
 use crate::router::{CapabilityRouter, RouteDecision, RouteModality, RouteTarget};
 use crate::voice::SpeechRequest;
 use crate::wsl::{
-    ImageGenRequest, VideoGenRequest, WorkflowRunRequest, WslRemoteFetchError, is_ref2v_model,
-    is_wsl_h3_model, resolve_wsl_image_defaults,
+    ArtifactRef, ImageGenRequest, VideoGenRequest, WorkflowRunRequest, WslRemoteFetchError,
+    is_ref2v_model, is_wsl_h3_model, resolve_wsl_image_defaults,
 };
 
 use super::AppState;
 use super::artifacts::{
-    AudioExportFormat, collect_job_artifacts, ensure_transcoded_audio, is_valid_media_bytes,
-    pick_primary_media_url, pick_valid_primary_media_file, resolve_job_artifact_readonly,
+    AudioExportFormat, collect_job_artifacts, encode_image_file_as_base64, ensure_transcoded_audio,
+    extract_video_last_frame_png_base64, is_thumbnailable_media_filename, is_valid_media_bytes,
+    pick_primary_media_url, pick_valid_primary_media_file, resolve_artifact_file_strict,
+    resolve_job_artifact_readonly,
 };
 use super::auth::{check_access, cors_headers, json_error, json_with_cors};
 use super::error::MiraError;
@@ -479,78 +481,162 @@ fn resolve_video_model_for_target(
     }
 }
 
+const MAX_REF_ARTIFACTS: usize = 16;
+
+pub(crate) async fn resolve_ref_artifacts_into_images(
+    outputs_dir: &std::path::Path,
+    ref_artifacts: &[ArtifactRef],
+    input_image_base64: Option<&str>,
+    input_images_base64: &mut Vec<String>,
+) -> Result<(), (StatusCode, String)> {
+    if ref_artifacts.is_empty() {
+        return Ok(());
+    }
+    if ref_artifacts.len() > MAX_REF_ARTIFACTS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("too many ref_artifacts (max {MAX_REF_ARTIFACTS})"),
+        ));
+    }
+    for r in ref_artifacts {
+        let role = r
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("image");
+        let path =
+            resolve_artifact_file_strict(outputs_dir, &r.job_id, r.filename.as_deref(), role)
+                .await?;
+        let b64 = match role.to_ascii_lowercase().as_str() {
+            "last_frame" => extract_video_last_frame_png_base64(&path)
+                .await
+                .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?,
+            _ => encode_image_file_as_base64(&path)
+                .await
+                .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?,
+        };
+        let dup_primary = input_image_base64.map(str::trim).is_some_and(|p| p == b64);
+        let dup_list = input_images_base64
+            .iter()
+            .any(|existing| existing.trim() == b64);
+        if !dup_primary && !dup_list {
+            input_images_base64.push(b64);
+        }
+    }
+    Ok(())
+}
+
 async fn dispatch_image_job_with_warnings(
     state: &AppState,
-    req: ImageGenRequest,
-) -> anyhow::Result<(String, Vec<String>)> {
+    mut req: ImageGenRequest,
+) -> Result<(String, Vec<String>), (StatusCode, String)> {
     if req.prompt.trim().is_empty() {
-        return Err(anyhow::anyhow!("prompt must not be empty"));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "prompt must not be empty".to_string(),
+        ));
     }
+    resolve_ref_artifacts_into_images(
+        &state.outputs_dir,
+        &req.ref_artifacts,
+        req.input_image_base64.as_deref(),
+        &mut req.input_images_base64,
+    )
+    .await?;
     let decision = resolve_route_with_health(
         state,
         RouteModality::Image,
         req.node.as_deref(),
         req.model.as_deref(),
     )
-    .await?;
-    validate_image_request_for_target(&req, &decision)?;
+    .await
+    .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
+    validate_image_request_for_target(&req, &decision)
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
     let cfg = state.cfg_snapshot();
     let (resolved_model, resolved_steps) = resolve_image_model_and_steps(&cfg, &decision, &req);
     let warnings = req.collect_guardrail_warnings(&resolved_model, resolved_steps);
-    let job_id = match decision.target {
-        RouteTarget::Colab(node_id) => state.colab.spawn_image_job_on_node(Some(&node_id), req)?,
-        RouteTarget::MacLocal => {
-            let (width, height) = req.resolved_dimensions();
-            state.mac_mlx.spawn_image_job(
-                req.prompt,
-                req.model,
-                width,
-                height,
-                req.steps.unwrap_or(8),
-                req.seed,
-            )?
-        }
-        RouteTarget::RemoteSsh(node_id) => {
-            state.wsl.spawn_image_job_on_node(Some(&node_id), req)?
-        }
-    };
+    let job_id =
+        match decision.target {
+            RouteTarget::Colab(node_id) => state
+                .colab
+                .spawn_image_job_on_node(Some(&node_id), req)
+                .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?,
+            RouteTarget::MacLocal => {
+                let (width, height) = req.resolved_dimensions();
+                state
+                    .mac_mlx
+                    .spawn_image_job(
+                        req.prompt,
+                        req.model,
+                        width,
+                        height,
+                        req.steps.unwrap_or(8),
+                        req.seed,
+                    )
+                    .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?
+            }
+            RouteTarget::RemoteSsh(node_id) => state
+                .wsl
+                .spawn_image_job_on_node(Some(&node_id), req)
+                .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?,
+        };
     Ok((job_id, warnings))
 }
 
 pub(crate) async fn dispatch_image_job(
     state: &AppState,
     req: ImageGenRequest,
-) -> anyhow::Result<String> {
+) -> Result<String, (StatusCode, String)> {
     let (job_id, _) = dispatch_image_job_with_warnings(state, req).await?;
     Ok(job_id)
 }
 
 pub(crate) async fn dispatch_video_job(
     state: &AppState,
-    req: VideoGenRequest,
-) -> anyhow::Result<String> {
+    mut req: VideoGenRequest,
+) -> Result<String, (StatusCode, String)> {
+    resolve_ref_artifacts_into_images(
+        &state.outputs_dir,
+        &req.ref_artifacts,
+        req.input_image_base64.as_deref(),
+        &mut req.input_images_base64,
+    )
+    .await?;
     let decision = resolve_route_with_health(
         state,
         RouteModality::Video,
         req.node.as_deref(),
         req.model.as_deref(),
     )
-    .await?;
+    .await
+    .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
     let cfg = state.cfg_snapshot();
     let resolved_model = resolve_video_model_for_target(&cfg, &decision, req.model.as_deref());
-    validate_video_request_for_target(&req, &decision, &resolved_model, &cfg.nodes)?;
+    validate_video_request_for_target(&req, &decision, &resolved_model, &cfg.nodes)
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
     match decision.target {
-        RouteTarget::Colab(node_id) => state.colab.spawn_video_job_on_node(Some(&node_id), req),
-        RouteTarget::MacLocal => state.mac_mlx.spawn_video_job(
-            req.prompt,
-            req.model,
-            req.width.unwrap_or(1280),
-            req.height.unwrap_or(704),
-            req.num_frames.unwrap_or(49),
-            req.steps.unwrap_or(24),
-            req.seed,
-        ),
-        RouteTarget::RemoteSsh(node_id) => state.wsl.spawn_video_job_on_node(Some(&node_id), req),
+        RouteTarget::Colab(node_id) => state
+            .colab
+            .spawn_video_job_on_node(Some(&node_id), req)
+            .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string())),
+        RouteTarget::MacLocal => state
+            .mac_mlx
+            .spawn_video_job(
+                req.prompt,
+                req.model,
+                req.width.unwrap_or(1280),
+                req.height.unwrap_or(704),
+                req.num_frames.unwrap_or(49),
+                req.steps.unwrap_or(24),
+                req.seed,
+            )
+            .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string())),
+        RouteTarget::RemoteSsh(node_id) => state
+            .wsl
+            .spawn_video_job_on_node(Some(&node_id), req)
+            .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string())),
     }
 }
 
@@ -758,7 +844,7 @@ pub(crate) async fn v1_images_generations(
 
     let job_id = match dispatch_image_job(&state, req).await {
         Ok(id) => id,
-        Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+        Err((status, msg)) => return json_error(&headers, status, msg),
     };
 
     if !sync_wait {
@@ -841,7 +927,7 @@ pub(crate) async fn v1_videos_generations(
                 "events_url": format!("/api/jobs/{job_id}/events"),
             }),
         ),
-        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+        Err((status, msg)) => json_error(&headers, status, msg),
     }
 }
 
@@ -1697,7 +1783,14 @@ pub(crate) async fn api_gallery(
                 None
             };
 
-            items.push(serde_json::json!({
+            let media_url = format!("/api/artifacts/{}/{}", job.id, fname);
+            let thumb_url = if is_thumbnailable_media_filename(&fname) {
+                Some(format!("{media_url}?thumb=1"))
+            } else {
+                None
+            };
+
+            let mut item = serde_json::json!({
                 "job_id": job.id,
                 "modality": job.modality,
                 "node": job.node,
@@ -1706,7 +1799,7 @@ pub(crate) async fn api_gallery(
                 "duration_ms": job.duration_ms,
                 "peak_vram_mb": job.peak_vram_mb,
                 "avg_power_w": job.avg_power_w,
-                "media_url": format!("/api/artifacts/{}/{}", job.id, fname),
+                "media_url": media_url,
                 "ref_image_url": ref_image_url,
                 "filename": fname,
                 "prompt": meta.get("prompt").and_then(|v| v.as_str()).unwrap_or(""),
@@ -1725,7 +1818,13 @@ pub(crate) async fn api_gallery(
                 "load_sec": meta.get("load_sec"),
                 "warm_hit": meta.get("warm_hit"),
                 "metadata": meta,
-            }));
+            });
+            if let Some(tu) = thumb_url
+                && let Some(map) = item.as_object_mut()
+            {
+                map.insert("thumb_url".to_string(), serde_json::Value::String(tu));
+            }
+            items.push(item);
         }
         items
     })
@@ -2033,7 +2132,7 @@ pub(crate) async fn api_generate_image(
             }
             json_with_cors(&headers, StatusCode::ACCEPTED, body)
         }
-        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+        Err((status, msg)) => json_error(&headers, status, msg),
     }
 }
 
@@ -2052,7 +2151,7 @@ pub(crate) async fn api_generate_video(
                 "events_url": format!("/api/jobs/{job_id}/events"),
             }),
         ),
-        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+        Err((status, msg)) => json_error(&headers, status, msg),
     }
 }
 

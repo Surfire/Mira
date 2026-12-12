@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use bytes::Bytes;
@@ -16,11 +16,27 @@ struct PinBody {
     pinned: bool,
 }
 
-pub(crate) async fn v1_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+#[derive(Deserialize, Default)]
+pub(crate) struct ModelsQuery {
+    #[serde(default)]
+    refresh: Option<String>,
+}
+
+fn is_truthy_query(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+pub(crate) async fn v1_models(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ModelsQuery>,
+    headers: HeaderMap,
+) -> Response {
     if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
     }
-    let (_, ordered_ids) = state.arbiter.refresh_models_sync(true);
+    let force = is_truthy_query(q.refresh.as_deref());
+    let (_, ordered_ids) = state.arbiter.refresh_models_async(force).await;
     let created = Utc::now().timestamp();
     let mut data: Vec<serde_json::Value> = ordered_ids
         .into_iter()
@@ -61,6 +77,7 @@ pub(crate) async fn v1_models(State(state): State<Arc<AppState>>, headers: Heade
 pub(crate) async fn v1_get_model(
     State(state): State<Arc<AppState>>,
     Path(raw_id): Path<String>,
+    Query(q): Query<ModelsQuery>,
     headers: HeaderMap,
 ) -> Response {
     if !check_access(&state, &headers) {
@@ -73,10 +90,11 @@ pub(crate) async fn v1_get_model(
             .into_response_with_cors(&headers);
     }
     let created = Utc::now().timestamp();
+    let force = is_truthy_query(q.refresh.as_deref());
 
-    // Check local Splash discovered models without spawning/acquiring any child process
-    let _ = state.arbiter.refresh_models_sync(true);
-    if let Some(spec) = state.arbiter.resolve_spec(id) {
+    // Check local Splash discovered models (TTL-cached coalesced async scan; ?refresh=true forces rescan)
+    let _ = state.arbiter.refresh_models_async(force).await;
+    if let Some(spec) = state.arbiter.lookup_spec_cached(id) {
         return json_with_cors(
             &headers,
             StatusCode::OK,
@@ -112,6 +130,20 @@ pub(crate) async fn v1_get_model(
         }
     }
 
+    // Unknown-model miss: rescan once if we haven't already forced a refresh above
+    if !force && let Some(spec) = state.arbiter.resolve_spec_async(id).await {
+        return json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::json!({
+                "id": spec.model_id,
+                "object": "model",
+                "created": created,
+                "owned_by": "splash",
+            }),
+        );
+    }
+
     MiraError::not_found(format!("model '{id}' not found"))
         .with_code("model_not_found")
         .with_hint("Call GET /v1/models to list available local and Colab models")
@@ -120,18 +152,20 @@ pub(crate) async fn v1_get_model(
 
 pub(crate) async fn api_list_models(
     State(state): State<Arc<AppState>>,
+    Query(q): Query<ModelsQuery>,
     headers: HeaderMap,
 ) -> Response {
     if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let models = state.arbiter.model_snapshots(true).await;
+    let force = is_truthy_query(q.refresh.as_deref());
+    let models = state.arbiter.model_snapshots_async(force).await;
     let max_hot = state.cfg_snapshot().llm.max_hot;
     json_with_cors(
         &headers,
         StatusCode::OK,
         serde_json::json!({
-            "default_model": state.arbiter.default_model(),
+            "default_model": state.arbiter.default_model_cached(),
             "max_hot": max_hot,
             "models": models,
         }),
