@@ -21,7 +21,7 @@ use self::char::CharAction;
 use self::chat::{ChatArgs, EnhanceArgs};
 use self::client::{CliContext, CliError};
 use self::daemon::DaemonAction;
-use self::media::{AsrArgs, ImageArgs, MusicArgs, RunArgs, TtsArgs, VideoArgs};
+use self::media::{AsrArgs, ImageArgs, JobsAction, MusicArgs, RunArgs, TtsArgs, VideoArgs};
 use self::nodes::{ColabAction, ModelsAction, NodesAction, SkillAction};
 
 #[derive(Parser, Debug)]
@@ -90,6 +90,11 @@ pub enum Commands {
     },
     /// Execute a PEP 723 Python workflow script on the ephemeral WSL CUDA runner
     Run(RunArgs),
+    /// Inspect, wait on, cancel, or recover asynchronous generation jobs
+    Jobs {
+        #[command(subcommand)]
+        action: Option<JobsAction>,
+    },
     /// Inspect or prune the remote WSL LRU model cache
     Cache {
         /// Prune oldest models exceeding configured max_gb
@@ -164,6 +169,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             print!("{}", render_completions(shell));
         }
         Commands::Run(args) => media::run_workflow_cmd(&ctx, args).await?,
+        Commands::Jobs { action } => media::run_jobs(&ctx, action).await?,
         Commands::Cache { prune } => nodes::run_cache(&ctx, prune).await?,
         Commands::Update => nodes::run_update(&ctx).await?,
         Commands::Nodes { action } => nodes::run_nodes(&ctx, action).await?,
@@ -277,7 +283,7 @@ const ZSH_COMPLETIONS: &str = r#"#compdef mira
 # Mira CLI zsh completions — add via: eval "$(mira completions zsh)"
 
 _mira() {
-  local -a commands daemon_cmds nodes_cmds models_cmds colab_cmds char_cmds skill_cmds shells
+  local -a commands daemon_cmds nodes_cmds models_cmds colab_cmds char_cmds jobs_cmds skill_cmds shells
   commands=(
     'serve:Start the Mira control-plane daemon and Web Workbench'
     'status:Show live daemon status, models, and compute telemetry'
@@ -287,6 +293,7 @@ _mira() {
     'mcp:Run native stdio MCP JSON-RPC server'
     'completions:Generate shell completion scripts'
     'run:Execute a PEP 723 Python workflow on WSL CUDA'
+    'jobs:Inspect, wait on, cancel, or recover async jobs'
     'cache:Inspect or prune remote WSL LRU model cache'
     'update:Check GitHub Releases for a newer version of Mira'
     'nodes:Manage and probe compute nodes'
@@ -307,6 +314,7 @@ _mira() {
   models_cmds=('list:List unified model catalog' 'add:Register a custom model' 'delete:Delete a custom model')
   colab_cmds=('status:Show Colab gate status' 'wake:Wake Colab GPU VM' 'stop:Stop Colab GPU VM' 'vlm:Control Colab VLM' 'prepare:Sync 0-CU Colab Drive cache')
   char_cmds=('list:List saved characters' 'show:Inspect a character profile' 'save:Create or update a character profile' 'anchor:Generate a 1024x1024 head face anchor' 'delete:Delete a saved character')
+  jobs_cmds=('list:List active and recent jobs' 'get:Inspect a single job' 'wait:Wait for job completion and optionally save artifact' 'cancel:Request job cancellation' 'fetch:Retry remote artifact fetch for a fetch_failed job')
   skill_cmds=('show:Print embedded SKILL.md' 'install:Install SKILL.md for agents')
   shells=('zsh' 'bash' 'fish')
 
@@ -329,6 +337,7 @@ _mira() {
         models) _describe -t models_cmds 'models subcommands' models_cmds ;;
         colab) _describe -t colab_cmds 'colab subcommands' colab_cmds ;;
         char) _describe -t char_cmds 'char subcommands' char_cmds ;;
+        jobs) _describe -t jobs_cmds 'jobs subcommands' jobs_cmds ;;
         skill) _describe -t skill_cmds 'skill subcommands' skill_cmds ;;
         completions) _values 'shell' $shells ;;
         diagnose) _arguments '--fix[Auto-repair config, storage, and workers]' '--network[Extended remote node probe timeout]' '--json[Output JSON]' ;;
@@ -351,7 +360,7 @@ _mira_completions() {
   cmd="${COMP_WORDS[1]}"
 
   local global_flags="--config --json --host --port --help --version"
-  local commands="serve status diagnose init-config daemon mcp completions run cache update nodes models colab enhance image char video music tts asr chat skill"
+  local commands="serve status diagnose init-config daemon mcp completions run jobs cache update nodes models colab enhance image char video music tts asr chat skill"
 
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${commands} ${global_flags}" -- "${cur}") )
@@ -374,6 +383,9 @@ _mira_completions() {
     char)
       COMPREPLY=( $(compgen -W "list show save anchor delete --name --face --constraint --clear-constraints --negative --voice --force --from --crop --apply --out ${global_flags}" -- "${cur}") )
       ;;
+    jobs)
+      COMPREPLY=( $(compgen -W "list get wait cancel fetch --modality --limit --out --format ${global_flags}" -- "${cur}") )
+      ;;
     skill)
       COMPREPLY=( $(compgen -W "show install --target ${global_flags}" -- "${cur}") )
       ;;
@@ -394,7 +406,7 @@ complete -o default -F _mira_completions mira
 
 const FISH_COMPLETIONS: &str = r#"# Mira CLI fish completions — add via: mira completions fish | source
 
-set -l mira_cmds serve status diagnose init-config daemon mcp completions run cache update nodes models colab enhance image char video music tts asr chat skill
+set -l mira_cmds serve status diagnose init-config daemon mcp completions run jobs cache update nodes models colab enhance image char video music tts asr chat skill
 
 complete -c mira -l config -r -d 'Path to mira.toml'
 complete -c mira -l json -d 'Output machine-readable JSON'
@@ -409,6 +421,7 @@ complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a daemon -d 'M
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a mcp -d 'Run native stdio MCP JSON-RPC server'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a completions -d 'Emit shell completions'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a run -d 'Run PEP 723 Python workflow on WSL CUDA'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a jobs -d 'Inspect, wait on, cancel, or recover async jobs'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a cache -d 'Inspect or prune WSL LRU cache'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a update -d 'Check GitHub Releases for updates'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a nodes -d 'Manage and probe compute nodes'
@@ -429,6 +442,7 @@ complete -c mira -n "__fish_seen_subcommand_from nodes" -a "list probe"
 complete -c mira -n "__fish_seen_subcommand_from models" -a "list add delete"
 complete -c mira -n "__fish_seen_subcommand_from colab" -a "status wake stop vlm prepare"
 complete -c mira -n "__fish_seen_subcommand_from char" -a "list show save anchor delete"
+complete -c mira -n "__fish_seen_subcommand_from jobs" -a "list get wait cancel fetch"
 complete -c mira -n "__fish_seen_subcommand_from skill" -a "show install"
 complete -c mira -n "__fish_seen_subcommand_from completions" -a "zsh bash fish"
 complete -c mira -n "__fish_seen_subcommand_from diagnose" -l fix -d 'Self-heal config, storage, and workers'
@@ -516,6 +530,84 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(c10.command, Commands::Image(_)));
+
+        let c11 = Cli::try_parse_from(["mira", "chat", "--no-stream", "hello"]).unwrap();
+        match c11.command {
+            Commands::Chat(args) => {
+                assert!(args.no_stream);
+                assert_eq!(args.prompt, vec!["hello".to_string()]);
+            }
+            other => panic!("expected Chat, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_jobs_subcommands() {
+        let c_default = Cli::try_parse_from(["mira", "jobs"]).unwrap();
+        assert!(matches!(c_default.command, Commands::Jobs { action: None }));
+
+        let c_list = Cli::try_parse_from([
+            "mira",
+            "jobs",
+            "list",
+            "--modality",
+            "video",
+            "--limit",
+            "5",
+            "--json",
+        ])
+        .unwrap();
+        assert!(c_list.json);
+        match c_list.command {
+            Commands::Jobs {
+                action: Some(JobsAction::List { modality, limit }),
+            } => {
+                assert_eq!(modality.as_deref(), Some("video"));
+                assert_eq!(limit, 5);
+            }
+            other => panic!("expected Jobs::List, got {other:?}"),
+        }
+
+        let c_get = Cli::try_parse_from(["mira", "jobs", "get", "img-123"]).unwrap();
+        assert!(matches!(
+            c_get.command,
+            Commands::Jobs {
+                action: Some(JobsAction::Get { ref job_id })
+            } if job_id == "img-123"
+        ));
+
+        let c_wait =
+            Cli::try_parse_from(["mira", "jobs", "wait", "vid-456", "--out", "out.mp4"]).unwrap();
+        match c_wait.command {
+            Commands::Jobs {
+                action: Some(JobsAction::Wait { job_id, out, .. }),
+            } => {
+                assert_eq!(job_id, "vid-456");
+                assert_eq!(out, Some(PathBuf::from("out.mp4")));
+            }
+            other => panic!("expected Jobs::Wait, got {other:?}"),
+        }
+
+        let c_cancel = Cli::try_parse_from(["mira", "jobs", "cancel", "vid-456"]).unwrap();
+        assert!(matches!(
+            c_cancel.command,
+            Commands::Jobs {
+                action: Some(JobsAction::Cancel { ref job_id })
+            } if job_id == "vid-456"
+        ));
+
+        let c_fetch =
+            Cli::try_parse_from(["mira", "jobs", "fetch", "img-789", "-o", "recovered.png"])
+                .unwrap();
+        match c_fetch.command {
+            Commands::Jobs {
+                action: Some(JobsAction::Fetch { job_id, out, .. }),
+            } => {
+                assert_eq!(job_id, "img-789");
+                assert_eq!(out, Some(PathBuf::from("recovered.png")));
+            }
+            other => panic!("expected Jobs::Fetch, got {other:?}"),
+        }
     }
 
     #[test]

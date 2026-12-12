@@ -19,8 +19,8 @@ use super::client::{
     CliContext, CliError, DaemonClient, build_transcription_multipart, read_file_as_base64,
 };
 use super::media::{
-    ImagePayloadInput, finish_async_media_job, prepare_image_request_body,
-    prepare_video_character_inputs,
+    ImagePayloadInput, finish_async_media_job, infer_audio_export_format,
+    prepare_image_request_body, prepare_video_character_inputs, save_job_primary_artifact,
 };
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -492,6 +492,25 @@ pub fn tool_definitions() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "name": "mira_jobs",
+            "description": "Manage asynchronous Mira jobs submitted with wait=false: list active/recent jobs, inspect status/artifacts, wait for completion via SSE, cancel an active job, retry remote artifact fetch (fetch_failed recovery), or save a completed job's primary artifact locally.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "get", "wait", "cancel", "fetch", "save_artifact"],
+                        "description": "Operation to perform (default: list)"
+                    },
+                    "job_id": { "type": "string", "description": "Job ID (required for get, wait, cancel, fetch, save_artifact)" },
+                    "modality": { "type": "string", "description": "Optional modality filter for list (e.g. image, video, music, workflow)" },
+                    "limit": { "type": "integer", "description": "Maximum number of history jobs to return for list (default: 20)" },
+                    "output_path": { "type": "string", "description": "Local destination path to save the primary artifact (optional for wait/fetch, required for save_artifact)" },
+                    "format": { "type": "string", "enum": ["flac", "mp3", "m4a", "wav"], "description": "Optional audio export format when saving with output_path" }
+                }
+            }
+        }),
     ]
 }
 
@@ -511,6 +530,7 @@ fn is_known_tool(name: &str) -> bool {
             | "mira_asr"
             | "mira_colab_control"
             | "mira_run_workflow"
+            | "mira_jobs"
     )
 }
 
@@ -1073,6 +1093,101 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
             }
             Ok(job)
         }
+        "mira_jobs" => {
+            let action = opt_str(args, "action")
+                .unwrap_or_else(|| "list".to_string())
+                .trim()
+                .to_ascii_lowercase();
+            match action.as_str() {
+                "list" => {
+                    let limit = args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize)
+                        .unwrap_or(20);
+                    let modality = opt_str(args, "modality");
+                    client.list_jobs(limit, modality.as_deref()).await
+                }
+                "get" => {
+                    let job_id = req_str(args, "job_id")?;
+                    client.get_job(job_id).await
+                }
+                "wait" => {
+                    let job_id = req_str(args, "job_id")?;
+                    let out_path = opt_str(args, "output_path")
+                        .or_else(|| opt_str(args, "out_path"))
+                        .map(PathBuf::from);
+                    let export_fmt = opt_str(args, "format")
+                        .or_else(|| infer_audio_export_format(out_path.as_deref()));
+                    finish_async_media_job(
+                        client,
+                        json!({ "job_id": job_id }),
+                        out_path.as_deref(),
+                        export_fmt.as_deref(),
+                        true,
+                        false,
+                    )
+                    .await
+                }
+                "cancel" => {
+                    let job_id = req_str(args, "job_id")?;
+                    client.cancel_job(job_id).await
+                }
+                "fetch" => {
+                    let job_id = req_str(args, "job_id")?;
+                    let mut fetched = client.fetch_job(job_id).await?;
+                    if let Some(dest_str) = opt_str(args, "output_path")
+                        .or_else(|| opt_str(args, "out_path"))
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        let dest = PathBuf::from(dest_str);
+                        let export_fmt = opt_str(args, "format")
+                            .or_else(|| infer_audio_export_format(Some(&dest)));
+                        let saved = save_job_primary_artifact(
+                            client,
+                            job_id,
+                            &fetched,
+                            &dest,
+                            export_fmt.as_deref(),
+                        )
+                        .await?;
+                        let saved_str = saved.display().to_string();
+                        fetched["local_path"] = json!(&saved_str);
+                        fetched["saved_to"] = json!(&saved_str);
+                    }
+                    Ok(fetched)
+                }
+                "save_artifact" => {
+                    let job_id = req_str(args, "job_id")?;
+                    let dest_str = opt_str(args, "output_path")
+                        .or_else(|| opt_str(args, "out_path"))
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            CliError::Usage("missing required string parameter 'output_path'".into())
+                        })?;
+                    let dest = PathBuf::from(dest_str);
+                    let export_fmt = opt_str(args, "format")
+                        .or_else(|| infer_audio_export_format(Some(&dest)));
+                    let mut job = client.get_job(job_id).await?;
+                    let saved = save_job_primary_artifact(
+                        client,
+                        job_id,
+                        &job,
+                        &dest,
+                        export_fmt.as_deref(),
+                    )
+                    .await?;
+                    let saved_str = saved.display().to_string();
+                    job["local_path"] = json!(&saved_str);
+                    job["saved_to"] = json!(&saved_str);
+                    Ok(job)
+                }
+                other => Err(CliError::Usage(format!(
+                    "unsupported mira_jobs action '{other}' (expected list, get, wait, cancel, fetch, or save_artifact)"
+                ))
+                .into()),
+            }
+        }
         other => Err(CliError::Usage(format!("unknown tool '{other}'")).into()),
     }
 }
@@ -1170,10 +1285,10 @@ mod tests {
         assert_eq!(responses[1]["id"], 2);
         assert_eq!(responses[1]["result"], json!({}));
 
-        // 3. tools/list has all 13 tools
+        // 3. tools/list has all 14 tools
         assert_eq!(responses[2]["id"], 3);
         let tools = responses[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
         let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
             "mira_status",
@@ -1189,6 +1304,7 @@ mod tests {
             "mira_asr",
             "mira_colab_control",
             "mira_run_workflow",
+            "mira_jobs",
         ] {
             assert!(tool_names.contains(&expected), "missing tool {expected}");
         }
@@ -1449,6 +1565,223 @@ mod tests {
         assert!(p.contains("borrow ONLY the body pose"));
 
         let _ = fs::remove_dir_all(&root);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_jobs_dispatches_list_get_cancel_fetch_wait_and_save_artifact() {
+        use axum::{Json, Router, extract::Query, routing::get, routing::post};
+        use std::collections::HashMap;
+
+        let app = Router::new()
+            .route(
+                "/api/jobs",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    Json(json!({
+                        "active": [{ "id": "vid-1", "modality": "video", "status": "running" }],
+                        "history": [{ "id": "img-1", "modality": q.get("modality").cloned().unwrap_or_else(|| "image".into()), "status": "succeeded" }],
+                        "echo_limit": q.get("limit").cloned(),
+                    }))
+                }),
+            )
+            .route(
+                "/api/jobs/img-1",
+                get(|| async {
+                    Json(json!({
+                        "id": "img-1",
+                        "modality": "image",
+                        "status": "succeeded",
+                        "artifacts": ["/api/artifacts/img-1/output.png"]
+                    }))
+                }),
+            )
+            .route(
+                "/api/jobs/vid-1/cancel",
+                post(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "id": "vid-1",
+                        "job_id": "vid-1",
+                        "status": "cancelling",
+                        "cancelled": true
+                    }))
+                }),
+            )
+            .route(
+                "/api/jobs/img-2/fetch",
+                post(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "id": "img-2",
+                        "job_id": "img-2",
+                        "modality": "image",
+                        "status": "succeeded",
+                        "delivery_state": "local",
+                        "artifacts": ["/api/artifacts/img-2/output.png"]
+                    }))
+                }),
+            )
+            .route(
+                "/api/artifacts/img-1/output.png",
+                get(|| async { b"PNG-BYTES-1".to_vec() }),
+            )
+            .route(
+                "/api/artifacts/img-2/output.png",
+                get(|| async { b"PNG-BYTES-2".to_vec() }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = DaemonClient::new(
+            format!("http://{addr}"),
+            "test-key".into(),
+            MiraConfig::default(),
+        )
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("mira-mcp-jobs-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1) list
+        let list_resp = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_jobs",
+                    "arguments": { "action": "list", "modality": "image", "limit": 7 }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(list_resp["result"]["isError"], false);
+        let list_text = list_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(list_text.contains("\"echo_limit\": \"7\""));
+        assert!(list_text.contains("\"vid-1\""));
+
+        // 2) get
+        let get_resp = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_jobs",
+                    "arguments": { "action": "get", "job_id": "img-1" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(get_resp["result"]["isError"], false);
+        assert!(
+            get_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"status\": \"succeeded\"")
+        );
+
+        // 3) cancel
+        let cancel_resp = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_jobs",
+                    "arguments": { "action": "cancel", "job_id": "vid-1" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancel_resp["result"]["isError"], false);
+        assert!(
+            cancel_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"cancelled\": true")
+        );
+
+        // 4) fetch + output_path
+        let fetch_out = dir.join("recovered.png");
+        let fetch_resp = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_jobs",
+                    "arguments": {
+                        "action": "fetch",
+                        "job_id": "img-2",
+                        "output_path": fetch_out.to_string_lossy()
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetch_resp["result"]["isError"], false);
+        assert_eq!(fs::read(&fetch_out).unwrap(), b"PNG-BYTES-2");
+
+        // 5) save_artifact
+        let save_out = dir.join("saved.png");
+        let save_resp = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_jobs",
+                    "arguments": {
+                        "action": "save_artifact",
+                        "job_id": "img-1",
+                        "output_path": save_out.to_string_lossy()
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(save_resp["result"]["isError"], false);
+        assert_eq!(fs::read(&save_out).unwrap(), b"PNG-BYTES-1");
+
+        // 6) wait + output_path
+        let wait_out = dir.join("waited.png");
+        let wait_resp = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_jobs",
+                    "arguments": {
+                        "action": "wait",
+                        "job_id": "img-1",
+                        "output_path": wait_out.to_string_lossy()
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(wait_resp["result"]["isError"], false);
+        assert_eq!(fs::read(&wait_out).unwrap(), b"PNG-BYTES-1");
+
+        let _ = fs::remove_dir_all(&dir);
         server.abort();
     }
 }

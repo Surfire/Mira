@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use mira::config::{MiraConfig, expand_tilde};
 use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
 
 pub const EXIT_GENERAL: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
@@ -233,6 +234,47 @@ impl DaemonClient {
         })
     }
 
+    pub async fn list_jobs(
+        &self,
+        limit: usize,
+        modality: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let mut query: Vec<(&str, String)> = vec![("limit", limit.to_string())];
+        if let Some(m) = modality.map(str::trim).filter(|s| !s.is_empty()) {
+            query.push(("modality", m.to_string()));
+        }
+        let req = self
+            .http
+            .get(self.url("/api/jobs"))
+            .bearer_auth(&self.api_key)
+            .query(&query)
+            .timeout(Duration::from_secs(15));
+        self.send_json(req).await
+    }
+
+    pub async fn get_job(&self, job_id: &str) -> Result<serde_json::Value> {
+        self.get_json(&format!("/api/jobs/{job_id}"), Duration::from_secs(15))
+            .await
+    }
+
+    pub async fn cancel_job(&self, job_id: &str) -> Result<serde_json::Value> {
+        self.post_json(
+            &format!("/api/jobs/{job_id}/cancel"),
+            None,
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    pub async fn fetch_job(&self, job_id: &str) -> Result<serde_json::Value> {
+        self.post_json(
+            &format!("/api/jobs/{job_id}/fetch"),
+            None,
+            Duration::from_secs(600),
+        )
+        .await
+    }
+
     pub async fn download_artifact_url(
         &self,
         artifact_url: &str,
@@ -248,7 +290,7 @@ impl DaemonClient {
             .http
             .get(&full)
             .bearer_auth(&self.api_key)
-            .timeout(Duration::from_secs(180))
+            .timeout(Duration::from_secs(600))
             .send()
             .await
             .map_err(|err| {
@@ -278,9 +320,65 @@ impl DaemonClient {
                 CliError::General(format!("artifact download failed ({status}): {body}")).into(),
             );
         }
-        let bytes = resp.bytes().await?;
-        fs::write(dest, &bytes).with_context(|| format!("failed to write {}", dest.display()))?;
-        Ok(())
+
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            tokio::fs::create_dir_all(parent).await.with_context(|| {
+                format!("failed to create parent directory {}", parent.display())
+            })?;
+        }
+
+        let dest_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("artifact");
+        let part_name = format!(".{dest_name}.mira-part-{}", uuid::Uuid::new_v4().simple());
+        let part_path = match dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => parent.join(part_name),
+            None => PathBuf::from(part_name),
+        };
+
+        let write_result: Result<()> = async {
+            let file = tokio::fs::File::create(&part_path)
+                .await
+                .with_context(|| format!("failed to create temp file {}", part_path.display()))?;
+            let mut writer = tokio::io::BufWriter::new(file);
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = chunk_res.map_err(|err| {
+                    anyhow::Error::new(CliError::General(format!(
+                        "stream error downloading artifact from {full}: {err}"
+                    )))
+                })?;
+                writer
+                    .write_all(&chunk)
+                    .await
+                    .with_context(|| format!("failed to write {}", part_path.display()))?;
+            }
+            writer
+                .flush()
+                .await
+                .with_context(|| format!("failed to flush {}", part_path.display()))?;
+            let file = writer.into_inner();
+            file.sync_all()
+                .await
+                .with_context(|| format!("failed to sync {}", part_path.display()))?;
+            drop(file);
+            tokio::fs::rename(&part_path, dest).await.with_context(|| {
+                format!(
+                    "failed to atomically move {} to {}",
+                    part_path.display(),
+                    dest.display()
+                )
+            })?;
+            Ok(())
+        }
+        .await;
+
+        if write_result.is_err() {
+            let _ = tokio::fs::remove_file(&part_path).await;
+        }
+        write_result
     }
 
     /// Stream live job events from `GET /api/jobs/{id}/events` (SSE), falling back
@@ -509,7 +607,7 @@ fn emit_job_snapshot(
     }
 }
 
-fn take_next_sse_frame(buffer: &mut String) -> Option<String> {
+pub(crate) fn take_next_sse_frame(buffer: &mut String) -> Option<String> {
     if let Some(idx) = buffer.find("\r\n\r\n") {
         let frame = buffer[..idx].to_string();
         buffer.drain(..idx + 4);
@@ -523,7 +621,7 @@ fn take_next_sse_frame(buffer: &mut String) -> Option<String> {
     None
 }
 
-fn extract_sse_data(frame: &str) -> Option<String> {
+pub(crate) fn extract_sse_data(frame: &str) -> Option<String> {
     let mut data_lines = Vec::new();
     for raw_line in frame.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -1148,6 +1246,114 @@ mod tests {
         assert_eq!(job["status"], "succeeded");
         assert_eq!(logs, vec!["init", "finished"]);
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_artifact_url_streams_multi_chunk_atomically_and_cleans_up_on_error() {
+        use axum::{Router, body::Body, http::StatusCode, response::IntoResponse, routing::get};
+
+        let chunk1 = vec![b'A'; 64 * 1024];
+        let chunk2 = vec![b'B'; 64 * 1024];
+        let chunk3 = b"TAIL-END-BYTES".to_vec();
+        let mut expected = Vec::with_capacity(chunk1.len() + chunk2.len() + chunk3.len());
+        expected.extend_from_slice(&chunk1);
+        expected.extend_from_slice(&chunk2);
+        expected.extend_from_slice(&chunk3);
+
+        let c1 = chunk1.clone();
+        let c2 = chunk2.clone();
+        let c3 = chunk3.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/artifacts/job-ok/output.bin",
+                get(move || {
+                    let parts = vec![
+                        Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(c1.clone())),
+                        Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(c2.clone())),
+                        Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(c3.clone())),
+                    ];
+                    async move { Body::from_stream(futures_util::stream::iter(parts)) }
+                }),
+            )
+            .route(
+                "/api/artifacts/job-err/output.bin",
+                get(|| async {
+                    let parts = vec![
+                        Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from_static(
+                            b"partial-corrupt-data",
+                        )),
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "simulated mid-stream drop",
+                        )),
+                    ];
+                    Body::from_stream(futures_util::stream::iter(parts))
+                }),
+            )
+            .route(
+                "/api/artifacts/job-500/output.bin",
+                get(|| async {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "upstream error").into_response()
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = DaemonClient::new(
+            format!("http://{addr}"),
+            "test-key".into(),
+            MiraConfig::default(),
+        )
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("mira-dl-stream-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("artifact.bin");
+
+        // 1) Multi-chunk download succeeds atomically and leaves no .mira-part-* files
+        client
+            .download_artifact_url("/api/artifacts/job-ok/output.bin", None, &dest)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), expected);
+        let entries_ok: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries_ok, vec!["artifact.bin".to_string()]);
+
+        // 2) Pre-existing file at dest is preserved untouched on mid-stream error, and .part is cleaned up
+        let sentinel = b"ORIGINAL-INTACT-CONTENT".to_vec();
+        fs::write(&dest, &sentinel).unwrap();
+        let err_mid = client
+            .download_artifact_url("/api/artifacts/job-err/output.bin", None, &dest)
+            .await
+            .unwrap_err();
+        assert_eq!(exit_code_and_kind(&err_mid), (EXIT_GENERAL, "error"));
+        assert_eq!(fs::read(&dest).unwrap(), sentinel);
+        let entries_after_mid: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries_after_mid, vec!["artifact.bin".to_string()]);
+
+        // 3) Pre-existing file at dest is preserved untouched on HTTP 500
+        let err_500 = client
+            .download_artifact_url("/api/artifacts/job-500/output.bin", None, &dest)
+            .await
+            .unwrap_err();
+        assert_eq!(exit_code_and_kind(&err_500), (EXIT_GENERAL, "error"));
+        assert_eq!(fs::read(&dest).unwrap(), sentinel);
+
+        let _ = fs::remove_dir_all(&dir);
         server.abort();
     }
 }

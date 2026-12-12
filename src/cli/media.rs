@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::Args;
+use clap::{Args, Subcommand};
 use mira::characters::{
     check_distilled_image_steps_warning, check_ref_resolution_warning, compose_consistency_prompt,
     inspect_image_dimensions, resolve_character,
@@ -230,6 +230,51 @@ pub struct RunArgs {
     /// Arguments forwarded to the Python script
     #[arg(last = true)]
     pub args: Vec<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum JobsAction {
+    /// List active and recent jobs from the daemon and ledger
+    List {
+        /// Optional modality filter (image, video, music, workflow, tts, asr, chat)
+        #[arg(long)]
+        modality: Option<String>,
+        /// Maximum number of history jobs to return (default: 20)
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Inspect a single job's live status, progress, artifacts, or ledger record
+    Get {
+        /// Job ID
+        job_id: String,
+    },
+    /// Wait for a job to finish via SSE and optionally download its primary artifact
+    Wait {
+        /// Job ID
+        job_id: String,
+        /// Optional destination path to save the primary artifact
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
+        /// Optional audio export format when saving with --out (flac, mp3, m4a, wav)
+        #[arg(long)]
+        format: Option<String>,
+    },
+    /// Request cancellation of an active job
+    Cancel {
+        /// Job ID
+        job_id: String,
+    },
+    /// Retry fetching remote artifacts for a fetch_failed job and optionally save locally
+    Fetch {
+        /// Job ID
+        job_id: String,
+        /// Optional destination path to save the recovered primary artifact
+        #[arg(long, short = 'o')]
+        out: Option<PathBuf>,
+        /// Optional audio export format when saving with --out (flac, mp3, m4a, wav)
+        #[arg(long)]
+        format: Option<String>,
+    },
 }
 
 pub struct ImagePayloadInput<'a> {
@@ -924,6 +969,217 @@ pub async fn run_workflow_cmd(ctx: &CliContext, args: RunArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+pub fn infer_audio_export_format(out: Option<&Path>) -> Option<String> {
+    out.and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), "flac" | "mp3" | "m4a" | "wav"))
+}
+
+pub async fn save_job_primary_artifact(
+    client: &DaemonClient,
+    job_id: &str,
+    job: &serde_json::Value,
+    dest: &Path,
+    export_format: Option<&str>,
+) -> Result<PathBuf> {
+    let Some(art_url) = pick_primary_artifact(job) else {
+        return Err(CliError::General(format!(
+            "job {job_id} has no downloadable primary media artifact"
+        ))
+        .into());
+    };
+    let api_url = if art_url.starts_with("/api/artifacts/") {
+        art_url
+    } else {
+        format!("/api/artifacts/{job_id}/{art_url}")
+    };
+    client
+        .download_artifact_url(&api_url, export_format, dest)
+        .await?;
+    Ok(dest.to_path_buf())
+}
+
+pub async fn run_jobs(ctx: &CliContext, action: Option<JobsAction>) -> Result<()> {
+    let client = DaemonClient::from_context(ctx)?;
+    let act = action.unwrap_or(JobsAction::List {
+        modality: None,
+        limit: 20,
+    });
+    match act {
+        JobsAction::List { modality, limit } => {
+            let data = client.list_jobs(limit, modality.as_deref()).await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                let active = data
+                    .get("active")
+                    .and_then(|v| v.as_array())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let history = data
+                    .get("history")
+                    .and_then(|v| v.as_array())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if !active.is_empty() {
+                    println!("Active jobs ({}):", active.len());
+                    for j in active {
+                        let id = j.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+                        let mod_str = j.get("modality").and_then(|v| v.as_str()).unwrap_or("-");
+                        let status = j.get("status").and_then(|v| v.as_str()).unwrap_or("-");
+                        let pct = j
+                            .get("progress_pct")
+                            .and_then(|v| v.as_f64())
+                            .map(|p| format!("{p:.0}%"))
+                            .unwrap_or_else(|| "-".into());
+                        let step = j.get("step_info").and_then(|v| v.as_str()).unwrap_or("");
+                        println!("  {id:<22} {mod_str:<10} {status:<12} {pct:>4}  {step}");
+                    }
+                }
+                if history.is_empty() {
+                    if active.is_empty() {
+                        println!("No jobs found.");
+                    }
+                } else {
+                    if !active.is_empty() {
+                        println!();
+                    }
+                    println!("Recent jobs ({}):", history.len());
+                    for j in history {
+                        let id = j.get("id").and_then(|v| v.as_str()).unwrap_or("-");
+                        let mod_str = j.get("modality").and_then(|v| v.as_str()).unwrap_or("-");
+                        let status = j.get("status").and_then(|v| v.as_str()).unwrap_or("-");
+                        let model = j.get("model").and_then(|v| v.as_str()).unwrap_or("-");
+                        let retryable = if j
+                            .get("fetch_retryable")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            " [fetch_retryable]"
+                        } else {
+                            ""
+                        };
+                        println!("  {id:<22} {mod_str:<10} {status:<12} {model}{retryable}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        JobsAction::Get { job_id } => {
+            let data = client.get_job(&job_id).await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                let id = data
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(job_id.as_str());
+                let modality = data.get("modality").and_then(|v| v.as_str()).unwrap_or("-");
+                let status = data.get("status").and_then(|v| v.as_str()).unwrap_or("-");
+                println!("Job:      {id}");
+                println!("Modality: {modality}");
+                println!("Status:   {status}");
+                if let Some(model) = data.get("model").and_then(|v| v.as_str()) {
+                    println!("Model:    {model}");
+                }
+                if let Some(ds) = data.get("delivery_state").and_then(|v| v.as_str()) {
+                    println!("Delivery: {ds}");
+                }
+                if data
+                    .get("fetch_retryable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    println!("Recovery: run `mira jobs fetch {id}` to retry remote artifact fetch");
+                }
+                if let Some(err) = data
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    println!("Error:    {err}");
+                }
+                if let Some(primary) = pick_primary_artifact(&data) {
+                    let local = client.resolve_local_artifact_path(id, &primary);
+                    println!("Artifact: {}", local.display());
+                }
+            }
+            Ok(())
+        }
+        JobsAction::Wait {
+            job_id,
+            out,
+            format,
+        } => {
+            let export_fmt = format.or_else(|| infer_audio_export_format(out.as_deref()));
+            let submitted = serde_json::json!({ "job_id": job_id });
+            let final_job = finish_async_media_job(
+                &client,
+                submitted,
+                out.as_deref(),
+                export_fmt.as_deref(),
+                true,
+                true,
+            )
+            .await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&final_job)?);
+            } else if let Some(p) = final_job.get("local_path").and_then(|v| v.as_str()) {
+                println!("{p}");
+            } else {
+                println!("{job_id}");
+            }
+            Ok(())
+        }
+        JobsAction::Cancel { job_id } => {
+            let data = client.cancel_job(&job_id).await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                let status = data.get("status").and_then(|v| v.as_str()).unwrap_or("-");
+                let cancelled = data
+                    .get("cancelled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if cancelled {
+                    println!("Cancellation requested for {job_id} (status: {status})");
+                } else {
+                    println!("Job {job_id} already terminal (status: {status})");
+                }
+            }
+            Ok(())
+        }
+        JobsAction::Fetch {
+            job_id,
+            out,
+            format,
+        } => {
+            let mut data = client.fetch_job(&job_id).await?;
+            let export_fmt = format.or_else(|| infer_audio_export_format(out.as_deref()));
+            if let Some(ref dest) = out {
+                let saved =
+                    save_job_primary_artifact(&client, &job_id, &data, dest, export_fmt.as_deref())
+                        .await?;
+                let saved_str = saved.display().to_string();
+                data["local_path"] = serde_json::json!(&saved_str);
+                data["saved_to"] = serde_json::json!(&saved_str);
+            } else if let Some(primary) = pick_primary_artifact(&data) {
+                let local = client.resolve_local_artifact_path(&job_id, &primary);
+                data["local_path"] = serde_json::json!(local.display().to_string());
+            }
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else if let Some(p) = data.get("local_path").and_then(|v| v.as_str()) {
+                println!("{p}");
+            } else {
+                println!("Fetched job {job_id}");
+            }
+            Ok(())
+        }
+    }
 }
 
 pub async fn finish_async_media_job(
