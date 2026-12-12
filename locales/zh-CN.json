@@ -463,6 +463,8 @@
   "voice.warn_low_dynamic_range": "动态范围偏平，情绪起伏较少，配音可能偏平淡",
   "voice.warn_low_voiced_ratio": "静音或停顿占比偏高，建议开启首尾静音裁切",
   "voice.warn_noisy": "背景底噪偏高，建议在更安静的环境中录制",
+  "voice.warn_asr_empty": "本地 ASR 未识别到有效语音内容，请手动补充参考文本或重新录制",
+  "voice.warn_asr_transcribe_failed": "本地 ASR 自动转写失败，已保存音频，请手动补充参考文本",
   "voice.mood_neutral": "自然旁白",
   "voice.mood_narrative": "自然叙事",
   "voice.mood_warm": "温柔舒缓",

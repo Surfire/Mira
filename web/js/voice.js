@@ -109,6 +109,7 @@ const WARNING_KEY_MAP = {
   too_quiet: "voice.warn_low_volume",
   low_peak: "voice.warn_low_volume",
   low_dynamic_range: "voice.warn_low_dynamic_range",
+  flat_dynamics: "voice.warn_low_dynamic_range",
   flat_prosody: "voice.warn_low_dynamic_range",
   monotone: "voice.warn_low_dynamic_range",
   low_voiced_ratio: "voice.warn_low_voiced_ratio",
@@ -116,6 +117,8 @@ const WARNING_KEY_MAP = {
   noisy: "voice.warn_noisy",
   high_noise: "voice.warn_noisy",
   high_noise_floor: "voice.warn_noisy",
+  asr_empty: "voice.warn_asr_empty",
+  asr_transcribe_failed: "voice.warn_asr_transcribe_failed",
 };
 
 const MOOD_KEY_MAP = {
@@ -1760,9 +1763,10 @@ async function handleSaveStyle(e) {
   const label = ($("voice-style-label")?.value || "").trim() || moodDisplayLabel($("voice-style-mood")?.value);
   const mood = $("voice-style-mood")?.value || "neutral";
   const refText = ($("voice-style-ref-text")?.value || "").trim();
-  const card = getActivePromptCard();
-  const temp = parseFloatOr($("voice-style-temp")?.value, card?.recommended_temp ?? 0.78);
-  const topP = Number.isFinite(Number(card?.recommended_top_p)) ? Number(card.recommended_top_p) : 0.95;
+  const moodCard =
+    getPromptCards().find((c) => String(c.mood || "").toLowerCase() === String(mood).toLowerCase()) || null;
+  const temp = parseFloatOr($("voice-style-temp")?.value, moodCard?.recommended_temp ?? 0.78);
+  const topP = Number.isFinite(Number(moodCard?.recommended_top_p)) ? Number(moodCard.recommended_top_p) : 0.95;
 
   const fd = new FormData();
   fd.append("file", fileToUpload);

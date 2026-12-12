@@ -463,6 +463,8 @@
   "voice.warn_low_dynamic_range": "Low dynamic range — flat prosody may sound monotone",
   "voice.warn_low_voiced_ratio": "High silence ratio — consider trimming pauses",
   "voice.warn_noisy": "Elevated background noise — try recording in a quieter space",
+  "voice.warn_asr_empty": "Local ASR detected no speech; please enter the reference transcript manually or re-record",
+  "voice.warn_asr_transcribe_failed": "Local ASR auto-transcription failed; audio was saved — please enter the reference transcript manually",
   "voice.mood_neutral": "Neutral",
   "voice.mood_narrative": "Narrative",
   "voice.mood_warm": "Warm",
