@@ -93,6 +93,11 @@ pub fn is_wsl_h3_model(model: &str) -> bool {
         || lower.contains("sulphur3")
 }
 
+pub fn is_ref2v_model(model: &str) -> bool {
+    let low = model.trim().to_ascii_lowercase();
+    low.contains("ref2v") || low.contains("r2v")
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImageGenRequest {
     pub prompt: String,
@@ -244,18 +249,18 @@ pub struct VideoGenRequest {
     pub height: Option<u32>,
     #[serde(default)]
     pub num_frames: Option<u32>,
-    #[serde(default = "default_vid_fps")]
-    pub fps: u32,
+    #[serde(default)]
+    pub fps: Option<u32>,
     #[serde(default)]
     pub steps: Option<u32>,
-    #[serde(default = "default_vid_guidance")]
-    pub guidance: f32,
+    #[serde(default)]
+    pub guidance: Option<f32>,
     #[serde(default)]
     pub seed: Option<i64>,
     #[serde(default)]
     pub lora: Option<String>,
-    #[serde(default = "default_lora_scale")]
-    pub lora_scale: f32,
+    #[serde(default)]
+    pub lora_scale: Option<f32>,
     #[serde(default)]
     pub input_image_base64: Option<String>,
     #[serde(default)]
@@ -266,11 +271,72 @@ pub struct VideoGenRequest {
     pub encoder: Option<String>,
 }
 
-fn default_vid_fps() -> u32 {
-    24
-}
-fn default_vid_guidance() -> f32 {
-    5.0
+impl VideoGenRequest {
+    pub fn resolved_fps(&self) -> u32 {
+        self.fps.filter(|&v| v > 0).unwrap_or(24)
+    }
+
+    pub fn resolved_guidance(&self) -> f32 {
+        self.guidance.filter(|v| v.is_finite()).unwrap_or(5.0)
+    }
+
+    pub fn resolved_lora_scale(&self) -> f32 {
+        self.lora_scale.filter(|v| v.is_finite()).unwrap_or(1.0)
+    }
+
+    /// Count unique non-empty reference images supplied via `input_image_base64` / `input_images_base64`.
+    pub fn reference_image_count(&self) -> usize {
+        let mut refs: Vec<&str> = Vec::new();
+        if let Some(ref primary) = self.input_image_base64 {
+            let trimmed = primary.trim();
+            if !trimmed.is_empty() {
+                refs.push(trimmed);
+            }
+        }
+        for r in &self.input_images_base64 {
+            let trimmed = r.trim();
+            if !trimmed.is_empty() && !refs.contains(&trimmed) {
+                refs.push(trimmed);
+            }
+        }
+        refs.len()
+    }
+
+    pub fn has_reference_images(&self) -> bool {
+        self.reference_image_count() > 0
+    }
+
+    pub fn has_input_audio(&self) -> bool {
+        self.input_audio_base64
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn has_lora(&self) -> bool {
+        self.lora.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn has_negative_prompt(&self) -> bool {
+        self.negative_prompt
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn has_explicit_encoder(&self) -> bool {
+        self.encoder
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+    }
+
+    pub fn has_explicit_non_default_fps(&self) -> bool {
+        self.fps.is_some_and(|v| v > 0 && v != 24)
+    }
+
+    pub fn has_explicit_non_default_guidance(&self) -> bool {
+        self.guidance
+            .is_some_and(|v| v.is_finite() && (v - 5.0).abs() > 1e-4)
+    }
 }
 
 pub(crate) fn resolve_wsl_image_defaults(model: &str, steps: Option<u32>) -> u32 {
@@ -290,8 +356,7 @@ pub(crate) fn resolve_wsl_video_defaults(
     steps: Option<u32>,
 ) -> (u32, u32, u32, u32) {
     let h3 = is_wsl_h3_model(model);
-    let low = model.to_ascii_lowercase();
-    let is_ref2v = low.contains("ref2v") || low.contains("r2v");
+    let is_ref2v = is_ref2v_model(model);
     let w = width
         .filter(|&v| v > 0)
         .unwrap_or(if h3 { 832 } else { 1280 });
@@ -588,9 +653,8 @@ impl WslRunner {
                 updated_at: Some(Utc::now().to_rfc3339()),
                 ..Default::default()
             };
-            if is_primary {
-                self.telemetry.update_wsl(snap.clone());
-            }
+            self.telemetry
+                .update_wsl_for_node(&resolved_id, snap.clone(), is_primary);
             return snap;
         };
         if !out.status.success() {
@@ -601,9 +665,8 @@ impl WslRunner {
                 updated_at: Some(Utc::now().to_rfc3339()),
                 ..Default::default()
             };
-            if is_primary {
-                self.telemetry.update_wsl(snap.clone());
-            }
+            self.telemetry
+                .update_wsl_for_node(&resolved_id, snap.clone(), is_primary);
             return snap;
         }
         let line = String::from_utf8_lossy(&out.stdout)
@@ -613,9 +676,8 @@ impl WslRunner {
             .trim()
             .to_string();
         let snap = parse_nvidia_smi_csv(&line, active_job_id);
-        if is_primary {
-            self.telemetry.update_wsl(snap.clone());
-        }
+        self.telemetry
+            .update_wsl_for_node(&resolved_id, snap.clone(), is_primary);
         snap
     }
 
@@ -873,6 +935,9 @@ impl WslRunner {
                     .cloned()
             })
             .unwrap_or_default();
+        let fps = req.resolved_fps();
+        let guidance = req.resolved_guidance();
+        let lora_scale = req.resolved_lora_scale();
         let payload = serde_json::json!({
             "task": "video",
             "model": model,
@@ -881,12 +946,12 @@ impl WslRunner {
             "width": width,
             "height": height,
             "num_frames": num_frames,
-            "fps": req.fps,
+            "fps": fps,
             "steps": steps,
-            "guidance": req.guidance,
+            "guidance": guidance,
             "seed": req.seed.unwrap_or(-1),
             "lora": req.lora.unwrap_or_default(),
-            "lora_scale": req.lora_scale,
+            "lora_scale": lora_scale,
             "input_image_base64": primary_ref,
             "input_images_base64": req.input_images_base64,
             "input_audio_base64": req.input_audio_base64.unwrap_or_default(),
@@ -1022,15 +1087,17 @@ impl WslRunner {
                 let mut child = match child_res {
                     Ok(c) => c,
                     Err(_) => {
-                        if is_primary {
-                            poll_runner.telemetry.update_wsl(WslGpuTelemetry {
+                        poll_runner.telemetry.update_wsl_for_node(
+                            &resolved_id,
+                            WslGpuTelemetry {
                                 enabled: true,
                                 reachable: false,
                                 active_job_id: Some(job_id.clone()),
                                 updated_at: Some(Utc::now().to_rfc3339()),
                                 ..Default::default()
-                            });
-                        }
+                            },
+                            is_primary,
+                        );
                         tokio::select! {
                             _ = stop_rx.changed() => break,
                             _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
@@ -1062,9 +1129,11 @@ impl WslRunner {
                                         continue;
                                     }
                                     let snap = parse_nvidia_smi_csv(trimmed, Some(job_id.clone()));
-                                    if is_primary {
-                                        poll_runner.telemetry.update_wsl(snap.clone());
-                                    }
+                                    poll_runner.telemetry.update_wsl_for_node(
+                                        &resolved_id,
+                                        snap.clone(),
+                                        is_primary,
+                                    );
                                     if snap.reachable {
                                         backoff_secs = 2;
                                         let mut pk = poll_peak.lock().await;
@@ -1094,15 +1163,17 @@ impl WslRunner {
                 if *stop_rx.borrow() {
                     break;
                 }
-                if is_primary {
-                    poll_runner.telemetry.update_wsl(WslGpuTelemetry {
+                poll_runner.telemetry.update_wsl_for_node(
+                    &resolved_id,
+                    WslGpuTelemetry {
                         enabled: true,
                         reachable: false,
                         active_job_id: Some(job_id.clone()),
                         updated_at: Some(Utc::now().to_rfc3339()),
                         ..Default::default()
-                    });
-                }
+                    },
+                    is_primary,
+                );
                 tokio::select! {
                     _ = stop_rx.changed() => break,
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}

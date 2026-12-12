@@ -3,9 +3,10 @@ mod runner;
 mod ssh;
 
 pub use cache::{WslCacheEntry, WslCacheReport};
+pub(crate) use runner::resolve_wsl_image_defaults;
 pub use runner::{
     ImageGenRequest, VideoGenRequest, WorkflowInputFile, WorkflowRunRequest, WslRemoteFetchError,
-    WslRunner, is_wsl_h3_model, post_idle_probe_delay_secs,
+    WslRunner, is_ref2v_model, is_wsl_h3_model, post_idle_probe_delay_secs,
 };
 pub use ssh::{parse_nvidia_smi_csv, shell_quote, ssh_base_args};
 

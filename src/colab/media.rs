@@ -1185,7 +1185,9 @@ impl ColabClient {
                 ColabMediaRequest::Video(vid_req) => {
                     let width = align_32(vid_req.width.unwrap_or(1280), 320, 1280);
                     let height = align_32(vid_req.height.unwrap_or(704), 320, 1280);
-                    let fps = if vid_req.fps == 0 { 24 } else { vid_req.fps };
+                    let fps = vid_req.resolved_fps();
+                    let guidance = vid_req.resolved_guidance();
+                    let lora_scale = vid_req.resolved_lora_scale();
                     let seed = resolve_seed(vid_req.seed);
                     let params = ComfyVideoGraphParams {
                         prompt: vid_req.prompt.clone(),
@@ -1199,14 +1201,14 @@ impl ColabClient {
                         clip_name: clip_name.clone(),
                         remote_first_frame: remote_input.clone(),
                         lora: vid_req.lora.clone().filter(|s| !s.trim().is_empty()),
-                        lora_scale: vid_req.lora_scale,
+                        lora_scale,
                     };
                     let (graph, targets, quantized_frames, effective_steps, turbo_enabled) =
                         build_comfy_video_graph(&params);
                     self.jobs.push_log(
                         &job_id,
                         format!(
-                            "[colab] queuing {model} ({width}x{height}, {quantized_frames}f @24fps, steps={effective_steps}, turbo={turbo_enabled})"
+                            "[colab] queuing {model} ({width}x{height}, {quantized_frames}f @{fps}fps, steps={effective_steps}, turbo={turbo_enabled})"
                         ),
                     );
                     let decl = serde_json::json!({
@@ -1216,13 +1218,13 @@ impl ColabClient {
                         "width": width,
                         "height": height,
                         "num_frames": quantized_frames,
-                        "fps": 24,
+                        "fps": fps,
                         "steps": effective_steps,
-                        "guidance": vid_req.guidance,
+                        "guidance": guidance,
                         "seed": seed,
                         "remote_first_frame": remote_input,
                         "lora": vid_req.lora,
-                        "lora_scale": vid_req.lora_scale,
+                        "lora_scale": lora_scale,
                     });
                     let meta = serde_json::json!({
                         "modality": "video",
@@ -1233,10 +1235,10 @@ impl ColabClient {
                         "width": width,
                         "height": height,
                         "num_frames": quantized_frames,
-                        "fps": 24,
+                        "fps": fps,
                         "steps": effective_steps,
                         "turbo": turbo_enabled,
-                        "guidance": vid_req.guidance,
+                        "guidance": guidance,
                         "seed": seed,
                         "load_sec": load_sec,
                         "has_input_image": has_input,

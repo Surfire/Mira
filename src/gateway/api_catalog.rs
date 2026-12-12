@@ -59,7 +59,8 @@ pub(crate) async fn api_catalog_add(
     if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let entry = match catalog::validate_add_request(&req) {
+    let cfg_snap = state.cfg_snapshot();
+    let entry = match catalog::validate_add_request_with_config(&req, Some(&cfg_snap)) {
         Ok(e) => e,
         Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     };
@@ -78,16 +79,17 @@ pub(crate) async fn api_catalog_add(
     let mut detail = "User custom model".to_string();
 
     if req.download_now {
+        let resolved_kind = cfg_snap
+            .nodes
+            .get(&saved.node)
+            .and_then(|n| crate::nodes::canonical_node_kind(&n.kind));
         match saved.node.as_str() {
             "mac_local" => {
-                let hf_endpoint = {
-                    let guard = state.config.read().unwrap();
-                    guard
-                        .nodes
-                        .get("wsl_cuda")
-                        .and_then(|n| n.hf_endpoint.clone())
-                        .unwrap_or_else(|| "https://hf-mirror.com".to_string())
-                };
+                let hf_endpoint = cfg_snap
+                    .nodes
+                    .get("wsl_cuda")
+                    .and_then(|n| n.hf_endpoint.clone())
+                    .unwrap_or_else(|| "https://hf-mirror.com".to_string());
                 match catalog::spawn_mac_download_job(
                     state.catalog.mac_mlx_cache_dir().to_path_buf(),
                     hf_endpoint,
@@ -122,6 +124,31 @@ pub(crate) async fn api_catalog_add(
                     detail = "Registered for Colab. Run POST /api/colab/prepare to sync 0-CU GDrive cache.".to_string();
                 }
             },
+            other if resolved_kind == Some(crate::nodes::KIND_REMOTE_SSH) => {
+                match state
+                    .wsl
+                    .spawn_download_job_on_node(Some(other), saved.repo_or_url.clone())
+                {
+                    Ok(id) => {
+                        detail = format!("Downloading on {other} (ModelScope-first)");
+                        job_id = Some(id);
+                    }
+                    Err(err) => {
+                        return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
+                    }
+                }
+            }
+            _ if resolved_kind == Some(crate::nodes::KIND_COLAB_GATE) => {
+                match state.colab.spawn_prepare_job() {
+                    Ok(id) => {
+                        detail = "Triggered 0-CU Colab GDrive cache sync".to_string();
+                        job_id = Some(id);
+                    }
+                    Err(_) => {
+                        detail = "Registered for Colab. Run POST /api/colab/prepare to sync 0-CU GDrive cache.".to_string();
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -188,7 +215,8 @@ pub(crate) async fn api_catalog_delete_item(
         );
     };
 
-    let node = match catalog::normalize_catalog_node(&req.node) {
+    let cfg_snap = state.cfg_snapshot();
+    let node = match catalog::normalize_catalog_node_for_config(&req.node, &cfg_snap) {
         Ok(n) => n,
         Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     };
@@ -197,7 +225,7 @@ pub(crate) async fn api_catalog_delete_item(
         Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     };
 
-    let removed_custom = match state.catalog.remove_custom(node, &id) {
+    let removed_custom = match state.catalog.remove_custom(&node, &id) {
         Ok(r) => r,
         Err(err) => {
             return json_error(
@@ -210,7 +238,11 @@ pub(crate) async fn api_catalog_delete_item(
 
     let mut deleted_files = false;
     if req.delete_files {
-        match node {
+        let resolved_kind = cfg_snap
+            .nodes
+            .get(&node)
+            .and_then(|n| crate::nodes::canonical_node_kind(&n.kind));
+        match node.as_str() {
             "mac_local" => match state.catalog.delete_mac_mlx_files(&id) {
                 Ok(d) => deleted_files = d,
                 Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
@@ -221,6 +253,18 @@ pub(crate) async fn api_catalog_delete_item(
             },
             "colab" => {
                 deleted_files = false;
+            }
+            other if resolved_kind == Some(crate::nodes::KIND_REMOTE_SSH) => {
+                match state
+                    .wsl
+                    .delete_cached_model_for_node(Some(other), &id)
+                    .await
+                {
+                    Ok(d) => deleted_files = d,
+                    Err(err) => {
+                        return json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string());
+                    }
+                }
             }
             _ => {}
         }

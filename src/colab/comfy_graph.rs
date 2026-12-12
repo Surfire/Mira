@@ -317,8 +317,15 @@ pub fn build_comfy_video_graph(
 ) -> (serde_json::Value, Vec<String>, u32, u32, bool) {
     let width = align_32(params.width, 320, 1280);
     let height = align_32(params.height, 320, 1280);
+    let fps = if params.fps == 0 {
+        24
+    } else {
+        params.fps.clamp(1, 120)
+    };
     let q_frames = quantize_h3_frames(params.num_frames);
-    let seconds = (q_frames as f64 / 24.0 * 10000.0).round() / 10000.0;
+    let seconds = (q_frames as f64 / fps as f64 * 10000.0).round() / 10000.0;
+    let length_expr =
+        format!("max(5, round(a * {fps})) + (5 - (max(5, round(a * {fps})) % 17)) % 17");
 
     let unet_name = if is_sulphur3_model(&params.model) {
         SULPHUR3_VIDEO_UNET
@@ -432,7 +439,7 @@ pub fn build_comfy_video_graph(
         "140:130": {
             "class_type": "CreateVideo",
             "inputs": {
-                "fps": 24,
+                "fps": fps,
                 "bit_depth": 8,
                 "color_space": "sRGB",
                 "codec": "none",
@@ -454,7 +461,7 @@ pub fn build_comfy_video_graph(
         "140:132": {
             "class_type": "ComfyMathExpression",
             "inputs": {
-                "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17",
+                "expression": length_expr,
                 "values.a": ["140:133", 0]
             }
         },

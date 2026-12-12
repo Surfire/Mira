@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -134,6 +135,8 @@ pub struct TelemetryHub {
     ledger: Arc<Ledger>,
     widget_snapshot_path: RwLock<PathBuf>,
     wsl_state: RwLock<WslGpuTelemetry>,
+    wsl_nodes: RwLock<HashMap<String, (Instant, u64, WslGpuTelemetry)>>,
+    config_version: AtomicU64,
     colab_state: RwLock<ColabTelemetry>,
     latest: RwLock<Option<TelemetrySnapshot>>,
     last_collected: RwLock<Option<Instant>>,
@@ -169,6 +172,8 @@ impl TelemetryHub {
             ledger,
             widget_snapshot_path: RwLock::new(default_widget_snapshot_path()),
             wsl_state: RwLock::new(wsl),
+            wsl_nodes: RwLock::new(HashMap::new()),
+            config_version: AtomicU64::new(0),
             colab_state: RwLock::new(colab),
             latest: RwLock::new(None),
             last_collected: RwLock::new(None),
@@ -222,7 +227,7 @@ impl TelemetryHub {
         self.tx.subscribe()
     }
 
-    pub fn update_wsl(&self, snapshot: WslGpuTelemetry) {
+    fn update_primary_wsl_state(&self, snapshot: WslGpuTelemetry) {
         if snapshot.vram_total_mb > 0.0 && self.should_persist_wsl(Instant::now()) {
             let sample = TelemetrySample {
                 ts: Utc::now().to_rfc3339(),
@@ -236,6 +241,74 @@ impl TelemetryHub {
             self.ledger.record_telemetry_async(sample);
         }
         *self.wsl_state.write() = snapshot;
+    }
+
+    pub fn update_wsl(&self, snapshot: WslGpuTelemetry) {
+        self.update_wsl_for_node("wsl_cuda", snapshot, true);
+    }
+
+    pub fn update_wsl_for_node(&self, node_id: &str, snapshot: WslGpuTelemetry, is_primary: bool) {
+        let key = node_id.trim().to_ascii_lowercase();
+        let ver = self.config_version.load(Ordering::Acquire);
+        self.wsl_nodes
+            .write()
+            .insert(key, (Instant::now(), ver, snapshot.clone()));
+        if is_primary {
+            self.update_primary_wsl_state(snapshot);
+        }
+    }
+
+    pub fn record_wsl_reachability(&self, node_id: &str, reachable: bool) {
+        let key = node_id.trim().to_ascii_lowercase();
+        let ver = self.config_version.load(Ordering::Acquire);
+        let now_str = Utc::now().to_rfc3339();
+        let mut map = self.wsl_nodes.write();
+        let mut snap = map
+            .get(&key)
+            .map(|(_, _, prev)| prev.clone())
+            .unwrap_or_default();
+        snap.enabled = true;
+        snap.reachable = reachable;
+        snap.updated_at = Some(now_str);
+        map.insert(key, (Instant::now(), ver, snap));
+    }
+
+    pub fn fresh_wsl_reachable(&self, node_id: &str, max_age: Duration) -> Option<bool> {
+        let key = node_id.trim().to_ascii_lowercase();
+        let cur_ver = self.config_version.load(Ordering::Acquire);
+        let map = self.wsl_nodes.read();
+        let (ts, ver, snap) = map.get(&key)?;
+        if *ver == cur_ver && ts.elapsed() <= max_age {
+            Some(snap.reachable)
+        } else {
+            None
+        }
+    }
+
+    pub fn current_wsl_for_node(&self, node_id: &str) -> Option<WslGpuTelemetry> {
+        let key = node_id.trim().to_ascii_lowercase();
+        let cur_ver = self.config_version.load(Ordering::Acquire);
+        self.wsl_nodes
+            .read()
+            .get(&key)
+            .filter(|(_, ver, _)| *ver == cur_ver)
+            .map(|(_, _, snap)| snap.clone())
+    }
+
+    pub fn invalidate_node_health(&self) {
+        self.config_version.fetch_add(1, Ordering::AcqRel);
+        self.wsl_nodes.write().clear();
+        self.wsl_state.write().updated_at = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wsl_node_age_for_test(&self, node_id: &str, age: Duration) {
+        let key = node_id.trim().to_ascii_lowercase();
+        if let Some((ts, _, _)) = self.wsl_nodes.write().get_mut(&key)
+            && let Some(older) = Instant::now().checked_sub(age)
+        {
+            *ts = older;
+        }
     }
 
     pub fn current_wsl(&self) -> WslGpuTelemetry {
@@ -935,6 +1008,78 @@ mod tests {
         assert_eq!(
             wsl_points, 1,
             "rapid update_wsl calls within 20s persist interval must write only 1 SQLite row"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_node_wsl_health_tracks_ttl_and_config_invalidation() {
+        use crate::config::LlmConfig;
+
+        let dir = std::env::temp_dir().join(format!("mira-wsl-ttl-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let arbiter = Arbiter::new(LlmConfig::default());
+        let hub = TelemetryHub::new(arbiter, ledger, true, false);
+
+        hub.update_wsl_for_node(
+            "wsl_cuda",
+            WslGpuTelemetry {
+                enabled: true,
+                reachable: true,
+                gpu_name: Some("RTX 4070 Ti SUPER".into()),
+                ..Default::default()
+            },
+            true,
+        );
+        hub.update_wsl_for_node(
+            "rtx_lab",
+            WslGpuTelemetry {
+                enabled: true,
+                reachable: false,
+                ..Default::default()
+            },
+            false,
+        );
+
+        assert_eq!(
+            hub.fresh_wsl_reachable("wsl_cuda", Duration::from_secs(45)),
+            Some(true)
+        );
+        assert_eq!(
+            hub.fresh_wsl_reachable("rtx_lab", Duration::from_secs(45)),
+            Some(false)
+        );
+        assert_eq!(
+            hub.fresh_wsl_reachable("unknown_node", Duration::from_secs(45)),
+            None
+        );
+
+        // Age wsl_cuda past 45s TTL -> must expire while rtx_lab stays fresh
+        hub.set_wsl_node_age_for_test("wsl_cuda", Duration::from_secs(60));
+        assert_eq!(
+            hub.fresh_wsl_reachable("wsl_cuda", Duration::from_secs(45)),
+            None
+        );
+        assert_eq!(
+            hub.fresh_wsl_reachable("rtx_lab", Duration::from_secs(45)),
+            Some(false)
+        );
+
+        // Config mutation invalidates all cached health immediately
+        hub.invalidate_node_health();
+        assert_eq!(
+            hub.fresh_wsl_reachable("rtx_lab", Duration::from_secs(45)),
+            None
+        );
+        assert!(hub.current_wsl().updated_at.is_none());
+
+        // New probe after invalidation is fresh again under the bumped config_version
+        hub.record_wsl_reachability("rtx_lab", true);
+        assert_eq!(
+            hub.fresh_wsl_reachable("rtx_lab", Duration::from_secs(45)),
+            Some(true)
         );
 
         let _ = fs::remove_dir_all(&dir);

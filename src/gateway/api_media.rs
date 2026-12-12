@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,12 +15,19 @@ use tokio_stream::wrappers::BroadcastStream;
 use tracing::{info, warn};
 
 use crate::colab::ColabViewFetchError;
+use crate::config::{MiraConfig, NodeConfig};
 use crate::ledger::{RemoteFetchHandle, validate_safe_job_id};
 use crate::mac_mlx::MusicGenRequest;
-use crate::nodes::active_remote_ssh_node;
+use crate::nodes::{
+    KIND_COLAB_GATE, KIND_LOCAL_MAC, KIND_REMOTE_SSH, canonical_node_kind,
+    enabled_remote_ssh_nodes, image_capabilities_for_kind, video_capabilities_for_target,
+};
 use crate::router::{CapabilityRouter, RouteDecision, RouteModality, RouteTarget};
 use crate::voice::SpeechRequest;
-use crate::wsl::{ImageGenRequest, VideoGenRequest, WorkflowRunRequest, WslRemoteFetchError};
+use crate::wsl::{
+    ImageGenRequest, VideoGenRequest, WorkflowRunRequest, WslRemoteFetchError, is_ref2v_model,
+    is_wsl_h3_model, resolve_wsl_image_defaults,
+};
 
 use super::AppState;
 use super::artifacts::{
@@ -55,7 +62,70 @@ pub(crate) fn is_colab_dispatch(node: Option<&str>, model: Option<&str>) -> bool
     CapabilityRouter::is_explicit_colab_request(node, model)
 }
 
-async fn resolve_route_with_health(
+const SSH_HEALTH_FRESHNESS_TTL: Duration = Duration::from_secs(45);
+
+fn node_affects_media_failover(
+    cfg: &MiraConfig,
+    modality: RouteModality,
+    req_node: Option<&str>,
+    req_model: Option<&str>,
+    node_id: &str,
+) -> bool {
+    if cfg
+        .nodes
+        .get(node_id)
+        .and_then(|n| n.fallback_node.as_deref())
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    let has_explicit_node = req_node.map(str::trim).is_some_and(|s| !s.is_empty());
+    if has_explicit_node || CapabilityRouter::is_explicit_colab_request(None, req_model) {
+        return false;
+    }
+    let configured_default = match modality {
+        RouteModality::Image => cfg.routing.default_image_node.as_deref(),
+        RouteModality::Video => cfg.routing.default_video_node.as_deref(),
+        RouteModality::Workflow => cfg.routing.default_workflow_node.as_deref(),
+    }
+    .map(str::trim)
+    .filter(|s| !s.is_empty());
+    if configured_default.is_some() {
+        return false;
+    }
+    let legacy_list: &[String] = match modality {
+        RouteModality::Image => &cfg.routing.image_default,
+        RouteModality::Video => &cfg.routing.video_default,
+        RouteModality::Workflow => &[],
+    };
+    let mut saw_current = false;
+    for candidate in legacy_list {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !saw_current {
+            if trimmed.eq_ignore_ascii_case(node_id) {
+                saw_current = true;
+            }
+            continue;
+        }
+        let is_colab = matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "colab" | "colab_gate" | "colab-gate"
+        ) || cfg
+            .nodes
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(trimmed))
+            .is_some_and(|(_, n)| canonical_node_kind(&n.kind) == Some(KIND_COLAB_GATE));
+        if !is_colab {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) async fn resolve_route_with_health(
     state: &AppState,
     modality: RouteModality,
     req_node: Option<&str>,
@@ -64,43 +134,51 @@ async fn resolve_route_with_health(
     let cfg = state.cfg_snapshot();
     let mut reachability: HashMap<String, bool> = HashMap::new();
 
-    // Seed from zero-I/O live telemetry snapshots when previously probed
-    if let Some((active_ssh_id, _)) = active_remote_ssh_node(&cfg) {
-        let wsl_snap = state.telemetry.current_wsl();
-        if wsl_snap.updated_at.is_some() {
-            reachability.insert(active_ssh_id, wsl_snap.reachable);
+    // Seed ONLY from fresh per-node SSH telemetry snapshots (45s TTL, invalidated on node CRUD).
+    for (ssh_id, _) in enabled_remote_ssh_nodes(&cfg) {
+        if let Some(reachable) = state
+            .telemetry
+            .fresh_wsl_reachable(&ssh_id, SSH_HEALTH_FRESHNESS_TTL)
+        {
+            reachability.insert(ssh_id, reachable);
         }
     }
 
-    // First optimistic resolution
-    let initial = CapabilityRouter::resolve(&cfg, modality, req_node, req_model, &reachability)?;
-    // If primary is a remote SSH node with an explicit fallback_node and no cached health yet,
-    // do a single fast 2s reachability check so fallback triggers automatically when unreachable.
-    if let RouteTarget::RemoteSsh(ref node_id) = initial.target
-        && !reachability.contains_key(node_id)
-        && cfg
-            .nodes
-            .get(node_id)
-            .and_then(|n| n.fallback_node.as_deref())
-            .is_some_and(|s| !s.trim().is_empty())
-    {
-        let ok = state.wsl.quick_reachability_check(node_id).await;
-        reachability.insert(node_id.clone(), ok);
-        if !ok {
-            let fallback =
-                CapabilityRouter::resolve(&cfg, modality, req_node, req_model, &reachability)?;
-            if fallback.used_fallback {
-                warn!(
-                    from = %node_id,
-                    to = %fallback.target.node_id(),
-                    ?modality,
-                    "primary remote_ssh node unreachable; routed to fallback_node"
-                );
+    let max_probes = cfg.nodes.len().max(1);
+    for _ in 0..=max_probes {
+        let decision =
+            CapabilityRouter::resolve(&cfg, modality, req_node, req_model, &reachability)?;
+        if let RouteTarget::RemoteSsh(ref node_id) = decision.target
+            && !reachability.contains_key(node_id)
+            && node_affects_media_failover(&cfg, modality, req_node, req_model, node_id)
+        {
+            let ok = state.wsl.quick_reachability_check(node_id).await;
+            state.telemetry.record_wsl_reachability(node_id, ok);
+            reachability.insert(node_id.clone(), ok);
+            if !ok {
+                let next =
+                    CapabilityRouter::resolve(&cfg, modality, req_node, req_model, &reachability)?;
+                if next.used_fallback {
+                    warn!(
+                        from = %node_id,
+                        to = %next.target.node_id(),
+                        ?modality,
+                        "primary remote_ssh node unreachable; routed to fallback_node"
+                    );
+                }
+                if let RouteTarget::RemoteSsh(ref next_id) = next.target
+                    && !reachability.contains_key(next_id)
+                    && node_affects_media_failover(&cfg, modality, req_node, req_model, next_id)
+                {
+                    continue;
+                }
+                return Ok(next);
             }
-            return Ok(fallback);
         }
+        return Ok(decision);
     }
-    Ok(initial)
+
+    CapabilityRouter::resolve(&cfg, modality, req_node, req_model, &reachability)
 }
 
 /// Validate that the resolved execution backend can fulfill every requested image parameter.
@@ -110,37 +188,29 @@ pub(crate) fn validate_image_request_for_target(
     req: &ImageGenRequest,
     decision: &RouteDecision,
 ) -> anyhow::Result<()> {
+    let kind = match &decision.target {
+        RouteTarget::MacLocal => KIND_LOCAL_MAC,
+        RouteTarget::Colab(_) => KIND_COLAB_GATE,
+        RouteTarget::RemoteSsh(_) => KIND_REMOTE_SSH,
+    };
+    let caps = image_capabilities_for_kind(kind);
     let mut unsupported: Vec<&'static str> = Vec::new();
-    match &decision.target {
-        RouteTarget::MacLocal => {
-            if req.has_reference_images() {
-                unsupported.push("reference image (input_image_base64 / input_images_base64)");
-            }
-            if req.has_lora() {
-                unsupported.push("lora");
-            }
-            if req.has_negative_prompt() {
-                unsupported.push("negative_prompt");
-            }
-            if req.has_explicit_encoder() {
-                unsupported.push("encoder");
-            }
+    let ref_count = req.reference_image_count();
+    if ref_count > caps.max_reference_images {
+        if caps.max_reference_images == 0 {
+            unsupported.push("reference image (input_image_base64 / input_images_base64)");
+        } else {
+            unsupported.push("multiple reference images (Colab supports at most 1)");
         }
-        RouteTarget::Colab(_) => {
-            if req.reference_image_count() > 1 {
-                unsupported.push("multiple reference images (Colab supports at most 1)");
-            }
-            if req.has_lora() {
-                unsupported.push("lora");
-            }
-            if req.has_negative_prompt() {
-                unsupported.push("negative_prompt");
-            }
-            if req.has_explicit_encoder() {
-                unsupported.push("encoder");
-            }
-        }
-        RouteTarget::RemoteSsh(_) => {}
+    }
+    if req.has_lora() && !caps.supports_lora {
+        unsupported.push("lora");
+    }
+    if req.has_negative_prompt() && !caps.supports_negative_prompt {
+        unsupported.push("negative_prompt");
+    }
+    if req.has_explicit_encoder() && !caps.supports_encoder {
+        unsupported.push("encoder");
     }
 
     if unsupported.is_empty() {
@@ -164,10 +234,255 @@ pub(crate) fn validate_image_request_for_target(
     ))
 }
 
-pub(crate) async fn dispatch_image_job(
+fn collect_video_unsupported_params(
+    req: &VideoGenRequest,
+    kind: &str,
+    resolved_model: &str,
+) -> Vec<&'static str> {
+    let caps = video_capabilities_for_target(kind, resolved_model);
+    let mut unsupported: Vec<&'static str> = Vec::new();
+    let ref_count = req.reference_image_count();
+    if ref_count > caps.max_reference_images {
+        if caps.max_reference_images == 0 {
+            unsupported.push("reference image (input_image_base64 / input_images_base64)");
+        } else if kind == KIND_COLAB_GATE {
+            unsupported.push("multiple reference images (Colab supports at most 1)");
+        } else if kind == KIND_REMOTE_SSH && is_wsl_h3_model(resolved_model) {
+            unsupported.push(
+                "multiple reference images (requires a Ref2V model such as wsl/minimax-h3-ref2v)",
+            );
+        } else {
+            unsupported.push("multiple reference images (diffusers/Wan supports at most 1)");
+        }
+    }
+    if req.has_input_audio() && !caps.supports_input_audio {
+        if kind == KIND_REMOTE_SSH
+            && is_wsl_h3_model(resolved_model)
+            && !is_ref2v_model(resolved_model)
+        {
+            unsupported
+                .push("input_audio_base64 (requires a Ref2V model such as wsl/minimax-h3-ref2v)");
+        } else {
+            unsupported.push("input_audio_base64");
+        }
+    }
+    if req.has_lora() && !caps.supports_lora {
+        unsupported.push("lora");
+    }
+    if req.has_negative_prompt() && !caps.supports_negative_prompt {
+        unsupported.push("negative_prompt");
+    }
+    if req.has_explicit_encoder() && !caps.supports_encoder {
+        unsupported.push("encoder");
+    }
+    if req.has_explicit_non_default_fps() && !caps.supports_custom_fps {
+        unsupported.push("fps (non-default)");
+    }
+    if req.has_explicit_non_default_guidance() && !caps.supports_custom_guidance {
+        unsupported.push("guidance (non-default)");
+    }
+    unsupported
+}
+
+fn find_capable_video_alternatives(
+    req: &VideoGenRequest,
+    target_id: &str,
+    nodes: &BTreeMap<String, NodeConfig>,
+) -> Vec<String> {
+    let mut suggestions = Vec::new();
+    for (id, cfg) in nodes {
+        if !cfg.enabled || id.eq_ignore_ascii_case(target_id) {
+            continue;
+        }
+        let kind = canonical_node_kind(&cfg.kind).unwrap_or(cfg.kind.as_str());
+        match kind {
+            KIND_REMOTE_SSH => {
+                if cfg.ssh_host.as_deref().is_none_or(|h| h.trim().is_empty()) {
+                    continue;
+                }
+                let default_model = cfg
+                    .default_video_model
+                    .as_deref()
+                    .unwrap_or("Wan-AI/Wan2.2-TI2V-5B-Diffusers");
+                if collect_video_unsupported_params(req, KIND_REMOTE_SSH, default_model).is_empty()
+                    || collect_video_unsupported_params(
+                        req,
+                        KIND_REMOTE_SSH,
+                        "wsl/minimax-h3-video",
+                    )
+                    .is_empty()
+                    || collect_video_unsupported_params(
+                        req,
+                        KIND_REMOTE_SSH,
+                        "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                    )
+                    .is_empty()
+                {
+                    suggestions.push(id.clone());
+                } else if collect_video_unsupported_params(
+                    req,
+                    KIND_REMOTE_SSH,
+                    "wsl/minimax-h3-ref2v",
+                )
+                .is_empty()
+                {
+                    suggestions.push(format!("{id} (with model wsl/minimax-h3-ref2v)"));
+                }
+            }
+            KIND_COLAB_GATE
+                if collect_video_unsupported_params(
+                    req,
+                    KIND_COLAB_GATE,
+                    "colab/minimax-h3-video",
+                )
+                .is_empty() =>
+            {
+                suggestions.push(id.clone());
+            }
+            KIND_LOCAL_MAC
+                if collect_video_unsupported_params(req, KIND_LOCAL_MAC, "").is_empty() =>
+            {
+                suggestions.push(id.clone());
+            }
+            _ => {}
+        }
+    }
+    suggestions
+}
+
+/// Validate that the final resolved video execution backend & model can fulfill every requested
+/// video parameter (both on explicit node selection and on unreachable-remote failover).
+pub(crate) fn validate_video_request_for_target(
+    req: &VideoGenRequest,
+    decision: &RouteDecision,
+    resolved_model: &str,
+    nodes: &BTreeMap<String, NodeConfig>,
+) -> anyhow::Result<()> {
+    let kind = match &decision.target {
+        RouteTarget::MacLocal => KIND_LOCAL_MAC,
+        RouteTarget::Colab(_) => KIND_COLAB_GATE,
+        RouteTarget::RemoteSsh(_) => KIND_REMOTE_SSH,
+    };
+    let unsupported = collect_video_unsupported_params(req, kind, resolved_model);
+    if unsupported.is_empty() {
+        return Ok(());
+    }
+
+    let params = unsupported.join(", ");
+    let target_id = decision.target.node_id();
+    let mut alternatives = find_capable_video_alternatives(req, target_id, nodes);
+    if kind == KIND_REMOTE_SSH
+        && is_wsl_h3_model(resolved_model)
+        && !is_ref2v_model(resolved_model)
+        && collect_video_unsupported_params(req, KIND_REMOTE_SSH, "wsl/minimax-h3-ref2v").is_empty()
+    {
+        alternatives.insert(0, format!("{target_id} (with model wsl/minimax-h3-ref2v)"));
+    }
+
+    let hint = if alternatives.is_empty() {
+        "remove unsupported parameter(s) or enable a capable compute node".to_string()
+    } else {
+        format!(
+            "capable enabled alternative(s): {}; or remove unsupported parameter(s)",
+            alternatives.join(", ")
+        )
+    };
+
+    if decision.used_fallback {
+        let from = decision
+            .fallback_from
+            .as_deref()
+            .unwrap_or("primary remote node");
+        return Err(anyhow::anyhow!(
+            "primary node '{from}' is unavailable and fallback node '{target_id}' (model '{resolved_model}') does not support requested video parameter(s): {params}; refusing to silently degrade request ({hint})"
+        ));
+    }
+
+    Err(anyhow::anyhow!(
+        "target node '{target_id}' (model '{resolved_model}') does not support requested video parameter(s): {params}; {hint}"
+    ))
+}
+
+fn resolve_image_model_and_steps(
+    cfg: &MiraConfig,
+    decision: &RouteDecision,
+    req: &ImageGenRequest,
+) -> (String, u32) {
+    match &decision.target {
+        RouteTarget::Colab(_) => {
+            let model = crate::colab::normalize_colab_image_model(req.model.as_deref());
+            let steps = req
+                .steps
+                .filter(|&s| s > 0)
+                .map(|s| s.clamp(1, 50))
+                .unwrap_or(6);
+            (model, steps)
+        }
+        RouteTarget::MacLocal => {
+            let model = req
+                .model
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .or_else(|| {
+                    cfg.nodes
+                        .get("mac_local")
+                        .and_then(|n| n.default_image_model.clone())
+                })
+                .unwrap_or_else(|| "mac_local".to_string());
+            let steps = req.steps.filter(|&s| s > 0).unwrap_or(8);
+            (model, steps)
+        }
+        RouteTarget::RemoteSsh(node_id) => {
+            let model = req
+                .model
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .or_else(|| {
+                    cfg.nodes
+                        .get(node_id)
+                        .and_then(|n| n.default_image_model.clone())
+                })
+                .unwrap_or_else(|| "Tongyi-MAI/Z-Image-Turbo".to_string());
+            let steps = resolve_wsl_image_defaults(&model, req.steps);
+            (model, steps)
+        }
+    }
+}
+
+fn resolve_video_model_for_target(
+    cfg: &MiraConfig,
+    decision: &RouteDecision,
+    req_model: Option<&str>,
+) -> String {
+    match &decision.target {
+        RouteTarget::Colab(_) => crate::colab::normalize_colab_video_model(req_model),
+        RouteTarget::MacLocal => req_model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                cfg.nodes
+                    .get("mac_local")
+                    .and_then(|n| n.default_video_model.clone())
+            })
+            .unwrap_or_else(|| "mac_local".to_string()),
+        RouteTarget::RemoteSsh(node_id) => req_model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                cfg.nodes
+                    .get(node_id)
+                    .and_then(|n| n.default_video_model.clone())
+            })
+            .unwrap_or_else(|| "Wan-AI/Wan2.2-TI2V-5B-Diffusers".to_string()),
+    }
+}
+
+async fn dispatch_image_job_with_warnings(
     state: &AppState,
     req: ImageGenRequest,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, Vec<String>)> {
     if req.prompt.trim().is_empty() {
         return Err(anyhow::anyhow!("prompt must not be empty"));
     }
@@ -179,8 +494,11 @@ pub(crate) async fn dispatch_image_job(
     )
     .await?;
     validate_image_request_for_target(&req, &decision)?;
-    match decision.target {
-        RouteTarget::Colab(node_id) => state.colab.spawn_image_job_on_node(Some(&node_id), req),
+    let cfg = state.cfg_snapshot();
+    let (resolved_model, resolved_steps) = resolve_image_model_and_steps(&cfg, &decision, &req);
+    let warnings = req.collect_guardrail_warnings(&resolved_model, resolved_steps);
+    let job_id = match decision.target {
+        RouteTarget::Colab(node_id) => state.colab.spawn_image_job_on_node(Some(&node_id), req)?,
         RouteTarget::MacLocal => {
             let (width, height) = req.resolved_dimensions();
             state.mac_mlx.spawn_image_job(
@@ -190,10 +508,21 @@ pub(crate) async fn dispatch_image_job(
                 height,
                 req.steps.unwrap_or(8),
                 req.seed,
-            )
+            )?
         }
-        RouteTarget::RemoteSsh(node_id) => state.wsl.spawn_image_job_on_node(Some(&node_id), req),
-    }
+        RouteTarget::RemoteSsh(node_id) => {
+            state.wsl.spawn_image_job_on_node(Some(&node_id), req)?
+        }
+    };
+    Ok((job_id, warnings))
+}
+
+pub(crate) async fn dispatch_image_job(
+    state: &AppState,
+    req: ImageGenRequest,
+) -> anyhow::Result<String> {
+    let (job_id, _) = dispatch_image_job_with_warnings(state, req).await?;
+    Ok(job_id)
 }
 
 pub(crate) async fn dispatch_video_job(
@@ -207,6 +536,9 @@ pub(crate) async fn dispatch_video_job(
         req.model.as_deref(),
     )
     .await?;
+    let cfg = state.cfg_snapshot();
+    let resolved_model = resolve_video_model_for_target(&cfg, &decision, req.model.as_deref());
+    validate_video_request_for_target(&req, &decision, &resolved_model, &cfg.nodes)?;
     match decision.target {
         RouteTarget::Colab(node_id) => state.colab.spawn_video_job_on_node(Some(&node_id), req),
         RouteTarget::MacLocal => state.mac_mlx.spawn_video_job(
@@ -1443,14 +1775,8 @@ pub(crate) async fn api_generate_image(
     headers: HeaderMap,
     Json(req): Json<ImageGenRequest>,
 ) -> Response {
-    let preview_model = req
-        .model
-        .clone()
-        .unwrap_or_else(|| "wsl/minimax-h3-image".to_string());
-    let preview_steps = req.steps.unwrap_or(6);
-    let warnings = req.collect_guardrail_warnings(&preview_model, preview_steps);
-    match dispatch_image_job(&state, req).await {
-        Ok(job_id) => {
+    match dispatch_image_job_with_warnings(&state, req).await {
+        Ok((job_id, warnings)) => {
             let mut body = serde_json::json!({
                 "job_id": job_id,
                 "status": "running",

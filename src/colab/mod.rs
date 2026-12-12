@@ -329,4 +329,37 @@ mod tests {
             Some("/_gate/workflows/video-t2v/run")
         );
     }
+
+    #[test]
+    fn comfy_video_graph_honors_custom_fps_in_create_video_and_length_expression() {
+        for custom_fps in [16u32, 30u32] {
+            let params = ComfyVideoGraphParams {
+                prompt: "cinematic ocean waves".to_string(),
+                model: COLAB_VIDEO_DEFAULT_MODEL.to_string(),
+                width: 832,
+                height: 480,
+                num_frames: 73,
+                fps: custom_fps,
+                steps: 8,
+                seed: 42,
+                clip_name: H3_CLIP_NVFP4.to_string(),
+                remote_first_frame: None,
+                lora: None,
+                lora_scale: 1.0,
+            };
+            let (graph, _, q_frames, _, _) = build_comfy_video_graph(&params);
+            assert_eq!(q_frames, 73);
+            assert_eq!(graph["140:130"]["inputs"]["fps"], custom_fps);
+            let expr = graph["140:132"]["inputs"]["expression"]
+                .as_str()
+                .expect("expression string");
+            assert!(
+                expr.contains(&format!("round(a * {custom_fps})")),
+                "expected custom fps {custom_fps} in ComfyMathExpression, got: {expr}"
+            );
+            let seconds = graph["140:133"]["inputs"]["value"].as_f64().unwrap();
+            let expected_secs = (73.0 / custom_fps as f64 * 10000.0).round() / 10000.0;
+            assert!((seconds - expected_secs).abs() < 1e-6);
+        }
+    }
 }

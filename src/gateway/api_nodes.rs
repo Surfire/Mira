@@ -104,6 +104,7 @@ async fn upsert_node_inner(
 
     state.telemetry.set_wsl_enabled(wsl_enabled);
     state.telemetry.set_colab_enabled(colab_enabled);
+    state.telemetry.invalidate_node_health();
 
     let views = nodes::build_node_views(&next_cfg, &state.arbiter, &state.telemetry);
     let saved = views.iter().find(|v| v.id == id).cloned();
@@ -170,6 +171,7 @@ pub(crate) async fn api_delete_node(
 
     state.telemetry.set_wsl_enabled(wsl_enabled);
     state.telemetry.set_colab_enabled(colab_enabled);
+    state.telemetry.invalidate_node_health();
 
     let views = nodes::build_node_views(&next_cfg, &state.arbiter, &state.telemetry);
     info!(node_id = %id, "deleted compute node configuration");
@@ -272,17 +274,28 @@ pub(crate) async fn api_probe_saved_node(
         }
     };
 
+    let is_remote_ssh = nodes::canonical_node_kind(&kind) == Some(KIND_REMOTE_SSH);
     match nodes::probe_node(&kind, &node_cfg, &state.arbiter, state.colab.http_client()).await {
         Ok((result, gpu_snap)) => {
-            if is_active_ssh {
+            if is_remote_ssh {
                 match gpu_snap {
-                    Some(snap) if result.reachable => state.telemetry.update_wsl(snap),
-                    _ => state.telemetry.update_wsl(WslGpuTelemetry {
-                        enabled: node_cfg.enabled,
-                        reachable: false,
-                        updated_at: Some(Utc::now().to_rfc3339()),
-                        ..Default::default()
-                    }),
+                    Some(snap) if result.reachable => {
+                        state
+                            .telemetry
+                            .update_wsl_for_node(&id, snap, is_active_ssh);
+                    }
+                    _ => {
+                        state.telemetry.update_wsl_for_node(
+                            &id,
+                            WslGpuTelemetry {
+                                enabled: node_cfg.enabled,
+                                reachable: false,
+                                updated_at: Some(Utc::now().to_rfc3339()),
+                                ..Default::default()
+                            },
+                            is_active_ssh,
+                        );
+                    }
                 }
             }
             if is_active_colab {
@@ -295,13 +308,17 @@ pub(crate) async fn api_probe_saved_node(
             )
         }
         Err(err) => {
-            if is_active_ssh {
-                state.telemetry.update_wsl(WslGpuTelemetry {
-                    enabled: node_cfg.enabled,
-                    reachable: false,
-                    updated_at: Some(Utc::now().to_rfc3339()),
-                    ..Default::default()
-                });
+            if is_remote_ssh {
+                state.telemetry.update_wsl_for_node(
+                    &id,
+                    WslGpuTelemetry {
+                        enabled: node_cfg.enabled,
+                        reachable: false,
+                        updated_at: Some(Utc::now().to_rfc3339()),
+                        ..Default::default()
+                    },
+                    is_active_ssh,
+                );
             }
             json_error(&headers, StatusCode::BAD_REQUEST, err.to_string())
         }

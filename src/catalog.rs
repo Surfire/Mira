@@ -107,15 +107,33 @@ pub fn default_mac_mlx_cache_dir() -> PathBuf {
     expand_tilde("~/.cache/mira/mac-mlx")
 }
 
-pub fn normalize_catalog_node(raw: &str) -> Result<&'static str> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "mac" | "mac_local" | "mac_mlx" | "local_mac" => Ok("mac_local"),
-        "wsl" | "wsl_cuda" | "remote_ssh" => Ok("wsl_cuda"),
-        "colab" | "colab_gate" => Ok("colab"),
-        other => Err(anyhow!(
-            "unsupported catalog node '{other}'; expected mac_local, wsl_cuda, or colab"
-        )),
+pub fn normalize_catalog_node(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "mac" | "mac_local" | "mac_mlx" | "local_mac" => Ok("mac_local".to_string()),
+        "wsl" | "wsl_cuda" | "remote_ssh" => Ok("wsl_cuda".to_string()),
+        "colab" | "colab_gate" | "colab-gate" => Ok("colab".to_string()),
+        _ => crate::nodes::validate_node_id(trimmed).map_err(|_| {
+            anyhow!(
+                "unsupported catalog node '{trimmed}'; expected mac_local, wsl_cuda, colab, or a valid configured node ID"
+            )
+        }),
     }
+}
+
+pub fn normalize_catalog_node_for_config(
+    raw: &str,
+    cfg: &crate::config::MiraConfig,
+) -> Result<String> {
+    let trimmed = raw.trim();
+    if let Some((exact_id, _)) = cfg
+        .nodes
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(exact_id.clone());
+    }
+    normalize_catalog_node(trimmed)
 }
 
 pub fn normalize_catalog_modality(raw: &str) -> Result<&'static str> {
@@ -256,7 +274,17 @@ fn canonical_custom_id(repo_or_url: &str) -> String {
 }
 
 pub fn validate_add_request(req: &CatalogAddRequest) -> Result<CustomModelEntry> {
-    let node = normalize_catalog_node(&req.node)?.to_string();
+    validate_add_request_with_config(req, None)
+}
+
+pub fn validate_add_request_with_config(
+    req: &CatalogAddRequest,
+    cfg: Option<&crate::config::MiraConfig>,
+) -> Result<CustomModelEntry> {
+    let node = match cfg {
+        Some(c) => normalize_catalog_node_for_config(&req.node, c)?,
+        None => normalize_catalog_node(&req.node)?,
+    };
     let modality = normalize_catalog_modality(&req.modality)?.to_string();
     let repo_or_url = validate_repo_or_url(&req.repo_or_url)?;
 
@@ -1674,5 +1702,35 @@ mod tests {
         assert!(!items.iter().any(|m| m.repo_or_url == "config.json"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_catalog_node_preserves_custom_configured_ids_and_aliases() {
+        assert_eq!(normalize_catalog_node("mac").unwrap(), "mac_local");
+        assert_eq!(normalize_catalog_node("wsl").unwrap(), "wsl_cuda");
+        assert_eq!(normalize_catalog_node("colab_gate").unwrap(), "colab");
+        assert_eq!(normalize_catalog_node("rtx_lab").unwrap(), "rtx_lab");
+        assert_eq!(normalize_catalog_node("colab_g4").unwrap(), "colab_g4");
+        assert!(normalize_catalog_node("../bad").is_err());
+        assert!(normalize_catalog_node("bad/node").is_err());
+
+        let mut cfg = crate::config::MiraConfig::default();
+        cfg.nodes.insert(
+            "rtx_lab".to_string(),
+            crate::config::NodeConfig {
+                enabled: true,
+                kind: crate::nodes::KIND_REMOTE_SSH.to_string(),
+                ssh_host: Some("lab-host".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            normalize_catalog_node_for_config("RTX_LAB", &cfg).unwrap(),
+            "rtx_lab"
+        );
+        assert_eq!(
+            normalize_catalog_node_for_config("wsl", &cfg).unwrap(),
+            "wsl_cuda"
+        );
     }
 }

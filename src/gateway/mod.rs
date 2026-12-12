@@ -4566,4 +4566,525 @@ mod tests {
         mock_srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn video_capability_matrix_and_failover_and_post_route_image_warnings_and_ssh_ttl() {
+        let dir = std::env::temp_dir().join(format!("mira-vid-cap-{}", Uuid::new_v4()));
+        let outputs_dir = dir.join("outputs");
+        std::fs::create_dir_all(&outputs_dir).unwrap();
+
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "mira-vidcap-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+        cfg.nodes.insert(
+            "wsl_cuda".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: crate::nodes::KIND_REMOTE_SSH.to_string(),
+                ssh_host: Some("mira_no_such_user@127.0.0.1".to_string()),
+                fallback_node: Some("mac_local".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.nodes.insert(
+            "rtx_lab".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: crate::nodes::KIND_REMOTE_SSH.to_string(),
+                ssh_host: Some("lab-4090.invalid".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.nodes.insert(
+            "colab_disabled".to_string(),
+            NodeConfig {
+                enabled: false,
+                kind: KIND_COLAB_GATE.to_string(),
+                base_url: Some("http://127.0.0.1:19998".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.nodes.insert(
+            "colab".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: KIND_COLAB_GATE.to_string(),
+                base_url: Some("http://127.0.0.1:19999".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let cfg_path = dir.join("mira.toml");
+        std::fs::write(&cfg_path, "").unwrap();
+        let state = make_test_state(&dir, cfg.clone(), cfg_path, None);
+
+        // 1. Per-node SSH health TTL expiration + config invalidation forcing fresh probe & failover
+        state.telemetry.record_wsl_reachability("wsl_cuda", true);
+        let fresh_dec = api_media::resolve_route_with_health(
+            &state,
+            crate::router::RouteModality::Video,
+            Some("wsl_cuda"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fresh_dec.target,
+            crate::router::RouteTarget::RemoteSsh("wsl_cuda".into()),
+            "fresh reachable cache must avoid redundant SSH probe"
+        );
+
+        // Age wsl_cuda past 45s TTL -> triggers fresh quick_reachability_check (fails) -> failover to mac_local
+        state
+            .telemetry
+            .set_wsl_node_age_for_test("wsl_cuda", Duration::from_secs(60));
+        let expired_dec = api_media::resolve_route_with_health(
+            &state,
+            crate::router::RouteModality::Video,
+            Some("wsl_cuda"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(expired_dec.target, crate::router::RouteTarget::MacLocal);
+        assert!(expired_dec.used_fallback);
+        assert_eq!(
+            state
+                .telemetry
+                .fresh_wsl_reachable("wsl_cuda", Duration::from_secs(45)),
+            Some(false),
+            "fresh probe result must be cached in per-node telemetry"
+        );
+
+        // Re-seed reachable=true, then update node via API -> invalidate_node_health forces fresh probe/failover!
+        state.telemetry.record_wsl_reachability("wsl_cuda", true);
+        let mac_mlx_ref = Arc::clone(&state.mac_mlx);
+        let mlx_guard = mac_mlx_ref.mlx_lock.lock().await;
+        let jobs_ref = Arc::clone(&state.jobs);
+        let state_ref = Arc::clone(&state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        let upd = client
+            .put(format!("{base}/api/nodes/wsl_cuda"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "kind": "remote_ssh",
+                "enabled": true,
+                "ssh_host": "mira_no_such_user@127.0.0.1",
+                "fallback_node": "mac_local"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upd.status(), StatusCode::OK);
+        assert_eq!(
+            state_ref
+                .telemetry
+                .fresh_wsl_reachable("wsl_cuda", Duration::from_secs(45)),
+            None,
+            "node config mutation must invalidate cached SSH health"
+        );
+
+        // 2. Verify /api/nodes exposes read-only media_capabilities on every node
+        let nodes_json: serde_json::Value = client
+            .get(format!("{base}/api/nodes"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let node_items = nodes_json["nodes"].as_array().unwrap();
+        let mac_view = node_items.iter().find(|n| n["id"] == "mac_local").unwrap();
+        assert_eq!(
+            mac_view["media_capabilities"]["video"]["supports_custom_fps"],
+            false
+        );
+        let wsl_view = node_items.iter().find(|n| n["id"] == "wsl_cuda").unwrap();
+        assert_eq!(
+            wsl_view["media_capabilities"]["video_h3_ref2v"]["supports_input_audio"],
+            true
+        );
+        assert_eq!(
+            wsl_view["media_capabilities"]["video_h3_ref2v"]["max_reference_images"],
+            9
+        );
+        let colab_view = node_items.iter().find(|n| n["id"] == "colab").unwrap();
+        assert_eq!(
+            colab_view["media_capabilities"]["video"]["supports_custom_fps"],
+            true
+        );
+        assert_eq!(
+            colab_view["media_capabilities"]["video"]["supports_custom_guidance"],
+            false
+        );
+
+        // 3. Video capability matrix — explicit MacLocal rejects unsupported params and suggests ONLY enabled nodes
+        let mac_bad = client
+            .post(format!("{base}/api/videos/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "mac_local",
+                "prompt": "sunset timelapse",
+                "input_image_base64": "iVBORw0KGgo=",
+                "lora": "style.safetensors",
+                "fps": 16,
+                "guidance": 7.5,
+                "negative_prompt": "blurry",
+                "encoder": "nvfp4"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mac_bad.status(), StatusCode::BAD_REQUEST);
+        let mac_bad_msg = mac_bad.json::<serde_json::Value>().await.unwrap()["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            mac_bad_msg.contains("mac_local")
+                && mac_bad_msg.contains("reference image")
+                && mac_bad_msg.contains("lora")
+                && mac_bad_msg.contains("fps")
+                && mac_bad_msg.contains("guidance")
+                && mac_bad_msg.contains("negative_prompt")
+                && mac_bad_msg.contains("encoder")
+                && !mac_bad_msg.contains("colab_disabled"),
+            "unexpected Mac rejection: {mac_bad_msg}"
+        );
+
+        // 4. Legacy Web UI default payload on MacLocal (fps=24, guidance=5.0, encoder="auto") MUST still be accepted!
+        let mac_legacy_ok = client
+            .post(format!("{base}/api/videos/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "mac_local",
+                "prompt": "calm river in mist",
+                "width": 1280,
+                "height": 704,
+                "num_frames": 49,
+                "fps": 24,
+                "steps": 24,
+                "guidance": 5.0,
+                "lora": null,
+                "lora_scale": 1.0,
+                "negative_prompt": null,
+                "input_images_base64": [],
+                "encoder": "auto"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mac_legacy_ok.status(), StatusCode::ACCEPTED);
+        let mac_vid_id = mac_legacy_ok.json::<serde_json::Value>().await.unwrap()["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(jobs_ref.get(&mac_vid_id).unwrap().node, "mac_local");
+        assert!(jobs_ref.cancel_job(&mac_vid_id));
+
+        // 5. Failover wsl_cuda (unreachable) -> mac_local with custom fps/ref image MUST reject (no silent drop!)
+        state_ref
+            .telemetry
+            .record_wsl_reachability("wsl_cuda", false);
+        let fb_vid_bad = client
+            .post(format!("{base}/api/videos/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "wsl_cuda",
+                "prompt": "city rain",
+                "input_image_base64": "iVBORw0KGgo=",
+                "fps": 16
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fb_vid_bad.status(), StatusCode::BAD_REQUEST);
+        let fb_vid_msg = fb_vid_bad.json::<serde_json::Value>().await.unwrap()["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            fb_vid_msg.contains("wsl_cuda")
+                && fb_vid_msg.contains("mac_local")
+                && fb_vid_msg.contains("reference image")
+                && fb_vid_msg.contains("fps")
+                && fb_vid_msg.contains("rtx_lab"),
+            "unexpected failover rejection: {fb_vid_msg}"
+        );
+
+        // 6. Direct capability matrix checks for Colab, WSL H3, WSL H3 Ref2V, and WSL Wan/diffusers
+        let cfg_snap = state_ref.cfg_snapshot();
+        let make_vid_req = |json: serde_json::Value| -> crate::wsl::VideoGenRequest {
+            serde_json::from_value(json).unwrap()
+        };
+
+        // Colab: rejects multi-ref, audio, negative_prompt, encoder, non-default guidance; accepts 1 ref + lora + custom fps
+        let colab_dec = crate::router::RouteDecision {
+            target: crate::router::RouteTarget::Colab("colab".into()),
+            used_fallback: false,
+            fallback_from: None,
+        };
+        assert!(
+            api_media::validate_video_request_for_target(
+                &make_vid_req(serde_json::json!({
+                    "prompt": "ok",
+                    "input_image_base64": "a",
+                    "lora": "turbo",
+                    "fps": 16
+                })),
+                &colab_dec,
+                "colab/minimax-h3-video",
+                &cfg_snap.nodes,
+            )
+            .is_ok()
+        );
+        let colab_err = api_media::validate_video_request_for_target(
+            &make_vid_req(serde_json::json!({
+                "prompt": "bad",
+                "input_images_base64": ["a", "b"],
+                "input_audio_base64": "aud",
+                "negative_prompt": "blur",
+                "encoder": "int8",
+                "guidance": 6.5
+            })),
+            &colab_dec,
+            "colab/minimax-h3-video",
+            &cfg_snap.nodes,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            colab_err.contains("multiple reference images")
+                && colab_err.contains("input_audio_base64")
+                && colab_err.contains("negative_prompt")
+                && colab_err.contains("encoder")
+                && colab_err.contains("guidance")
+        );
+
+        // RemoteSsh H3 (non-Ref2V): rejects negative_prompt, non-default guidance, multi-ref, audio; accepts 1 ref + encoder + lora + custom fps
+        let wsl_dec = crate::router::RouteDecision {
+            target: crate::router::RouteTarget::RemoteSsh("rtx_lab".into()),
+            used_fallback: false,
+            fallback_from: None,
+        };
+        assert!(
+            api_media::validate_video_request_for_target(
+                &make_vid_req(serde_json::json!({
+                    "prompt": "ok h3",
+                    "input_image_base64": "a",
+                    "encoder": "nvfp4",
+                    "lora": "turbo",
+                    "fps": 30
+                })),
+                &wsl_dec,
+                "wsl/minimax-h3-video",
+                &cfg_snap.nodes,
+            )
+            .is_ok()
+        );
+        let h3_ref_err = api_media::validate_video_request_for_target(
+            &make_vid_req(serde_json::json!({
+                "prompt": "need ref2v",
+                "input_images_base64": ["a", "b"],
+                "input_audio_base64": "aud"
+            })),
+            &wsl_dec,
+            "wsl/minimax-h3-video",
+            &cfg_snap.nodes,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(h3_ref_err.contains("wsl/minimax-h3-ref2v"));
+
+        // RemoteSsh H3 Ref2V: accepts multi-ref + audio + encoder + custom fps; rejects negative_prompt & non-default guidance
+        assert!(
+            api_media::validate_video_request_for_target(
+                &make_vid_req(serde_json::json!({
+                    "prompt": "ok ref2v",
+                    "input_images_base64": ["a", "b"],
+                    "input_audio_base64": "aud",
+                    "encoder": "nvfp4",
+                    "fps": 24
+                })),
+                &wsl_dec,
+                "wsl/minimax-h3-ref2v",
+                &cfg_snap.nodes,
+            )
+            .is_ok()
+        );
+        assert!(
+            api_media::validate_video_request_for_target(
+                &make_vid_req(serde_json::json!({
+                    "prompt": "bad ref2v",
+                    "negative_prompt": "ugly",
+                    "guidance": 7.0
+                })),
+                &wsl_dec,
+                "wsl/minimax-h3-ref2v",
+                &cfg_snap.nodes,
+            )
+            .is_err()
+        );
+
+        // RemoteSsh non-H3 (Wan diffusers): accepts negative_prompt + guidance + 1 ref + lora; rejects multi-ref, audio, encoder
+        assert!(
+            api_media::validate_video_request_for_target(
+                &make_vid_req(serde_json::json!({
+                    "prompt": "ok wan",
+                    "input_image_base64": "a",
+                    "negative_prompt": "blurry",
+                    "guidance": 6.5,
+                    "fps": 16
+                })),
+                &wsl_dec,
+                "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                &cfg_snap.nodes,
+            )
+            .is_ok()
+        );
+        let wan_err = api_media::validate_video_request_for_target(
+            &make_vid_req(serde_json::json!({
+                "prompt": "bad wan",
+                "input_images_base64": ["a", "b"],
+                "input_audio_base64": "aud",
+                "encoder": "nvfp4"
+            })),
+            &wsl_dec,
+            "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+            &cfg_snap.nodes,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            wan_err.contains("multiple reference images")
+                && wan_err.contains("input_audio_base64")
+                && wan_err.contains("encoder")
+        );
+
+        // 7. api_generate_image computes guardrail warnings AFTER route resolution (no false H3 warning on Mac!)
+        let mac_img_resp: serde_json::Value = client
+            .post(format!("{base}/api/images/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "mac_local",
+                "prompt": "quiet studio portrait",
+                "steps": 20
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            mac_img_resp.get("warnings").is_none(),
+            "mac_local with omitted model must NOT emit false wsl/minimax-h3-image distilled-steps warning: {mac_img_resp:?}"
+        );
+        if let Some(jid) = mac_img_resp["job_id"].as_str() {
+            let _ = jobs_ref.cancel_job(jid);
+        }
+
+        drop(mlx_guard);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn colab_vlm_proxy_records_resolved_custom_node_id_in_ledger() {
+        let mock_vlm = Router::new()
+            .route(
+                "/_gate/status",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "state": "ready",
+                        "accelerator": "G4",
+                        "vlm": { "model": "qwen3.8-27b-heretic", "context": 131072, "state": "ready" }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    Json(serde_json::json!({
+                        "id": "chatcmpl-custom-colab",
+                        "object": "chat.completion",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": "hi from colab_g4" },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9 }
+                    }))
+                }),
+            );
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_vlm).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mira-colab-vlm-id-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "mira-vlm-id-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.nodes.insert(
+            "colab_g4".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: KIND_COLAB_GATE.to_string(),
+                base_url: Some(format!("http://{mock_addr}")),
+                ..Default::default()
+            },
+        );
+        let state = make_test_state(&dir, cfg.clone(), dir.join("mira.toml"), None);
+        let ledger_ref = Arc::clone(&state.ledger);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "model": "colab/qwen3.8-27b-heretic",
+                "messages": [{ "role": "user", "content": "hello" }],
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.text().await.unwrap();
+        ledger_ref.shutdown().await;
+
+        let jobs = ledger_ref.list_jobs(10, Some("chat")).unwrap();
+        assert!(
+            jobs.iter().any(|j| j.node == "colab_g4"),
+            "expected ledger job recorded with resolved node 'colab_g4', got: {jobs:?}"
+        );
+
+        srv.abort();
+        mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

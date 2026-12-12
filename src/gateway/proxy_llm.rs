@@ -1431,8 +1431,8 @@ async fn proxy_to_colab_vlm(
         }
     };
 
-    let vlm_lease = match state.colab.acquire_vlm_lease().await {
-        Ok(lease) => lease,
+    let (colab_node_id, vlm_lease) = match state.colab.acquire_vlm_lease().await {
+        Ok(pair) => pair,
         Err(err) => {
             return json_error(
                 &req_headers,
@@ -1479,7 +1479,7 @@ async fn proxy_to_colab_vlm(
         arbiter: None,
         colab_vlm_lease: Some(vlm_lease),
         ledger: Arc::clone(&state.ledger),
-        node: "colab".to_string(),
+        node: colab_node_id,
         model: format!("colab/{upstream_model}"),
         modality,
         started,

@@ -10,12 +10,14 @@ use super::client::{
 
 impl ColabClient {
     /// Acquire a shared Colab VLM GPU lease (mutually exclusive with ComfyUI media runs)
-    /// and ensure the Colab VM & VLM are ready before streaming.
-    pub async fn acquire_vlm_lease(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+    /// and ensure the Colab VM & VLM are ready before streaming. Returns `(resolved_node_id, lease)`.
+    pub async fn acquire_vlm_lease(
+        &self,
+    ) -> Result<(String, tokio::sync::OwnedRwLockReadGuard<()>)> {
         let (active_id, _) = self.resolve_node(None)?;
         let lease = self.gpu_lease_for(&active_id).read_owned().await;
         self.ensure_vlm_ready().await?;
-        Ok(lease)
+        Ok((active_id, lease))
     }
 
     /// Zero-I/O lookup for `GET /v1/models`. Whenever the Colab gate node is enabled,

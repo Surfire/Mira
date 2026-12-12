@@ -21,6 +21,147 @@ pub fn default_colab_accelerator_order() -> Vec<String> {
     vec!["G4".to_string(), "H100".to_string(), "A100".to_string()]
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ImageCapabilities {
+    pub max_reference_images: usize,
+    pub supports_lora: bool,
+    pub supports_negative_prompt: bool,
+    pub supports_encoder: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct VideoCapabilities {
+    pub max_reference_images: usize,
+    pub supports_input_audio: bool,
+    pub supports_lora: bool,
+    pub supports_negative_prompt: bool,
+    pub supports_encoder: bool,
+    pub supports_custom_fps: bool,
+    pub supports_custom_guidance: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct NodeMediaCapabilities {
+    pub image: ImageCapabilities,
+    pub video: VideoCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_h3: Option<VideoCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_h3_ref2v: Option<VideoCapabilities>,
+}
+
+pub fn image_capabilities_for_kind(kind: &str) -> ImageCapabilities {
+    match kind {
+        KIND_LOCAL_MAC => ImageCapabilities {
+            max_reference_images: 0,
+            supports_lora: false,
+            supports_negative_prompt: false,
+            supports_encoder: false,
+        },
+        KIND_COLAB_GATE => ImageCapabilities {
+            max_reference_images: 1,
+            supports_lora: false,
+            supports_negative_prompt: false,
+            supports_encoder: false,
+        },
+        _ => ImageCapabilities {
+            max_reference_images: 9,
+            supports_lora: true,
+            supports_negative_prompt: true,
+            supports_encoder: true,
+        },
+    }
+}
+
+pub fn video_capabilities_for_target(kind: &str, model: &str) -> VideoCapabilities {
+    match kind {
+        KIND_LOCAL_MAC => VideoCapabilities {
+            max_reference_images: 0,
+            supports_input_audio: false,
+            supports_lora: false,
+            supports_negative_prompt: false,
+            supports_encoder: false,
+            supports_custom_fps: false,
+            supports_custom_guidance: false,
+        },
+        KIND_COLAB_GATE => VideoCapabilities {
+            max_reference_images: 1,
+            supports_input_audio: false,
+            supports_lora: true,
+            supports_negative_prompt: false,
+            supports_encoder: false,
+            supports_custom_fps: true,
+            supports_custom_guidance: false,
+        },
+        KIND_REMOTE_SSH => {
+            if crate::wsl::is_wsl_h3_model(model) {
+                let ref2v = crate::wsl::is_ref2v_model(model);
+                VideoCapabilities {
+                    max_reference_images: if ref2v { 9 } else { 1 },
+                    supports_input_audio: ref2v,
+                    supports_lora: true,
+                    supports_negative_prompt: false,
+                    supports_encoder: true,
+                    supports_custom_fps: true,
+                    supports_custom_guidance: false,
+                }
+            } else {
+                VideoCapabilities {
+                    max_reference_images: 1,
+                    supports_input_audio: false,
+                    supports_lora: true,
+                    supports_negative_prompt: true,
+                    supports_encoder: false,
+                    supports_custom_fps: true,
+                    supports_custom_guidance: true,
+                }
+            }
+        }
+        _ => VideoCapabilities {
+            max_reference_images: 0,
+            supports_input_audio: false,
+            supports_lora: false,
+            supports_negative_prompt: false,
+            supports_encoder: false,
+            supports_custom_fps: false,
+            supports_custom_guidance: false,
+        },
+    }
+}
+
+pub fn media_capabilities_for_kind(kind: &str) -> Option<NodeMediaCapabilities> {
+    match kind {
+        KIND_LOCAL_MAC => Some(NodeMediaCapabilities {
+            image: image_capabilities_for_kind(KIND_LOCAL_MAC),
+            video: video_capabilities_for_target(KIND_LOCAL_MAC, ""),
+            video_h3: None,
+            video_h3_ref2v: None,
+        }),
+        KIND_COLAB_GATE => Some(NodeMediaCapabilities {
+            image: image_capabilities_for_kind(KIND_COLAB_GATE),
+            video: video_capabilities_for_target(KIND_COLAB_GATE, "colab/minimax-h3-video"),
+            video_h3: None,
+            video_h3_ref2v: None,
+        }),
+        KIND_REMOTE_SSH => Some(NodeMediaCapabilities {
+            image: image_capabilities_for_kind(KIND_REMOTE_SSH),
+            video: video_capabilities_for_target(
+                KIND_REMOTE_SSH,
+                "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+            ),
+            video_h3: Some(video_capabilities_for_target(
+                KIND_REMOTE_SSH,
+                "wsl/minimax-h3-video",
+            )),
+            video_h3_ref2v: Some(video_capabilities_for_target(
+                KIND_REMOTE_SSH,
+                "wsl/minimax-h3-ref2v",
+            )),
+        }),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeView {
     pub id: String,
@@ -41,6 +182,8 @@ pub struct NodeView {
     pub fallback_timeout_secs: Option<u64>,
     pub idle_timeout_min: Option<u32>,
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_capabilities: Option<NodeMediaCapabilities>,
     pub status: String,
     pub detail: Option<String>,
     pub builtin: bool,
@@ -806,6 +949,7 @@ pub fn build_node_views(
         fallback_timeout_secs: None,
         idle_timeout_min: None,
         capabilities: capabilities_for(KIND_LOCAL_MAC, cfg),
+        media_capabilities: media_capabilities_for_kind(KIND_LOCAL_MAC),
         status: "online".to_string(),
         detail: mac_detail,
         builtin: true,
@@ -832,6 +976,21 @@ pub fn build_node_views(
             KIND_REMOTE_SSH => {
                 if !node.enabled {
                     ("disabled".to_string(), node.ssh_host.clone())
+                } else if let Some(node_snap) = telemetry.current_wsl_for_node(id) {
+                    if node_snap.reachable {
+                        let d = match &node_snap.gpu_name {
+                            Some(gpu) => format!(
+                                "{} · {:.0}/{:.0} MiB",
+                                gpu, node_snap.vram_used_mb, node_snap.vram_total_mb
+                            ),
+                            None => node.ssh_host.clone().unwrap_or_default(),
+                        };
+                        ("online".to_string(), Some(d))
+                    } else if node_snap.updated_at.is_some() {
+                        ("offline".to_string(), node.ssh_host.clone())
+                    } else {
+                        ("idle".to_string(), node.ssh_host.clone())
+                    }
                 } else if active_ssh_id.as_deref() == Some(id.as_str()) {
                     if wsl_snap.reachable {
                         let d = match &wsl_snap.gpu_name {
@@ -924,6 +1083,7 @@ pub fn build_node_views(
             fallback_timeout_secs,
             idle_timeout_min,
             capabilities: capabilities_for(&kind, cfg),
+            media_capabilities: media_capabilities_for_kind(&kind),
             status,
             detail,
             builtin: false,
