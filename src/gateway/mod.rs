@@ -9,7 +9,7 @@ mod auth;
 mod error;
 mod proxy_llm;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -66,6 +66,7 @@ pub struct AppState {
     pub catalog: Arc<CatalogStore>,
     pub update_cache: Arc<tokio::sync::RwLock<Option<(Instant, UpdateCheckResult)>>>,
     pub transcode_locks: TranscodeLockMap,
+    pub fetch_inflight: Arc<parking_lot::Mutex<HashSet<String>>>,
 }
 
 impl AppState {
@@ -139,6 +140,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/jobs/{id}/events", get(api_media::api_job_events))
         .route("/jobs/{id}/cancel", post(api_media::api_cancel_job))
+        .route("/jobs/{id}/fetch", post(api_media::api_fetch_job))
         .route("/gallery", get(api_media::api_gallery))
         .route(
             "/workflows",
@@ -354,6 +356,7 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         catalog,
         update_cache: Arc::new(tokio::sync::RwLock::new(None)),
         transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
     });
 
     let app = build_router(state);
@@ -415,6 +418,7 @@ mod tests {
     use axum::Json;
     use axum::extract::Path;
     use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+    use axum::response::IntoResponse;
     use bytes::Bytes;
     use chrono::Utc;
     use futures_util::StreamExt;
@@ -502,6 +506,7 @@ mod tests {
             catalog,
             update_cache: Arc::new(tokio::sync::RwLock::new(None)),
             transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         })
     }
 
@@ -3730,6 +3735,8 @@ mod tests {
             artifact_path,
             summary: Some("legacy".to_string()),
             error: None,
+            delivery_state: None,
+            remote_handle: None,
         };
 
         state
@@ -4088,6 +4095,8 @@ mod tests {
                 artifact_path: None,
                 summary: None,
                 error: None,
+                delivery_state: None,
+                remote_handle: None,
             })
             .await
             .unwrap();
@@ -4111,6 +4120,450 @@ mod tests {
         assert_eq!(c_404.status(), StatusCode::NOT_FOUND);
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn colab_fetch_failure_decouples_gpu_lock_and_recovers_via_fetch_endpoint_with_zero_reinference()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        #[derive(Clone)]
+        struct MockColabState {
+            prompt_hits: Arc<AtomicUsize>,
+            view_hits: Arc<AtomicUsize>,
+            view_mode: Arc<std::sync::Mutex<&'static str>>,
+            view_entered: Arc<Notify>,
+            view_release: Arc<Notify>,
+            last_prompt_id: Arc<std::sync::Mutex<String>>,
+        }
+
+        let mock = MockColabState {
+            prompt_hits: Arc::new(AtomicUsize::new(0)),
+            view_hits: Arc::new(AtomicUsize::new(0)),
+            view_mode: Arc::new(std::sync::Mutex::new("fail_503")),
+            view_entered: Arc::new(Notify::new()),
+            view_release: Arc::new(Notify::new()),
+            last_prompt_id: Arc::new(std::sync::Mutex::new(String::new())),
+        };
+
+        let mock_router = Router::new()
+            .route(
+                "/_gate/status",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "state": "ready",
+                        "accelerator": "G4",
+                        "profile": "minimax-h3-studio",
+                        "cu_used": 1.0,
+                        "vlm": { "state": "unloaded" }
+                    }))
+                }),
+            )
+            .route(
+                "/_gate/profiles",
+                get(|| async { axum::Json(serde_json::json!({ "profiles": [] })) }),
+            )
+            .route(
+                "/system_stats",
+                get(|| async { axum::Json(serde_json::json!({ "system": {} })) }),
+            )
+            .route(
+                "/object_info/CLIPLoader",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "CLIPLoader": {
+                            "input": {
+                                "required": {
+                                    "clip_name": [["qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"]]
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/prompt",
+                post({
+                    let mock = mock.clone();
+                    move |axum::Json(body): axum::Json<serde_json::Value>| {
+                        let mock = mock.clone();
+                        async move {
+                            mock.prompt_hits.fetch_add(1, Ordering::SeqCst);
+                            let pid = body["prompt_id"].as_str().unwrap_or("p-mock").to_string();
+                            *mock.last_prompt_id.lock().unwrap() = pid.clone();
+                            axum::Json(serde_json::json!({ "prompt_id": pid }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/history/{pid}",
+                get(|Path(pid): Path<String>| async move {
+                    axum::Json(serde_json::json!({
+                        pid: {
+                            "status": { "status_str": "success" },
+                            "outputs": {
+                                "9": {
+                                    "images": [{
+                                        "filename": "mira_recovered_00001.png",
+                                        "subfolder": "mira",
+                                        "type": "output"
+                                    }]
+                                }
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/view",
+                get({
+                    let mock = mock.clone();
+                    move || {
+                        let mock = mock.clone();
+                        async move {
+                            mock.view_hits.fetch_add(1, Ordering::SeqCst);
+                            let mode = *mock.view_mode.lock().unwrap();
+                            mock.view_entered.notify_one();
+                            mock.view_release.notified().await;
+                            match mode {
+                                "fail_503" => {
+                                    (StatusCode::SERVICE_UNAVAILABLE, "transient gateway reset")
+                                        .into_response()
+                                }
+                                "gone_404" => (StatusCode::NOT_FOUND, "expired").into_response(),
+                                _ => {
+                                    (
+                                        StatusCode::OK,
+                                        [(
+                                            header::CONTENT_TYPE,
+                                            HeaderValue::from_static("image/png"),
+                                        )],
+                                        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRmock-recovered-png"
+                                            .to_vec(),
+                                    )
+                                        .into_response()
+                                }
+                            }
+                        }
+                    }
+                }),
+            );
+
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_router).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mira-fetch-rec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.server.api_key = "test-fetch-key".to_string();
+        cfg.nodes.insert(
+            "colab".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: KIND_COLAB_GATE.to_string(),
+                base_url: Some(format!("http://{mock_addr}")),
+                model_cache_dir: Some(dir.join("colab-state").to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+
+        let cfg_path = dir.join("mira.toml");
+        let state = make_test_state(&dir, cfg.clone(), cfg_path, Some(Duration::from_millis(20)));
+        let app = build_router(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Trigger a Colab image job; /view will pause and then return 503.
+        let gen_resp: serde_json::Value = client
+            .post(format!("{base}/api/images/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "prompt": "editorial ceramic lantern",
+                "node": "colab",
+                "model": "colab/minimax-h3-image"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let job_id = gen_resp["job_id"].as_str().unwrap().to_string();
+
+        // Wait until /view is actively downloading.
+        tokio::time::timeout(Duration::from_secs(5), mock.view_entered.notified())
+            .await
+            .expect("mock /view must be reached");
+
+        // GPU lock MUST ALREADY be released before /view download begins!
+        {
+            let gpu_lease = state.colab.gpu_lease_for("colab");
+            let guard = gpu_lease.try_write();
+            assert!(
+                guard.is_ok(),
+                "Colab GPU lease must be released before /view artifact download"
+            );
+        }
+
+        // Let /view return 503 to simulate post-inference fetch failure.
+        mock.view_release.notify_one();
+
+        // Poll until job terminates as failed with delivery_state=fetch_failed.
+        let mut failed_job = serde_json::Value::Null;
+        for _ in 0..80 {
+            let j: serde_json::Value = client
+                .get(format!("{base}/api/jobs/{job_id}"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if j["status"].as_str() == Some("failed") {
+                failed_job = j;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(failed_job["status"], "failed");
+        assert_eq!(failed_job["delivery_state"], "fetch_failed");
+        assert_eq!(failed_job["fetch_retryable"], true);
+        assert!(
+            failed_job["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("artwork generated, remote fetch failed"),
+            "unexpected error: {failed_job:?}"
+        );
+        assert_eq!(mock.prompt_hits.load(Ordering::SeqCst), 1);
+
+        // Verify SQLite row persisted delivery_state and structured RemoteFetchHandle.
+        let db_rec = state.ledger.get_job(&job_id).unwrap().unwrap();
+        assert_eq!(db_rec.delivery_state.as_deref(), Some("fetch_failed"));
+        assert!(db_rec.artifact_path.is_none());
+        let parsed_handle = crate::ledger::RemoteFetchHandle::parse_validated(
+            db_rec.remote_handle.as_deref().unwrap(),
+        )
+        .expect("stored remote_handle must validate");
+        assert!(matches!(
+            parsed_handle,
+            crate::ledger::RemoteFetchHandle::ColabComfy { ref filename, ref subfolder, .. }
+            if filename == "mira_recovered_00001.png" && subfolder == "mira"
+        ));
+
+        // 2. Unauthenticated POST /api/jobs/{id}/fetch must return 401.
+        let unauth = client
+            .post(format!("{base}/api/jobs/{job_id}/fetch"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Switch /view to succeed, hold the Colab GPU write lease (proving /fetch needs NO GPU lock),
+        //    and verify concurrent /fetch + DELETE both return 409 Conflict while fetch #1 is in-flight!
+        *mock.view_mode.lock().unwrap() = "ok_png";
+        let gpu_lease = state.colab.gpu_lease_for("colab");
+        let _held_gpu = gpu_lease.write().await;
+
+        let fetch1_client = client.clone();
+        let fetch1_url = format!("{base}/api/jobs/{job_id}/fetch");
+        let fetch1_key = cfg.server.api_key.clone();
+        let fetch1_task = tokio::spawn(async move {
+            fetch1_client
+                .post(fetch1_url)
+                .bearer_auth(fetch1_key)
+                .send()
+                .await
+                .unwrap()
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), mock.view_entered.notified())
+            .await
+            .expect("retry /view must be entered even while GPU lock is held");
+
+        // Concurrent /fetch returns 409 Conflict
+        let fetch2 = client
+            .post(format!("{base}/api/jobs/{job_id}/fetch"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fetch2.status(), StatusCode::CONFLICT);
+
+        // DELETE blocked with 409 Conflict while fetch retry is in-flight
+        let del_inflight = client
+            .delete(format!("{base}/api/jobs/{job_id}"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_inflight.status(), StatusCode::CONFLICT);
+
+        // Release /view and await recovery completion (still holding _held_gpu!)
+        mock.view_release.notify_one();
+        let fetch1_resp = fetch1_task.await.unwrap();
+        assert_eq!(fetch1_resp.status(), StatusCode::OK);
+        let fetch1_json: serde_json::Value = fetch1_resp.json().await.unwrap();
+        assert_eq!(fetch1_json["status"], "succeeded");
+        assert_eq!(fetch1_json["delivery_state"], "local");
+        assert_eq!(
+            fetch1_json["artifact_path"],
+            format!("/api/artifacts/{job_id}/output.png")
+        );
+        drop(_held_gpu);
+
+        // Zero re-inference occurred!
+        assert_eq!(mock.prompt_hits.load(Ordering::SeqCst), 1);
+
+        // /api/jobs/{id} and /api/gallery immediately reflect the recovered artifact
+        let recovered_job: serde_json::Value = client
+            .get(format!("{base}/api/jobs/{job_id}"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(recovered_job["status"], "succeeded");
+        assert_eq!(recovered_job["delivery_state"], "local");
+        assert!(recovered_job.get("fetch_retryable").is_none());
+        assert_eq!(
+            recovered_job["artifacts"][0],
+            format!("/api/artifacts/{job_id}/output.png")
+        );
+
+        let gallery: serde_json::Value = client
+            .get(format!("{base}/api/gallery?limit=10"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            gallery["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["job_id"] == job_id),
+            "recovered job must immediately appear in /api/gallery"
+        );
+
+        // 4. Expired 410 Gone transitions delivery_state to expired and clears remote_handle
+        let now = chrono::Utc::now().to_rfc3339();
+        let expired_handle = crate::ledger::RemoteFetchHandle::ColabComfy {
+            node_id: "colab".into(),
+            prompt_id: "p-exp".into(),
+            filename: "gone.png".into(),
+            subfolder: "".into(),
+            file_type: "output".into(),
+        }
+        .to_json_string()
+        .unwrap();
+        state
+            .ledger
+            .record_job_commit(crate::ledger::JobRecord {
+                id: "img-expired1".into(),
+                modality: "image".into(),
+                node: "colab".into(),
+                model: "colab/minimax-h3-image".into(),
+                status: "failed".into(),
+                created_at: now.clone(),
+                finished_at: Some(now.clone()),
+                duration_ms: Some(1500),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: Some(1.5),
+                estimated_cu: Some(0.1),
+                artifact_path: None,
+                summary: None,
+                error: Some("artwork generated, remote fetch failed: timeout".into()),
+                delivery_state: Some("fetch_failed".into()),
+                remote_handle: Some(expired_handle),
+            })
+            .await
+            .unwrap();
+        *mock.view_mode.lock().unwrap() = "gone_404";
+        let exp_task = tokio::spawn({
+            let c = client.clone();
+            let u = format!("{base}/api/jobs/img-expired1/fetch");
+            let k = cfg.server.api_key.clone();
+            async move { c.post(u).bearer_auth(k).send().await.unwrap() }
+        });
+        tokio::time::timeout(Duration::from_secs(5), mock.view_entered.notified())
+            .await
+            .expect("mock /view must be called for expired check");
+        mock.view_release.notify_one();
+        let exp_resp = exp_task.await.unwrap();
+        assert_eq!(exp_resp.status(), StatusCode::GONE);
+        let exp_row = state.ledger.get_job("img-expired1").unwrap().unwrap();
+        assert_eq!(exp_row.delivery_state.as_deref(), Some("expired"));
+        assert!(exp_row.remote_handle.is_none());
+
+        // 5. Path-traversal remote_handle in DB is rejected with 400 Bad Request
+        state
+            .ledger
+            .record_job_commit(crate::ledger::JobRecord {
+                id: "img-trav1".into(),
+                modality: "image".into(),
+                node: "wsl_cuda".into(),
+                model: "flux".into(),
+                status: "failed".into(),
+                created_at: now.clone(),
+                finished_at: Some(now),
+                duration_ms: Some(1000),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: Some(1.0),
+                estimated_cu: None,
+                artifact_path: None,
+                summary: None,
+                error: Some("artwork generated, remote fetch failed".into()),
+                delivery_state: Some("fetch_failed".into()),
+                remote_handle: Some(
+                    r#"{"kind":"wsl_tmp","node_id":"wsl_cuda","job_id":"../etc/passwd"}"#
+                        .to_string(),
+                ),
+            })
+            .await
+            .unwrap();
+        let trav_resp = client
+            .post(format!("{base}/api/jobs/img-trav1/fetch"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(trav_resp.status(), StatusCode::BAD_REQUEST);
+
+        srv.abort();
+        mock_srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

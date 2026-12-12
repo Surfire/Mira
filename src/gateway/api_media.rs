@@ -14,18 +14,20 @@ use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::{info, warn};
 
+use crate::colab::ColabViewFetchError;
+use crate::ledger::{RemoteFetchHandle, validate_safe_job_id};
 use crate::mac_mlx::MusicGenRequest;
 use crate::nodes::active_remote_ssh_node;
 use crate::router::{CapabilityRouter, RouteDecision, RouteModality, RouteTarget};
 use crate::voice::SpeechRequest;
-use crate::wsl::{ImageGenRequest, VideoGenRequest, WorkflowRunRequest};
+use crate::wsl::{ImageGenRequest, VideoGenRequest, WorkflowRunRequest, WslRemoteFetchError};
 
 use super::AppState;
 use super::artifacts::{
-    AudioExportFormat, collect_job_artifacts, ensure_transcoded_audio, pick_primary_media_url,
-    resolve_job_artifact_readonly,
+    AudioExportFormat, collect_job_artifacts, ensure_transcoded_audio, is_valid_media_bytes,
+    pick_primary_media_url, pick_valid_primary_media_file, resolve_job_artifact_readonly,
 };
-use super::auth::{cors_headers, json_error, json_with_cors};
+use super::auth::{check_access, cors_headers, json_error, json_with_cors};
 use super::error::MiraError;
 
 #[derive(Deserialize)]
@@ -689,6 +691,8 @@ struct ResolvedJobHistoryRecord {
     record: crate::ledger::JobRecord,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     artifact_missing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fetch_retryable: Option<bool>,
 }
 
 pub(crate) async fn api_list_jobs(
@@ -709,9 +713,15 @@ pub(crate) async fn api_list_jobs(
             .map(|mut rec| {
                 let resolved = resolve_job_artifact_readonly(&outputs_dir, &rec);
                 rec.artifact_path = resolved.artifact_path;
+                let fetch_retryable = if rec.is_fetch_retryable() {
+                    Some(true)
+                } else {
+                    None
+                };
                 ResolvedJobHistoryRecord {
                     record: rec,
                     artifact_missing: resolved.artifact_missing,
+                    fetch_retryable,
                 }
             })
             .collect::<Vec<_>>()
@@ -794,6 +804,17 @@ pub(crate) async fn api_get_job(
                     serde_json::Value::Bool(true),
                 );
             }
+            if let Some(map) = obj.as_object_mut() {
+                if let Some(ref ds) = rec.delivery_state {
+                    map.insert(
+                        "delivery_state".to_string(),
+                        serde_json::Value::String(ds.clone()),
+                    );
+                }
+                if rec.is_fetch_retryable() {
+                    map.insert("fetch_retryable".to_string(), serde_json::Value::Bool(true));
+                }
+            }
             obj
         })
         .await;
@@ -863,20 +884,348 @@ pub(crate) async fn api_cancel_job(
     }
 }
 
+struct FetchInflightGuard {
+    set: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
+    job_id: String,
+}
+
+impl FetchInflightGuard {
+    fn acquire(
+        set: &Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
+        job_id: &str,
+    ) -> Option<Self> {
+        let mut guard = set.lock();
+        if !guard.insert(job_id.to_string()) {
+            return None;
+        }
+        Some(Self {
+            set: Arc::clone(set),
+            job_id: job_id.to_string(),
+        })
+    }
+}
+
+impl Drop for FetchInflightGuard {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.job_id);
+    }
+}
+
+fn colab_recovery_artifact_name(modality: &str, remote_filename: &str) -> String {
+    let ext = std::path::Path::new(remote_filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match modality.trim().to_ascii_lowercase().as_str() {
+        "video" => match ext.as_deref() {
+            Some("webm") => "output.webm".to_string(),
+            Some("mov") => "output.mov".to_string(),
+            Some("mkv") => "output.mkv".to_string(),
+            _ => "output.mp4".to_string(),
+        },
+        "image" => match ext.as_deref() {
+            Some("jpg" | "jpeg") => "output.jpg".to_string(),
+            Some("webp") => "output.webp".to_string(),
+            Some("gif") => "output.gif".to_string(),
+            _ => "output.png".to_string(),
+        },
+        _ => match ext.as_deref() {
+            Some("mp4") => "output.mp4".to_string(),
+            Some("png") => "output.png".to_string(),
+            _ => "output.bin".to_string(),
+        },
+    }
+}
+
+pub(crate) async fn api_fetch_job(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !validate_safe_job_id(&id) {
+        return json_error(&headers, StatusCode::BAD_REQUEST, "invalid job id");
+    }
+
+    let Some(_flight_guard) = FetchInflightGuard::acquire(&state.fetch_inflight, &id) else {
+        return json_error(
+            &headers,
+            StatusCode::CONFLICT,
+            "remote fetch retry is already in progress for this job",
+        );
+    };
+
+    if let Some(active) = state.jobs.get(&id)
+        && crate::jobs::is_active_status(&active.status)
+    {
+        return json_error(
+            &headers,
+            StatusCode::CONFLICT,
+            format!("job '{id}' is still active (status: '{}')", active.status),
+        );
+    }
+
+    let mut rec = match state.ledger.get_job_async(id.clone()).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return json_error(
+                &headers,
+                StatusCode::NOT_FOUND,
+                format!("job '{id}' not found"),
+            );
+        }
+        Err(err) => {
+            return json_error(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to read job from ledger: {err}"),
+            );
+        }
+    };
+
+    match rec.delivery_state.as_deref() {
+        Some("fetch_failed") => {}
+        Some("expired") => {
+            return json_error(
+                &headers,
+                StatusCode::GONE,
+                "remote artifact has expired and can no longer be fetched",
+            );
+        }
+        Some("local") => {
+            return json_error(
+                &headers,
+                StatusCode::CONFLICT,
+                "job artifact is already stored locally",
+            );
+        }
+        _ => {
+            return json_error(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "job does not have a retryable remote fetch failure",
+            );
+        }
+    }
+
+    let Some(raw_handle) = rec.remote_handle.as_deref() else {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "job is missing remote_handle metadata",
+        );
+    };
+    let handle = match RemoteFetchHandle::parse_validated(raw_handle) {
+        Ok(h) => h,
+        Err(err) => {
+            return json_error(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                format!("invalid remote_handle: {err}"),
+            );
+        }
+    };
+
+    let local_out_dir = state.outputs_dir.join(&id);
+    if let Err(err) = tokio::fs::create_dir_all(&local_out_dir).await {
+        return json_error(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to create local output directory: {err}"),
+        );
+    }
+
+    // Helper to mark job expired in both SQLite ledger and in-memory registry.
+    let mark_expired = |mut expired_rec: crate::ledger::JobRecord, reason: String| {
+        let ledger = Arc::clone(&state.ledger);
+        let jobs = Arc::clone(&state.jobs);
+        let jid = id.clone();
+        async move {
+            expired_rec.delivery_state = Some("expired".to_string());
+            expired_rec.remote_handle = None;
+            expired_rec.error = Some(reason.clone());
+            if let Err(err) = ledger.record_job_commit(expired_rec).await {
+                warn!(job_id = %jid, %err, "failed to commit expired remote fetch state");
+            }
+            jobs.update_after_fetch_retry(
+                &jid,
+                "failed",
+                Vec::new(),
+                Some(reason),
+                Some("expired".to_string()),
+                None,
+            );
+        }
+    };
+
+    let mut wsl_cleanup_target: Option<(String, String)> = None;
+    match handle {
+        RemoteFetchHandle::WslTmp {
+            node_id,
+            job_id: remote_job_id,
+        } => {
+            match state
+                .wsl
+                .fetch_remote_job_artifacts(&node_id, &remote_job_id, &local_out_dir)
+                .await
+            {
+                Ok(()) => {
+                    wsl_cleanup_target = Some((node_id, remote_job_id));
+                }
+                Err(WslRemoteFetchError::Expired(msg)) => {
+                    let err_msg = format!("remote output expired: {msg}");
+                    mark_expired(rec, err_msg.clone()).await;
+                    return json_error(&headers, StatusCode::GONE, err_msg);
+                }
+                Err(WslRemoteFetchError::Transient(err)) => {
+                    return json_error(
+                        &headers,
+                        StatusCode::BAD_GATEWAY,
+                        format!("remote SSH fetch retry failed: {err}"),
+                    );
+                }
+            }
+        }
+        RemoteFetchHandle::ColabComfy {
+            node_id,
+            prompt_id: _,
+            filename,
+            subfolder,
+            file_type,
+        } => {
+            let bytes = match state
+                .colab
+                .retry_download_comfy_view(&node_id, &filename, &subfolder, &file_type)
+                .await
+            {
+                Ok(b) => b,
+                Err(ColabViewFetchError::Expired(msg)) => {
+                    let err_msg = format!("remote Colab output expired: {msg}");
+                    mark_expired(rec, err_msg.clone()).await;
+                    return json_error(&headers, StatusCode::GONE, err_msg);
+                }
+                Err(ColabViewFetchError::Transient(err)) => {
+                    return json_error(
+                        &headers,
+                        StatusCode::BAD_GATEWAY,
+                        format!("Colab /view fetch retry failed: {err}"),
+                    );
+                }
+            };
+            let artifact_name = colab_recovery_artifact_name(&rec.modality, &filename);
+            if !is_valid_media_bytes(&artifact_name, &bytes) {
+                return json_error(
+                    &headers,
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "Colab /view returned invalid or corrupted {} artifact ({artifact_name})",
+                        rec.modality
+                    ),
+                );
+            }
+            if let Err(err) =
+                crate::colab::atomic_write_bytes_async(local_out_dir.join(&artifact_name), bytes)
+                    .await
+            {
+                return json_error(
+                    &headers,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to write recovered artifact: {err}"),
+                );
+            }
+        }
+    }
+
+    let id_scan = id.clone();
+    let modality_scan = rec.modality.clone();
+    let dir_scan = local_out_dir.clone();
+    let (artifacts, primary_url, valid_primary) = tokio::task::spawn_blocking(move || {
+        let valid_primary = pick_valid_primary_media_file(&modality_scan, &dir_scan);
+        let (arts, primary_url) = collect_job_artifacts(&id_scan, &modality_scan, &dir_scan);
+        (arts, primary_url, valid_primary)
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), None, None));
+
+    let is_media_modality = matches!(
+        rec.modality.trim().to_ascii_lowercase().as_str(),
+        "image" | "video" | "music" | "tts" | "voice"
+    );
+    if is_media_modality && (valid_primary.is_none() || primary_url.is_none()) {
+        return json_error(
+            &headers,
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "remote fetch completed but produced no valid {} artifact",
+                rec.modality
+            ),
+        );
+    }
+
+    if let Some((node_id, remote_job_id)) = wsl_cleanup_target {
+        state
+            .wsl
+            .cleanup_remote_job_dir(&node_id, &remote_job_id)
+            .await;
+    }
+
+    rec.status = "succeeded".to_string();
+    rec.delivery_state = Some("local".to_string());
+    rec.remote_handle = None;
+    rec.artifact_path = primary_url.clone();
+    rec.error = None;
+    if rec.finished_at.is_none() {
+        rec.finished_at = Some(Utc::now().to_rfc3339());
+    }
+
+    if let Err(err) = state.ledger.record_job_commit(rec.clone()).await {
+        return json_error(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to commit recovered job record: {err}"),
+        );
+    }
+    state.jobs.update_after_fetch_retry(
+        &id,
+        "succeeded",
+        artifacts.clone(),
+        None,
+        Some("local".to_string()),
+        None,
+    );
+    info!(job_id = %id, artifact = ?primary_url, "recovered remote job artifact via fetch retry");
+
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "id": id,
+            "job_id": id,
+            "status": "succeeded",
+            "delivery_state": "local",
+            "artifact_path": primary_url,
+            "artifacts": artifacts,
+        }),
+    )
+}
+
 pub(crate) async fn api_delete_job(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if id.is_empty()
-        || id.contains("..")
-        || id.contains('/')
-        || id.contains('\\')
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
+    if !validate_safe_job_id(&id) {
         return json_error(&headers, StatusCode::BAD_REQUEST, "invalid job id");
+    }
+    if state.fetch_inflight.lock().contains(&id) {
+        return json_error(
+            &headers,
+            StatusCode::CONFLICT,
+            "cannot delete a job while a remote fetch retry is in progress",
+        );
     }
     if let Some(active) = state.jobs.get(&id) {
         if crate::jobs::is_active_status(&active.status) {
@@ -898,6 +1247,22 @@ pub(crate) async fn api_delete_job(
         }
     }
 
+    let remote_wsl_cleanup = state
+        .ledger
+        .get_job_async(id.clone())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|rec| {
+            if rec.delivery_state.as_deref() != Some("fetch_failed") {
+                return None;
+            }
+            match RemoteFetchHandle::parse_validated(rec.remote_handle.as_deref()?).ok()? {
+                RemoteFetchHandle::WslTmp { node_id, job_id } => Some((node_id, job_id)),
+                RemoteFetchHandle::ColabComfy { .. } => None,
+            }
+        });
+
     let dir = state.outputs_dir.join(&id);
     let mut removed_disk = false;
     if tokio::fs::metadata(&dir)
@@ -916,6 +1281,11 @@ pub(crate) async fn api_delete_job(
     }
     state.jobs.remove(&id);
     state.ledger.delete_job(&id).await;
+    if let Some((node_id, remote_job_id)) = remote_wsl_cleanup {
+        state
+            .wsl
+            .spawn_best_effort_remote_cleanup(node_id, remote_job_id);
+    }
     info!(job_id = %id, removed_disk, "deleted job record and disk artifacts");
 
     json_with_cors(

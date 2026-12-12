@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::config::{MiraConfig, NodeConfig, expand_tilde, parse_duration_secs};
 use crate::jobs::{JobRegistry, JobTaskGuard};
-use crate::ledger::{JobRecord, Ledger, WorkflowRecord};
+use crate::ledger::{JobRecord, Ledger, RemoteFetchHandle, WorkflowRecord, validate_safe_job_id};
 use crate::telemetry::{TelemetryHub, WslGpuTelemetry};
 
 use super::cache::{WSL_MIN_FREE_DISK_GB, WslCacheReport};
@@ -351,6 +351,12 @@ fn default_timeout_secs() -> u64 {
     1800
 }
 
+#[derive(Debug)]
+pub enum WslRemoteFetchError {
+    Expired(String),
+    Transient(anyhow::Error),
+}
+
 pub struct WslRunner {
     pub(crate) config: Arc<RwLock<MiraConfig>>,
     workers_dir: PathBuf,
@@ -626,6 +632,76 @@ impl WslRunner {
             .await,
             Ok(Ok(out)) if out.status.success()
         )
+    }
+
+    /// Re-stream a previously completed job's remote `/tmp/mira-jobs/{job_id}/out` artifacts
+    /// without acquiring the GPU lock. Distinguishes missing/expired remote directories from
+    /// transient SSH/transfer errors.
+    pub async fn fetch_remote_job_artifacts(
+        &self,
+        node_id: &str,
+        job_id: &str,
+        local_out_dir: &Path,
+    ) -> std::result::Result<(), WslRemoteFetchError> {
+        if !validate_safe_job_id(job_id) {
+            return Err(WslRemoteFetchError::Transient(anyhow!(
+                "invalid job_id '{job_id}'"
+            )));
+        }
+        let (resolved_id, _, host) = self
+            .require_cfg_for(Some(node_id))
+            .map_err(WslRemoteFetchError::Transient)?;
+        let remote_out = format!("/tmp/mira-jobs/{job_id}/out");
+        let check_cmd = format!(
+            "if [ -d {dir} ]; then echo EXISTS; else echo MISSING; fi",
+            dir = shell_quote(&remote_out)
+        );
+        let check_out = ssh_command(&host, 8, &check_cmd)
+            .output()
+            .await
+            .map_err(|err| WslRemoteFetchError::Transient(anyhow!("SSH check failed: {err}")))?;
+        if !check_out.status.success() {
+            return Err(WslRemoteFetchError::Transient(anyhow!(
+                "SSH check failed: {}",
+                String::from_utf8_lossy(&check_out.stderr).trim()
+            )));
+        }
+        let marker = String::from_utf8_lossy(&check_out.stdout)
+            .trim()
+            .to_string();
+        if marker != "EXISTS" {
+            return Err(WslRemoteFetchError::Expired(format!(
+                "remote output directory for job '{job_id}' is no longer present on '{resolved_id}'"
+            )));
+        }
+        stream_remote_artifacts(&host, &remote_out, local_out_dir)
+            .await
+            .map_err(WslRemoteFetchError::Transient)
+    }
+
+    /// Best-effort cleanup of `/tmp/mira-jobs/{validated_job_id}` on a remote SSH node.
+    pub async fn cleanup_remote_job_dir(&self, node_id: &str, job_id: &str) {
+        if !validate_safe_job_id(job_id) {
+            return;
+        }
+        let Ok((_, _, host)) = self.require_cfg_for(Some(node_id)) else {
+            return;
+        };
+        let remote_dir = format!("/tmp/mira-jobs/{job_id}");
+        let _ = ssh_command(&host, 5, &format!("rm -rf {}", shell_quote(&remote_dir)))
+            .output()
+            .await;
+    }
+
+    /// Spawn a non-blocking best-effort cleanup of `/tmp/mira-jobs/{validated_job_id}` (e.g. on job delete).
+    pub fn spawn_best_effort_remote_cleanup(self: &Arc<Self>, node_id: String, job_id: String) {
+        if !validate_safe_job_id(&job_id) {
+            return;
+        }
+        let runner = Arc::clone(self);
+        tokio::spawn(async move {
+            runner.cleanup_remote_job_dir(&node_id, &job_id).await;
+        });
     }
 
     /// Immediately shut down any warm remote SSH worker (both diffusers :18091 and ComfyUI-H3 :18189)
@@ -1203,26 +1279,51 @@ impl WslRunner {
         gpu_seconds: Option<f64>,
         err_msg: Option<String>,
         cleanup_ok: bool,
+        delivery_state: Option<String>,
+        remote_handle: Option<String>,
     ) {
         let elapsed = started.elapsed().as_secs_f64();
         let cancelled_late = final_status != "cancelled" && self.jobs.is_cancel_requested(job_id);
-        let (effective_status, effective_artifacts, effective_primary, effective_err) =
-            if cancelled_late {
-                (
-                    "cancelled",
-                    Vec::new(),
-                    None,
-                    err_msg.or_else(|| Some("cancelled by user".to_string())),
-                )
-            } else {
-                (final_status, artifacts, primary_art, err_msg)
-            };
+        let (
+            effective_status,
+            effective_artifacts,
+            effective_primary,
+            effective_err,
+            effective_delivery,
+            effective_handle,
+        ) = if cancelled_late {
+            (
+                "cancelled",
+                Vec::new(),
+                None,
+                err_msg.or_else(|| Some("cancelled by user".to_string())),
+                None,
+                None,
+            )
+        } else {
+            (
+                final_status,
+                artifacts,
+                primary_art,
+                err_msg,
+                delivery_state,
+                remote_handle,
+            )
+        };
+        let fetch_retryable = if effective_delivery.as_deref() == Some("fetch_failed")
+            && effective_handle.is_some()
+        {
+            Some(true)
+        } else {
+            None
+        };
 
         info!(
             job_id,
             node = node_name,
             modality,
             status = effective_status,
+            delivery_state = ?effective_delivery,
             elapsed_s = elapsed,
             peak_vram_mb = ?peak_vram_mb,
             cleanup_ok,
@@ -1251,17 +1352,21 @@ impl WslRunner {
                 artifact_path: effective_primary,
                 summary: Some("warm-wsl".to_string()),
                 error: effective_err.clone(),
+                delivery_state: effective_delivery.clone(),
+                remote_handle: effective_handle,
             })
             .await
         {
             warn!(job_id, %commit_err, "failed to commit remote SSH warm media job record");
         }
-        self.jobs.finish_job_with_cleanup(
+        self.jobs.finish_job_with_delivery(
             job_id,
             effective_status,
             effective_artifacts,
             effective_err,
             cleanup_ok,
+            effective_delivery,
+            fetch_retryable,
         );
     }
 
@@ -1305,6 +1410,8 @@ impl WslRunner {
                 None,
                 Some(format!("remote SSH node '{target_node_id}' disabled")),
                 true,
+                None,
+                None,
             )
             .await;
             guard.disarm();
@@ -1327,6 +1434,8 @@ impl WslRunner {
                 None,
                 Some("cancelled while queued".to_string()),
                 true,
+                None,
+                None,
             )
             .await;
             guard.disarm();
@@ -1359,6 +1468,8 @@ impl WslRunner {
                     None,
                     Some("cancelled while queued".to_string()),
                     true,
+                    None,
+                    None,
                 )
                 .await;
                 guard.disarm();
@@ -1382,6 +1493,8 @@ impl WslRunner {
                 None,
                 Some("cancelled by user".to_string()),
                 true,
+                None,
+                None,
             )
             .await;
             guard.disarm();
@@ -1411,6 +1524,8 @@ impl WslRunner {
                 None,
                 Some(err.to_string()),
                 true,
+                None,
+                None,
             )
             .await;
             guard.disarm();
@@ -1439,6 +1554,8 @@ impl WslRunner {
                 artifact_path: None,
                 summary: Some(format!("warm-ssh {modality}")),
                 error: None,
+                delivery_state: None,
+                remote_handle: None,
             })
             .await;
 
@@ -1484,6 +1601,8 @@ impl WslRunner {
                 None,
                 Some(err.to_string()),
                 cleanup_ok,
+                None,
+                None,
             )
             .await;
             guard.disarm();
@@ -1524,6 +1643,8 @@ impl WslRunner {
                     None,
                     Some(err.to_string()),
                     true,
+                    None,
+                    None,
                 )
                 .await;
                 guard.disarm();
@@ -1601,35 +1722,7 @@ impl WslRunner {
             cancelled = true;
         }
 
-        let mut succeeded = !cancelled && !timed_out && *done_ok.lock().await;
-        let mut stream_err: Option<String> = None;
-        let mut artifacts = Vec::new();
-        let mut primary_art: Option<String> = None;
-        if succeeded {
-            if let Err(err) = stream_remote_artifacts(&host, &remote_out, &local_out_dir).await {
-                warn!(job_id, node = %node_name, %err, "streaming remote warm artifacts failed");
-                stream_err = Some(format!("failed to retrieve remote artifacts: {err}"));
-                succeeded = false;
-            } else {
-                let (collected, primary) = crate::gateway::artifacts::collect_job_artifacts(
-                    &job_id,
-                    &modality,
-                    &local_out_dir,
-                );
-                artifacts = collected;
-                primary_art = primary;
-                if primary_art.is_none() {
-                    stream_err = Some(format!(
-                        "remote warm worker finished without a valid {modality} media artifact"
-                    ));
-                    succeeded = false;
-                }
-            }
-        }
-
-        let _ = ssh_command(&host, 5, &format!("rm -rf /tmp/mira-jobs/{job_id}"))
-            .output()
-            .await;
+        let inference_ok = !cancelled && !timed_out && *done_ok.lock().await;
 
         if *downloaded_new.lock().await && cfg.model_cache_max_gb.unwrap_or(0) > 0 {
             let _ = self.inspect_cache_for_node(Some(&node_name), true).await;
@@ -1643,27 +1736,105 @@ impl WslRunner {
             30,
         );
 
+        // Decouple GPU lock from network artifact transfer and remote cleanup.
         drop(gpu_guard);
 
+        let mut fetch_ok = false;
+        let mut fetch_err: Option<String> = None;
+        let mut artifacts = Vec::new();
+        let mut primary_art: Option<String> = None;
+        if inference_ok {
+            self.jobs.set_progress(
+                &job_id,
+                95.0,
+                format!("fetching artifacts from {node_name}"),
+            );
+            if let Err(err) = stream_remote_artifacts(&host, &remote_out, &local_out_dir).await {
+                warn!(job_id, node = %node_name, %err, "streaming remote warm artifacts failed");
+                fetch_err = Some(format!("artwork generated, remote fetch failed: {err}"));
+            } else {
+                let (collected, primary) = crate::gateway::artifacts::collect_job_artifacts(
+                    &job_id,
+                    &modality,
+                    &local_out_dir,
+                );
+                artifacts = collected;
+                primary_art = primary;
+                if primary_art.is_none() {
+                    fetch_err = Some(format!(
+                        "artwork generated, remote fetch failed: remote warm worker finished without a valid {modality} media artifact"
+                    ));
+                } else {
+                    fetch_ok = true;
+                }
+            }
+        }
+
+        if !cancelled && (*cancel_rx.borrow() || self.jobs.is_cancel_requested(&job_id)) {
+            cancelled = true;
+            artifacts.clear();
+            primary_art = None;
+        }
+
+        // Preserve `/tmp/mira-jobs/{job_id}` when inference succeeded but fetch failed so `/fetch` can recover it.
+        if should_clean_remote_job_dir(cancelled, timed_out, inference_ok, fetch_ok) {
+            let _ = ssh_command(&host, 5, &format!("rm -rf /tmp/mira-jobs/{job_id}"))
+                .output()
+                .await;
+        } else {
+            self.jobs.push_log(
+                &job_id,
+                format!(
+                    "[mira-wsl] preserved remote output at /tmp/mira-jobs/{job_id} for fetch retry"
+                ),
+            );
+        }
+
         let elapsed = started.elapsed().as_secs_f64();
-        let err_msg = if cancelled {
-            Some("cancelled by user".to_string())
+        let (final_status, err_msg, delivery_state, remote_handle) = if cancelled {
+            (
+                "cancelled",
+                Some("cancelled by user".to_string()),
+                None,
+                None,
+            )
         } else if timed_out {
-            Some(format!("timed out after {timeout_secs}s"))
-        } else if !succeeded {
-            stream_err
-                .or(r_err_clone(&run_err).await)
-                .or_else(|| Some("remote warm worker failed".to_string()))
+            (
+                "failed",
+                Some(format!("timed out after {timeout_secs}s")),
+                None,
+                None,
+            )
+        } else if inference_ok && fetch_ok {
+            ("succeeded", None, Some("local".to_string()), None)
+        } else if inference_ok {
+            let handle = RemoteFetchHandle::WslTmp {
+                node_id: node_name.clone(),
+                job_id: job_id.clone(),
+            }
+            .to_json_string();
+            (
+                "failed",
+                fetch_err.or_else(|| {
+                    Some("artwork generated, remote fetch failed: unknown transfer error".into())
+                }),
+                Some("fetch_failed".to_string()),
+                handle,
+            )
         } else {
-            None
+            (
+                "failed",
+                r_err_clone(&run_err)
+                    .await
+                    .or_else(|| Some("remote warm worker failed".to_string())),
+                None,
+                None,
+            )
         };
-        let final_status = if cancelled {
-            "cancelled"
-        } else if succeeded {
-            "succeeded"
-        } else {
-            "failed"
-        };
+        if final_status != "succeeded" {
+            artifacts.clear();
+            primary_art = None;
+        }
 
         self.finalize_warm_job(
             &node_name,
@@ -1680,6 +1851,8 @@ impl WslRunner {
             Some((elapsed * 100.0).round() / 100.0),
             err_msg,
             cleanup_ok,
+            delivery_state,
+            remote_handle,
         )
         .await;
         guard.disarm();
@@ -1879,6 +2052,8 @@ impl WslRunner {
                 artifact_path: None,
                 summary: Some(req.name.clone()),
                 error: None,
+                delivery_state: None,
+                remote_handle: None,
             })
             .await;
 
@@ -2154,19 +2329,28 @@ impl WslRunner {
             300,
             60,
         );
+
+        // Decouple GPU lock from network artifact transfer and remote cleanup.
+        drop(gpu_guard);
+
         if !cancelled && *cancel_rx.borrow() {
             cancelled = true;
         }
 
+        let inference_ok = !cancelled && !timed_out && exit_status.is_some_and(|s| s.success());
         let mut artifacts: Vec<String> = Vec::new();
         let mut primary_art: Option<String> = None;
-        let mut stream_err: Option<String> = None;
-        if !cancelled && !timed_out && exit_status.is_some_and(|s| s.success()) {
+        let mut fetch_ok = false;
+        let mut fetch_err: Option<String> = None;
+        if inference_ok {
+            self.jobs.set_progress(
+                &job_id,
+                95.0,
+                format!("fetching artifacts from {node_name}"),
+            );
             if let Err(err) = stream_remote_artifacts(&host, &remote_out, &local_out_dir).await {
                 warn!(job_id, node = %node_name, %err, "streaming remote workflow artifacts failed");
-                stream_err = Some(format!(
-                    "failed to retrieve remote workflow artifacts: {err}"
-                ));
+                fetch_err = Some(format!("artwork generated, remote fetch failed: {err}"));
             } else {
                 let (collected, primary) = crate::gateway::artifacts::collect_job_artifacts(
                     &job_id,
@@ -2175,14 +2359,16 @@ impl WslRunner {
                 );
                 artifacts = collected;
                 primary_art = primary;
+                if matches!(req.modality.as_str(), "image" | "video") && primary_art.is_none() {
+                    fetch_err = Some(format!(
+                        "artwork generated, remote fetch failed: remote workflow produced no valid {} artifact",
+                        req.modality
+                    ));
+                } else {
+                    fetch_ok = true;
+                }
             }
         }
-
-        let _ = ssh_command(&host, 5, &format!("rm -rf {remote_dir}"))
-            .output()
-            .await;
-
-        drop(gpu_guard);
 
         let elapsed = started.elapsed().as_secs_f64();
         let duration_ms = (elapsed * 1000.0) as i64;
@@ -2191,17 +2377,49 @@ impl WslRunner {
             artifacts.clear();
             primary_art = None;
         }
-        let (final_status, err_msg) = if cancelled {
-            ("cancelled", Some("cancelled by user".to_string()))
+
+        // Preserve `/tmp/mira-jobs/{job_id}` when inference succeeded but fetch failed so `/fetch` can recover it.
+        if should_clean_remote_job_dir(cancelled, timed_out, inference_ok, fetch_ok) {
+            let _ = ssh_command(&host, 5, &format!("rm -rf {remote_dir}"))
+                .output()
+                .await;
+        } else {
+            self.jobs.push_log(
+                &job_id,
+                format!("[mira-wsl] preserved remote output at {remote_dir} for fetch retry"),
+            );
+        }
+
+        let (final_status, err_msg, delivery_state, remote_handle) = if cancelled {
+            (
+                "cancelled",
+                Some("cancelled by user".to_string()),
+                None,
+                None,
+            )
         } else if timed_out {
             (
                 "failed",
                 Some(format!("timed out after {}s", req.timeout_secs)),
+                None,
+                None,
             )
-        } else if let Some(err) = stream_err {
-            ("failed", Some(err))
-        } else if exit_status.is_some_and(|s| s.success()) {
-            ("succeeded", None)
+        } else if inference_ok && fetch_ok {
+            ("succeeded", None, Some("local".to_string()), None)
+        } else if inference_ok {
+            let handle = RemoteFetchHandle::WslTmp {
+                node_id: node_name.clone(),
+                job_id: job_id.clone(),
+            }
+            .to_json_string();
+            (
+                "failed",
+                fetch_err.or_else(|| {
+                    Some("artwork generated, remote fetch failed: unknown transfer error".into())
+                }),
+                Some("fetch_failed".to_string()),
+                handle,
+            )
         } else {
             (
                 "failed",
@@ -2209,8 +2427,20 @@ impl WslRunner {
                     "remote workflow exited with {:?}",
                     exit_status.and_then(|s| s.code())
                 )),
+                None,
+                None,
             )
         };
+        if final_status != "succeeded" {
+            artifacts.clear();
+            primary_art = None;
+        }
+        let fetch_retryable =
+            if delivery_state.as_deref() == Some("fetch_failed") && remote_handle.is_some() {
+                Some(true)
+            } else {
+                None
+            };
 
         self.ledger
             .record_workflow(WorkflowRecord {
@@ -2249,13 +2479,22 @@ impl WslRunner {
                 artifact_path: primary_art,
                 summary: Some(req.name),
                 error: err_msg.clone(),
+                delivery_state: delivery_state.clone(),
+                remote_handle,
             })
             .await
         {
             warn!(job_id, %commit_err, "failed to commit remote SSH workflow job record");
         }
-        self.jobs
-            .finish_job_with_cleanup(&job_id, final_status, artifacts, err_msg, cleanup_ok);
+        self.jobs.finish_job_with_delivery(
+            &job_id,
+            final_status,
+            artifacts,
+            err_msg,
+            cleanup_ok,
+            delivery_state,
+            fetch_retryable,
+        );
         guard.disarm();
     }
 
@@ -2317,6 +2556,8 @@ impl WslRunner {
                 artifact_path: None,
                 summary: Some(req.name.clone()),
                 error: Some(error.clone()),
+                delivery_state: None,
+                remote_handle: None,
             })
             .await
         {
@@ -2330,6 +2571,15 @@ impl WslRunner {
             cleanup_ok,
         );
     }
+}
+
+fn should_clean_remote_job_dir(
+    cancelled: bool,
+    timed_out: bool,
+    inference_ok: bool,
+    fetch_ok: bool,
+) -> bool {
+    cancelled || timed_out || !inference_ok || fetch_ok
 }
 
 async fn r_err_clone(err: &Arc<tokio::sync::Mutex<Option<String>>>) -> Option<String> {
@@ -2605,6 +2855,39 @@ mod tests {
             "failed"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conditional_remote_cleanup_preserves_dir_only_when_inference_succeeded_and_fetch_failed() {
+        // Inference succeeded + fetch failed -> MUST preserve `/tmp/mira-jobs/{job_id}`!
+        assert!(!should_clean_remote_job_dir(false, false, true, false));
+        // Inference succeeded + fetch succeeded -> clean up!
+        assert!(should_clean_remote_job_dir(false, false, true, true));
+        // Inference failed / cancelled / timed out -> clean up!
+        assert!(should_clean_remote_job_dir(false, false, false, false));
+        assert!(should_clean_remote_job_dir(true, false, true, false));
+        assert!(should_clean_remote_job_dir(false, true, true, false));
+    }
+
+    #[tokio::test]
+    async fn fetch_remote_job_artifacts_rejects_unsafe_job_id_before_ssh() {
+        let dir = std::env::temp_dir().join(format!("mira-wsl-unsafe-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let telemetry = TelemetryHub::new(arbiter, Arc::clone(&ledger), false, false);
+        let jobs = JobRegistry::new();
+        let runner = WslRunner::new(Arc::new(RwLock::new(cfg)), jobs, ledger, telemetry);
+
+        let res = runner
+            .fetch_remote_job_artifacts("wsl_cuda", "../etc", &dir)
+            .await;
+        assert!(matches!(res, Err(WslRemoteFetchError::Transient(_))));
         let _ = fs::remove_dir_all(&dir);
     }
 }

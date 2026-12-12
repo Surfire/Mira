@@ -15,8 +15,10 @@ pub use comfy_graph::{
     extract_comfy_saved_output, is_sulphur3_model, normalize_colab_image_model,
     normalize_colab_video_model, quantize_h3_frames, resolve_h3_encoder,
 };
+pub(crate) use media::atomic_write_bytes_async;
 pub use media::{
-    decode_base64_image, discover_colab_prepare_command, discover_colab_prepare_command_async,
+    ColabViewFetchError, decode_base64_image, discover_colab_prepare_command,
+    discover_colab_prepare_command_async,
 };
 
 #[cfg(test)]

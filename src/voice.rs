@@ -755,6 +755,8 @@ impl VoiceManager {
                     profile.id, chosen.duration_sec, summary_verify
                 )),
                 error: None,
+                delivery_state: None,
+                remote_handle: None,
             })
             .await;
 
@@ -864,6 +866,8 @@ impl VoiceManager {
                 artifact_path: Some(txt_path.to_string_lossy().into_owned()),
                 summary: Some(format!("dur={duration_sec:.2}s rtf={rtf:.3}")),
                 error: None,
+                delivery_state: None,
+                remote_handle: None,
             })
             .await;
 

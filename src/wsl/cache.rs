@@ -327,6 +327,8 @@ print(json.dumps({"deleted": deleted}))
                         artifact_path: None,
                         summary: Some("remote-download".to_string()),
                         error: err.clone(),
+                        delivery_state: None,
+                        remote_handle: None,
                     })
                     .await
                 {
@@ -373,6 +375,8 @@ print(json.dumps({"deleted": deleted}))
                         artifact_path: None,
                         summary: Some("remote-download".to_string()),
                         error: err.clone(),
+                        delivery_state: None,
+                        remote_handle: None,
                     })
                     .await
                 {
@@ -499,6 +503,8 @@ if not used_ms:
                             artifact_path: None,
                             summary: Some("remote-download".to_string()),
                             error: Some(msg.clone()),
+                            delivery_state: None,
+                            remote_handle: None,
                         })
                         .await
                     {
@@ -617,6 +623,8 @@ if not used_ms:
                     artifact_path: None,
                     summary: Some("remote-download".to_string()),
                     error: err.clone(),
+                    delivery_state: None,
+                    remote_handle: None,
                 })
                 .await
             {
@@ -651,7 +659,8 @@ if not used_ms:
             return;
         };
         let df_cmd = format!(
-            "DIR={dir}; case \"$DIR\" in \"~\") DIR=\"$HOME\";; \"~/\"*) DIR=\"$HOME/${{DIR#~/}}\";; esac; \
+            "find /tmp/mira-jobs -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {{}} + 2>/dev/null || true; \
+             DIR={dir}; case \"$DIR\" in \"~\") DIR=\"$HOME\";; \"~/\"*) DIR=\"$HOME/${{DIR#~/}}\";; esac; \
              mkdir -p \"$DIR\" 2>/dev/null || true; \
              df -BG \"$DIR\" 2>/dev/null | awk 'NR==2 {{gsub(/[^0-9]/,\"\",$4); print $4}}'",
             dir = shell_quote(&cache_dir),

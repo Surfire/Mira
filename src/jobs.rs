@@ -54,6 +54,10 @@ pub struct ActiveJob {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_retryable: Option<bool>,
 }
 
 /// Lightweight view of an active job without the up-to-400-line log ring,
@@ -73,6 +77,10 @@ pub struct ActiveJobSummary {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_retryable: Option<bool>,
 }
 
 impl From<&ActiveJob> for ActiveJobSummary {
@@ -90,6 +98,8 @@ impl From<&ActiveJob> for ActiveJobSummary {
             artifacts: job.artifacts.clone(),
             error: job.error.clone(),
             cleanup_state: job.cleanup_state.clone(),
+            delivery_state: job.delivery_state.clone(),
+            fetch_retryable: job.fetch_retryable,
         }
     }
 }
@@ -134,6 +144,8 @@ impl JobRegistry {
             logs: VecDeque::new(),
             error: None,
             cleanup_state: None,
+            delivery_state: None,
+            fetch_retryable: None,
         };
         let mut map = self.jobs.write();
         // Keep in-memory registry bounded to latest 100 jobs; never evict active or cleanup-pending jobs.
@@ -275,6 +287,20 @@ impl JobRegistry {
         error: Option<String>,
         cleanup_ok: bool,
     ) -> bool {
+        self.finish_job_with_delivery(job_id, status, artifacts, error, cleanup_ok, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_job_with_delivery(
+        &self,
+        job_id: &str,
+        status: &str,
+        artifacts: Vec<String>,
+        error: Option<String>,
+        cleanup_ok: bool,
+        delivery_state: Option<String>,
+        fetch_retryable: Option<bool>,
+    ) -> bool {
         let mut map = self.jobs.write();
         let Some(entry) = map.get_mut(job_id) else {
             return false;
@@ -284,7 +310,13 @@ impl JobRegistry {
         }
 
         let cancel_requested = entry.info.status == "cancelling" || *entry.cancel_tx.borrow();
-        let (effective_status, effective_artifacts, effective_error) = if cancel_requested {
+        let (
+            effective_status,
+            effective_artifacts,
+            effective_error,
+            effective_delivery,
+            effective_retryable,
+        ) = if cancel_requested {
             let kept_artifacts = if status == "cancelled" {
                 artifacts
             } else {
@@ -294,9 +326,11 @@ impl JobRegistry {
                 "cancelled",
                 kept_artifacts,
                 error.or_else(|| Some("cancelled by user".to_string())),
+                None,
+                None,
             )
         } else {
-            (status, artifacts, error)
+            (status, artifacts, error, delivery_state, fetch_retryable)
         };
 
         entry.info.status = effective_status.to_string();
@@ -306,6 +340,8 @@ impl JobRegistry {
         } else {
             Some("pending_confirm".to_string())
         };
+        entry.info.delivery_state = effective_delivery;
+        entry.info.fetch_retryable = effective_retryable;
         if effective_status == "succeeded" {
             entry.info.progress_pct = Some(100.0);
         }
@@ -316,6 +352,12 @@ impl JobRegistry {
             });
             if let Some(ref cs) = entry.info.cleanup_state {
                 data["cleanup_state"] = serde_json::json!(cs);
+            }
+            if let Some(ref ds) = entry.info.delivery_state {
+                data["delivery_state"] = serde_json::json!(ds);
+            }
+            if let Some(fr) = entry.info.fetch_retryable {
+                data["fetch_retryable"] = serde_json::json!(fr);
             }
             entry.info.artifacts = effective_artifacts;
             entry.info.error = effective_error.clone();
@@ -334,6 +376,63 @@ impl JobRegistry {
         } else {
             entry.info.artifacts = effective_artifacts;
             entry.info.error = effective_error;
+        }
+        true
+    }
+
+    /// Update an in-memory terminal job after a `POST /api/jobs/{id}/fetch` retry succeeds
+    /// or marks the remote output expired. Returns `true` if the job was present in memory.
+    pub fn update_after_fetch_retry(
+        &self,
+        job_id: &str,
+        status: &str,
+        artifacts: Vec<String>,
+        error: Option<String>,
+        delivery_state: Option<String>,
+        fetch_retryable: Option<bool>,
+    ) -> bool {
+        let mut map = self.jobs.write();
+        let Some(entry) = map.get_mut(job_id) else {
+            return false;
+        };
+        entry.info.status = status.to_string();
+        if entry.info.finished_at.is_none() {
+            entry.info.finished_at = Some(Utc::now().to_rfc3339());
+        }
+        entry.info.delivery_state = delivery_state;
+        entry.info.fetch_retryable = fetch_retryable;
+        if status == "succeeded" {
+            entry.info.progress_pct = Some(100.0);
+            entry.info.step_info = Some("recovered via remote fetch".to_string());
+        }
+        if entry.tx.receiver_count() > 0 {
+            let mut data = serde_json::json!({
+                "status": status,
+                "artifacts": artifacts,
+            });
+            if let Some(ref ds) = entry.info.delivery_state {
+                data["delivery_state"] = serde_json::json!(ds);
+            }
+            if let Some(fr) = entry.info.fetch_retryable {
+                data["fetch_retryable"] = serde_json::json!(fr);
+            }
+            entry.info.artifacts = artifacts;
+            entry.info.error = error.clone();
+            let _ = entry.tx.send(JobEvent {
+                job_id: job_id.to_string(),
+                ts: Utc::now().to_rfc3339(),
+                kind: if status == "succeeded" {
+                    "done"
+                } else {
+                    "error"
+                }
+                .to_string(),
+                message: error.unwrap_or_else(|| status.to_string()),
+                data: Some(data),
+            });
+        } else {
+            entry.info.artifacts = artifacts;
+            entry.info.error = error;
         }
         true
     }
@@ -498,6 +597,8 @@ impl Drop for JobTaskGuard {
                 artifact_path: None,
                 summary: Some("unexpected-exit".to_string()),
                 error: Some(err_msg),
+                delivery_state: None,
+                remote_handle: None,
             });
         }
     }

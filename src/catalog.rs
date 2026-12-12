@@ -1254,6 +1254,8 @@ pub fn spawn_mac_download_job(
                     artifact_path: None,
                     summary: Some("mac-download".to_string()),
                     error: err.clone(),
+                    delivery_state: None,
+                    remote_handle: None,
                 })
                 .await
             {
@@ -1396,6 +1398,8 @@ if not used_ms:
                         artifact_path: None,
                         summary: Some("mac-download".to_string()),
                         error: Some(msg.clone()),
+                        delivery_state: None,
+                        remote_handle: None,
                     })
                     .await
                 {
@@ -1498,6 +1502,8 @@ if not used_ms:
                 artifact_path: None,
                 summary: Some("mac-download".to_string()),
                 error: err.clone(),
+                delivery_state: None,
+                remote_handle: None,
             })
             .await
         {

@@ -4,8 +4,8 @@ mod ssh;
 
 pub use cache::{WslCacheEntry, WslCacheReport};
 pub use runner::{
-    ImageGenRequest, VideoGenRequest, WorkflowInputFile, WorkflowRunRequest, WslRunner,
-    is_wsl_h3_model, post_idle_probe_delay_secs,
+    ImageGenRequest, VideoGenRequest, WorkflowInputFile, WorkflowRunRequest, WslRemoteFetchError,
+    WslRunner, is_wsl_h3_model, post_idle_probe_delay_secs,
 };
 pub use ssh::{parse_nvidia_smi_csv, shell_quote, ssh_base_args};
 

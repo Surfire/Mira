@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,6 +9,102 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::warn;
+
+pub fn validate_safe_job_id(job_id: &str) -> bool {
+    !job_id.is_empty()
+        && job_id.len() <= 128
+        && !job_id.contains("..")
+        && job_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemoteFetchHandle {
+    WslTmp {
+        node_id: String,
+        job_id: String,
+    },
+    ColabComfy {
+        node_id: String,
+        prompt_id: String,
+        filename: String,
+        subfolder: String,
+        file_type: String,
+    },
+}
+
+impl RemoteFetchHandle {
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::WslTmp { node_id, job_id } => {
+                if node_id.trim().is_empty() || node_id.len() > 64 {
+                    anyhow::bail!("invalid node_id in WslTmp remote handle");
+                }
+                if !validate_safe_job_id(job_id) {
+                    anyhow::bail!("unsafe job_id '{job_id}' in WslTmp remote handle");
+                }
+                Ok(())
+            }
+            Self::ColabComfy {
+                node_id,
+                prompt_id,
+                filename,
+                subfolder,
+                file_type,
+            } => {
+                if node_id.trim().is_empty() || node_id.len() > 64 {
+                    anyhow::bail!("invalid node_id in ColabComfy remote handle");
+                }
+                if prompt_id.trim().is_empty()
+                    || prompt_id.len() > 128
+                    || prompt_id.chars().any(|c| c.is_control())
+                {
+                    anyhow::bail!("invalid prompt_id in ColabComfy remote handle");
+                }
+                if filename.trim().is_empty()
+                    || filename.len() > 256
+                    || filename.contains("..")
+                    || filename.contains('/')
+                    || filename.contains('\\')
+                    || filename.chars().any(|c| c.is_control())
+                {
+                    anyhow::bail!("unsafe filename '{filename}' in ColabComfy remote handle");
+                }
+                if subfolder.len() > 256
+                    || subfolder.contains("..")
+                    || subfolder.starts_with('/')
+                    || subfolder.contains('\\')
+                    || subfolder.chars().any(|c| c.is_control())
+                {
+                    anyhow::bail!("unsafe subfolder '{subfolder}' in ColabComfy remote handle");
+                }
+                if file_type.trim().is_empty()
+                    || file_type.len() > 32
+                    || !file_type
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    anyhow::bail!("unsafe file_type '{file_type}' in ColabComfy remote handle");
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn parse_validated(raw: &str) -> Result<Self> {
+        let parsed: Self =
+            serde_json::from_str(raw).context("invalid remote_handle JSON payload")?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    pub fn to_json_string(&self) -> Option<String> {
+        self.validate().ok()?;
+        serde_json::to_string(self).ok()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobRecord {
@@ -32,6 +128,20 @@ pub struct JobRecord {
     pub artifact_path: Option<String>,
     pub summary: Option<String>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_handle: Option<String>,
+}
+
+impl JobRecord {
+    pub fn is_fetch_retryable(&self) -> bool {
+        self.delivery_state.as_deref() == Some("fetch_failed")
+            && self
+                .remote_handle
+                .as_deref()
+                .is_some_and(|raw| RemoteFetchHandle::parse_validated(raw).is_ok())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -639,6 +749,8 @@ fn row_to_job_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
         artifact_path: row.get(17)?,
         summary: row.get(18)?,
         error: row.get(19)?,
+        delivery_state: row.get(20)?,
+        remote_handle: row.get(21)?,
     })
 }
 
@@ -646,7 +758,8 @@ fn query_get_job(conn: &Connection, id: &str) -> Result<Option<JobRecord>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, modality, node, model, status, created_at, finished_at, duration_ms, \
          ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb, \
-         avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error \
+         avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error, \
+         delivery_state, remote_handle \
          FROM jobs WHERE id = ?1 LIMIT 1",
     )?;
     let rec = stmt.query_row(params![id], row_to_job_record).optional()?;
@@ -662,12 +775,14 @@ fn query_list_jobs(
     let sql = if modality.is_some() {
         "SELECT id, modality, node, model, status, created_at, finished_at, duration_ms, \
          ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb, \
-         avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error \
+         avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error, \
+         delivery_state, remote_handle \
          FROM jobs WHERE modality = ?1 ORDER BY created_at DESC LIMIT ?2"
     } else {
         "SELECT id, modality, node, model, status, created_at, finished_at, duration_ms, \
          ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb, \
-         avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error \
+         avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error, \
+         delivery_state, remote_handle \
          FROM jobs ORDER BY created_at DESC LIMIT ?1"
     };
     let mut stmt = conn.prepare_cached(sql)?;
@@ -821,7 +936,9 @@ fn init_schema(conn: &Connection) -> Result<()> {
              estimated_cu REAL,
              artifact_path TEXT,
              summary TEXT,
-             error TEXT
+             error TEXT,
+             delivery_state TEXT,
+             remote_handle TEXT
          );
          CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
          CREATE INDEX IF NOT EXISTS idx_jobs_modality ON jobs(modality, created_at DESC);
@@ -855,6 +972,22 @@ fn init_schema(conn: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry_samples(ts DESC);
          CREATE INDEX IF NOT EXISTS idx_telemetry_node_id ON telemetry_samples(node, id DESC);",
     )?;
+    ensure_jobs_columns(conn)?;
+    Ok(())
+}
+
+fn ensure_jobs_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(jobs)")?;
+    let cols: HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !cols.contains("delivery_state") {
+        conn.execute("ALTER TABLE jobs ADD COLUMN delivery_state TEXT", [])?;
+    }
+    if !cols.contains("remote_handle") {
+        conn.execute("ALTER TABLE jobs ADD COLUMN remote_handle TEXT", [])?;
+    }
     Ok(())
 }
 
@@ -876,8 +1009,9 @@ fn upsert_job(conn: &Connection, job: &JobRecord) -> Result<()> {
         "INSERT INTO jobs (
             id, modality, node, model, status, created_at, finished_at, duration_ms,
             ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb,
-            avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+            avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error,
+            delivery_state, remote_handle
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
          ON CONFLICT(id) DO UPDATE SET
             status = excluded.status,
             finished_at = excluded.finished_at,
@@ -893,7 +1027,9 @@ fn upsert_job(conn: &Connection, job: &JobRecord) -> Result<()> {
             estimated_cu = excluded.estimated_cu,
             artifact_path = excluded.artifact_path,
             summary = excluded.summary,
-            error = excluded.error",
+            error = excluded.error,
+            delivery_state = excluded.delivery_state,
+            remote_handle = excluded.remote_handle",
     )?;
     stmt.execute(params![
         job.id,
@@ -916,6 +1052,8 @@ fn upsert_job(conn: &Connection, job: &JobRecord) -> Result<()> {
         job.artifact_path,
         job.summary,
         job.error,
+        job.delivery_state,
+        job.remote_handle,
     ])?;
     Ok(())
 }
@@ -1008,6 +1146,8 @@ mod tests {
                 artifact_path: None,
                 summary: Some("smoke".into()),
                 error: None,
+                delivery_state: None,
+                remote_handle: None,
             })
             .await;
 
@@ -1075,6 +1215,8 @@ mod tests {
                     artifact_path: None,
                     summary: None,
                     error: None,
+                    delivery_state: None,
+                    remote_handle: None,
                 })
                 .await;
         }
@@ -1100,6 +1242,8 @@ mod tests {
                 artifact_path: None,
                 summary: None,
                 error: None,
+                delivery_state: None,
+                remote_handle: None,
             })
             .await;
         ledger
@@ -1124,6 +1268,8 @@ mod tests {
                 artifact_path: None,
                 summary: None,
                 error: Some("oom".into()),
+                delivery_state: None,
+                remote_handle: None,
             })
             .await;
 
@@ -1248,6 +1394,8 @@ mod tests {
                     artifact_path: None,
                     summary: None,
                     error: None,
+                    delivery_state: None,
+                    remote_handle: None,
                 })
                 .await;
             ledger
@@ -1272,6 +1420,8 @@ mod tests {
                     artifact_path: None,
                     summary: None,
                     error: None,
+                    delivery_state: None,
+                    remote_handle: None,
                 })
                 .await;
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -1345,6 +1495,8 @@ mod tests {
                 artifact_path: None,
                 summary: None,
                 error: None,
+                delivery_state: None,
+                remote_handle: None,
             })
             .await;
         ledger
@@ -1402,6 +1554,8 @@ mod tests {
             artifact_path: None,
             summary: None,
             error: None,
+            delivery_state: None,
+            remote_handle: None,
         });
         ledger.record_job_async(JobRecord {
             id: "chat-new".into(),
@@ -1424,6 +1578,8 @@ mod tests {
             artifact_path: None,
             summary: None,
             error: None,
+            delivery_state: None,
+            remote_handle: None,
         });
         ledger.record_job_async(JobRecord {
             id: "img-fail".into(),
@@ -1446,6 +1602,8 @@ mod tests {
             artifact_path: None,
             summary: None,
             error: Some("oom".into()),
+            delivery_state: None,
+            remote_handle: None,
         });
         ledger.record_telemetry_async(TelemetrySample {
             ts: recent_ts.clone(),
@@ -1667,6 +1825,8 @@ mod tests {
                 artifact_path: Some("/api/artifacts/mus-lookup/music.wav".into()),
                 summary: Some("mac-mlx".into()),
                 error: None,
+                delivery_state: None,
+                remote_handle: None,
             })
             .await;
         ledger.shutdown().await;
@@ -1723,6 +1883,8 @@ mod tests {
                 artifact_path: Some("/api/artifacts/img-commit-1/output.png".into()),
                 summary: Some("warm-wsl".into()),
                 error: None,
+                delivery_state: None,
+                remote_handle: None,
             })
             .await
             .expect("commit must succeed");
@@ -1785,6 +1947,8 @@ mod tests {
                         artifact_path: art.map(ToString::to_string),
                         summary: None,
                         error: None,
+                        delivery_state: None,
+                        remote_handle: None,
                     })
                     .await
                     .unwrap();
@@ -1820,5 +1984,154 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
         let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+    }
+
+    #[tokio::test]
+    async fn migrates_legacy_20_column_jobs_table_idempotently() {
+        let tmp = std::env::temp_dir().join(format!("mira-legacy-mig-{}.db", uuid::Uuid::new_v4()));
+        // Create an authentic legacy 20-column `jobs` schema with an existing row
+        {
+            let conn = Connection::open(&tmp).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY,
+                    modality TEXT NOT NULL,
+                    node TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    duration_ms INTEGER,
+                    ttft_ms INTEGER,
+                    prompt_tokens INTEGER,
+                    completion_tokens INTEGER,
+                    tok_per_sec REAL,
+                    rtf REAL,
+                    peak_vram_mb REAL,
+                    avg_power_w REAL,
+                    gpu_seconds REAL,
+                    estimated_cu REAL,
+                    artifact_path TEXT,
+                    summary TEXT,
+                    error TEXT
+                );
+                INSERT INTO jobs (id, modality, node, model, status, created_at, artifact_path)
+                VALUES ('legacy-1', 'image', 'wsl_cuda', 'flux', 'succeeded', '2026-01-01T00:00:00Z', '/api/artifacts/legacy-1/output.png');",
+            )
+            .unwrap();
+        }
+
+        // First open migrates the table and preserves existing rows with NULL delivery_state/remote_handle
+        let ledger1 = Ledger::open(&tmp).expect("first open should migrate 20-column schema");
+        let legacy = ledger1.get_job("legacy-1").unwrap().unwrap();
+        assert_eq!(legacy.status, "succeeded");
+        assert_eq!(legacy.delivery_state, None);
+        assert_eq!(legacy.remote_handle, None);
+        assert!(!legacy.is_fetch_retryable());
+
+        // Write a fetch_failed row with structured RemoteFetchHandle
+        let handle = RemoteFetchHandle::WslTmp {
+            node_id: "wsl_cuda".into(),
+            job_id: "img-fetch1".into(),
+        };
+        let handle_json = handle.to_json_string().unwrap();
+        ledger1
+            .record_job_commit(JobRecord {
+                id: "img-fetch1".into(),
+                modality: "image".into(),
+                node: "wsl_cuda".into(),
+                model: "flux".into(),
+                status: "failed".into(),
+                created_at: Utc::now().to_rfc3339(),
+                finished_at: Some(Utc::now().to_rfc3339()),
+                duration_ms: Some(4200),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb: Some(9000.0),
+                avg_power_w: Some(180.0),
+                gpu_seconds: Some(4.2),
+                estimated_cu: None,
+                artifact_path: None,
+                summary: Some("warm-wsl".into()),
+                error: Some("artwork generated, remote fetch failed: ssh reset".into()),
+                delivery_state: Some("fetch_failed".into()),
+                remote_handle: Some(handle_json.clone()),
+            })
+            .await
+            .unwrap();
+        ledger1.shutdown().await;
+        drop(ledger1);
+
+        // Second open must be idempotent and keep both legacy and migrated rows intact
+        let ledger2 = Ledger::open(&tmp).expect("second open must be idempotent");
+        let fetched = ledger2.get_job("img-fetch1").unwrap().unwrap();
+        assert_eq!(fetched.delivery_state.as_deref(), Some("fetch_failed"));
+        assert_eq!(fetched.remote_handle.as_deref(), Some(handle_json.as_str()));
+        assert!(fetched.is_fetch_retryable());
+        let listed = ledger2.list_jobs(10, None).unwrap();
+        assert_eq!(listed.len(), 2);
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn remote_fetch_handle_validation_rejects_traversal_and_shell_injection() {
+        assert!(
+            RemoteFetchHandle::WslTmp {
+                node_id: "wsl_cuda".into(),
+                job_id: "img-1234abcd".into(),
+            }
+            .validate()
+            .is_ok()
+        );
+        for bad_id in ["../etc", "a/b", "job;rm -rf /", "job$(id)", "", "a..b"] {
+            assert!(
+                RemoteFetchHandle::WslTmp {
+                    node_id: "wsl_cuda".into(),
+                    job_id: bad_id.into(),
+                }
+                .validate()
+                .is_err(),
+                "expected WslTmp job_id '{bad_id}' to be rejected"
+            );
+        }
+        assert!(
+            RemoteFetchHandle::ColabComfy {
+                node_id: "colab".into(),
+                prompt_id: "p-1".into(),
+                filename: "out_00001.png".into(),
+                subfolder: "mira".into(),
+                file_type: "output".into(),
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            RemoteFetchHandle::ColabComfy {
+                node_id: "colab".into(),
+                prompt_id: "p-1".into(),
+                filename: "../secret.png".into(),
+                subfolder: "".into(),
+                file_type: "output".into(),
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RemoteFetchHandle::ColabComfy {
+                node_id: "colab".into(),
+                prompt_id: "p-1".into(),
+                filename: "out.png".into(),
+                subfolder: "/etc".into(),
+                file_type: "output".into(),
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

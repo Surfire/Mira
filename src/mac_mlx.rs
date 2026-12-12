@@ -543,6 +543,8 @@ impl MacMlxRunner {
                 artifact_path: effective_primary,
                 summary: Some("mac-mlx".to_string()),
                 error: effective_err.clone(),
+                delivery_state: None,
+                remote_handle: None,
             })
             .await
         {
@@ -708,6 +710,8 @@ impl MacMlxRunner {
                 artifact_path: None,
                 summary: Some(format!("mac-mlx {}", task.modality)),
                 error: None,
+                delivery_state: None,
+                remote_handle: None,
             })
             .await;
 

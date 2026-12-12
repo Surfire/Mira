@@ -132,6 +132,8 @@ impl InflightGuard {
             artifact_path: None,
             summary: None,
             error: None,
+            delivery_state: None,
+            remote_handle: None,
         });
     }
 }
@@ -1588,6 +1590,7 @@ mod tests {
             catalog,
             update_cache: Arc::new(tokio::sync::RwLock::new(None)),
             transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            fetch_inflight: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
         })
     }
 

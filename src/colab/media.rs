@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::config::expand_tilde;
 use crate::jobs::JobTaskGuard;
-use crate::ledger::JobRecord;
+use crate::ledger::{JobRecord, RemoteFetchHandle};
 use crate::wsl::{ImageGenRequest, VideoGenRequest};
 
 use super::client::{
@@ -28,6 +28,57 @@ use super::comfy_graph::{
     build_comfy_video_graph, extract_comfy_saved_output, is_sulphur3_model,
     normalize_colab_image_model, normalize_colab_video_model, resolve_h3_encoder,
 };
+
+#[derive(Debug)]
+pub enum ColabViewFetchError {
+    Expired(String),
+    Transient(anyhow::Error),
+}
+
+impl std::fmt::Display for ColabViewFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Expired(msg) => write!(f, "{msg}"),
+            Self::Transient(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ComfySavedOutput {
+    prompt_id: String,
+    filename: String,
+    subfolder: String,
+    file_type: String,
+}
+
+enum ColabInferenceOutcome {
+    InlineBytes { prompt_id: String, bytes: Vec<u8> },
+    ComfyView { output: ComfySavedOutput },
+}
+
+struct ColabGpuPhaseOutput {
+    accelerator: Option<String>,
+    meta_fields: serde_json::Value,
+    gen_sec: f64,
+    observed_cu_delta: Option<f64>,
+    outcome: ColabInferenceOutcome,
+}
+
+enum ColabMediaOutcome {
+    Succeeded {
+        accel: String,
+        meta: serde_json::Value,
+        artifacts: Vec<String>,
+    },
+    FetchFailed {
+        accel: String,
+        meta: serde_json::Value,
+        error: String,
+        remote_handle: Option<String>,
+    },
+    Failed(anyhow::Error),
+}
 
 enum ColabMediaRequest {
     Image(ImageGenRequest),
@@ -649,7 +700,7 @@ impl ColabClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn submit_and_wait_comfy(
+    async fn submit_and_wait_comfy_output(
         &self,
         base: &str,
         job_id: &str,
@@ -659,7 +710,7 @@ impl ColabClient {
         timeout: Duration,
         cancel_rx: &mut watch::Receiver<bool>,
         cleanup_ok: &mut bool,
-    ) -> Result<(String, Vec<u8>, String)> {
+    ) -> Result<ComfySavedOutput> {
         let prompt_id = Uuid::new_v4().to_string();
         let submit_payload = serde_json::json!({
             "prompt_id": prompt_id,
@@ -762,42 +813,74 @@ impl ColabClient {
 
         let (filename, subfolder, file_type) =
             extract_comfy_saved_output(&record, targets, expected_ext)?;
-        self.jobs
-            .set_progress(job_id, 94.0, format!("downloading {filename}"));
-        self.jobs.push_log(
-            job_id,
-            format!("[colab] downloading ComfyUI output {filename}"),
-        );
+        Ok(ComfySavedOutput {
+            prompt_id,
+            filename,
+            subfolder,
+            file_type,
+        })
+    }
 
+    pub(crate) async fn download_comfy_view(
+        &self,
+        base: &str,
+        filename: &str,
+        subfolder: &str,
+        file_type: &str,
+    ) -> std::result::Result<Vec<u8>, ColabViewFetchError> {
         let view_resp = self
             .http
             .get(format!("{base}/view"))
             .query(&[
-                ("filename", filename.as_str()),
-                ("subfolder", subfolder.as_str()),
-                ("type", file_type.as_str()),
+                ("filename", filename),
+                ("subfolder", subfolder),
+                ("type", file_type),
             ])
             .timeout(Duration::from_secs(300))
             .send()
             .await
-            .context("failed to download output from Colab ComfyUI /view")?;
+            .context("failed to download output from Colab ComfyUI /view")
+            .map_err(ColabViewFetchError::Transient)?;
         let v_status = view_resp.status();
+        if v_status == reqwest::StatusCode::NOT_FOUND || v_status == reqwest::StatusCode::GONE {
+            let err_txt = view_resp.text().await.unwrap_or_default();
+            return Err(ColabViewFetchError::Expired(format!(
+                "ComfyUI /view returned {v_status}: {err_txt}"
+            )));
+        }
         if !v_status.is_success() {
             let err_txt = view_resp.text().await.unwrap_or_default();
-            return Err(anyhow!(
+            return Err(ColabViewFetchError::Transient(anyhow!(
                 "ComfyUI /view download failed ({v_status}): {err_txt}"
-            ));
+            )));
         }
         let raw = view_resp
             .bytes()
             .await
-            .context("failed to read output bytes from ComfyUI /view")?
+            .context("failed to read output bytes from ComfyUI /view")
+            .map_err(ColabViewFetchError::Transient)?
             .to_vec();
         if raw.is_empty() {
-            return Err(anyhow!("Colab ComfyUI returned an empty media artifact"));
+            return Err(ColabViewFetchError::Transient(anyhow!(
+                "Colab ComfyUI returned an empty media artifact"
+            )));
         }
+        Ok(raw)
+    }
 
-        Ok((prompt_id, raw, filename))
+    /// Re-download a previously generated ComfyUI output via `/view` without acquiring the GPU lock.
+    pub(crate) async fn retry_download_comfy_view(
+        &self,
+        node_id: &str,
+        filename: &str,
+        subfolder: &str,
+        file_type: &str,
+    ) -> std::result::Result<Vec<u8>, ColabViewFetchError> {
+        let base = self
+            .base_url_for(Some(node_id))
+            .map_err(ColabViewFetchError::Transient)?;
+        self.download_comfy_view(&base, filename, subfolder, file_type)
+            .await
     }
 
     /// Spawn a tracked Colab ComfyUI Image generation job (`colab/minimax-h3-image`, T2I or I2I edit).
@@ -930,7 +1013,7 @@ impl ColabClient {
                 model,
                 created_at,
                 task_started,
-                Err(anyhow!("cancelled while queued")),
+                ColabMediaOutcome::Failed(anyhow!("cancelled while queued")),
                 true,
                 true,
             )
@@ -953,7 +1036,7 @@ impl ColabClient {
                     model,
                     created_at,
                     task_started,
-                    Err(anyhow!("cancelled while queued")),
+                    ColabMediaOutcome::Failed(anyhow!("cancelled while queued")),
                     true,
                     true,
                 )
@@ -971,7 +1054,7 @@ impl ColabClient {
                 model,
                 created_at,
                 task_started,
-                Err(anyhow!("cancelled by user")),
+                ColabMediaOutcome::Failed(anyhow!("cancelled by user")),
                 true,
                 true,
             )
@@ -993,7 +1076,8 @@ impl ColabClient {
         let timeout = req.timeout();
         let mut cleanup_ok = true;
 
-        let result: Result<(String, serde_json::Value, Vec<String>)> = async {
+        // Phase 1 (GPU-bound): boot/readiness, upload ref, run inference, observe CU delta.
+        let gpu_phase: Result<ColabGpuPhaseOutput> = async {
             tokio::fs::create_dir_all(&local_out_dir)
                 .await
                 .context("failed to create local job output directory")?;
@@ -1027,7 +1111,7 @@ impl ColabClient {
                 None
             };
 
-            let (declarative_payload, graph, targets, mut meta_fields) = match &req {
+            let (declarative_payload, graph, targets, meta_fields) = match &req {
                 ColabMediaRequest::Image(img_req) => {
                     let steps = img_req
                         .steps
@@ -1164,7 +1248,7 @@ impl ColabClient {
             };
 
             let gen_started = Instant::now();
-            let (prompt_id, media_bytes) = if let Some(decl_res) = self
+            let inference_outcome = if let Some((pid, bytes)) = self
                 .try_declarative_profile_dispatch(
                     &base,
                     &job_id,
@@ -1176,10 +1260,13 @@ impl ColabClient {
                 )
                 .await?
             {
-                decl_res
+                ColabInferenceOutcome::InlineBytes {
+                    prompt_id: pid,
+                    bytes,
+                }
             } else {
-                let (pid, raw, _remote_name) = self
-                    .submit_and_wait_comfy(
+                let output = self
+                    .submit_and_wait_comfy_output(
                         &base,
                         &job_id,
                         graph,
@@ -1190,53 +1277,196 @@ impl ColabClient {
                         &mut cleanup_ok,
                     )
                     .await?;
-                (pid, raw)
+                ColabInferenceOutcome::ComfyView { output }
             };
             let gen_sec = round2(gen_started.elapsed().as_secs_f64());
             let observed_cu_delta = self
                 .observe_cu_delta(Some(&node_id), &base, start_cu_used)
                 .await;
 
-            if !crate::gateway::artifacts::is_valid_media_bytes(artifact_name, &media_bytes) {
-                return Err(anyhow!(
-                    "Colab returned invalid or corrupted {modality} artifact ({artifact_name})"
-                ));
-            }
-            atomic_write_bytes_async(local_out_dir.join(artifact_name), media_bytes).await?;
-
-            if let Some(obj) = meta_fields.as_object_mut() {
-                obj.insert("gen_sec".to_string(), serde_json::json!(gen_sec));
-                obj.insert(
-                    "observed_cu_delta".to_string(),
-                    serde_json::json!(observed_cu_delta),
-                );
-                obj.insert("prompt_id".to_string(), serde_json::json!(prompt_id));
-            }
-            atomic_write_bytes_async(
-                local_out_dir.join("metadata.json"),
-                serde_json::to_string_pretty(&meta_fields)?.into_bytes(),
-            )
-            .await?;
-
-            let (artifacts, primary_art) = crate::gateway::artifacts::collect_job_artifacts(
-                &job_id,
-                modality,
-                &local_out_dir,
-            );
-            if primary_art.is_none() {
-                return Err(anyhow!(
-                    "Colab {modality} job produced no valid primary media artifact"
-                ));
-            }
-            Ok((
-                accelerator.unwrap_or_else(|| node_id.clone()),
+            Ok(ColabGpuPhaseOutput {
+                accelerator,
                 meta_fields,
-                artifacts,
-            ))
+                gen_sec,
+                observed_cu_delta,
+                outcome: inference_outcome,
+            })
         }
         .await;
 
+        // Decouple GPU lease immediately after inference + CU delta observation,
+        // BEFORE `/view` HTTP download and local disk writes.
         drop(gpu_guard);
+
+        // Phase 2 (network/disk I/O only, no GPU lock held):
+        let outcome = match gpu_phase {
+            Err(err) => ColabMediaOutcome::Failed(err),
+            Ok(ColabGpuPhaseOutput {
+                accelerator,
+                mut meta_fields,
+                gen_sec,
+                observed_cu_delta,
+                outcome: inf_outcome,
+            }) => {
+                let accel = accelerator.unwrap_or_else(|| node_id.clone());
+                let prompt_id = match &inf_outcome {
+                    ColabInferenceOutcome::InlineBytes { prompt_id, .. } => prompt_id.clone(),
+                    ColabInferenceOutcome::ComfyView { output } => output.prompt_id.clone(),
+                };
+                if let Some(obj) = meta_fields.as_object_mut() {
+                    obj.insert("gen_sec".to_string(), serde_json::json!(gen_sec));
+                    obj.insert(
+                        "observed_cu_delta".to_string(),
+                        serde_json::json!(observed_cu_delta),
+                    );
+                    obj.insert("prompt_id".to_string(), serde_json::json!(prompt_id));
+                }
+                if let Ok(meta_bytes) = serde_json::to_string_pretty(&meta_fields) {
+                    let _ = atomic_write_bytes_async(
+                        local_out_dir.join("metadata.json"),
+                        meta_bytes.into_bytes(),
+                    )
+                    .await;
+                }
+
+                if *cancel_rx.borrow() {
+                    ColabMediaOutcome::Failed(anyhow!("cancelled by user"))
+                } else {
+                    match inf_outcome {
+                        ColabInferenceOutcome::InlineBytes { bytes, .. } => {
+                            if !crate::gateway::artifacts::is_valid_media_bytes(
+                                artifact_name,
+                                &bytes,
+                            ) {
+                                ColabMediaOutcome::Failed(anyhow!(
+                                    "Colab returned invalid or corrupted {modality} artifact ({artifact_name})"
+                                ))
+                            } else if let Err(err) =
+                                atomic_write_bytes_async(local_out_dir.join(artifact_name), bytes)
+                                    .await
+                            {
+                                ColabMediaOutcome::Failed(err)
+                            } else {
+                                let (artifacts, primary_art) =
+                                    crate::gateway::artifacts::collect_job_artifacts(
+                                        &job_id,
+                                        modality,
+                                        &local_out_dir,
+                                    );
+                                if primary_art.is_none() {
+                                    ColabMediaOutcome::Failed(anyhow!(
+                                        "Colab {modality} job produced no valid primary media artifact"
+                                    ))
+                                } else {
+                                    ColabMediaOutcome::Succeeded {
+                                        accel,
+                                        meta: meta_fields,
+                                        artifacts,
+                                    }
+                                }
+                            }
+                        }
+                        ColabInferenceOutcome::ComfyView { output } => {
+                            let handle_json = RemoteFetchHandle::ColabComfy {
+                                node_id: node_id.clone(),
+                                prompt_id: output.prompt_id.clone(),
+                                filename: output.filename.clone(),
+                                subfolder: output.subfolder.clone(),
+                                file_type: output.file_type.clone(),
+                            }
+                            .to_json_string();
+                            self.jobs.set_progress(
+                                &job_id,
+                                94.0,
+                                format!("downloading {}", output.filename),
+                            );
+                            self.jobs.push_log(
+                                &job_id,
+                                format!("[colab] downloading ComfyUI output {}", output.filename),
+                            );
+                            match self
+                                .download_comfy_view(
+                                    &base,
+                                    &output.filename,
+                                    &output.subfolder,
+                                    &output.file_type,
+                                )
+                                .await
+                            {
+                                Err(err) => {
+                                    warn!(
+                                        job_id,
+                                        node = %node_id,
+                                        %err,
+                                        "Colab /view download failed after inference; preserving remote handle"
+                                    );
+                                    ColabMediaOutcome::FetchFailed {
+                                        accel,
+                                        meta: meta_fields,
+                                        error: format!(
+                                            "artwork generated, remote fetch failed: {err}"
+                                        ),
+                                        remote_handle: handle_json,
+                                    }
+                                }
+                                Ok(media_bytes) => {
+                                    if !crate::gateway::artifacts::is_valid_media_bytes(
+                                        artifact_name,
+                                        &media_bytes,
+                                    ) {
+                                        ColabMediaOutcome::FetchFailed {
+                                            accel,
+                                            meta: meta_fields,
+                                            error: format!(
+                                                "artwork generated, remote fetch failed: Colab returned invalid or corrupted {modality} artifact ({artifact_name})"
+                                            ),
+                                            remote_handle: handle_json,
+                                        }
+                                    } else if let Err(err) = atomic_write_bytes_async(
+                                        local_out_dir.join(artifact_name),
+                                        media_bytes,
+                                    )
+                                    .await
+                                    {
+                                        ColabMediaOutcome::FetchFailed {
+                                            accel,
+                                            meta: meta_fields,
+                                            error: format!(
+                                                "artwork generated, remote fetch failed: {err}"
+                                            ),
+                                            remote_handle: handle_json,
+                                        }
+                                    } else {
+                                        let (artifacts, primary_art) =
+                                            crate::gateway::artifacts::collect_job_artifacts(
+                                                &job_id,
+                                                modality,
+                                                &local_out_dir,
+                                            );
+                                        if primary_art.is_none() {
+                                            ColabMediaOutcome::FetchFailed {
+                                                accel,
+                                                meta: meta_fields,
+                                                error: format!(
+                                                    "artwork generated, remote fetch failed: Colab {modality} job produced no valid primary media artifact"
+                                                ),
+                                                remote_handle: handle_json,
+                                            }
+                                        } else {
+                                            ColabMediaOutcome::Succeeded {
+                                                accel,
+                                                meta: meta_fields,
+                                                artifacts,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
 
         let was_cancelled = *cancel_rx.borrow();
         self.finalize_media_job(
@@ -1246,7 +1476,7 @@ impl ColabClient {
             model,
             created_at,
             total_started,
-            result,
+            outcome,
             was_cancelled,
             cleanup_ok,
         )
@@ -1280,67 +1510,126 @@ impl ColabClient {
         model: String,
         created_at: String,
         started: Instant,
-        result: Result<(String, serde_json::Value, Vec<String>)>,
+        outcome: ColabMediaOutcome,
         was_cancelled: bool,
         cleanup_ok: bool,
     ) {
         let elapsed = started.elapsed().as_secs_f64();
         let gpu_seconds = round2(elapsed);
         let cancel_requested = was_cancelled || self.jobs.is_cancel_requested(&job_id);
-        let (status, artifacts, summary, error, estimated_cu) = match result {
-            Ok((accel, meta, arts)) if !cancel_requested => {
-                let observed_delta = meta.get("observed_cu_delta").and_then(|v| v.as_f64());
-                let accel_ref = meta
-                    .get("accelerator")
-                    .and_then(|v| v.as_str())
-                    .or(Some(accel.as_str()));
-                let est = estimate_colab_cu(accel_ref, gpu_seconds, observed_delta);
-                (
-                    "succeeded".to_string(),
-                    arts,
-                    Some(format!("{node_id}/{accel}")),
-                    None,
-                    Some(est),
-                )
-            }
-            Ok((accel, meta, _)) => {
-                let observed_delta = meta.get("observed_cu_delta").and_then(|v| v.as_f64());
-                let accel_ref = meta
-                    .get("accelerator")
-                    .and_then(|v| v.as_str())
-                    .or(Some(accel.as_str()));
-                let est = estimate_colab_cu(accel_ref, gpu_seconds, observed_delta);
-                (
-                    "cancelled".to_string(),
-                    Vec::new(),
-                    None,
-                    Some("cancelled by user".to_string()),
-                    Some(est),
-                )
-            }
-            Err(err) => {
-                let st = if cancel_requested || err.to_string().contains("cancelled") {
-                    "cancelled"
-                } else {
-                    "failed"
-                };
-                self.jobs
-                    .push_log(&job_id, format!("[{node_id}] {st}: {err}"));
-                let fallback_accel = self
-                    .node_config_by_id(&node_id)
-                    .or_else(|| self.active_node())
-                    .and_then(|n| n.accelerator_order)
-                    .and_then(|v| v.into_iter().next());
-                let est = estimate_colab_cu(fallback_accel.as_deref(), gpu_seconds, None);
-                (
-                    st.to_string(),
-                    Vec::new(),
-                    None,
-                    Some(err.to_string()),
-                    Some(est),
-                )
-            }
-        };
+        let (status, artifacts, summary, error, estimated_cu, delivery_state, remote_handle) =
+            match outcome {
+                ColabMediaOutcome::Succeeded {
+                    accel,
+                    meta,
+                    artifacts: arts,
+                } if !cancel_requested => {
+                    let observed_delta = meta.get("observed_cu_delta").and_then(|v| v.as_f64());
+                    let accel_ref = meta
+                        .get("accelerator")
+                        .and_then(|v| v.as_str())
+                        .or(Some(accel.as_str()));
+                    let est = estimate_colab_cu(accel_ref, gpu_seconds, observed_delta);
+                    (
+                        "succeeded".to_string(),
+                        arts,
+                        Some(format!("{node_id}/{accel}")),
+                        None,
+                        Some(est),
+                        Some("local".to_string()),
+                        None,
+                    )
+                }
+                ColabMediaOutcome::Succeeded { accel, meta, .. } => {
+                    let observed_delta = meta.get("observed_cu_delta").and_then(|v| v.as_f64());
+                    let accel_ref = meta
+                        .get("accelerator")
+                        .and_then(|v| v.as_str())
+                        .or(Some(accel.as_str()));
+                    let est = estimate_colab_cu(accel_ref, gpu_seconds, observed_delta);
+                    (
+                        "cancelled".to_string(),
+                        Vec::new(),
+                        None,
+                        Some("cancelled by user".to_string()),
+                        Some(est),
+                        None,
+                        None,
+                    )
+                }
+                ColabMediaOutcome::FetchFailed {
+                    accel,
+                    meta,
+                    error: err_msg,
+                    remote_handle,
+                } if !cancel_requested => {
+                    let observed_delta = meta.get("observed_cu_delta").and_then(|v| v.as_f64());
+                    let accel_ref = meta
+                        .get("accelerator")
+                        .and_then(|v| v.as_str())
+                        .or(Some(accel.as_str()));
+                    let est = estimate_colab_cu(accel_ref, gpu_seconds, observed_delta);
+                    self.jobs
+                        .push_log(&job_id, format!("[{node_id}] fetch_failed: {err_msg}"));
+                    (
+                        "failed".to_string(),
+                        Vec::new(),
+                        Some(format!("{node_id}/{accel}")),
+                        Some(err_msg),
+                        Some(est),
+                        Some("fetch_failed".to_string()),
+                        remote_handle,
+                    )
+                }
+                ColabMediaOutcome::FetchFailed { accel, meta, .. } => {
+                    let observed_delta = meta.get("observed_cu_delta").and_then(|v| v.as_f64());
+                    let accel_ref = meta
+                        .get("accelerator")
+                        .and_then(|v| v.as_str())
+                        .or(Some(accel.as_str()));
+                    let est = estimate_colab_cu(accel_ref, gpu_seconds, observed_delta);
+                    (
+                        "cancelled".to_string(),
+                        Vec::new(),
+                        None,
+                        Some("cancelled by user".to_string()),
+                        Some(est),
+                        None,
+                        None,
+                    )
+                }
+                ColabMediaOutcome::Failed(err) => {
+                    let st = if cancel_requested || err.to_string().contains("cancelled") {
+                        "cancelled"
+                    } else {
+                        "failed"
+                    };
+                    self.jobs
+                        .push_log(&job_id, format!("[{node_id}] {st}: {err}"));
+                    let fallback_accel = self
+                        .node_config_by_id(&node_id)
+                        .or_else(|| self.active_node())
+                        .and_then(|n| n.accelerator_order)
+                        .and_then(|v| v.into_iter().next());
+                    let est = estimate_colab_cu(fallback_accel.as_deref(), gpu_seconds, None);
+                    (
+                        st.to_string(),
+                        Vec::new(),
+                        None,
+                        Some(err.to_string()),
+                        Some(est),
+                        None,
+                        None,
+                    )
+                }
+            };
+
+        let fetch_retryable =
+            if delivery_state.as_deref() == Some("fetch_failed") && remote_handle.is_some() {
+                Some(true)
+            } else {
+                None
+            };
 
         info!(
             node_id = %node_id,
@@ -1348,6 +1637,7 @@ impl ColabClient {
             modality = %modality,
             model = %model,
             status = %status,
+            delivery_state = ?delivery_state,
             elapsed_s = elapsed,
             estimated_cu = ?estimated_cu,
             cleanup_ok,
@@ -1378,13 +1668,22 @@ impl ColabClient {
                 artifact_path: primary_art,
                 summary,
                 error: error.clone(),
+                delivery_state: delivery_state.clone(),
+                remote_handle,
             })
             .await
         {
             warn!(job_id = %job_id, %commit_err, "failed to commit Colab media job record to ledger");
         }
-        self.jobs
-            .finish_job_with_cleanup(&job_id, &status, artifacts, error, cleanup_ok);
+        self.jobs.finish_job_with_delivery(
+            &job_id,
+            &status,
+            artifacts,
+            error,
+            cleanup_ok,
+            delivery_state,
+            fetch_retryable,
+        );
     }
 
     /// Spawn a tracked 0-CU Colab Google Drive cache preparation job.
@@ -1453,6 +1752,8 @@ impl ColabClient {
                         artifact_path: None,
                         summary: Some("0-CU prepare".to_string()),
                         error: err.clone(),
+                        delivery_state: None,
+                        remote_handle: None,
                     })
                     .await
                 {
@@ -1506,6 +1807,8 @@ impl ColabClient {
                             artifact_path: None,
                             summary: Some("0-CU prepare".to_string()),
                             error: Some(msg.clone()),
+                            delivery_state: None,
+                            remote_handle: None,
                         })
                         .await
                     {
@@ -1593,6 +1896,8 @@ impl ColabClient {
                     artifact_path: None,
                     summary: Some("0-CU prepare".to_string()),
                     error: error.clone(),
+                    delivery_state: None,
+                    remote_handle: None,
                 })
                 .await
             {
@@ -1670,7 +1975,7 @@ pub fn discover_colab_prepare_command() -> Option<(String, Vec<String>)> {
     None
 }
 
-async fn atomic_write_bytes_async(dest: PathBuf, bytes: Vec<u8>) -> Result<()> {
+pub(crate) async fn atomic_write_bytes_async(dest: PathBuf, bytes: Vec<u8>) -> Result<()> {
     tokio::task::spawn_blocking(move || atomic_write_bytes(&dest, &bytes))
         .await
         .context("atomic write task panicked")?

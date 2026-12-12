@@ -786,6 +786,8 @@ mod tests {
                     artifact_path: None,
                     summary: None,
                     error: None,
+                    delivery_state: None,
+                    remote_handle: None,
                 })
                 .await;
         }
