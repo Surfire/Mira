@@ -123,6 +123,8 @@ pub struct WidgetSnapshot {
     pub today_jobs: i64,
     pub today_tokens: i64,
     pub media_counts: WidgetMediaCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_time_media_counts: Option<WidgetMediaCounts>,
     pub recent_jobs: Vec<WidgetRecentJob>,
 }
 
@@ -500,6 +502,7 @@ fn build_widget_snapshot_with_ledger(ledger: &Ledger, snap: &TelemetrySnapshot) 
         today_jobs: stats.today_jobs,
         today_tokens: stats.today_tokens,
         media_counts: stats.media_counts,
+        all_time_media_counts: stats.all_time_media_counts,
         recent_jobs: stats.recent_jobs,
     }
 }
@@ -861,6 +864,10 @@ mod tests {
                     error: None,
                     delivery_state: None,
                     remote_handle: None,
+                    request_mode: None,
+                    queue_load_ms: None,
+                    first_visible_ms: None,
+                    output_chars: None,
                 })
                 .await;
         }

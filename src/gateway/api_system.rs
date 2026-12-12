@@ -65,7 +65,12 @@ pub(crate) async fn api_overview(
         Ok(bundle) => (Some(bundle.summary), bundle.recent_jobs, bundle.today),
         Err(_) => (None, Vec::new(), OverviewTodayStats::default()),
     };
-    let active_jobs = state.jobs.list_summaries();
+    let active_jobs: Vec<_> = state
+        .jobs
+        .list_summaries()
+        .into_iter()
+        .filter(|j| crate::jobs::is_active_status(&j.status))
+        .collect();
     let voices = state.voice.list_voices();
 
     json_with_cors(
@@ -112,6 +117,9 @@ pub(crate) async fn api_version(headers: HeaderMap) -> Response {
             "slogan_en": MIRA_SLOGAN_EN,
             "repo": MIRA_REPO_URL,
             "license": "MIT",
+            "git_commit": option_env!("MIRA_GIT_SHA").unwrap_or("unknown"),
+            "web_hash": crate::web::web_assets_digest(),
+            "build_time": option_env!("MIRA_BUILD_TIME").unwrap_or("unknown"),
         }),
     )
 }

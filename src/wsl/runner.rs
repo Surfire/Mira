@@ -1425,6 +1425,10 @@ impl WslRunner {
                 error: effective_err.clone(),
                 delivery_state: effective_delivery.clone(),
                 remote_handle: effective_handle,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await
         {
@@ -1627,6 +1631,10 @@ impl WslRunner {
                 error: None,
                 delivery_state: None,
                 remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await;
 
@@ -2125,6 +2133,10 @@ impl WslRunner {
                 error: None,
                 delivery_state: None,
                 remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await;
 
@@ -2552,6 +2564,10 @@ impl WslRunner {
                 error: err_msg.clone(),
                 delivery_state: delivery_state.clone(),
                 remote_handle,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await
         {
@@ -2629,6 +2645,10 @@ impl WslRunner {
                 error: Some(error.clone()),
                 delivery_state: None,
                 remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await
         {

@@ -329,6 +329,10 @@ print(json.dumps({"deleted": deleted}))
                         error: err.clone(),
                         delivery_state: None,
                         remote_handle: None,
+                        request_mode: None,
+                        queue_load_ms: None,
+                        first_visible_ms: None,
+                        output_chars: None,
                     })
                     .await
                 {
@@ -377,6 +381,10 @@ print(json.dumps({"deleted": deleted}))
                         error: err.clone(),
                         delivery_state: None,
                         remote_handle: None,
+                        request_mode: None,
+                        queue_load_ms: None,
+                        first_visible_ms: None,
+                        output_chars: None,
                     })
                     .await
                 {
@@ -505,6 +513,10 @@ if not used_ms:
                             error: Some(msg.clone()),
                             delivery_state: None,
                             remote_handle: None,
+                            request_mode: None,
+                            queue_load_ms: None,
+                            first_visible_ms: None,
+                            output_chars: None,
                         })
                         .await
                     {
@@ -625,6 +637,10 @@ if not used_ms:
                     error: err.clone(),
                     delivery_state: None,
                     remote_handle: None,
+                    request_mode: None,
+                    queue_load_ms: None,
+                    first_visible_ms: None,
+                    output_chars: None,
                 })
                 .await
             {

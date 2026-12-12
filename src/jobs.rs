@@ -599,6 +599,10 @@ impl Drop for JobTaskGuard {
                 error: Some(err_msg),
                 delivery_state: None,
                 remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             });
         }
     }

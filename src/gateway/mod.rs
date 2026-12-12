@@ -2135,8 +2135,12 @@ mod tests {
             model: "test/model".to_string(),
             modality: "chat".to_string(),
             started: Instant::now(),
+            upstream_started: Instant::now(),
             created_at: Utc::now().to_rfc3339(),
+            request_mode: Some("stream".to_string()),
+            queue_load_ms: Some(0),
             ttft_ms: None,
+            first_visible_ms: None,
             prompt_tokens: None,
             completion_tokens: None,
             tok_per_sec: None,
@@ -3737,6 +3741,10 @@ mod tests {
             error: None,
             delivery_state: None,
             remote_handle: None,
+            request_mode: None,
+            queue_load_ms: None,
+            first_visible_ms: None,
+            output_chars: None,
         };
 
         state
@@ -4097,6 +4105,10 @@ mod tests {
                 error: None,
                 delivery_state: None,
                 remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await
             .unwrap();
@@ -4502,6 +4514,10 @@ mod tests {
                 error: Some("artwork generated, remote fetch failed: timeout".into()),
                 delivery_state: Some("fetch_failed".into()),
                 remote_handle: Some(expired_handle),
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await
             .unwrap();
@@ -4551,6 +4567,10 @@ mod tests {
                     r#"{"kind":"wsl_tmp","node_id":"wsl_cuda","job_id":"../etc/passwd"}"#
                         .to_string(),
                 ),
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await
             .unwrap();
@@ -5085,6 +5105,363 @@ mod tests {
 
         srv.abort();
         mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn task_g_late_sse_events_job_filters_gallery_sql_and_version_contract() {
+        let dir = std::env::temp_dir().join(format!("mira-task-gh-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "mira-task-gh-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+
+        let state = make_test_state(&dir, cfg.clone(), dir.join("mira.toml"), None);
+        let jobs_ref = Arc::clone(&state.jobs);
+        let ledger_ref = Arc::clone(&state.ledger);
+        let outputs_dir = state.outputs_dir.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. /api/version returns all 6 required fields + non-empty git_commit, 8-char web_hash, build_time
+        let ver: serde_json::Value = client
+            .get(format!("{base}/api/version"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ver["name"].as_str(), Some("Mira"));
+        assert!(ver["version"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(ver["slogan_zh"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(ver["slogan_en"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(ver["repo"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(ver["license"].as_str(), Some("MIT"));
+        assert!(
+            ver["git_commit"].as_str().is_some_and(|s| !s.is_empty()),
+            "git_commit must be non-empty: {ver:?}"
+        );
+        let web_hash = ver["web_hash"].as_str().expect("web_hash must be present");
+        assert_eq!(web_hash.len(), 8);
+        assert!(web_hash.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(
+            ver["build_time"].as_str().is_some_and(|s| !s.is_empty()),
+            "build_time must be non-empty: {ver:?}"
+        );
+
+        // 2. Late-SSE on already-succeeded, failed, cancelled jobs in JobRegistry returns single terminal frame and closes immediately
+        let _rx_ok = jobs_ref.create_job(
+            "job-mem-ok".into(),
+            "image".into(),
+            "wsl_cuda".into(),
+            "flux".into(),
+        );
+        jobs_ref.finish_job_with_delivery(
+            "job-mem-ok",
+            "succeeded",
+            vec!["/api/artifacts/job-mem-ok/output.png".into()],
+            None,
+            true,
+            Some("local".into()),
+            None,
+        );
+        let _rx_fail = jobs_ref.create_job(
+            "job-mem-fail".into(),
+            "video".into(),
+            "wsl_cuda".into(),
+            "wan".into(),
+        );
+        jobs_ref.finish_job_with_delivery(
+            "job-mem-fail",
+            "failed",
+            vec![],
+            Some("remote fetch failed".into()),
+            true,
+            Some("fetch_failed".into()),
+            Some(true),
+        );
+        let _rx_cancel = jobs_ref.create_job(
+            "job-mem-cancel".into(),
+            "image".into(),
+            "mac_local".into(),
+            "z".into(),
+        );
+        jobs_ref.finish_job(
+            "job-mem-cancel",
+            "cancelled",
+            vec![],
+            Some("cancelled by user".into()),
+        );
+
+        for (jid, expected_event, expected_status) in [
+            ("job-mem-ok", "event: done", "succeeded"),
+            ("job-mem-fail", "event: error", "failed"),
+            ("job-mem-cancel", "event: error", "cancelled"),
+        ] {
+            let resp = tokio::time::timeout(
+                Duration::from_secs(2),
+                client
+                    .get(format!("{base}/api/jobs/{jid}/events"))
+                    .bearer_auth(&cfg.server.api_key)
+                    .send(),
+            )
+            .await
+            .expect("late-SSE headers must not hang")
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = tokio::time::timeout(Duration::from_secs(2), resp.text())
+                .await
+                .expect("late-SSE body must close immediately without hanging")
+                .unwrap();
+            assert!(body.contains(expected_event), "body={body}");
+            assert!(
+                body.contains(&format!("\"status\":\"{expected_status}\"")),
+                "body={body}"
+            );
+            if jid == "job-mem-fail" {
+                assert!(
+                    body.contains("\"delivery_state\":\"fetch_failed\""),
+                    "body={body}"
+                );
+                assert!(body.contains("\"fetch_retryable\":true"), "body={body}");
+            }
+        }
+
+        // 3. Ledger-only job (not in JobRegistry / post-eviction) also yields single terminal SSE frame and closes
+        let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        let evicted_dir = outputs_dir.join("job-evicted-ok");
+        std::fs::create_dir_all(&evicted_dir).unwrap();
+        std::fs::write(evicted_dir.join("output.png"), png_bytes).unwrap();
+        let now = Utc::now().to_rfc3339();
+        ledger_ref
+            .record_job_commit(crate::ledger::JobRecord {
+                id: "job-evicted-ok".into(),
+                modality: "image".into(),
+                node: "wsl_cuda".into(),
+                model: "flux".into(),
+                status: "succeeded".into(),
+                created_at: now.clone(),
+                finished_at: Some(now.clone()),
+                duration_ms: Some(900),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: Some(0.9),
+                estimated_cu: None,
+                artifact_path: Some("/api/artifacts/job-evicted-ok/output.png".into()),
+                summary: Some("ok".into()),
+                error: None,
+                delivery_state: Some("local".into()),
+                remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
+            })
+            .await
+            .unwrap();
+        let ev_resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            client
+                .get(format!("{base}/api/jobs/job-evicted-ok/events"))
+                .bearer_auth(&cfg.server.api_key)
+                .send(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(ev_resp.status(), StatusCode::OK);
+        let ev_body = tokio::time::timeout(Duration::from_secs(2), ev_resp.text())
+            .await
+            .expect("ledger-only late-SSE must close immediately")
+            .unwrap();
+        assert!(ev_body.contains("event: done"), "body={ev_body}");
+        assert!(
+            ev_body.contains("/api/artifacts/job-evicted-ok/output.png"),
+            "body={ev_body}"
+        );
+
+        // 4. Unknown job returns 404 on /events
+        let missing_resp = client
+            .get(format!("{base}/api/jobs/no-such-job/events"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        // 5. Active job SSE emits initial status snapshot, then live done event, and closes cleanly
+        let _rx_live = jobs_ref.create_job(
+            "job-live-1".into(),
+            "video".into(),
+            "wsl_cuda".into(),
+            "wan".into(),
+        );
+        jobs_ref.set_progress("job-live-1", 42.0, "sampling".into());
+        let jobs_fin = Arc::clone(&jobs_ref);
+        let finisher = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            jobs_fin.finish_job(
+                "job-live-1",
+                "succeeded",
+                vec!["/api/artifacts/job-live-1/output.mp4".into()],
+                None,
+            );
+        });
+        let live_resp = client
+            .get(format!("{base}/api/jobs/job-live-1/events"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(live_resp.status(), StatusCode::OK);
+        let live_body = tokio::time::timeout(Duration::from_secs(3), live_resp.text())
+            .await
+            .expect("active SSE stream must close right after terminal frame")
+            .unwrap();
+        finisher.await.unwrap();
+        assert!(
+            live_body.contains("event: status"),
+            "must emit initial snapshot: {live_body}"
+        );
+        assert!(
+            live_body.contains("42.0"),
+            "snapshot must include current progress: {live_body}"
+        );
+        assert!(
+            live_body.contains("event: done"),
+            "must emit terminal done event: {live_body}"
+        );
+
+        // 6. GET /api/jobs?modality=video&limit=1 excludes completed in-memory jobs and other modalities
+        let _rx_v1 = jobs_ref.create_job(
+            "vid-act-1".into(),
+            "video".into(),
+            "wsl_cuda".into(),
+            "wan".into(),
+        );
+        let _rx_v2 = jobs_ref.create_job(
+            "vid-act-2".into(),
+            "video".into(),
+            "wsl_cuda".into(),
+            "wan".into(),
+        );
+        let _rx_img = jobs_ref.create_job(
+            "img-act-1".into(),
+            "image".into(),
+            "wsl_cuda".into(),
+            "flux".into(),
+        );
+
+        let jobs_filtered: serde_json::Value = client
+            .get(format!("{base}/api/jobs?modality=video&limit=1"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let active_arr = jobs_filtered["active"].as_array().unwrap();
+        assert_eq!(
+            active_arr.len(),
+            1,
+            "active must respect limit=1: {active_arr:?}"
+        );
+        assert_eq!(active_arr[0]["modality"].as_str(), Some("video"));
+        assert_eq!(active_arr[0]["status"].as_str(), Some("running"));
+
+        // /api/overview active_jobs excludes terminal jobs (job-mem-ok/fail/cancel/job-live-1)
+        let ov: serde_json::Value = client
+            .get(format!("{base}/api/overview"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ov_active = ov["active_jobs"].as_array().unwrap();
+        assert_eq!(
+            ov_active.len(),
+            3,
+            "overview active_jobs must contain only 3 running jobs: {ov_active:?}"
+        );
+        assert!(
+            ov_active
+                .iter()
+                .all(|j| j["status"].as_str() == Some("running"))
+        );
+        assert_eq!(ov["today"]["window"].as_str(), Some("local_today"));
+
+        // 7. GET /api/gallery?modality=image&limit=1 still returns succeeded image even when 3 newer failed images precede it
+        let base_ts = Utc::now();
+        for i in 1..=3i64 {
+            let ts = (base_ts + chrono::Duration::seconds(10 + i)).to_rfc3339();
+            ledger_ref
+                .record_job_commit(crate::ledger::JobRecord {
+                    id: format!("img-fail-newer-{i}"),
+                    modality: "image".into(),
+                    node: "wsl_cuda".into(),
+                    model: "flux".into(),
+                    status: "failed".into(),
+                    created_at: ts.clone(),
+                    finished_at: Some(ts),
+                    duration_ms: Some(100),
+                    ttft_ms: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    tok_per_sec: None,
+                    rtf: None,
+                    peak_vram_mb: None,
+                    avg_power_w: None,
+                    gpu_seconds: None,
+                    estimated_cu: None,
+                    artifact_path: None,
+                    summary: None,
+                    error: Some("oom".into()),
+                    delivery_state: None,
+                    remote_handle: None,
+                    request_mode: None,
+                    queue_load_ms: None,
+                    first_visible_ms: None,
+                    output_chars: None,
+                })
+                .await
+                .unwrap();
+        }
+        let gal: serde_json::Value = client
+            .get(format!("{base}/api/gallery?modality=image&limit=1"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let items = gal["items"].as_array().unwrap();
+        assert_eq!(
+            items.len(),
+            1,
+            "gallery must filter status='succeeded' inside SQL before LIMIT: {gal:?}"
+        );
+        assert_eq!(items[0]["job_id"].as_str(), Some("job-evicted-ok"));
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

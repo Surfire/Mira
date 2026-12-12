@@ -545,6 +545,10 @@ impl MacMlxRunner {
                 error: effective_err.clone(),
                 delivery_state: None,
                 remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await
         {
@@ -712,6 +716,10 @@ impl MacMlxRunner {
                 error: None,
                 delivery_state: None,
                 remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await;
 

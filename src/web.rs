@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -7,6 +7,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use rust_embed::{Embed, EmbeddedFile};
+use sha2::{Digest, Sha256};
 
 use crate::gateway::{AppState, SESSION_COOKIE_NAME, is_loopback_host};
 
@@ -20,6 +21,35 @@ struct WebAssets;
 #[derive(Embed)]
 #[folder = "locales/"]
 struct LocaleAssets;
+
+/// Deterministic 8-char SHA-256 hex digest over all embedded `WebAssets` filenames and hashes.
+/// Computed once via `OnceLock` so `/api/version` incurs zero per-request hashing cost.
+pub fn web_assets_digest() -> &'static str {
+    static DIGEST: OnceLock<String> = OnceLock::new();
+    DIGEST
+        .get_or_init(|| {
+            let mut paths: Vec<String> = WebAssets::iter().map(|p| p.into_owned()).collect();
+            paths.sort();
+            let mut hasher = Sha256::new();
+            for path in paths {
+                hasher.update(path.as_bytes());
+                hasher.update(b"\0");
+                if let Some(file) = WebAssets::get(&path) {
+                    hasher.update(file.metadata.sha256_hash());
+                }
+                hasher.update(b"\n");
+            }
+            let digest = hasher.finalize();
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut out = String::with_capacity(8);
+            for &b in &digest[..4] {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            out
+        })
+        .as_str()
+}
 
 fn apply_security_headers(headers: &mut HeaderMap) {
     headers.insert(
@@ -248,5 +278,17 @@ mod tests {
         cond.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
         let resp_304 = serve_locale(Path("en-US".to_string()), cond).await;
         assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[test]
+    fn web_assets_digest_is_deterministic_8_hex_chars() {
+        let h1 = web_assets_digest();
+        let h2 = web_assets_digest();
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 8);
+        assert!(
+            h1.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
     }
 }

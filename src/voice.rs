@@ -742,7 +742,7 @@ impl VoiceManager {
                 duration_ms: Some((elapsed_sec * 1000.0) as i64),
                 ttft_ms: None,
                 prompt_tokens: None,
-                completion_tokens: Some(text.chars().count() as i64),
+                completion_tokens: None,
                 tok_per_sec: None,
                 rtf: Some(chosen.rtf),
                 peak_vram_mb: None,
@@ -757,6 +757,10 @@ impl VoiceManager {
                 error: None,
                 delivery_state: None,
                 remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: Some(text.chars().count() as i64),
             })
             .await;
 
@@ -856,7 +860,7 @@ impl VoiceManager {
                 duration_ms: Some((elapsed_sec * 1000.0) as i64),
                 ttft_ms: None,
                 prompt_tokens: None,
-                completion_tokens: Some(text.chars().count() as i64),
+                completion_tokens: None,
                 tok_per_sec: None,
                 rtf: Some(rtf),
                 peak_vram_mb: None,
@@ -868,6 +872,10 @@ impl VoiceManager {
                 error: None,
                 delivery_state: None,
                 remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: Some(text.chars().count() as i64),
             })
             .await;
 
@@ -1571,10 +1579,16 @@ mod tests {
             assert_eq!(serialized["status"], "unverified");
             assert!(serialized.get("similarity").is_none());
 
-            // Verify Ledger summary marks asr=unverified instead of attaching a score
+            // Verify Ledger summary marks asr=unverified instead of attaching a score,
+            // and records character count in output_chars (NOT completion_tokens)
             ledger.shutdown().await;
             let jobs = ledger.list_jobs(10, Some("tts")).unwrap();
             assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].completion_tokens, None);
+            assert_eq!(jobs[0].output_chars, Some(10));
+            let ledger_sum = ledger.summary().unwrap();
+            assert_eq!(ledger_sum.total_completion_tokens, 0);
+            assert_eq!(ledger_sum.total_voice_chars, Some(10));
             let summary = jobs[0].summary.as_deref().unwrap_or("");
             assert!(
                 summary.contains("asr=unverified") && !summary.contains("asr_sim="),

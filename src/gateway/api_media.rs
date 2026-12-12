@@ -1032,10 +1032,16 @@ pub(crate) async fn api_list_jobs(
     Query(q): Query<JobsQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let limit = q.limit.unwrap_or(50);
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let modality_filter = q
+        .modality
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let ledger_jobs = state
         .ledger
-        .list_jobs_async(limit, q.modality)
+        .list_jobs_async(limit, modality_filter.clone())
         .await
         .unwrap_or_default();
     let outputs_dir = state.outputs_dir.clone();
@@ -1060,7 +1066,18 @@ pub(crate) async fn api_list_jobs(
     })
     .await
     .unwrap_or_default();
-    let active_jobs = state.jobs.list_summaries();
+    let active_jobs: Vec<_> = state
+        .jobs
+        .list_summaries()
+        .into_iter()
+        .filter(|j| crate::jobs::is_active_status(&j.status))
+        .filter(|j| {
+            modality_filter
+                .as_deref()
+                .is_none_or(|m| j.modality.eq_ignore_ascii_case(m))
+        })
+        .take(limit)
+        .collect();
     json_with_cors(
         &headers,
         StatusCode::OK,
@@ -1145,6 +1162,21 @@ pub(crate) async fn api_get_job(
                 }
                 if rec.is_fetch_retryable() {
                     map.insert("fetch_retryable".to_string(), serde_json::Value::Bool(true));
+                }
+                if let Some(ref rm) = rec.request_mode {
+                    map.insert(
+                        "request_mode".to_string(),
+                        serde_json::Value::String(rm.clone()),
+                    );
+                }
+                if let Some(ql) = rec.queue_load_ms {
+                    map.insert("queue_load_ms".to_string(), serde_json::json!(ql));
+                }
+                if let Some(fv) = rec.first_visible_ms {
+                    map.insert("first_visible_ms".to_string(), serde_json::json!(fv));
+                }
+                if let Some(oc) = rec.output_chars {
+                    map.insert("output_chars".to_string(), serde_json::json!(oc));
                 }
             }
             obj
@@ -1639,7 +1671,7 @@ pub(crate) async fn api_gallery(
     let limit = q.limit.unwrap_or(24).clamp(1, 100);
     let jobs = state
         .ledger
-        .list_jobs_async(limit, q.modality)
+        .list_jobs_filtered_async(limit, q.modality, Some("succeeded".to_string()))
         .await
         .unwrap_or_default();
 
@@ -1707,32 +1739,246 @@ pub(crate) async fn api_gallery(
     )
 }
 
+fn terminal_event_from_active_job(job: &crate::jobs::ActiveJob) -> crate::jobs::JobEvent {
+    let kind = if job.status == "succeeded" {
+        "done"
+    } else {
+        "error"
+    };
+    let mut data = serde_json::json!({
+        "status": job.status,
+        "artifacts": job.artifacts,
+    });
+    if let Some(ref cs) = job.cleanup_state {
+        data["cleanup_state"] = serde_json::json!(cs);
+    }
+    if let Some(ref ds) = job.delivery_state {
+        data["delivery_state"] = serde_json::json!(ds);
+    }
+    if let Some(fr) = job.fetch_retryable {
+        data["fetch_retryable"] = serde_json::json!(fr);
+    }
+    crate::jobs::JobEvent {
+        job_id: job.id.clone(),
+        ts: job
+            .finished_at
+            .clone()
+            .unwrap_or_else(|| Utc::now().to_rfc3339()),
+        kind: kind.to_string(),
+        message: job.error.clone().unwrap_or_else(|| job.status.clone()),
+        data: Some(data),
+    }
+}
+
+fn job_event_to_sse(ev: crate::jobs::JobEvent) -> Event {
+    let payload = serde_json::to_string(&ev).unwrap_or_default();
+    Event::default().event(ev.kind).data(payload)
+}
+
+enum JobSseState {
+    EmitOnceThen {
+        initial: Option<crate::jobs::JobEvent>,
+        live: Option<BroadcastStream<crate::jobs::JobEvent>>,
+        state: Arc<AppState>,
+        job_id: String,
+    },
+    Live {
+        live: BroadcastStream<crate::jobs::JobEvent>,
+        state: Arc<AppState>,
+        job_id: String,
+    },
+    Closed,
+}
+
 pub(crate) async fn api_job_events(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(rx) = state.jobs.subscribe(&id) else {
-        return json_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            format!("job '{id}' not found"),
-        );
-    };
-    let stream = BroadcastStream::new(rx).filter_map(|msg| async move {
-        match msg {
-            Ok(ev) => {
-                let payload = serde_json::to_string(&ev).ok()?;
-                Some(Ok::<Event, Infallible>(
-                    Event::default().event(ev.kind).data(payload),
-                ))
-            }
-            Err(_) => None,
+    // Subscribe FIRST before reading current state so a job finishing concurrently
+    // between snapshot inspection and subscription can never lose its terminal event.
+    let mut rx_opt = state.jobs.subscribe(&id);
+    let mut job_opt = state.jobs.get(&id);
+    if rx_opt.is_none() && job_opt.is_some() {
+        rx_opt = state.jobs.subscribe(&id);
+        job_opt = state.jobs.get(&id);
+    }
+
+    if let Some(job) = job_opt {
+        if crate::jobs::is_terminal_status(&job.status) {
+            let terminal_ev = terminal_event_from_active_job(&job);
+            let stream = futures_util::stream::once(async move {
+                Ok::<Event, Infallible>(job_event_to_sse(terminal_ev))
+            });
+            return Sse::new(stream).into_response();
         }
-    });
-    Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
-        .into_response()
+        if let Some(rx) = rx_opt {
+            let snapshot_ev = crate::jobs::JobEvent {
+                job_id: job.id.clone(),
+                ts: Utc::now().to_rfc3339(),
+                kind: "status".to_string(),
+                message: job.step_info.clone().unwrap_or_else(|| job.status.clone()),
+                data: Some(serde_json::json!({
+                    "status": job.status,
+                    "progress_pct": job.progress_pct.unwrap_or(0.0),
+                })),
+            };
+            let stream = futures_util::stream::unfold(
+                JobSseState::EmitOnceThen {
+                    initial: Some(snapshot_ev),
+                    live: Some(BroadcastStream::new(rx)),
+                    state: Arc::clone(&state),
+                    job_id: id,
+                },
+                |st| async move {
+                    match st {
+                        JobSseState::EmitOnceThen {
+                            initial: Some(ev),
+                            live,
+                            state,
+                            job_id,
+                        } => {
+                            let sse = job_event_to_sse(ev);
+                            let next = match live {
+                                Some(stream) => JobSseState::Live {
+                                    live: stream,
+                                    state,
+                                    job_id,
+                                },
+                                None => JobSseState::Closed,
+                            };
+                            Some((Ok::<Event, Infallible>(sse), next))
+                        }
+                        JobSseState::EmitOnceThen { initial: None, .. } | JobSseState::Closed => {
+                            None
+                        }
+                        JobSseState::Live {
+                            mut live,
+                            state,
+                            job_id,
+                        } => loop {
+                            match live.next().await {
+                                Some(Ok(ev)) => {
+                                    let is_terminal = ev.kind == "done" || ev.kind == "error";
+                                    let sse = job_event_to_sse(ev);
+                                    let next = if is_terminal {
+                                        JobSseState::Closed
+                                    } else {
+                                        JobSseState::Live {
+                                            live,
+                                            state,
+                                            job_id,
+                                        }
+                                    };
+                                    return Some((Ok::<Event, Infallible>(sse), next));
+                                }
+                                Some(Err(_lagged)) => {
+                                    // If subscriber lagged past the terminal event, synthesize it now and close.
+                                    if let Some(cur) = state.jobs.get(&job_id)
+                                        && crate::jobs::is_terminal_status(&cur.status)
+                                    {
+                                        let sse =
+                                            job_event_to_sse(terminal_event_from_active_job(&cur));
+                                        return Some((
+                                            Ok::<Event, Infallible>(sse),
+                                            JobSseState::Closed,
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                None => {
+                                    // Broadcast channel closed (e.g., job removed); emit terminal frame if available.
+                                    if let Some(cur) = state.jobs.get(&job_id)
+                                        && crate::jobs::is_terminal_status(&cur.status)
+                                    {
+                                        let sse =
+                                            job_event_to_sse(terminal_event_from_active_job(&cur));
+                                        return Some((
+                                            Ok::<Event, Infallible>(sse),
+                                            JobSseState::Closed,
+                                        ));
+                                    }
+                                    return None;
+                                }
+                            }
+                        },
+                    }
+                },
+            );
+            return Sse::new(stream)
+                .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+                .into_response();
+        }
+    }
+
+    // Evicted from in-memory JobRegistry or post-restart: fall back to SQLite ledger.
+    if let Ok(Some(rec)) = state.ledger.get_job_async(id.clone()).await {
+        let outputs_dir = state.outputs_dir.clone();
+        let rec_for_art = rec.clone();
+        let artifacts = tokio::task::spawn_blocking(move || {
+            let resolved = resolve_job_artifact_readonly(&outputs_dir, &rec_for_art);
+            let dir = outputs_dir.join(&rec_for_art.id);
+            if !rec_for_art.id.contains("..")
+                && !rec_for_art.id.contains('/')
+                && !rec_for_art.id.contains('\\')
+                && dir.is_dir()
+            {
+                let (mut collected, primary) =
+                    collect_job_artifacts(&rec_for_art.id, &rec_for_art.modality, &dir);
+                if primary.is_none()
+                    && let Some(ref ap) = resolved.artifact_path
+                    && ap.starts_with("/api/artifacts/")
+                    && !resolved.artifact_missing
+                    && !collected.contains(ap)
+                {
+                    collected.insert(0, ap.clone());
+                }
+                collected
+            } else if let Some(ap) = resolved.artifact_path
+                && ap.starts_with("/api/artifacts/")
+                && !resolved.artifact_missing
+            {
+                vec![ap]
+            } else {
+                Vec::new()
+            }
+        })
+        .await
+        .unwrap_or_default();
+
+        let kind = if rec.status == "succeeded" {
+            "done"
+        } else {
+            "error"
+        };
+        let mut data = serde_json::json!({
+            "status": rec.status,
+            "artifacts": artifacts,
+        });
+        if let Some(ref ds) = rec.delivery_state {
+            data["delivery_state"] = serde_json::json!(ds);
+        }
+        if rec.is_fetch_retryable() {
+            data["fetch_retryable"] = serde_json::json!(true);
+        }
+        let terminal_ev = crate::jobs::JobEvent {
+            job_id: rec.id,
+            ts: rec.finished_at.unwrap_or(rec.created_at),
+            kind: kind.to_string(),
+            message: rec.error.unwrap_or(rec.status),
+            data: Some(data),
+        };
+        let stream = futures_util::stream::once(async move {
+            Ok::<Event, Infallible>(job_event_to_sse(terminal_ev))
+        });
+        return Sse::new(stream).into_response();
+    }
+
+    json_error(
+        &headers,
+        StatusCode::NOT_FOUND,
+        format!("job '{id}' not found"),
+    )
 }
 
 pub(crate) async fn api_list_workflows(

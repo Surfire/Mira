@@ -1672,6 +1672,10 @@ impl ColabClient {
                 error: error.clone(),
                 delivery_state: delivery_state.clone(),
                 remote_handle,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await
         {
@@ -1756,6 +1760,10 @@ impl ColabClient {
                         error: err.clone(),
                         delivery_state: None,
                         remote_handle: None,
+                        request_mode: None,
+                        queue_load_ms: None,
+                        first_visible_ms: None,
+                        output_chars: None,
                     })
                     .await
                 {
@@ -1811,6 +1819,10 @@ impl ColabClient {
                             error: Some(msg.clone()),
                             delivery_state: None,
                             remote_handle: None,
+                            request_mode: None,
+                            queue_load_ms: None,
+                            first_visible_ms: None,
+                            output_chars: None,
                         })
                         .await
                     {
@@ -1900,6 +1912,10 @@ impl ColabClient {
                     error: error.clone(),
                     delivery_state: None,
                     remote_handle: None,
+                    request_mode: None,
+                    queue_load_ms: None,
+                    first_visible_ms: None,
+                    output_chars: None,
                 })
                 .await
             {

@@ -63,8 +63,12 @@ pub(crate) struct InflightGuard {
     pub(crate) model: String,
     pub(crate) modality: String,
     pub(crate) started: Instant,
+    pub(crate) upstream_started: Instant,
     pub(crate) created_at: String,
+    pub(crate) request_mode: Option<String>,
+    pub(crate) queue_load_ms: Option<i64>,
     pub(crate) ttft_ms: Option<i64>,
+    pub(crate) first_visible_ms: Option<i64>,
     pub(crate) prompt_tokens: Option<i64>,
     pub(crate) completion_tokens: Option<i64>,
     pub(crate) tok_per_sec: Option<f64>,
@@ -87,13 +91,13 @@ impl InflightGuard {
             arbiter.release_inflight(&self.model);
         }
         let dur_ms = self.started.elapsed().as_millis() as i64;
-        let dur_sec = self.started.elapsed().as_secs_f64();
+        let upstream_dur_sec = self.upstream_started.elapsed().as_secs_f64();
         let computed_tps = self.tok_per_sec.or_else(|| {
             self.completion_tokens.and_then(|toks| {
                 let decode_sec = if let Some(ttft) = self.ttft_ms {
-                    (dur_sec - (ttft as f64 / 1000.0)).max(0.01)
+                    (upstream_dur_sec - (ttft as f64 / 1000.0)).max(0.01)
                 } else {
-                    dur_sec.max(0.01)
+                    upstream_dur_sec.max(0.01)
                 };
                 if toks > 0 {
                     Some(((toks as f64 / decode_sec) * 10.0).round() / 10.0)
@@ -127,13 +131,17 @@ impl InflightGuard {
             rtf: None,
             peak_vram_mb: None,
             avg_power_w: None,
-            gpu_seconds: Some((dur_sec * 100.0).round() / 100.0),
+            gpu_seconds: Some((upstream_dur_sec * 100.0).round() / 100.0),
             estimated_cu: None,
             artifact_path: None,
             summary: None,
             error: None,
             delivery_state: None,
             remote_handle: None,
+            request_mode: self.request_mode.clone(),
+            queue_load_ms: self.queue_load_ms,
+            first_visible_ms: self.first_visible_ms,
+            output_chars: None,
         });
     }
 }
@@ -174,6 +182,63 @@ struct SseChoiceProbe<'a> {
     text: Option<std::borrow::Cow<'a, str>>,
 }
 
+#[derive(Default)]
+struct NonEmptyArrayFlag(bool);
+
+impl<'de> Deserialize<'de> for NonEmptyArrayFlag {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SeqVisitor;
+        impl<'de> serde::de::Visitor<'de> for SeqVisitor {
+            type Value = NonEmptyArrayFlag;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("optional array of tool calls")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut has_any = false;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    has_any = true;
+                }
+                Ok(NonEmptyArrayFlag(has_any))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(NonEmptyArrayFlag(false))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(NonEmptyArrayFlag(false))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(NonEmptyArrayFlag(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(NonEmptyArrayFlag(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(NonEmptyArrayFlag(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(NonEmptyArrayFlag(false))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(NonEmptyArrayFlag(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(NonEmptyArrayFlag(false))
+            }
+        }
+        deserializer.deserialize_any(SeqVisitor)
+    }
+}
+
 #[derive(Deserialize)]
 struct SseDeltaFields<'a> {
     #[serde(default, borrow)]
@@ -183,36 +248,58 @@ struct SseDeltaFields<'a> {
     #[serde(default, borrow)]
     reasoning: Option<std::borrow::Cow<'a, str>>,
     #[serde(default)]
-    tool_calls: Option<serde::de::IgnoredAny>,
+    tool_calls: NonEmptyArrayFlag,
 }
 
-pub(crate) fn sse_line_has_content_delta(line: &str) -> bool {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SseDeltaSignal {
+    pub(crate) has_effective: bool,
+    pub(crate) has_visible: bool,
+}
+
+pub(crate) fn probe_sse_line_delta(line: &str) -> SseDeltaSignal {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with(':') {
-        return false;
+        return SseDeltaSignal::default();
     }
     let Some(payload) = trimmed.strip_prefix("data:").map(str::trim) else {
-        return false;
+        return SseDeltaSignal::default();
     };
     if payload.is_empty() || payload == "[DONE]" || !payload.starts_with('{') {
-        return false;
+        return SseDeltaSignal::default();
     }
     let Ok(parsed) = serde_json::from_str::<SseDeltaProbe<'_>>(payload) else {
-        return false;
+        return SseDeltaSignal::default();
     };
-    parsed.choices.iter().any(|choice| {
+    let mut signal = SseDeltaSignal::default();
+    for choice in &parsed.choices {
         if choice.text.as_deref().is_some_and(|t| !t.is_empty()) {
-            return true;
+            signal.has_effective = true;
+            signal.has_visible = true;
+            return signal;
         }
-        choice.delta.as_ref().is_some_and(|d| {
-            d.content.as_deref().is_some_and(|s| !s.is_empty())
-                || d.reasoning_content
-                    .as_deref()
-                    .is_some_and(|s| !s.is_empty())
+        if let Some(d) = choice.delta.as_ref() {
+            if d.content.as_deref().is_some_and(|s| !s.is_empty()) {
+                signal.has_effective = true;
+                signal.has_visible = true;
+                return signal;
+            }
+            if d.reasoning_content
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
                 || d.reasoning.as_deref().is_some_and(|s| !s.is_empty())
-                || d.tool_calls.is_some()
-        })
-    })
+                || d.tool_calls.0
+            {
+                signal.has_effective = true;
+            }
+        }
+    }
+    signal
+}
+
+#[cfg(test)]
+pub(crate) fn sse_line_has_content_delta(line: &str) -> bool {
+    probe_sse_line_delta(line).has_effective
 }
 
 /// Zero-copy streaming body wrapper that measures TTFT on the first non-empty SSE delta
@@ -241,7 +328,7 @@ impl<S> InstrumentedStream<S> {
     }
 
     fn inspect_sse_ttft(&mut self, chunk: &[u8]) {
-        if !self.is_sse || self.guard.ttft_ms.is_some() {
+        if !self.is_sse || (self.guard.ttft_ms.is_some() && self.guard.first_visible_ms.is_some()) {
             return;
         }
         for &b in chunk {
@@ -249,12 +336,20 @@ impl<S> InstrumentedStream<S> {
                 let line = std::str::from_utf8(&self.sse_line_buf)
                     .unwrap_or("")
                     .trim_end_matches('\r');
-                let hit = sse_line_has_content_delta(line);
+                let signal = probe_sse_line_delta(line);
                 self.sse_line_buf.clear();
-                if hit {
-                    self.guard.ttft_ms = Some(self.guard.started.elapsed().as_millis() as i64);
-                    self.sse_line_buf.shrink_to_fit();
-                    return;
+                if signal.has_effective || signal.has_visible {
+                    let elapsed_ms = self.guard.upstream_started.elapsed().as_millis() as i64;
+                    if signal.has_effective && self.guard.ttft_ms.is_none() {
+                        self.guard.ttft_ms = Some(elapsed_ms);
+                    }
+                    if signal.has_visible && self.guard.first_visible_ms.is_none() {
+                        self.guard.first_visible_ms = Some(elapsed_ms);
+                    }
+                    if self.guard.ttft_ms.is_some() && self.guard.first_visible_ms.is_some() {
+                        self.sse_line_buf.shrink_to_fit();
+                        return;
+                    }
                 }
             } else if self.sse_line_buf.len() < MAX_SSE_LINE_PROBE_BYTES {
                 self.sse_line_buf.push(b);
@@ -1033,6 +1128,7 @@ pub(crate) async fn proxy_to_splash(
 ) -> Response {
     let model: Option<String>;
     let mut modality = "chat".to_string();
+    let mut req_is_stream = false;
     let path_only = upstream_path.split('?').next().unwrap_or(&upstream_path);
 
     if method != Method::POST {
@@ -1082,6 +1178,7 @@ pub(crate) async fn proxy_to_splash(
                     .get("stream")
                     .and_then(|raw| serde_json::from_str::<OptBoolField>(raw.get()).ok())
                     .and_then(|b| b.0);
+                req_is_stream = stream == Some(true);
                 let has_stream_options = fields.contains_key("stream_options");
                 let has_reasoning_effort = fields.contains_key("reasoning_effort");
 
@@ -1288,6 +1385,7 @@ pub(crate) async fn proxy_to_splash(
                 body,
                 upstream_model,
                 colab_modality,
+                req_is_stream,
             )
             .await;
         }
@@ -1303,7 +1401,7 @@ pub(crate) async fn proxy_to_splash(
         );
     };
 
-    let started = Instant::now();
+    let req_started = Instant::now();
     let created_at = Utc::now().to_rfc3339();
     let mut spec = match state.arbiter.acquire(&model_id, false).await {
         Ok(s) => s,
@@ -1317,6 +1415,7 @@ pub(crate) async fn proxy_to_splash(
     };
     let mut inflight_lease = SplashInflightLease::new(Arc::clone(&state.arbiter), model_id.clone());
 
+    let mut upstream_started = Instant::now();
     let mut upstream_resp = None;
     for attempt in 0..2 {
         let url = format!("http://127.0.0.1:{}{}", spec.port, upstream_path);
@@ -1336,6 +1435,7 @@ pub(crate) async fn proxy_to_splash(
             req_builder = req_builder.body(body.clone());
         }
 
+        upstream_started = Instant::now();
         match req_builder.send().await {
             Ok(resp) => {
                 upstream_resp = Some(resp);
@@ -1373,6 +1473,13 @@ pub(crate) async fn proxy_to_splash(
     let resp = upstream_resp.expect("loop either broke with Some or returned");
     let status = resp.status();
     let resp_headers = resp.headers().clone();
+    let is_sse = is_event_stream_content_type(&resp_headers);
+    let is_stream = req_is_stream || is_sse;
+    let queue_load_ms = Some(
+        upstream_started
+            .saturating_duration_since(req_started)
+            .as_millis() as i64,
+    );
 
     let guard = InflightGuard {
         arbiter: Some(Arc::clone(&state.arbiter)),
@@ -1381,9 +1488,13 @@ pub(crate) async fn proxy_to_splash(
         node: MAC_LOCAL_ID.to_string(),
         model: model_id,
         modality,
-        started,
+        started: req_started,
+        upstream_started,
         created_at,
+        request_mode: Some(if is_stream { "stream" } else { "non_stream" }.to_string()),
+        queue_load_ms,
         ttft_ms: None,
+        first_visible_ms: None,
         prompt_tokens: None,
         completion_tokens: None,
         tok_per_sec: None,
@@ -1392,7 +1503,6 @@ pub(crate) async fn proxy_to_splash(
     };
     inflight_lease.disarm();
 
-    let is_sse = is_event_stream_content_type(&resp_headers);
     let stream = InstrumentedStream::new(resp.bytes_stream(), guard, is_sse);
 
     let mut builder = Response::builder().status(status);
@@ -1419,6 +1529,7 @@ async fn proxy_to_colab_vlm(
     body: Bytes,
     upstream_model: String,
     modality: String,
+    req_is_stream: bool,
 ) -> Response {
     let base = match state.colab.base_url() {
         Ok(b) => b,
@@ -1431,6 +1542,8 @@ async fn proxy_to_colab_vlm(
         }
     };
 
+    let req_started = Instant::now();
+    let created_at = Utc::now().to_rfc3339();
     let (colab_node_id, vlm_lease) = match state.colab.acquire_vlm_lease().await {
         Ok(pair) => pair,
         Err(err) => {
@@ -1442,8 +1555,6 @@ async fn proxy_to_colab_vlm(
         }
     };
 
-    let started = Instant::now();
-    let created_at = Utc::now().to_rfc3339();
     let url = format!("{base}{upstream_path}");
     let mut req_builder = state
         .colab
@@ -1461,6 +1572,7 @@ async fn proxy_to_colab_vlm(
         .header(header::CONTENT_TYPE, "application/json")
         .body(body);
 
+    let upstream_started = Instant::now();
     let resp = match req_builder.send().await {
         Ok(r) => r,
         Err(err) => {
@@ -1474,6 +1586,13 @@ async fn proxy_to_colab_vlm(
 
     let status = resp.status();
     let resp_headers = resp.headers().clone();
+    let is_sse = is_event_stream_content_type(&resp_headers);
+    let is_stream = req_is_stream || is_sse;
+    let queue_load_ms = Some(
+        upstream_started
+            .saturating_duration_since(req_started)
+            .as_millis() as i64,
+    );
 
     let guard = InflightGuard {
         arbiter: None,
@@ -1482,9 +1601,13 @@ async fn proxy_to_colab_vlm(
         node: colab_node_id,
         model: format!("colab/{upstream_model}"),
         modality,
-        started,
+        started: req_started,
+        upstream_started,
         created_at,
+        request_mode: Some(if is_stream { "stream" } else { "non_stream" }.to_string()),
+        queue_load_ms,
         ttft_ms: None,
+        first_visible_ms: None,
         prompt_tokens: None,
         completion_tokens: None,
         tok_per_sec: None,
@@ -1492,7 +1615,6 @@ async fn proxy_to_colab_vlm(
         released: false,
     };
 
-    let is_sse = is_event_stream_content_type(&resp_headers);
     let stream = InstrumentedStream::new(resp.bytes_stream(), guard, is_sse);
 
     let mut builder = Response::builder().status(status);
@@ -2049,6 +2171,279 @@ mod tests {
         assert!(req_count.load(Ordering::SeqCst) >= 2);
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_tool_calls_does_not_trigger_ttft_and_reasoning_splits_from_visible() {
+        assert!(!sse_line_has_content_delta(
+            r#"data: {"choices":[{"delta":{"role":"assistant","content":"","tool_calls":[]}}]}"#
+        ));
+        assert!(!sse_line_has_content_delta(
+            r#"data: {"choices":[{"delta":{"tool_calls":null}}]}"#
+        ));
+
+        let non_empty_tc = probe_sse_line_delta(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"call_1","function":{"name":"get_weather"}}]}}]}"#,
+        );
+        assert!(non_empty_tc.has_effective);
+        assert!(!non_empty_tc.has_visible);
+
+        let reasoning =
+            probe_sse_line_delta(r#"data: {"choices":[{"delta":{"reasoning_content":"step 1"}}]}"#);
+        assert!(reasoning.has_effective);
+        assert!(!reasoning.has_visible);
+
+        let visible_content =
+            probe_sse_line_delta(r#"data: {"choices":[{"delta":{"content":"Hello"}}]}"#);
+        assert!(visible_content.has_effective);
+        assert!(visible_content.has_visible);
+
+        let visible_text = probe_sse_line_delta(r#"data: {"choices":[{"text":"World"}]}"#);
+        assert!(visible_text.has_effective);
+        assert!(visible_text.has_visible);
+    }
+
+    #[tokio::test]
+    async fn mac_and_colab_proxy_record_symmetric_split_latency_and_request_mode() {
+        let dir = std::env::temp_dir().join(format!("mira-split-lat-{}", Uuid::new_v4()));
+        let state = make_proxy_test_state(&dir);
+
+        // Mock Mac Splash server: SSE stream with empty tool_calls -> reasoning -> delay -> visible content,
+        // plus non-stream JSON response.
+        let mac_app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(|body: Bytes| async move {
+                let is_stream = serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("stream").and_then(|s| s.as_bool()))
+                    .unwrap_or(false);
+                if is_stream {
+                    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+                    tokio::spawn(async move {
+                        let _ = tx
+                            .send(Ok(Bytes::from_static(
+                                b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[]}}]}\n\n",
+                            )))
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                        let _ = tx
+                            .send(Ok(Bytes::from_static(
+                                b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n",
+                            )))
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        let _ = tx
+                            .send(Ok(Bytes::from_static(
+                                b"data: {\"choices\":[{\"delta\":{\"content\":\"visible\"}}]}\n\n",
+                            )))
+                            .await;
+                        let _ = tx
+                            .send(Ok(Bytes::from_static(
+                                b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20}}\n\n",
+                            )))
+                            .await;
+                        let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                    });
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(
+                            tokio_stream::wrappers::ReceiverStream::new(rx),
+                        ))
+                        .unwrap()
+                } else {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "choices": [{"message": {"content": "sync"}}],
+                                "usage": {"prompt_tokens": 5, "completion_tokens": 3}
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+        let mac_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mac_port = mac_listener.local_addr().unwrap().port();
+        let mac_srv = tokio::spawn(async move {
+            let _ = axum::serve(mac_listener, mac_app).await;
+        });
+        let model_id = "test/split-mac";
+        seed_model(&state.arbiter, model_id, mac_port, ResidencyState::Loaded);
+
+        // Mock Colab VLM gate with 50ms /_gate/status delay (simulating queue/load wait before upstream HTTP)
+        let colab_app = axum::Router::new()
+            .route(
+                "/_gate/status",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    axum::Json(serde_json::json!({
+                        "state": "ready",
+                        "accelerator": "G4",
+                        "vlm": { "model": "vlm-split", "context": 8192, "state": "ready" }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+                    tokio::spawn(async move {
+                        let _ = tx
+                            .send(Ok(Bytes::from_static(
+                                b"data: {\"choices\":[{\"delta\":{\"content\":\"colab-hi\"}}]}\n\n",
+                            )))
+                            .await;
+                        let _ = tx
+                            .send(Ok(Bytes::from_static(
+                                b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":8}}\n\n",
+                            )))
+                            .await;
+                        let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                    });
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(
+                            tokio_stream::wrappers::ReceiverStream::new(rx),
+                        ))
+                        .unwrap()
+                }),
+            );
+        let colab_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let colab_addr = colab_listener.local_addr().unwrap();
+        let colab_srv = tokio::spawn(async move {
+            let _ = axum::serve(colab_listener, colab_app).await;
+        });
+        {
+            let mut cfg = state.config.write().unwrap();
+            cfg.nodes.insert(
+                "colab_split".to_string(),
+                crate::config::NodeConfig {
+                    enabled: true,
+                    kind: crate::nodes::KIND_COLAB_GATE.to_string(),
+                    base_url: Some(format!("http://{colab_addr}")),
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 1) Mac streaming request
+        let resp_mac_stream = proxy_to_splash(
+            Arc::clone(&state),
+            Method::POST,
+            "/v1/chat/completions".to_string(),
+            HeaderMap::new(),
+            Bytes::from(
+                serde_json::json!({
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "think"}],
+                    "stream": true
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(resp_mac_stream.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(resp_mac_stream.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+
+        // 2) Mac non-streaming request
+        let resp_mac_sync = proxy_to_splash(
+            Arc::clone(&state),
+            Method::POST,
+            "/v1/chat/completions".to_string(),
+            HeaderMap::new(),
+            Bytes::from(
+                serde_json::json!({
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "sync"}],
+                    "stream": false
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(resp_mac_sync.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(resp_mac_sync.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+
+        // 3) Colab streaming request
+        let resp_colab_stream = proxy_to_splash(
+            Arc::clone(&state),
+            Method::POST,
+            "/v1/chat/completions".to_string(),
+            HeaderMap::new(),
+            Bytes::from(
+                serde_json::json!({
+                    "model": "colab/vlm-split",
+                    "messages": [{"role": "user", "content": "hi colab"}],
+                    "stream": true
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(resp_colab_stream.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(resp_colab_stream.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+
+        state.ledger.shutdown().await;
+        let jobs = state.ledger.list_jobs(10, None).unwrap();
+        assert_eq!(jobs.len(), 3);
+
+        let mac_stream = jobs
+            .iter()
+            .find(|j| j.node == MAC_LOCAL_ID && j.request_mode.as_deref() == Some("stream"))
+            .expect("mac stream job");
+        assert!(mac_stream.queue_load_ms.is_some());
+        let ttft = mac_stream.ttft_ms.expect("ttft_ms must be set");
+        let first_vis = mac_stream
+            .first_visible_ms
+            .expect("first_visible_ms must be set");
+        assert!(
+            ttft >= 25,
+            "empty tool_calls chunk at t=0 must NOT trigger ttft_ms (got {ttft}ms)"
+        );
+        assert!(
+            first_vis > ttft + 25,
+            "first_visible_ms ({first_vis}ms) must be later than reasoning ttft_ms ({ttft}ms)"
+        );
+
+        let mac_sync = jobs
+            .iter()
+            .find(|j| j.node == MAC_LOCAL_ID && j.request_mode.as_deref() == Some("non_stream"))
+            .expect("mac non_stream job");
+        assert!(mac_sync.queue_load_ms.is_some());
+        assert_eq!(mac_sync.ttft_ms, None);
+        assert_eq!(mac_sync.first_visible_ms, None);
+
+        let colab_job = jobs
+            .iter()
+            .find(|j| j.node == "colab_split")
+            .expect("colab job");
+        assert_eq!(colab_job.request_mode.as_deref(), Some("stream"));
+        assert!(
+            colab_job.queue_load_ms.unwrap_or(0) >= 35,
+            "colab queue_load_ms must capture acquire_vlm_lease wait, got {:?}",
+            colab_job.queue_load_ms
+        );
+        assert!(colab_job.ttft_ms.is_some());
+        assert!(colab_job.first_visible_ms.is_some());
+        assert!(
+            colab_job.ttft_ms.unwrap() < colab_job.queue_load_ms.unwrap() + 100,
+            "colab ttft_ms must be measured from upstream_started, not including lease wait"
+        );
+
+        mac_srv.abort();
+        colab_srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

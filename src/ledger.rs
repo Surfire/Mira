@@ -132,6 +132,14 @@ pub struct JobRecord {
     pub delivery_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_load_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_visible_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_chars: Option<i64>,
 }
 
 impl JobRecord {
@@ -189,6 +197,16 @@ pub struct LedgerSummary {
     pub avg_tok_per_sec: Option<f64>,
     pub avg_ttft_ms: Option<f64>,
     pub by_modality: Vec<ModalitySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_24h_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_24h_media_counts: Option<WidgetMediaCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_time_media_counts: Option<WidgetMediaCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_voice_chars: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today_voice_chars: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -247,6 +265,7 @@ pub struct WidgetLedgerStats {
     pub today_jobs: i64,
     pub today_tokens: i64,
     pub media_counts: WidgetMediaCounts,
+    pub all_time_media_counts: Option<WidgetMediaCounts>,
     pub recent_jobs: Vec<WidgetRecentJob>,
 }
 
@@ -255,6 +274,10 @@ pub struct OverviewTodayStats {
     pub jobs: i64,
     pub tokens: i64,
     pub media_counts: WidgetMediaCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_time_media_counts: Option<WidgetMediaCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -421,8 +444,17 @@ impl Ledger {
     }
 
     pub fn list_jobs(&self, limit: usize, modality: Option<&str>) -> Result<Vec<JobRecord>> {
+        self.list_jobs_filtered(limit, modality, None)
+    }
+
+    pub fn list_jobs_filtered(
+        &self,
+        limit: usize,
+        modality: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<Vec<JobRecord>> {
         let conn = self.read_conn.lock();
-        query_list_jobs(&conn, limit, modality)
+        query_list_jobs_filtered(&conn, limit, modality, status)
     }
 
     pub fn get_job(&self, id: &str) -> Result<Option<JobRecord>> {
@@ -624,6 +656,7 @@ impl Ledger {
             today_jobs: today.jobs,
             today_tokens: today.tokens,
             media_counts: today.media_counts,
+            all_time_media_counts: today.all_time_media_counts,
             recent_jobs,
         })
     }
@@ -633,7 +666,7 @@ impl Ledger {
     pub fn overview_bundle(&self, recent_limit: usize) -> Result<OverviewLedgerBundle> {
         let conn = self.read_conn.lock();
         let summary = query_summary(&conn)?;
-        let recent_jobs = query_list_jobs(&conn, recent_limit, None)?;
+        let recent_jobs = query_list_jobs_filtered(&conn, recent_limit, None, None)?;
         let today = query_today_stats(&conn)?;
         Ok(OverviewLedgerBundle {
             summary,
@@ -658,10 +691,21 @@ impl Ledger {
         limit: usize,
         modality: Option<String>,
     ) -> Result<Vec<JobRecord>> {
+        self.list_jobs_filtered_async(limit, modality, None).await
+    }
+
+    pub async fn list_jobs_filtered_async(
+        self: &Arc<Self>,
+        limit: usize,
+        modality: Option<String>,
+        status: Option<String>,
+    ) -> Result<Vec<JobRecord>> {
         let ledger = Arc::clone(self);
-        tokio::task::spawn_blocking(move || ledger.list_jobs(limit, modality.as_deref()))
-            .await
-            .context("ledger list_jobs blocking task failed")?
+        tokio::task::spawn_blocking(move || {
+            ledger.list_jobs_filtered(limit, modality.as_deref(), status.as_deref())
+        })
+        .await
+        .context("ledger list_jobs_filtered blocking task failed")?
     }
 
     pub async fn get_job_async(self: &Arc<Self>, id: String) -> Result<Option<JobRecord>> {
@@ -751,78 +795,184 @@ fn row_to_job_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
         error: row.get(19)?,
         delivery_state: row.get(20)?,
         remote_handle: row.get(21)?,
+        request_mode: row.get(22)?,
+        queue_load_ms: row.get(23)?,
+        first_visible_ms: row.get(24)?,
+        output_chars: row.get(25)?,
     })
 }
 
+const JOB_SELECT_COLUMNS: &str = "id, modality, node, model, status, created_at, finished_at, duration_ms, \
+     ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb, \
+     avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error, \
+     delivery_state, remote_handle, request_mode, queue_load_ms, first_visible_ms, output_chars";
+
 fn query_get_job(conn: &Connection, id: &str) -> Result<Option<JobRecord>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT id, modality, node, model, status, created_at, finished_at, duration_ms, \
-         ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb, \
-         avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error, \
-         delivery_state, remote_handle \
-         FROM jobs WHERE id = ?1 LIMIT 1",
-    )?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {JOB_SELECT_COLUMNS} FROM jobs WHERE id = ?1 LIMIT 1"
+    ))?;
     let rec = stmt.query_row(params![id], row_to_job_record).optional()?;
     Ok(rec)
 }
 
-fn query_list_jobs(
+fn query_list_jobs_filtered(
     conn: &Connection,
     limit: usize,
     modality: Option<&str>,
+    status: Option<&str>,
 ) -> Result<Vec<JobRecord>> {
     let limit = limit.clamp(1, 500) as i64;
-    let sql = if modality.is_some() {
-        "SELECT id, modality, node, model, status, created_at, finished_at, duration_ms, \
-         ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb, \
-         avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error, \
-         delivery_state, remote_handle \
-         FROM jobs WHERE modality = ?1 ORDER BY created_at DESC LIMIT ?2"
-    } else {
-        "SELECT id, modality, node, model, status, created_at, finished_at, duration_ms, \
-         ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb, \
-         avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error, \
-         delivery_state, remote_handle \
-         FROM jobs ORDER BY created_at DESC LIMIT ?1"
-    };
-    let mut stmt = conn.prepare_cached(sql)?;
-    let mut rows = if let Some(m) = modality {
-        stmt.query(params![m, limit])?
-    } else {
-        stmt.query(params![limit])?
-    };
+    let modality = modality.map(str::trim).filter(|s| !s.is_empty());
+    let status = status.map(str::trim).filter(|s| !s.is_empty());
+
     let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        out.push(row_to_job_record(row)?);
+    match (modality, status) {
+        (Some(m), Some(s)) => {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {JOB_SELECT_COLUMNS} FROM jobs WHERE modality = ?1 AND status = ?2 ORDER BY created_at DESC LIMIT ?3"
+            ))?;
+            let mut rows = stmt.query(params![m, s, limit])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_job_record(row)?);
+            }
+        }
+        (Some(m), None) => {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {JOB_SELECT_COLUMNS} FROM jobs WHERE modality = ?1 ORDER BY created_at DESC LIMIT ?2"
+            ))?;
+            let mut rows = stmt.query(params![m, limit])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_job_record(row)?);
+            }
+        }
+        (None, Some(s)) => {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {JOB_SELECT_COLUMNS} FROM jobs WHERE status = ?1 ORDER BY created_at DESC LIMIT ?2"
+            ))?;
+            let mut rows = stmt.query(params![s, limit])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_job_record(row)?);
+            }
+        }
+        (None, None) => {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT {JOB_SELECT_COLUMNS} FROM jobs ORDER BY created_at DESC LIMIT ?1"
+            ))?;
+            let mut rows = stmt.query(params![limit])?;
+            while let Some(row) = rows.next()? {
+                out.push(row_to_job_record(row)?);
+            }
+        }
     }
     Ok(out)
 }
 
+fn local_midnight_utc_rfc3339() -> String {
+    chrono::Local::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|dt| dt.and_local_timezone(chrono::Local).earliest())
+        .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+        .unwrap_or_else(|| (Utc::now() - chrono::Duration::hours(24)).to_rfc3339())
+}
+
+fn query_media_counts(conn: &Connection, since_utc: Option<&str>) -> Result<WidgetMediaCounts> {
+    let mut media_counts = WidgetMediaCounts::default();
+    let mut accumulate = |modality: String, count: i64| match modality.as_str() {
+        "image" => media_counts.image += count,
+        "video" => media_counts.video += count,
+        "music" => media_counts.music += count,
+        "tts" | "asr" | "voice" => media_counts.voice += count,
+        _ => {}
+    };
+    if let Some(cutoff) = since_utc {
+        let mut stmt = conn.prepare_cached(
+            "SELECT modality, COUNT(*) FROM jobs
+             WHERE status = 'succeeded'
+               AND created_at >= ?1
+               AND modality IN ('image', 'video', 'music', 'tts', 'asr', 'voice')
+             GROUP BY modality",
+        )?;
+        let mut rows = stmt.query(params![cutoff])?;
+        while let Some(row) = rows.next()? {
+            accumulate(row.get(0)?, row.get(1)?);
+        }
+    } else {
+        let mut stmt = conn.prepare_cached(
+            "SELECT modality, COUNT(*) FROM jobs
+             WHERE status = 'succeeded'
+               AND modality IN ('image', 'video', 'music', 'tts', 'asr', 'voice')
+             GROUP BY modality",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            accumulate(row.get(0)?, row.get(1)?);
+        }
+    }
+    Ok(media_counts)
+}
+
 fn query_summary(conn: &Connection) -> Result<LedgerSummary> {
-    let cutoff = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+    let cutoff_24h = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+    let today_start_utc = local_midnight_utc_rfc3339();
+    query_summary_with_cutoffs(conn, &cutoff_24h, &today_start_utc)
+}
+
+fn query_summary_with_cutoffs(
+    conn: &Connection,
+    cutoff_24h: &str,
+    today_start_utc: &str,
+) -> Result<LedgerSummary> {
     let mut agg_stmt = conn.prepare_cached(
-        "SELECT COUNT(*), COALESCE(SUM(gpu_seconds), 0.0), COALESCE(SUM(completion_tokens), 0), \
-         AVG(CASE WHEN tok_per_sec > 0 THEN tok_per_sec END), \
-         AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END) FROM jobs",
+        "SELECT COUNT(*),
+         COALESCE(SUM(gpu_seconds), 0.0),
+         COALESCE(SUM(CASE WHEN modality IN ('chat', 'vision') THEN completion_tokens ELSE 0 END), 0),
+         AVG(CASE WHEN tok_per_sec > 0 THEN tok_per_sec END),
+         AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END),
+         COALESCE(SUM(CASE WHEN modality IN ('tts', 'asr', 'voice') THEN COALESCE(output_chars, completion_tokens, 0) ELSE 0 END), 0)
+         FROM jobs",
     )?;
-    let (total_jobs, total_gpu_seconds, total_completion_tokens, avg_tok_per_sec, avg_ttft_ms): (
-        i64,
-        f64,
-        i64,
-        Option<f64>,
-        Option<f64>,
-    ) = agg_stmt.query_row([], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    let (
+        total_jobs,
+        total_gpu_seconds,
+        total_completion_tokens,
+        avg_tok_per_sec,
+        avg_ttft_ms,
+        total_voice_chars,
+    ): (i64, f64, i64, Option<f64>, Option<f64>, i64) = agg_stmt.query_row([], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        ))
     })?;
-    let mut recent_cnt_stmt =
-        conn.prepare_cached("SELECT COUNT(*) FROM jobs WHERE created_at >= ?1")?;
-    let last_24h_jobs: i64 = recent_cnt_stmt.query_row(params![cutoff], |r| r.get(0))?;
+
+    let mut recent_stmt = conn.prepare_cached(
+        "SELECT COUNT(*),
+         COALESCE(SUM(CASE WHEN modality IN ('chat', 'vision') THEN completion_tokens ELSE 0 END), 0)
+         FROM jobs WHERE created_at >= ?1",
+    )?;
+    let (last_24h_jobs, last_24h_tokens): (i64, i64) =
+        recent_stmt.query_row(params![cutoff_24h], |r| Ok((r.get(0)?, r.get(1)?)))?;
+
+    let mut today_voice_stmt = conn.prepare_cached(
+        "SELECT COALESCE(SUM(CASE WHEN modality IN ('tts', 'asr', 'voice') THEN COALESCE(output_chars, completion_tokens, 0) ELSE 0 END), 0)
+         FROM jobs WHERE created_at >= ?1",
+    )?;
+    let today_voice_chars: i64 =
+        today_voice_stmt.query_row(params![today_start_utc], |r| r.get(0))?;
+
+    let last_24h_media_counts = query_media_counts(conn, Some(cutoff_24h))?;
+    let all_time_media_counts = query_media_counts(conn, None)?;
 
     let mut stmt = conn.prepare_cached(
         "SELECT modality, COUNT(*), \
          SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), \
          COALESCE(SUM(duration_ms), 0), \
-         COALESCE(SUM(completion_tokens), 0), \
+         COALESCE(SUM(CASE WHEN modality IN ('chat', 'vision') THEN completion_tokens ELSE 0 END), 0), \
          AVG(tok_per_sec), \
          COALESCE(SUM(gpu_seconds), 0.0) \
          FROM jobs GROUP BY modality ORDER BY COUNT(*) DESC",
@@ -849,46 +999,37 @@ fn query_summary(conn: &Connection) -> Result<LedgerSummary> {
         avg_tok_per_sec,
         avg_ttft_ms,
         by_modality,
+        last_24h_tokens: Some(last_24h_tokens),
+        last_24h_media_counts: Some(last_24h_media_counts),
+        all_time_media_counts: Some(all_time_media_counts),
+        total_voice_chars: Some(total_voice_chars),
+        today_voice_chars: Some(today_voice_chars),
     })
 }
 
 fn query_today_stats(conn: &Connection) -> Result<OverviewTodayStats> {
-    let today_start_utc = chrono::Local::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .and_then(|dt| dt.and_local_timezone(chrono::Local).earliest())
-        .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
-        .unwrap_or_else(|| (Utc::now() - chrono::Duration::hours(24)).to_rfc3339());
+    let today_start_utc = local_midnight_utc_rfc3339();
+    query_today_stats_since(conn, &today_start_utc)
+}
 
+fn query_today_stats_since(conn: &Connection, today_start_utc: &str) -> Result<OverviewTodayStats> {
     let mut today_stmt = conn.prepare_cached(
-        "SELECT COUNT(*), COALESCE(SUM(completion_tokens), 0) FROM jobs WHERE created_at >= ?1",
+        "SELECT COUNT(*),
+         COALESCE(SUM(CASE WHEN modality IN ('chat', 'vision') THEN completion_tokens ELSE 0 END), 0)
+         FROM jobs WHERE created_at >= ?1",
     )?;
     let (jobs, tokens): (i64, i64) =
         today_stmt.query_row(params![today_start_utc], |r| Ok((r.get(0)?, r.get(1)?)))?;
 
-    let mut media_counts = WidgetMediaCounts::default();
-    let mut media_stmt = conn.prepare_cached(
-        "SELECT modality, COUNT(*) FROM jobs
-         WHERE status = 'succeeded' AND modality IN ('image', 'video', 'music', 'tts', 'asr', 'voice')
-         GROUP BY modality",
-    )?;
-    let mut media_rows = media_stmt.query([])?;
-    while let Some(row) = media_rows.next()? {
-        let modality: String = row.get(0)?;
-        let count: i64 = row.get(1)?;
-        match modality.as_str() {
-            "image" => media_counts.image += count,
-            "video" => media_counts.video += count,
-            "music" => media_counts.music += count,
-            "tts" | "asr" | "voice" => media_counts.voice += count,
-            _ => {}
-        }
-    }
+    let media_counts = query_media_counts(conn, Some(today_start_utc))?;
+    let all_time_media_counts = query_media_counts(conn, None)?;
 
     Ok(OverviewTodayStats {
         jobs,
         tokens,
         media_counts,
+        all_time_media_counts: Some(all_time_media_counts),
+        window: Some("local_today".to_string()),
     })
 }
 
@@ -938,7 +1079,11 @@ fn init_schema(conn: &Connection) -> Result<()> {
              summary TEXT,
              error TEXT,
              delivery_state TEXT,
-             remote_handle TEXT
+             remote_handle TEXT,
+             request_mode TEXT,
+             queue_load_ms INTEGER,
+             first_visible_ms INTEGER,
+             output_chars INTEGER
          );
          CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at DESC);
          CREATE INDEX IF NOT EXISTS idx_jobs_modality ON jobs(modality, created_at DESC);
@@ -988,6 +1133,18 @@ fn ensure_jobs_columns(conn: &Connection) -> Result<()> {
     if !cols.contains("remote_handle") {
         conn.execute("ALTER TABLE jobs ADD COLUMN remote_handle TEXT", [])?;
     }
+    if !cols.contains("request_mode") {
+        conn.execute("ALTER TABLE jobs ADD COLUMN request_mode TEXT", [])?;
+    }
+    if !cols.contains("queue_load_ms") {
+        conn.execute("ALTER TABLE jobs ADD COLUMN queue_load_ms INTEGER", [])?;
+    }
+    if !cols.contains("first_visible_ms") {
+        conn.execute("ALTER TABLE jobs ADD COLUMN first_visible_ms INTEGER", [])?;
+    }
+    if !cols.contains("output_chars") {
+        conn.execute("ALTER TABLE jobs ADD COLUMN output_chars INTEGER", [])?;
+    }
     Ok(())
 }
 
@@ -1010,8 +1167,8 @@ fn upsert_job(conn: &Connection, job: &JobRecord) -> Result<()> {
             id, modality, node, model, status, created_at, finished_at, duration_ms,
             ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, rtf, peak_vram_mb,
             avg_power_w, gpu_seconds, estimated_cu, artifact_path, summary, error,
-            delivery_state, remote_handle
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
+            delivery_state, remote_handle, request_mode, queue_load_ms, first_visible_ms, output_chars
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)
          ON CONFLICT(id) DO UPDATE SET
             status = excluded.status,
             finished_at = excluded.finished_at,
@@ -1029,7 +1186,11 @@ fn upsert_job(conn: &Connection, job: &JobRecord) -> Result<()> {
             summary = excluded.summary,
             error = excluded.error,
             delivery_state = excluded.delivery_state,
-            remote_handle = excluded.remote_handle",
+            remote_handle = excluded.remote_handle,
+            request_mode = excluded.request_mode,
+            queue_load_ms = excluded.queue_load_ms,
+            first_visible_ms = excluded.first_visible_ms,
+            output_chars = excluded.output_chars",
     )?;
     stmt.execute(params![
         job.id,
@@ -1054,6 +1215,10 @@ fn upsert_job(conn: &Connection, job: &JobRecord) -> Result<()> {
         job.error,
         job.delivery_state,
         job.remote_handle,
+        job.request_mode,
+        job.queue_load_ms,
+        job.first_visible_ms,
+        job.output_chars,
     ])?;
     Ok(())
 }
@@ -1148,6 +1313,10 @@ mod tests {
                 error: None,
                 delivery_state: None,
                 remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await;
 
@@ -1217,6 +1386,10 @@ mod tests {
                     error: None,
                     delivery_state: None,
                     remote_handle: None,
+                    request_mode: None,
+                    queue_load_ms: None,
+                    first_visible_ms: None,
+                    output_chars: None,
                 })
                 .await;
         }
@@ -1244,6 +1417,10 @@ mod tests {
                 error: None,
                 delivery_state: None,
                 remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await;
         ledger
@@ -1270,6 +1447,10 @@ mod tests {
                 error: Some("oom".into()),
                 delivery_state: None,
                 remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await;
 
@@ -1396,6 +1577,10 @@ mod tests {
                     error: None,
                     delivery_state: None,
                     remote_handle: None,
+                    request_mode: None,
+                    queue_load_ms: None,
+                    first_visible_ms: None,
+                    output_chars: None,
                 })
                 .await;
             ledger
@@ -1422,6 +1607,10 @@ mod tests {
                     error: None,
                     delivery_state: None,
                     remote_handle: None,
+                    request_mode: None,
+                    queue_load_ms: None,
+                    first_visible_ms: None,
+                    output_chars: None,
                 })
                 .await;
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
@@ -1497,6 +1686,10 @@ mod tests {
                 error: None,
                 delivery_state: None,
                 remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await;
         ledger
@@ -1556,6 +1749,10 @@ mod tests {
             error: None,
             delivery_state: None,
             remote_handle: None,
+            request_mode: None,
+            queue_load_ms: None,
+            first_visible_ms: None,
+            output_chars: None,
         });
         ledger.record_job_async(JobRecord {
             id: "chat-new".into(),
@@ -1580,6 +1777,10 @@ mod tests {
             error: None,
             delivery_state: None,
             remote_handle: None,
+            request_mode: None,
+            queue_load_ms: None,
+            first_visible_ms: None,
+            output_chars: None,
         });
         ledger.record_job_async(JobRecord {
             id: "img-fail".into(),
@@ -1604,6 +1805,10 @@ mod tests {
             error: Some("oom".into()),
             delivery_state: None,
             remote_handle: None,
+            request_mode: None,
+            queue_load_ms: None,
+            first_visible_ms: None,
+            output_chars: None,
         });
         ledger.record_telemetry_async(TelemetrySample {
             ts: recent_ts.clone(),
@@ -1827,6 +2032,10 @@ mod tests {
                 error: None,
                 delivery_state: None,
                 remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await;
         ledger.shutdown().await;
@@ -1885,6 +2094,10 @@ mod tests {
                 error: None,
                 delivery_state: None,
                 remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await
             .expect("commit must succeed");
@@ -1949,6 +2162,10 @@ mod tests {
                         error: None,
                         delivery_state: None,
                         remote_handle: None,
+                        request_mode: None,
+                        queue_load_ms: None,
+                        first_visible_ms: None,
+                        output_chars: None,
                     })
                     .await
                     .unwrap();
@@ -2059,6 +2276,10 @@ mod tests {
                 error: Some("artwork generated, remote fetch failed: ssh reset".into()),
                 delivery_state: Some("fetch_failed".into()),
                 remote_handle: Some(handle_json.clone()),
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
             })
             .await
             .unwrap();
@@ -2133,5 +2354,385 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn migrates_22_column_db_to_26_columns_and_persists_new_fields() {
+        let tmp =
+            std::env::temp_dir().join(format!("mira-mig22-to-26-{}.db", uuid::Uuid::new_v4()));
+        {
+            let conn = Connection::open(&tmp).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY,
+                    modality TEXT NOT NULL,
+                    node TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    duration_ms INTEGER,
+                    ttft_ms INTEGER,
+                    prompt_tokens INTEGER,
+                    completion_tokens INTEGER,
+                    tok_per_sec REAL,
+                    rtf REAL,
+                    peak_vram_mb REAL,
+                    avg_power_w REAL,
+                    gpu_seconds REAL,
+                    estimated_cu REAL,
+                    artifact_path TEXT,
+                    summary TEXT,
+                    error TEXT,
+                    delivery_state TEXT,
+                    remote_handle TEXT
+                );
+                INSERT INTO jobs (id, modality, node, model, status, created_at, completion_tokens)
+                VALUES ('legacy-tts', 'tts', 'mac_local', 'qwen3-tts', 'succeeded', '2026-06-01T10:00:00+00:00', 120);",
+            )
+            .unwrap();
+        }
+
+        let ledger = Ledger::open(&tmp).expect("open should migrate 22-column DB to 26 columns");
+        {
+            let conn = Connection::open(&tmp).unwrap();
+            let mut stmt = conn.prepare("PRAGMA table_info(jobs)").unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(cols.len(), 26, "migrated jobs table must have 26 columns");
+            for expected in [
+                "request_mode",
+                "queue_load_ms",
+                "first_visible_ms",
+                "output_chars",
+            ] {
+                assert!(
+                    cols.iter().any(|c| c == expected),
+                    "missing column {expected}"
+                );
+            }
+        }
+
+        let legacy_tts = ledger.get_job("legacy-tts").unwrap().unwrap();
+        assert_eq!(legacy_tts.request_mode, None);
+        assert_eq!(legacy_tts.queue_load_ms, None);
+        assert_eq!(legacy_tts.first_visible_ms, None);
+        assert_eq!(legacy_tts.output_chars, None);
+
+        // Insert a 26-col chat record and a new-format tts record
+        let now = Utc::now().to_rfc3339();
+        ledger
+            .record_job_commit(JobRecord {
+                id: "chat-split".into(),
+                modality: "chat".into(),
+                node: "mac_local".into(),
+                model: "qwen".into(),
+                status: "succeeded".into(),
+                created_at: now.clone(),
+                finished_at: Some(now.clone()),
+                duration_ms: Some(1500),
+                ttft_ms: Some(120),
+                prompt_tokens: Some(40),
+                completion_tokens: Some(80),
+                tok_per_sec: Some(90.0),
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: Some(1.0),
+                estimated_cu: None,
+                artifact_path: None,
+                summary: None,
+                error: None,
+                delivery_state: None,
+                remote_handle: None,
+                request_mode: Some("stream".into()),
+                queue_load_ms: Some(450),
+                first_visible_ms: Some(210),
+                output_chars: None,
+            })
+            .await
+            .unwrap();
+        ledger
+            .record_job_commit(JobRecord {
+                id: "tts-new".into(),
+                modality: "tts".into(),
+                node: "mac_local".into(),
+                model: "qwen3-tts".into(),
+                status: "succeeded".into(),
+                created_at: now.clone(),
+                finished_at: Some(now),
+                duration_ms: Some(800),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: Some(0.4),
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: Some(0.8),
+                estimated_cu: None,
+                artifact_path: None,
+                summary: None,
+                error: None,
+                delivery_state: None,
+                remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: Some(55),
+            })
+            .await
+            .unwrap();
+        ledger.shutdown().await;
+
+        let chat = ledger.get_job("chat-split").unwrap().unwrap();
+        assert_eq!(chat.request_mode.as_deref(), Some("stream"));
+        assert_eq!(chat.queue_load_ms, Some(450));
+        assert_eq!(chat.first_visible_ms, Some(210));
+        assert_eq!(chat.output_chars, None);
+
+        let tts = ledger.get_job("tts-new").unwrap().unwrap();
+        assert_eq!(tts.completion_tokens, None);
+        assert_eq!(tts.output_chars, Some(55));
+
+        // Legacy TTS row (120 in completion_tokens) MUST NOT pollute total_completion_tokens
+        // and MUST be aggregated into total_voice_chars alongside new TTS row (55)!
+        let summary = ledger.summary().unwrap();
+        assert_eq!(summary.total_completion_tokens, 80);
+        assert_eq!(summary.total_voice_chars, Some(175));
+        assert_eq!(summary.today_voice_chars, Some(55));
+        let tts_mod = summary
+            .by_modality
+            .iter()
+            .find(|m| m.modality == "tts")
+            .unwrap();
+        assert_eq!(tts_mod.total_completion_tokens, 0);
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+    }
+
+    #[tokio::test]
+    async fn cross_midnight_windows_and_voice_token_separation_are_exact() {
+        let tmp = std::env::temp_dir().join(format!("mira-windows-{}.db", uuid::Uuid::new_v4()));
+        let ledger = Ledger::open(&tmp).unwrap();
+
+        let mk = |id: &str,
+                  modality: &str,
+                  status: &str,
+                  ts: &str,
+                  completion_tokens: Option<i64>,
+                  output_chars: Option<i64>| JobRecord {
+            id: id.into(),
+            modality: modality.into(),
+            node: "mac_local".into(),
+            model: "m".into(),
+            status: status.into(),
+            created_at: ts.into(),
+            finished_at: Some(ts.into()),
+            duration_ms: Some(100),
+            ttft_ms: None,
+            prompt_tokens: None,
+            completion_tokens,
+            tok_per_sec: None,
+            rtf: None,
+            peak_vram_mb: None,
+            avg_power_w: None,
+            gpu_seconds: Some(0.1),
+            estimated_cu: None,
+            artifact_path: None,
+            summary: None,
+            error: None,
+            delivery_state: None,
+            remote_handle: None,
+            request_mode: None,
+            queue_load_ms: None,
+            first_visible_ms: None,
+            output_chars,
+        };
+
+        // Synthetic boundary:
+        //   today_start = 2026-06-15T00:00:00+00:00
+        //   cutoff_24h  = 2026-06-14T12:00:00+00:00
+        // 1) Older than 24h (all_time only): image + chat(1000) + legacy asr(completion_tokens=300)
+        // 2) Yesterday but within 24h (last_24h + all_time, NOT today): video + vision(250) + tts(output_chars=90)
+        // 3) Today (today + last_24h + all_time): image + music + chat(100) + tts(output_chars=40) + legacy tts(completion_tokens=25) + failed image
+        for rec in [
+            mk(
+                "old-img",
+                "image",
+                "succeeded",
+                "2026-06-10T08:00:00+00:00",
+                None,
+                None,
+            ),
+            mk(
+                "old-chat",
+                "chat",
+                "succeeded",
+                "2026-06-10T09:00:00+00:00",
+                Some(1000),
+                None,
+            ),
+            mk(
+                "old-asr-legacy",
+                "asr",
+                "succeeded",
+                "2026-06-10T10:00:00+00:00",
+                Some(300),
+                None,
+            ),
+            mk(
+                "yest-vid",
+                "video",
+                "succeeded",
+                "2026-06-14T23:59:59+00:00",
+                None,
+                None,
+            ),
+            mk(
+                "yest-vis",
+                "vision",
+                "succeeded",
+                "2026-06-14T23:59:59+00:00",
+                Some(250),
+                None,
+            ),
+            mk(
+                "yest-tts",
+                "tts",
+                "succeeded",
+                "2026-06-14T18:00:00+00:00",
+                None,
+                Some(90),
+            ),
+            mk(
+                "today-img",
+                "image",
+                "succeeded",
+                "2026-06-15T00:00:00+00:00",
+                None,
+                None,
+            ),
+            mk(
+                "today-mus",
+                "music",
+                "succeeded",
+                "2026-06-15T01:00:00+00:00",
+                None,
+                None,
+            ),
+            mk(
+                "today-chat",
+                "chat",
+                "succeeded",
+                "2026-06-15T02:00:00+00:00",
+                Some(100),
+                None,
+            ),
+            mk(
+                "today-tts",
+                "tts",
+                "succeeded",
+                "2026-06-15T03:00:00+00:00",
+                None,
+                Some(40),
+            ),
+            mk(
+                "today-tts-legacy",
+                "tts",
+                "succeeded",
+                "2026-06-15T04:00:00+00:00",
+                Some(25),
+                None,
+            ),
+            mk(
+                "today-img-fail",
+                "image",
+                "failed",
+                "2026-06-15T05:00:00+00:00",
+                None,
+                None,
+            ),
+        ] {
+            ledger.record_job_commit(rec).await.unwrap();
+        }
+        ledger.shutdown().await;
+
+        let conn = Connection::open(&tmp).unwrap();
+        let today = query_today_stats_since(&conn, "2026-06-15T00:00:00+00:00").unwrap();
+        assert_eq!(today.window.as_deref(), Some("local_today"));
+        assert_eq!(
+            today.jobs, 6,
+            "today should count all 6 jobs created >= midnight"
+        );
+        assert_eq!(
+            today.tokens, 100,
+            "today.tokens must include only chat/vision tokens and exclude legacy tts completion_tokens"
+        );
+        assert_eq!(
+            today.media_counts,
+            WidgetMediaCounts {
+                image: 1,
+                video: 0,
+                music: 1,
+                voice: 2,
+            }
+        );
+        assert_eq!(
+            today.all_time_media_counts,
+            Some(WidgetMediaCounts {
+                image: 2,
+                video: 1,
+                music: 1,
+                voice: 4,
+            })
+        );
+
+        let summary = query_summary_with_cutoffs(
+            &conn,
+            "2026-06-14T12:00:00+00:00",
+            "2026-06-15T00:00:00+00:00",
+        )
+        .unwrap();
+        assert_eq!(summary.total_jobs, 12);
+        assert_eq!(summary.last_24h_jobs, 9);
+        assert_eq!(summary.total_completion_tokens, 1350); // 1000 + 250 + 100 (voice excluded!)
+        assert_eq!(summary.last_24h_tokens, Some(350)); // 250 + 100 (voice excluded!)
+        assert_eq!(
+            summary.last_24h_media_counts,
+            Some(WidgetMediaCounts {
+                image: 1,
+                video: 1,
+                music: 1,
+                voice: 3,
+            })
+        );
+        assert_eq!(
+            summary.all_time_media_counts,
+            Some(WidgetMediaCounts {
+                image: 2,
+                video: 1,
+                music: 1,
+                voice: 4,
+            })
+        );
+        assert_eq!(summary.total_voice_chars, Some(455)); // 300 + 90 + 40 + 25
+        assert_eq!(summary.today_voice_chars, Some(65)); // 40 + 25
+
+        // Verify list_jobs_filtered applies status inside SQL before LIMIT
+        let succeeded_images = ledger
+            .list_jobs_filtered(10, Some("image"), Some("succeeded"))
+            .unwrap();
+        assert_eq!(succeeded_images.len(), 2);
+        assert!(succeeded_images.iter().all(|j| j.status == "succeeded"));
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
     }
 }
