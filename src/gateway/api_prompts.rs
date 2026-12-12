@@ -7,7 +7,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde::Deserialize;
 
-use crate::arbiter::{Arbiter, ResidencyState};
+use crate::arbiter::{ResidencyState, SplashInflightLease};
 
 use super::AppState;
 use super::auth::{check_access, json_error, json_with_cors};
@@ -48,17 +48,6 @@ pub(crate) struct MusicPromptRequest {
 
 fn default_enhance_modality() -> String {
     "image".to_string()
-}
-
-struct SplashInflightRelease {
-    arbiter: Arc<Arbiter>,
-    model: String,
-}
-
-impl Drop for SplashInflightRelease {
-    fn drop(&mut self) {
-        self.arbiter.release_inflight(&self.model);
-    }
 }
 
 async fn select_local_splash_model(
@@ -115,10 +104,8 @@ async fn invoke_local_splash_prompt(
                 "failed to load local Splash model '{chosen_model}': {err}"
             ))
         })?;
-    let _release_guard = SplashInflightRelease {
-        arbiter: Arc::clone(&state.arbiter),
-        model: chosen_model.clone(),
-    };
+    let _release_lease =
+        SplashInflightLease::new(Arc::clone(&state.arbiter), spec.model_id.clone());
 
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", spec.port);
     let payload = serde_json::json!({

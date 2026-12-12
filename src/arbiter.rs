@@ -41,11 +41,14 @@ impl ResidencyState {
 }
 
 /// Pure, deterministic state machine for `max_hot` LRU eviction, `pinned` protection,
+/// `pinned_intent` / `retiring` preservation across transient catalog misses,
 /// and `inflight` request safety. Tested exhaustively via unit and property tests.
 #[derive(Debug, Clone)]
 pub struct ArbiterCore {
     pub max_hot: usize,
     pub pinned: HashSet<String>,
+    pub pinned_intent: HashSet<String>,
+    pub retiring: HashSet<String>,
     pub states: BTreeMap<String, ResidencyState>,
     pub inflight: HashMap<String, usize>,
     pub last_used_tick: HashMap<String, u64>,
@@ -55,9 +58,12 @@ pub struct ArbiterCore {
 
 impl ArbiterCore {
     pub fn new(max_hot: usize, pinned: impl IntoIterator<Item = String>) -> Self {
+        let pinned_set: HashSet<String> = pinned.into_iter().collect();
         Self {
             max_hot,
-            pinned: pinned.into_iter().collect(),
+            pinned: pinned_set.clone(),
+            pinned_intent: pinned_set,
+            retiring: HashSet::new(),
             states: BTreeMap::new(),
             inflight: HashMap::new(),
             last_used_tick: HashMap::new(),
@@ -66,25 +72,64 @@ impl ArbiterCore {
         }
     }
 
+    fn purge_model(&mut self, id: &str) {
+        self.states.remove(id);
+        self.inflight.remove(id);
+        self.last_used_tick.remove(id);
+        self.last_used_at.remove(id);
+        self.pinned.remove(id);
+        self.retiring.remove(id);
+    }
+
+    fn cleanup_retiring_if_drained(&mut self, model: &str) -> bool {
+        if self.retiring.contains(model)
+            && self.inflight_count(model) == 0
+            && matches!(
+                self.states.get(model),
+                Some(ResidencyState::Stopped | ResidencyState::Released)
+            )
+        {
+            self.purge_model(model);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn sync_catalog(&mut self, ids: &[String]) -> Vec<String> {
         let valid: HashSet<&String> = ids.iter().collect();
-        let removed: Vec<String> = self
+        let missing: Vec<String> = self
             .states
             .keys()
             .filter(|id| !valid.contains(id))
             .cloned()
             .collect();
-        for id in &removed {
-            self.states.remove(id);
-            self.inflight.remove(id);
-            self.last_used_tick.remove(id);
-            self.last_used_at.remove(id);
-            self.pinned.remove(id);
+        let mut removed = Vec::new();
+        for id in missing {
+            let active_or_loaded = self.inflight_count(&id) > 0
+                || matches!(
+                    self.states.get(&id),
+                    Some(ResidencyState::Loaded | ResidencyState::Releasing)
+                );
+            if active_or_loaded {
+                // Keep active/loaded models in state, inflight, and pin maps until drained/released,
+                // while marking them retiring so no new allocations are handed out.
+                self.retiring.insert(id);
+            } else {
+                // Idle stopped/released models are removed from active state & active pins,
+                // while `pinned_intent` stays intact to restore pinning if the model reappears.
+                self.purge_model(&id);
+                removed.push(id);
+            }
         }
         for id in ids {
+            self.retiring.remove(id);
             self.states
                 .entry(id.clone())
                 .or_insert(ResidencyState::Stopped);
+            if self.pinned_intent.contains(id) {
+                self.pinned.insert(id.clone());
+            }
         }
         removed
     }
@@ -98,6 +143,7 @@ impl ArbiterCore {
                     .or_insert_with(Instant::now);
             } else {
                 self.last_used_at.remove(model);
+                self.cleanup_retiring_if_drained(model);
             }
         }
     }
@@ -127,14 +173,20 @@ impl ArbiterCore {
         }
         if pinned {
             self.pinned.insert(model.to_string());
+            self.pinned_intent.insert(model.to_string());
         } else {
             self.pinned.remove(model);
+            self.pinned_intent.remove(model);
         }
         true
     }
 
     pub fn is_pinned(&self, model: &str) -> bool {
         self.pinned.contains(model)
+    }
+
+    pub fn is_retiring(&self, model: &str) -> bool {
+        self.retiring.contains(model)
     }
 
     pub fn pinned_list(&self) -> Vec<String> {
@@ -154,10 +206,11 @@ impl ArbiterCore {
             .count()
     }
 
-    /// Fast path: if `model` is already known `Loaded`, increment inflight and touch LRU
-    /// without touching the slow switch lock.
+    /// Fast path: if `model` is already known `Loaded` and not `retiring`, increment inflight
+    /// and touch LRU without touching the slow switch lock.
     pub fn try_fast_acquire(&mut self, model: &str) -> bool {
-        if self.states.get(model) == Some(&ResidencyState::Loaded) {
+        if !self.retiring.contains(model) && self.states.get(model) == Some(&ResidencyState::Loaded)
+        {
             self.tick += 1;
             *self.inflight.entry(model.to_string()).or_insert(0) += 1;
             self.last_used_tick.insert(model.to_string(), self.tick);
@@ -174,6 +227,10 @@ impl ArbiterCore {
     /// 2. Never evicts any model with `inflight > 0`.
     /// 3. Never evicts a `pinned` model.
     /// 4. Evicts least-recently-used models first (ties broken deterministically by model ID).
+    /// 5. Controlled `max_hot` overflow invariant: when all other `Loaded` models are pinned
+    ///    or have `inflight > 0`, every eligible unpinned idle victim is evicted first and
+    ///    temporary controlled overflow above `max_hot` is permitted rather than evicting
+    ///    pinned/in-flight models or rejecting the request.
     pub fn plan_evictions(&self, target: &str) -> Vec<String> {
         if self.max_hot == 0 {
             return Vec::new();
@@ -233,6 +290,7 @@ impl ArbiterCore {
             self.states
                 .insert(model.to_string(), ResidencyState::Released);
             self.last_used_at.remove(model);
+            self.cleanup_retiring_if_drained(model);
         }
     }
 
@@ -250,8 +308,13 @@ impl ArbiterCore {
         if let Some(cnt) = self.inflight.get_mut(model) {
             *cnt = cnt.saturating_sub(1);
         }
-        self.last_used_tick.insert(model.to_string(), self.tick);
-        self.last_used_at.insert(model.to_string(), Instant::now());
+        if self.cleanup_retiring_if_drained(model) {
+            return;
+        }
+        if self.states.contains_key(model) {
+            self.last_used_tick.insert(model.to_string(), self.tick);
+            self.last_used_at.insert(model.to_string(), Instant::now());
+        }
     }
 
     /// Return unpinned, non-inflight `Loaded` models that have been idle for at least `idle_ttl`.
@@ -317,9 +380,77 @@ pub struct SplashProbe {
 struct ArbiterInner {
     core: ArbiterCore,
     specs: BTreeMap<String, ModelSpec>,
+    /// Retained specs for `retiring` models absent from the latest catalog scan so idle/manual
+    /// release and eviction can still reach their Splash port without exposing them for new allocations.
+    retiring_specs: BTreeMap<String, ModelSpec>,
     ordered_ids: Vec<String>,
     skipped: Vec<SkippedModel>,
     last_scan: Option<Instant>,
+    #[cfg(test)]
+    test_catalog_override: Option<(BTreeMap<String, ModelSpec>, Vec<String>)>,
+}
+
+impl ArbiterInner {
+    fn spec_for_release(&self, model: &str) -> Option<ModelSpec> {
+        self.specs
+            .get(model)
+            .or_else(|| self.retiring_specs.get(model))
+            .cloned()
+    }
+
+    fn prune_retiring_specs(&mut self) {
+        if !self.retiring_specs.is_empty() {
+            let retiring = &self.core.retiring;
+            self.retiring_specs.retain(|id, _| retiring.contains(id));
+        }
+    }
+}
+
+/// RAII guard guaranteeing that every successful `Arbiter::acquire` is balanced by
+/// strictly one `Arbiter::release_inflight`, even across early returns, retries,
+/// or cancelled async futures (e.g. client disconnect while waiting for upstream headers).
+pub(crate) struct SplashInflightLease {
+    arbiter: Arc<Arbiter>,
+    model: String,
+    armed: bool,
+}
+
+impl SplashInflightLease {
+    pub(crate) fn new(arbiter: Arc<Arbiter>, model: impl Into<String>) -> Self {
+        Self {
+            arbiter,
+            model: model.into(),
+            armed: true,
+        }
+    }
+
+    /// Explicitly release the in-flight slot now (idempotent; disarms Drop).
+    pub(crate) fn release_now(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.arbiter.release_inflight(&self.model);
+        }
+    }
+
+    /// Transfer ownership of the in-flight slot to another guard (e.g. `InflightGuard`)
+    /// without releasing it here. Must be called synchronously alongside constructing
+    /// the successor guard with no `.await` in between.
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Re-arm this lease for a freshly acquired model slot (releasing any prior armed slot first).
+    pub(crate) fn rearm(&mut self, model: impl Into<String>) {
+        self.release_now();
+        self.model = model.into();
+        self.armed = true;
+    }
+}
+
+impl Drop for SplashInflightLease {
+    fn drop(&mut self) {
+        self.release_now();
+    }
 }
 
 pub struct Arbiter {
@@ -356,9 +487,12 @@ impl Arbiter {
             inner: Mutex::new(ArbiterInner {
                 core,
                 specs: BTreeMap::new(),
+                retiring_specs: BTreeMap::new(),
                 ordered_ids: Vec::new(),
                 skipped: Vec::new(),
                 last_scan: None,
+                #[cfg(test)]
+                test_catalog_override: None,
             }),
             switch_lock: AsyncMutex::new(()),
             children: AsyncMutex::new(HashMap::new()),
@@ -387,10 +521,38 @@ impl Arbiter {
             }
         }
 
+        #[cfg(test)]
+        let test_override = {
+            let guard = self.inner.lock();
+            guard.test_catalog_override.clone()
+        };
+        #[cfg(test)]
+        if let Some((specs, ordered_ids)) = test_override {
+            let mut guard = self.inner.lock();
+            let prev_specs = std::mem::replace(&mut guard.specs, specs.clone());
+            let _removed = guard.core.sync_catalog(&ordered_ids);
+            for (id, spec) in prev_specs {
+                if guard.core.retiring.contains(&id) {
+                    guard.retiring_specs.insert(id, spec);
+                }
+            }
+            guard.prune_retiring_specs();
+            guard.ordered_ids = ordered_ids.clone();
+            guard.skipped = Vec::new();
+            guard.last_scan = Some(Instant::now());
+            return (specs, ordered_ids);
+        }
+
         let res = discover_models(&self.models_root, &self.hf_cache);
         let mut guard = self.inner.lock();
+        let prev_specs = std::mem::replace(&mut guard.specs, res.specs.clone());
         let _removed = guard.core.sync_catalog(&res.ordered_ids);
-        guard.specs = res.specs.clone();
+        for (id, spec) in prev_specs {
+            if guard.core.retiring.contains(&id) {
+                guard.retiring_specs.insert(id, spec);
+            }
+        }
+        guard.prune_retiring_specs();
         guard.ordered_ids = res.ordered_ids.clone();
         guard.skipped = res.skipped;
         guard.last_scan = Some(Instant::now());
@@ -429,29 +591,38 @@ impl Arbiter {
         self.default_model()
     }
 
+    fn lookup_spec_in(specs: &BTreeMap<String, ModelSpec>, model: &str) -> Option<ModelSpec> {
+        if let Some(spec) = specs.get(model) {
+            return Some(spec.clone());
+        }
+        // Allow unambiguous short model name (e.g. "Qwen4-35B-A3B-Splash" -> "incoai/Qwen4-35B-A3B-Splash")
+        let mut matches = specs
+            .values()
+            .filter(|s| s.model_id.rsplit('/').next() == Some(model));
+        let first = matches.next()?;
+        if matches.next().is_none() {
+            return Some(first.clone());
+        }
+        None
+    }
+
     pub fn resolve_spec(&self, model: &str) -> Option<ModelSpec> {
-        let lookup = |specs: &BTreeMap<String, ModelSpec>| -> Option<ModelSpec> {
-            if let Some(spec) = specs.get(model) {
-                return Some(spec.clone());
-            }
-            // Allow unambiguous short model name (e.g. "Qwen4-35B-A3B-Splash" -> "incoai/Qwen4-35B-A3B-Splash")
-            let mut matches = specs
-                .values()
-                .filter(|s| s.model_id.rsplit('/').next() == Some(model));
-            let first = matches.next()?;
-            if matches.next().is_none() {
-                return Some(first.clone());
-            }
-            None
-        };
         {
             let guard = self.inner.lock();
-            if let Some(spec) = lookup(&guard.specs) {
+            if let Some(spec) = Self::lookup_spec_in(&guard.specs, model) {
                 return Some(spec);
             }
         }
         let (specs, _) = self.refresh_models_sync(true);
-        lookup(&specs)
+        Self::lookup_spec_in(&specs, model)
+    }
+
+    fn resolve_spec_including_retiring(&self, model: &str) -> Option<ModelSpec> {
+        if let Some(spec) = self.resolve_spec(model) {
+            return Some(spec);
+        }
+        let guard = self.inner.lock();
+        Self::lookup_spec_in(&guard.retiring_specs, model)
     }
 
     pub fn set_pinned(&self, model: &str, pinned: bool) -> bool {
@@ -560,6 +731,25 @@ impl Arbiter {
             active_requests,
             raw_status: Some(data),
         }
+    }
+
+    /// Probe live Splash `/status` and skip weight release whenever Splash still reports
+    /// active requests (`Some(n) if n > 0`), e.g. when a client dropped mid-stream and the
+    /// Splash kernel is still finishing generation.
+    async fn release_weights_if_idle(&self, model: &str, port: u16) -> bool {
+        let probe = self.probe_splash(port, 1200).await;
+        if let Some(active) = probe.active_requests
+            && active > 0
+        {
+            warn!(
+                model,
+                port,
+                active_requests = active,
+                "skip Splash weight release while backend still reports active requests"
+            );
+            return false;
+        }
+        self.release_weights_http(model, port).await
     }
 
     async fn release_weights_http(&self, model: &str, port: u16) -> bool {
@@ -686,8 +876,10 @@ impl Arbiter {
     pub async fn acquire(&self, model: &str, force_check: bool) -> Result<ModelSpec> {
         if !force_check {
             let mut guard = self.inner.lock();
-            if guard.core.try_fast_acquire(model)
-                && let Some(spec) = guard.specs.get(model).cloned()
+            // Look up active `spec` BEFORE incrementing inflight so an inflight slot
+            // can never leak on a missing or retiring spec.
+            if let Some(spec) = guard.specs.get(model).cloned()
+                && guard.core.try_fast_acquire(model)
             {
                 return Ok(spec);
             }
@@ -708,7 +900,7 @@ impl Arbiter {
 
         if !force_check {
             let mut guard = self.inner.lock();
-            if guard.core.try_fast_acquire(model) {
+            if guard.specs.contains_key(model) && guard.core.try_fast_acquire(model) {
                 return Ok(spec);
             }
         }
@@ -724,27 +916,34 @@ impl Arbiter {
         }))
         .await;
 
-        let victims = {
+        let victims: Vec<(String, u16)> = {
             let mut guard = self.inner.lock();
             for (m, st) in &live_states {
                 guard.core.sync_probed_state(m, *st);
             }
+            guard.prune_retiring_specs();
             let planned = guard.core.plan_evictions(model);
             planned
                 .into_iter()
-                .filter(|v| guard.core.begin_release(v))
-                .collect::<Vec<_>>()
+                .filter_map(|v| {
+                    let port = guard.spec_for_release(&v)?.port;
+                    if guard.core.begin_release(&v) {
+                        Some((v, port))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
         };
 
-        for victim in victims {
-            if let Some(vspec) = specs.get(&victim) {
-                if self.release_weights_http(&victim, vspec.port).await {
-                    let mut guard = self.inner.lock();
-                    guard.core.mark_evicted(&victim);
-                } else {
-                    let mut guard = self.inner.lock();
-                    guard.core.abort_release(&victim);
-                }
+        for (victim, port) in victims {
+            if self.release_weights_if_idle(&victim, port).await {
+                let mut guard = self.inner.lock();
+                guard.core.mark_evicted(&victim);
+                guard.prune_retiring_specs();
+            } else {
+                let mut guard = self.inner.lock();
+                guard.core.abort_release(&victim);
             }
         }
 
@@ -770,26 +969,29 @@ impl Arbiter {
     pub fn release_inflight(&self, model: &str) {
         let mut guard = self.inner.lock();
         guard.core.release_inflight(model);
+        guard.prune_retiring_specs();
     }
 
     pub fn invalidate(&self, model: &str) {
         let mut guard = self.inner.lock();
         guard.core.set_state(model, ResidencyState::Stopped);
+        guard.prune_retiring_specs();
     }
 
     pub async fn release_idle_models(&self) -> Vec<String> {
         let _switch = self.switch_lock.lock().await;
-        let (specs, _) = self.current_specs();
         let candidates: Vec<(String, u16)> = {
             let mut guard = self.inner.lock();
-            let list: Vec<(String, u16)> = specs
+            let list: Vec<(String, u16)> = guard
+                .core
+                .states
                 .iter()
-                .filter(|(m, _)| {
-                    guard.core.states.get(*m) == Some(&ResidencyState::Loaded)
+                .filter(|(m, st)| {
+                    **st == ResidencyState::Loaded
                         && guard.core.inflight_count(m) == 0
                         && !guard.core.is_pinned(m)
                 })
-                .map(|(m, s)| (m.clone(), s.port))
+                .filter_map(|(m, _)| Some((m.clone(), guard.spec_for_release(m)?.port)))
                 .collect();
             list.into_iter()
                 .filter(|(m, _)| guard.core.begin_release(m))
@@ -797,9 +999,10 @@ impl Arbiter {
         };
         let mut released = Vec::new();
         for (model, port) in candidates {
-            if self.release_weights_http(&model, port).await {
+            if self.release_weights_if_idle(&model, port).await {
                 let mut guard = self.inner.lock();
                 guard.core.mark_evicted(&model);
+                guard.prune_retiring_specs();
                 released.push(model);
             } else {
                 let mut guard = self.inner.lock();
@@ -823,14 +1026,13 @@ impl Arbiter {
         let idle_ttl = Duration::from_secs(ttl_secs);
 
         let _switch = self.switch_lock.lock().await;
-        let (specs, _) = self.current_specs();
         let candidates: Vec<(String, u16)> = {
             let mut guard = self.inner.lock();
             let planned = guard.core.plan_idle_releases(Instant::now(), idle_ttl);
             planned
                 .into_iter()
                 .filter_map(|m| {
-                    let port = specs.get(&m)?.port;
+                    let port = guard.spec_for_release(&m)?.port;
                     if guard.core.begin_release(&m) {
                         Some((m, port))
                     } else {
@@ -842,9 +1044,10 @@ impl Arbiter {
         let mut released = Vec::new();
         for (model, port) in candidates {
             info!(model = %model, idle_secs = ttl_secs, "reaping idle unpinned Splash model");
-            if self.release_weights_http(&model, port).await {
+            if self.release_weights_if_idle(&model, port).await {
                 let mut guard = self.inner.lock();
                 guard.core.mark_evicted(&model);
+                guard.prune_retiring_specs();
                 released.push(model);
             } else {
                 let mut guard = self.inner.lock();
@@ -857,7 +1060,7 @@ impl Arbiter {
     pub async fn manual_release(&self, model: &str) -> Result<bool> {
         let _switch = self.switch_lock.lock().await;
         let spec = self
-            .resolve_spec(model)
+            .resolve_spec_including_retiring(model)
             .ok_or_else(|| anyhow!("unknown model '{model}'"))?;
         let canonical = spec.model_id.clone();
         {
@@ -869,22 +1072,24 @@ impl Arbiter {
             }
             let _ = guard.core.begin_release(&canonical);
         }
-        let ok = self.release_weights_http(&canonical, spec.port).await;
+        let ok = self.release_weights_if_idle(&canonical, spec.port).await;
         let mut guard = self.inner.lock();
         if ok {
             guard.core.mark_evicted(&canonical);
+            guard.prune_retiring_specs();
         } else {
             guard.core.abort_release(&canonical);
         }
         Ok(ok)
     }
 
-    pub async fn manual_load(&self, model: &str) -> Result<ModelSpec> {
+    pub async fn manual_load(self: &Arc<Self>, model: &str) -> Result<ModelSpec> {
         let canonical = self
             .resolve_spec(model)
             .map(|s| s.model_id)
             .unwrap_or_else(|| model.to_string());
         let spec = self.acquire(&canonical, true).await?;
+        let mut lease = SplashInflightLease::new(Arc::clone(self), spec.model_id.clone());
         let probe = self.probe_splash(spec.port, 1500).await;
         if probe.state == ResidencyState::Released {
             // Splash restores released weights on the first completion request; a 1-token warm ping
@@ -903,7 +1108,7 @@ impl Arbiter {
                 .send()
                 .await;
         }
-        self.release_inflight(&spec.model_id);
+        lease.release_now();
         Ok(spec)
     }
 
@@ -987,6 +1192,59 @@ impl Arbiter {
             info!(model, "stopping Mira-spawned Splash child process group");
             terminate_process_group(&mut child).await;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_catalog(
+        &self,
+        specs: BTreeMap<String, ModelSpec>,
+        ordered_ids: Vec<String>,
+    ) {
+        {
+            let mut guard = self.inner.lock();
+            guard.test_catalog_override = Some((specs, ordered_ids));
+        }
+        self.refresh_models_sync(true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_catalog_deferred(
+        &self,
+        specs: BTreeMap<String, ModelSpec>,
+        ordered_ids: Vec<String>,
+    ) {
+        let mut guard = self.inner.lock();
+        guard.test_catalog_override = Some((specs, ordered_ids));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_model_state(&self, model: &str, state: ResidencyState) {
+        let mut guard = self.inner.lock();
+        guard.core.set_state(model, state);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_inflight_count(&self, model: &str) -> usize {
+        let guard = self.inner.lock();
+        guard.core.inflight_count(model)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_residency_state(&self, model: &str) -> Option<ResidencyState> {
+        let guard = self.inner.lock();
+        guard.core.states.get(model).copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_retiring(&self, model: &str) -> bool {
+        let guard = self.inner.lock();
+        guard.core.is_retiring(model)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_retiring_spec_present(&self, model: &str) -> bool {
+        let guard = self.inner.lock();
+        guard.retiring_specs.contains_key(model)
     }
 }
 
@@ -1399,5 +1657,332 @@ mod tests {
             seq.push(delay);
         }
         assert_eq!(seq, vec![50, 100, 200, 400, 400, 400]);
+    }
+
+    fn make_mock_spec(model_id: &str, port: u16) -> ModelSpec {
+        ModelSpec {
+            model_id: model_id.to_string(),
+            port,
+            service: model_id.replace('/', "_"),
+            family: "Qwen4-35B-A3B".to_string(),
+            model_dir: format!("/models/{}", model_id.replace('/', "_")),
+            draft_dir: None,
+            max_memory: "32G".to_string(),
+            extra_args: Vec::new(),
+            weight_key: format!("/models/{}/w.safetensors", model_id.replace('/', "_")),
+        }
+    }
+
+    fn make_test_arbiter(max_hot: usize, pinned: Vec<String>, idle_release: &str) -> Arc<Arbiter> {
+        let dir = std::env::temp_dir().join(format!("mira-arbiter-test-{}", uuid::Uuid::new_v4()));
+        let cfg = LlmConfig {
+            engine: "splash".to_string(),
+            models_root: dir.join("models").to_string_lossy().into_owned(),
+            hf_cache: dir.join("hf").to_string_lossy().into_owned(),
+            splash_bin: "/nonexistent/splash".to_string(),
+            default_model: None,
+            max_hot,
+            idle_release: idle_release.to_string(),
+            scan_ttl_secs: 60,
+            pinned_models: pinned,
+        };
+        Arbiter::new(cfg)
+    }
+
+    #[test]
+    fn transient_catalog_omission_preserves_inflight_and_pin_intent() {
+        let mut core = ArbiterCore::new(1, ["a".to_string()]);
+        core.sync_catalog(&["a".into(), "b".into()]);
+        core.commit_acquire("a");
+        assert_eq!(core.inflight_count("a"), 1);
+        assert!(core.is_pinned("a"));
+
+        // Transient miss while in-flight: must NOT wipe inflight/state/pin, and must block fast acquire.
+        let removed = core.sync_catalog(&["b".into()]);
+        assert!(removed.is_empty());
+        assert!(core.is_retiring("a"));
+        assert_eq!(core.inflight_count("a"), 1);
+        assert!(core.is_pinned("a"));
+        assert!(!core.can_manual_release("a"));
+        assert!(!core.try_fast_acquire("a"));
+
+        // Reappearing clears retiring while keeping inflight and pin intact.
+        core.sync_catalog(&["a".into(), "b".into()]);
+        assert!(!core.is_retiring("a"));
+        assert_eq!(core.inflight_count("a"), 1);
+        assert!(core.is_pinned("a"));
+        assert!(!core.can_manual_release("a"));
+
+        // Draining inflight enables release, and stopped/released omission preserves pinned_intent.
+        core.release_inflight("a");
+        assert_eq!(core.inflight_count("a"), 0);
+        assert!(core.can_manual_release("a"));
+        core.mark_evicted("a");
+        let removed2 = core.sync_catalog(&["b".into()]);
+        assert_eq!(removed2, vec!["a".to_string()]);
+        assert!(!core.is_pinned("a"));
+        assert!(!core.states.contains_key("a"));
+
+        // Reappearing later restores pin automatically from pinned_intent.
+        core.sync_catalog(&["a".into(), "b".into()]);
+        assert!(core.is_pinned("a"));
+        assert_eq!(core.states["a"], ResidencyState::Stopped);
+    }
+
+    #[test]
+    fn retiring_loaded_model_cleans_up_only_after_drain_and_eviction() {
+        let mut core = ArbiterCore::new(2, []);
+        core.sync_catalog(&["a".into(), "b".into()]);
+        core.commit_acquire("a");
+
+        // Omitted while Loaded + inflight=1 -> retiring.
+        let removed = core.sync_catalog(&["b".into()]);
+        assert!(removed.is_empty());
+        assert!(core.is_retiring("a"));
+        assert!(!core.try_fast_acquire("a"));
+
+        // Drain inflight -> still Loaded and retiring until weights are released.
+        core.release_inflight("a");
+        assert_eq!(core.inflight_count("a"), 0);
+        assert_eq!(core.states.get("a"), Some(&ResidencyState::Loaded));
+        assert!(core.is_retiring("a"));
+
+        // Once evicted/released, retiring entry is purged completely.
+        assert!(core.begin_release("a"));
+        core.mark_evicted("a");
+        assert!(!core.states.contains_key("a"));
+        assert!(!core.is_retiring("a"));
+        assert_eq!(core.inflight_count("a"), 0);
+    }
+
+    #[test]
+    fn max_hot_pinned_overflow_evicts_all_unpinned_idle_first_and_never_evicts_pinned() {
+        let mut core = ArbiterCore::new(2, ["p1".to_string(), "p2".to_string()]);
+        core.sync_catalog(&["p1".into(), "p2".into(), "u1".into(), "u2".into()]);
+
+        // Load two pinned models (fills max_hot=2) + one unpinned idle model (controlled overflow = 3).
+        core.commit_acquire("p1");
+        core.release_inflight("p1");
+        core.commit_acquire("p2");
+        core.release_inflight("p2");
+        assert!(core.plan_evictions("u1").is_empty());
+        core.commit_acquire("u1");
+        core.release_inflight("u1");
+        assert_eq!(core.hot_count(), 3);
+
+        // Acquiring u2 must evict unpinned idle u1 first, never p1 or p2, keeping controlled overflow at 3.
+        let victims = core.plan_evictions("u2");
+        assert_eq!(victims, vec!["u1".to_string()]);
+        core.mark_evicted("u1");
+        core.commit_acquire("u2");
+        assert_eq!(core.hot_count(), 3);
+        assert_eq!(core.states["p1"], ResidencyState::Loaded);
+        assert_eq!(core.states["p2"], ResidencyState::Loaded);
+        assert_eq!(core.states["u1"], ResidencyState::Released);
+        assert_eq!(core.states["u2"], ResidencyState::Loaded);
+    }
+
+    #[tokio::test]
+    async fn active_requests_blocks_premature_splash_release_until_idle() {
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        let active_reqs = Arc::new(AtomicU64::new(1));
+        let release_hits = Arc::new(AtomicUsize::new(0));
+        let active_for_status = Arc::clone(&active_reqs);
+        let hits_for_release = Arc::clone(&release_hits);
+
+        let app = axum::Router::new()
+            .route(
+                "/status",
+                get(move || {
+                    let active = active_for_status.load(Ordering::SeqCst);
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "ready": true,
+                            "weights": { "released": false, "restoring": false },
+                            "http": { "requests": { "active": active } }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/memory/release",
+                post(move || {
+                    hits_for_release.fetch_add(1, Ordering::SeqCst);
+                    async { axum::http::StatusCode::OK }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let arbiter = make_test_arbiter(1, Vec::new(), "1s");
+        let spec = make_mock_spec("test/active-guard", port);
+        let mut specs = BTreeMap::new();
+        specs.insert(spec.model_id.clone(), spec.clone());
+        arbiter.set_test_catalog(specs, vec![spec.model_id.clone()]);
+        arbiter.set_test_model_state(&spec.model_id, ResidencyState::Loaded);
+
+        // While Splash reports active_requests = 1, manual_release and release_idle_models must skip!
+        assert!(!arbiter.manual_release(&spec.model_id).await.unwrap());
+        assert_eq!(release_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            arbiter.test_residency_state(&spec.model_id),
+            Some(ResidencyState::Loaded)
+        );
+        assert!(arbiter.release_idle_models().await.is_empty());
+        assert_eq!(release_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            arbiter.test_residency_state(&spec.model_id),
+            Some(ResidencyState::Loaded)
+        );
+
+        // Once Splash reports active_requests = 0, release succeeds cleanly.
+        active_reqs.store(0, Ordering::SeqCst);
+        assert!(arbiter.manual_release(&spec.model_id).await.unwrap());
+        assert_eq!(release_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            arbiter.test_residency_state(&spec.model_id),
+            Some(ResidencyState::Released)
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn manual_load_cancellation_releases_inflight_via_raii_lease() {
+        use axum::routing::{get, post};
+        use tokio::sync::Notify;
+
+        let ping_started = Arc::new(Notify::new());
+        let ping_gate = Arc::new(Notify::new());
+        let ping_started_srv = Arc::clone(&ping_started);
+        let ping_gate_srv = Arc::clone(&ping_gate);
+
+        let app = axum::Router::new()
+            .route(
+                "/status",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ready": true,
+                        "weights": { "released": true, "restoring": false },
+                        "http": { "requests": { "active": 0 } }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let started = Arc::clone(&ping_started_srv);
+                    let gate = Arc::clone(&ping_gate_srv);
+                    async move {
+                        started.notify_one();
+                        gate.notified().await;
+                        axum::Json(serde_json::json!({ "choices": [] }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let arbiter = make_test_arbiter(2, Vec::new(), "off");
+        let spec = make_mock_spec("test/manual-load-cancel", port);
+        let mut specs = BTreeMap::new();
+        specs.insert(spec.model_id.clone(), spec.clone());
+        arbiter.set_test_catalog(specs, vec![spec.model_id.clone()]);
+
+        let arbiter_task = Arc::clone(&arbiter);
+        let model_id = spec.model_id.clone();
+        let handle = tokio::spawn(async move { arbiter_task.manual_load(&model_id).await });
+
+        // Wait until warm-ping POST is in flight inside Splash, verify inflight == 1, then cancel!
+        tokio::time::timeout(Duration::from_secs(5), ping_started.notified())
+            .await
+            .expect("warm ping should start");
+        assert_eq!(arbiter.test_inflight_count(&spec.model_id), 1);
+
+        handle.abort();
+        let _ = handle.await;
+
+        // RAII SplashInflightLease must guarantee inflight strictly returns to 0 on cancellation.
+        assert_eq!(arbiter.test_inflight_count(&spec.model_id), 0);
+
+        ping_gate.notify_waiters();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn retiring_loaded_model_retains_port_for_release_after_drain() {
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let release_hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_srv = Arc::clone(&release_hits);
+        let app = axum::Router::new()
+            .route(
+                "/status",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ready": true,
+                        "weights": { "released": false, "restoring": false },
+                        "http": { "requests": { "active": 0 } }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/memory/release",
+                post(move || {
+                    hits_for_srv.fetch_add(1, Ordering::SeqCst);
+                    async { axum::http::StatusCode::OK }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let arbiter = make_test_arbiter(2, Vec::new(), "off");
+        let spec = make_mock_spec("test/retiring-port", port);
+        let mut specs = BTreeMap::new();
+        specs.insert(spec.model_id.clone(), spec.clone());
+        arbiter.set_test_catalog(specs, vec![spec.model_id.clone()]);
+        arbiter.set_test_model_state(&spec.model_id, ResidencyState::Loaded);
+
+        let acquired = arbiter.acquire(&spec.model_id, false).await.unwrap();
+        assert_eq!(acquired.port, port);
+        assert_eq!(arbiter.test_inflight_count(&spec.model_id), 1);
+
+        // Catalog drops the model while it is active -> retiring_specs retains its port,
+        // ordered_ids omits it, and new acquire cannot leak an inflight slot.
+        arbiter.set_test_catalog(BTreeMap::new(), Vec::new());
+        assert!(arbiter.test_is_retiring(&spec.model_id));
+        assert!(arbiter.test_retiring_spec_present(&spec.model_id));
+        assert!(arbiter.current_specs().1.is_empty());
+        assert!(arbiter.acquire(&spec.model_id, false).await.is_err());
+        assert_eq!(arbiter.test_inflight_count(&spec.model_id), 1);
+
+        // Cannot manual-release while still inflight.
+        assert!(arbiter.manual_release(&spec.model_id).await.is_err());
+        assert_eq!(release_hits.load(Ordering::SeqCst), 0);
+
+        // Drain inflight, then manual_release uses retained retiring_specs port and cleans up.
+        arbiter.release_inflight(&spec.model_id);
+        assert!(arbiter.manual_release(&spec.model_id).await.unwrap());
+        assert_eq!(release_hits.load(Ordering::SeqCst), 1);
+        assert!(!arbiter.test_is_retiring(&spec.model_id));
+        assert!(!arbiter.test_retiring_spec_present(&spec.model_id));
+        assert_eq!(arbiter.test_residency_state(&spec.model_id), None);
+
+        server.abort();
     }
 }

@@ -17,7 +17,7 @@ use serde_json::value::RawValue;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::arbiter::{Arbiter, ResidencyState};
+use crate::arbiter::{Arbiter, ResidencyState, SplashInflightLease};
 use crate::ledger::{JobRecord, Ledger};
 use crate::nodes::MAC_LOCAL_ID;
 
@@ -74,6 +74,10 @@ pub(crate) struct InflightGuard {
 
 impl InflightGuard {
     fn finish(&mut self) {
+        self.finish_with_cancelled(false);
+    }
+
+    fn finish_with_cancelled(&mut self, cancelled: bool) {
         if self.released {
             return;
         }
@@ -99,16 +103,20 @@ impl InflightGuard {
             })
         });
 
+        let status = if !self.status_ok {
+            "failed"
+        } else if cancelled {
+            "cancelled"
+        } else {
+            "succeeded"
+        };
+
         self.ledger.record_job_async(JobRecord {
             id: format!("llm-{}", &Uuid::new_v4().to_string()[..8]),
             modality: self.modality.clone(),
             node: self.node.clone(),
             model: self.model.clone(),
-            status: if self.status_ok {
-                "succeeded".to_string()
-            } else {
-                "failed".to_string()
-            },
+            status: status.to_string(),
             created_at: self.created_at.clone(),
             finished_at: Some(Utc::now().to_rfc3339()),
             duration_ms: Some(dur_ms),
@@ -213,6 +221,7 @@ pub(crate) struct InstrumentedStream<S> {
     tail_bytes: VecDeque<u8>,
     sse_line_buf: Vec<u8>,
     is_sse: bool,
+    completed_eof: bool,
     finalized: bool,
 }
 
@@ -224,6 +233,7 @@ impl<S> InstrumentedStream<S> {
             tail_bytes: VecDeque::with_capacity(TAIL_RING_CAPACITY.min(4096)),
             sse_line_buf: Vec::new(),
             is_sse,
+            completed_eof: false,
             finalized: false,
         }
     }
@@ -260,7 +270,8 @@ impl<S> InstrumentedStream<S> {
             let tail = String::from_utf8_lossy(slice);
             extract_usage_from_tail(&tail, &mut self.guard);
         }
-        self.guard.finish();
+        let cancelled = self.guard.status_ok && !self.completed_eof;
+        self.guard.finish_with_cancelled(cancelled);
     }
 }
 
@@ -292,6 +303,7 @@ where
                 Poll::Ready(Some(Err(std::io::Error::other(err))))
             }
             Poll::Ready(None) => {
+                this.completed_eof = true;
                 this.finalize();
                 Poll::Ready(None)
             }
@@ -1301,6 +1313,7 @@ pub(crate) async fn proxy_to_splash(
             );
         }
     };
+    let mut inflight_lease = SplashInflightLease::new(Arc::clone(&state.arbiter), model_id.clone());
 
     let mut upstream_resp = None;
     for attempt in 0..2 {
@@ -1328,10 +1341,13 @@ pub(crate) async fn proxy_to_splash(
             }
             Err(err) if attempt == 0 => {
                 warn!(model = %model_id, %err, "upstream connection failed; re-checking Splash backend");
-                state.arbiter.release_inflight(&model_id);
+                inflight_lease.release_now();
                 state.arbiter.invalidate(&model_id);
                 match state.arbiter.acquire(&model_id, true).await {
-                    Ok(s) => spec = s,
+                    Ok(s) => {
+                        spec = s;
+                        inflight_lease.rearm(model_id.clone());
+                    }
                     Err(e) => {
                         return json_error(
                             &req_headers,
@@ -1342,7 +1358,7 @@ pub(crate) async fn proxy_to_splash(
                 }
             }
             Err(err) => {
-                state.arbiter.release_inflight(&model_id);
+                inflight_lease.release_now();
                 return json_error(
                     &req_headers,
                     StatusCode::BAD_GATEWAY,
@@ -1372,6 +1388,7 @@ pub(crate) async fn proxy_to_splash(
         status_ok: status.is_success(),
         released: false,
     };
+    inflight_lease.disarm();
 
     let is_sse = is_event_stream_content_type(&resp_headers);
     let stream = InstrumentedStream::new(resp.bytes_stream(), guard, is_sse);
@@ -1489,4 +1506,546 @@ async fn proxy_to_colab_vlm(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     cors_headers(&req_headers, final_resp.headers_mut());
     final_resp
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::RwLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::routing::{get, post};
+    use futures_util::StreamExt;
+    use tokio::sync::{Notify, mpsc};
+
+    use super::*;
+    use crate::catalog::CatalogStore;
+    use crate::colab::ColabClient;
+    use crate::config::{MiraConfig, expand_tilde};
+    use crate::discovery::ModelSpec;
+    use crate::jobs::JobRegistry;
+    use crate::mac_mlx::MacMlxRunner;
+    use crate::telemetry::TelemetryHub;
+    use crate::voice::VoiceManager;
+    use crate::wsl::WslRunner;
+
+    fn make_proxy_test_state(dir: &std::path::Path) -> Arc<AppState> {
+        std::fs::create_dir_all(dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+        std::fs::write(&cfg_path, include_str!("../../mira.example.toml")).unwrap();
+        let mut cfg = MiraConfig::load_or_default(&cfg_path).unwrap();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.voices_dir = dir.join("voices").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+        cfg.llm.max_hot = 2;
+
+        let outputs_dir = expand_tilde(&cfg.storage.outputs_dir);
+        let _ = std::fs::create_dir_all(&outputs_dir);
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let live_config = Arc::new(RwLock::new(cfg));
+        let telemetry = TelemetryHub::new(Arc::clone(&arbiter), Arc::clone(&ledger), false, false);
+        let jobs = JobRegistry::new();
+        let voice = VoiceManager::new(Arc::clone(&live_config), Arc::clone(&ledger));
+        let wsl = WslRunner::new(
+            Arc::clone(&live_config),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            Arc::clone(&telemetry),
+        );
+        let mac_mlx = MacMlxRunner::new(
+            Arc::clone(&live_config),
+            Arc::clone(&arbiter),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+        );
+        let colab = ColabClient::new(
+            Arc::clone(&live_config),
+            Arc::clone(&telemetry),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            outputs_dir.clone(),
+        );
+        let catalog = CatalogStore::new(dir.join("models.json"), dir.join("mac-mlx"));
+        Arc::new(AppState {
+            config_path: cfg_path,
+            config: live_config,
+            config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            session_token: AppState::new_session_token(),
+            outputs_dir,
+            arbiter,
+            ledger,
+            telemetry,
+            jobs,
+            voice,
+            wsl,
+            mac_mlx,
+            colab,
+            catalog,
+            update_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+        })
+    }
+
+    fn seed_model(arbiter: &Arbiter, model_id: &str, port: u16, state: ResidencyState) {
+        let spec = ModelSpec {
+            model_id: model_id.to_string(),
+            port,
+            service: model_id.replace('/', "_"),
+            family: "Qwen4-35B-A3B".to_string(),
+            model_dir: PathBuf::from("/models/test").to_string_lossy().into_owned(),
+            draft_dir: None,
+            max_memory: "32G".to_string(),
+            extra_args: Vec::new(),
+            weight_key: "/models/test/w.safetensors".to_string(),
+        };
+        let mut specs = BTreeMap::new();
+        specs.insert(spec.model_id.clone(), spec);
+        arbiter.set_test_catalog(specs, vec![model_id.to_string()]);
+        arbiter.set_test_model_state(model_id, state);
+    }
+
+    #[tokio::test]
+    async fn proxy_future_drop_while_awaiting_headers_releases_inflight() {
+        let dir = std::env::temp_dir().join(format!("mira-proxy-hdr-drop-{}", Uuid::new_v4()));
+        let state = make_proxy_test_state(&dir);
+
+        let req_arrived = Arc::new(Notify::new());
+        let hold_gate = Arc::new(Notify::new());
+        let req_arrived_srv = Arc::clone(&req_arrived);
+        let hold_gate_srv = Arc::clone(&hold_gate);
+
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let arrived = Arc::clone(&req_arrived_srv);
+                let gate = Arc::clone(&hold_gate_srv);
+                async move {
+                    arrived.notify_one();
+                    gate.notified().await;
+                    axum::Json(serde_json::json!({ "choices": [] }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let model_id = "test/header-drop";
+        seed_model(&state.arbiter, model_id, port, ResidencyState::Loaded);
+
+        let state_task = Arc::clone(&state);
+        let body = Bytes::from(
+            serde_json::json!({
+                "model": model_id,
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true
+            })
+            .to_string(),
+        );
+        let handle = tokio::spawn(async move {
+            proxy_to_splash(
+                state_task,
+                Method::POST,
+                "/v1/chat/completions".to_string(),
+                HeaderMap::new(),
+                body,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), req_arrived.notified())
+            .await
+            .expect("upstream should receive request");
+        assert_eq!(state.arbiter.test_inflight_count(model_id), 1);
+
+        // Drop the proxy_to_splash future before upstream sends response headers.
+        handle.abort();
+        let _ = handle.await;
+
+        assert_eq!(
+            state.arbiter.test_inflight_count(model_id),
+            0,
+            "SplashInflightLease must release inflight when proxy future is dropped mid-header-wait"
+        );
+
+        hold_gate.notify_waiters();
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn proxy_mid_stream_drop_releases_inflight_and_records_cancelled() {
+        let dir = std::env::temp_dir().join(format!("mira-proxy-sse-drop-{}", Uuid::new_v4()));
+        let state = make_proxy_test_state(&dir);
+
+        let hold_gate = Arc::new(Notify::new());
+        let hold_gate_srv = Arc::clone(&hold_gate);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let gate = Arc::clone(&hold_gate_srv);
+                async move {
+                    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                    tokio::spawn(async move {
+                        let _ = tx
+                            .send(Ok(Bytes::from_static(
+                                b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+                            )))
+                            .await;
+                        gate.notified().await;
+                        let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                    });
+                    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let model_id = "test/sse-cancel";
+        seed_model(&state.arbiter, model_id, port, ResidencyState::Loaded);
+
+        let body = Bytes::from(
+            serde_json::json!({
+                "model": model_id,
+                "messages": [{"role": "user", "content": "stream"}],
+                "stream": true
+            })
+            .to_string(),
+        );
+        let resp = proxy_to_splash(
+            Arc::clone(&state),
+            Method::POST,
+            "/v1/chat/completions".to_string(),
+            HeaderMap::new(),
+            body,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.arbiter.test_inflight_count(model_id), 1);
+
+        // Read the first SSE chunk, then simulate client disconnect before EOF.
+        let mut data_stream = resp.into_body().into_data_stream();
+        let first = data_stream
+            .next()
+            .await
+            .expect("expected first chunk")
+            .unwrap();
+        assert!(!first.is_empty());
+        assert_eq!(state.arbiter.test_inflight_count(model_id), 1);
+        drop(data_stream);
+
+        assert_eq!(
+            state.arbiter.test_inflight_count(model_id),
+            0,
+            "inflight must return to 0 on mid-stream client disconnect"
+        );
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let jobs = state.ledger.list_jobs_async(10, None).await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            jobs[0].status, "cancelled",
+            "aborted 200 SSE stream before EOF must be recorded as cancelled, not succeeded"
+        );
+
+        hold_gate.notify_waiters();
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn proxy_complete_sse_and_non_sse_record_succeeded() {
+        let dir = std::env::temp_dir().join(format!("mira-proxy-ok-{}", Uuid::new_v4()));
+        let state = make_proxy_test_state(&dir);
+
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(|body: Bytes| async move {
+                let is_stream = serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("stream").and_then(|s| s.as_bool()))
+                    .unwrap_or(false);
+                if is_stream {
+                    let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+                        Ok(Bytes::from_static(
+                            b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+                        )),
+                        Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+                    ];
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(futures_util::stream::iter(chunks)))
+                        .unwrap()
+                } else {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "choices": [{"message": {"content": "hello"}}],
+                                "usage": {"prompt_tokens": 5, "completion_tokens": 2}
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let model_id = "test/complete-ok";
+        seed_model(&state.arbiter, model_id, port, ResidencyState::Loaded);
+
+        for is_stream in [true, false] {
+            let body = Bytes::from(
+                serde_json::json!({
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": is_stream
+                })
+                .to_string(),
+            );
+            let resp = proxy_to_splash(
+                Arc::clone(&state),
+                Method::POST,
+                "/v1/chat/completions".to_string(),
+                HeaderMap::new(),
+                body,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let collected = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            assert!(!collected.is_empty());
+            assert_eq!(state.arbiter.test_inflight_count(model_id), 0);
+        }
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let jobs = state.ledger.list_jobs_async(10, None).await.unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|j| j.status == "succeeded"));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_retry_and_stream_preserve_inflight_balance_and_prevent_eviction() {
+        let dir = std::env::temp_dir().join(format!("mira-proxy-retry-{}", Uuid::new_v4()));
+        let state = make_proxy_test_state(&dir);
+
+        // Bind a mock server that serves `/status` ready=true and handles both streaming
+        // and non-streaming chat requests, plus a separate listener we close immediately to
+        // force an attempt-0 connection error on request A while request B is already streaming.
+        let stream_started = Arc::new(Notify::new());
+        let stream_gate = Arc::new(Notify::new());
+        let stream_started_srv = Arc::clone(&stream_started);
+        let stream_gate_srv = Arc::clone(&stream_gate);
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_srv = Arc::clone(&req_count);
+
+        let app = axum::Router::new()
+            .route(
+                "/status",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ready": true,
+                        "weights": { "released": false, "restoring": false },
+                        "http": { "requests": { "active": 0 } }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |body: Bytes| {
+                    let started = Arc::clone(&stream_started_srv);
+                    let gate = Arc::clone(&stream_gate_srv);
+                    let count = Arc::clone(&req_count_srv);
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let is_stream = serde_json::from_slice::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| v.get("stream").and_then(|s| s.as_bool()))
+                            .unwrap_or(false);
+                        if is_stream {
+                            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                            tokio::spawn(async move {
+                                let _ = tx
+                                    .send(Ok(Bytes::from_static(
+                                        b"data: {\"choices\":[{\"delta\":{\"content\":\"B\"}}]}\n\n",
+                                    )))
+                                    .await;
+                                started.notify_one();
+                                gate.notified().await;
+                                let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                            });
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .body(Body::from_stream(
+                                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                                ))
+                                .unwrap()
+                        } else {
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Body::from(
+                                    serde_json::json!({"choices":[{"message":{"content":"A"}}]})
+                                        .to_string(),
+                                ))
+                                .unwrap()
+                        }
+                    }
+                }),
+            );
+
+        let good_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_port = good_listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(good_listener, app).await;
+        });
+
+        // Allocate an ephemeral dead port so attempt 0 fails immediately with ECONNREFUSED.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let model_id = "test/concurrent-retry";
+        seed_model(&state.arbiter, model_id, good_port, ResidencyState::Loaded);
+
+        // Start request B streaming on the live Splash port.
+        let req_b = proxy_to_splash(
+            Arc::clone(&state),
+            Method::POST,
+            "/v1/chat/completions".to_string(),
+            HeaderMap::new(),
+            Bytes::from(
+                serde_json::json!({
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "B"}],
+                    "stream": true
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(req_b.status(), StatusCode::OK);
+        let mut b_stream = req_b.into_body().into_data_stream();
+        let first_b = b_stream.next().await.unwrap().unwrap();
+        assert!(!first_b.is_empty());
+        tokio::time::timeout(Duration::from_secs(5), stream_started.notified())
+            .await
+            .expect("stream B should be active");
+        assert_eq!(state.arbiter.test_inflight_count(model_id), 1);
+
+        // While B is in-flight, manual_release MUST be rejected (zero eviction while in-flight).
+        assert!(state.arbiter.manual_release(model_id).await.is_err());
+
+        // Simulate stale port on attempt 0 while the next forced refresh recovers `good_port`,
+        // exercising release_now -> invalidate -> acquire(true) -> rearm -> attempt 1 success
+        // concurrently while stream B is in flight!
+        seed_model(&state.arbiter, model_id, dead_port, ResidencyState::Loaded);
+        let recovered_spec = ModelSpec {
+            model_id: model_id.to_string(),
+            port: good_port,
+            service: model_id.replace('/', "_"),
+            family: "Qwen4-35B-A3B".to_string(),
+            model_dir: PathBuf::from("/models/test").to_string_lossy().into_owned(),
+            draft_dir: None,
+            max_memory: "32G".to_string(),
+            extra_args: Vec::new(),
+            weight_key: "/models/test/w.safetensors".to_string(),
+        };
+        let mut recovered_specs = BTreeMap::new();
+        recovered_specs.insert(recovered_spec.model_id.clone(), recovered_spec);
+        state
+            .arbiter
+            .set_test_catalog_deferred(recovered_specs, vec![model_id.to_string()]);
+
+        let req_a = proxy_to_splash(
+            Arc::clone(&state),
+            Method::POST,
+            "/v1/chat/completions".to_string(),
+            HeaderMap::new(),
+            Bytes::from(
+                serde_json::json!({
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "A"}],
+                    "stream": false
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            req_a.status(),
+            StatusCode::OK,
+            "attempt-0 connection error should recover via retry acquire and succeed on attempt 1"
+        );
+        let _ = axum::body::to_bytes(req_a.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(state.arbiter.test_inflight_count(model_id), 1);
+
+        // Now test attempt-0 failure -> retry failure on a dead port while B is still streaming:
+        // attempt 0 fails, lease releases & invalidates, retry fails, and inflight count MUST
+        // stay strictly at 1 (B's slot) without leaking or underflowing!
+        seed_model(&state.arbiter, model_id, dead_port, ResidencyState::Loaded);
+        let req_c = proxy_to_splash(
+            Arc::clone(&state),
+            Method::POST,
+            "/v1/chat/completions".to_string(),
+            HeaderMap::new(),
+            Bytes::from(
+                serde_json::json!({
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "C"}],
+                    "stream": false
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(req_c.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            state.arbiter.test_inflight_count(model_id),
+            1,
+            "failed attempt-0 retry must neither leak nor double-release B's in-flight slot"
+        );
+
+        // Finish stream B and assert inflight returns strictly to 0.
+        stream_gate.notify_waiters();
+        while let Some(chunk) = b_stream.next().await {
+            assert!(chunk.is_ok());
+        }
+        drop(b_stream);
+        assert_eq!(state.arbiter.test_inflight_count(model_id), 0);
+        assert!(req_count.load(Ordering::SeqCst) >= 2);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
