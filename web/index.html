@@ -675,6 +675,7 @@
             <div class="seg-tabs" id="voice-tabs">
               <button type="button" class="seg-tab active" data-vtab="tts" data-i18n="tab.tts">声音克隆与配音</button>
               <button type="button" class="seg-tab" data-vtab="asr" data-i18n="tab.asr">音视频转写</button>
+              <button type="button" class="seg-tab" data-vtab="profiles" data-i18n="tab.voice_profiles">音色角色库</button>
             </div>
             <button type="button" class="btn-soft" id="btn-voice-unload" data-i18n="action.unload_voice">释放语音内存</button>
           </div>
@@ -692,7 +693,33 @@
                 <select id="tts-lang"><option value="chinese" data-i18n="lang.zh">中文</option><option value="english" data-i18n="lang.en">English</option></select>
               </div>
             </div>
+
+            <div class="voice-style-bar hidden" id="tts-style-bar"></div>
+
+            <div class="voice-instruct-row hidden" id="tts-instruct-row">
+              <div class="voice-instruct-head">
+                <label for="tts-instruct" data-i18n="voice.instruct_label">语气与情绪指令 (CustomVoice)</label>
+                <div class="voice-instruct-chips" id="tts-instruct-chips">
+                  <button type="button" class="style-chip" data-instruct-chip="podcast" data-i18n="voice.chip_podcast">热情播客</button>
+                  <button type="button" class="style-chip" data-instruct-chip="gentle" data-i18n="voice.chip_gentle">温柔舒缓</button>
+                  <button type="button" class="style-chip" data-instruct-chip="news" data-i18n="voice.chip_news">沉稳新闻</button>
+                  <button type="button" class="style-chip" data-instruct-chip="playful" data-i18n="voice.chip_playful">活泼俏皮</button>
+                </div>
+              </div>
+              <input type="text" id="tts-instruct" data-i18n-placeholder="voice.instruct_placeholder" placeholder="可选，例如：用轻松热情的播客主持人语气，语速自然略带笑意..." />
+            </div>
+
             <textarea id="tts-text" rows="4" data-i18n-placeholder="voice.tts_placeholder" placeholder="输入需要配音的旁白或台词..."></textarea>
+
+            <div class="voice-expr-row">
+              <span class="voice-expr-label" data-i18n="voice.expressiveness">表现力</span>
+              <div class="seg-mini" id="tts-expressiveness" role="group">
+                <button type="button" class="seg-btn" data-expr="steady" data-temp="0.65" data-top-p="0.90" aria-pressed="false" data-i18n="voice.expr_steady">稳重</button>
+                <button type="button" class="seg-btn active" data-expr="natural" data-temp="0.78" data-top-p="0.95" aria-pressed="true" data-i18n="voice.expr_natural">自然</button>
+                <button type="button" class="seg-btn" data-expr="expressive" data-temp="0.88" data-top-p="0.98" aria-pressed="false" data-i18n="voice.expr_expressive">生动</button>
+              </div>
+            </div>
+
             <div class="composer-bar">
               <div class="composer-tools">
                 <label class="check-pill"><input type="checkbox" id="tts-verify-asr" checked /><span data-i18n="voice.verify_asr">ASR 复听核字</span></label>
@@ -704,11 +731,16 @@
                 <button type="button" class="btn-cta" id="btn-tts-run" data-i18n="action.synthesize">合成配音</button>
               </div>
             </div>
-            <div class="inline-drawer hidden" id="tts-opts-drawer">
-              <div class="mini-field"><label for="tts-temp" data-i18n="field.temperature">Temperature</label><input id="tts-temp" type="number" step="0.05" value="0.55" /></div>
+
+            <div class="inline-drawer voice-opts-drawer hidden" id="tts-opts-drawer">
+              <div class="mini-field"><label for="tts-temp" data-i18n="field.temperature">Temperature</label><input id="tts-temp" type="number" step="0.01" min="0.1" max="1.5" value="0.78" /></div>
+              <div class="mini-field"><label for="tts-top-p" data-i18n="voice.top_p">Top-P</label><input id="tts-top-p" type="number" step="0.01" min="0.1" max="1.0" value="0.95" /></div>
+              <div class="mini-field"><label for="tts-top-k" data-i18n="voice.top_k">Top-K</label><input id="tts-top-k" type="number" step="1" min="1" max="200" value="50" /></div>
+              <div class="mini-field"><label for="tts-rep-penalty" data-i18n="voice.rep_penalty">重复惩罚</label><input id="tts-rep-penalty" type="number" step="0.05" min="1.0" max="2.0" value="1.15" /></div>
               <div class="mini-field"><label for="tts-seed">Seed</label><input id="tts-seed" type="number" value="102515" /></div>
               <div class="mini-field"><label for="tts-retries" data-i18n="voice.max_retries">最大重试次数</label><input id="tts-retries" type="number" value="1" min="0" max="3" /></div>
             </div>
+
             <div id="tts-result" class="result-well hidden">
               <audio id="tts-audio" controls style="width:100%"></audio>
               <div class="node-foot-row" id="tts-meta"></div>
@@ -737,6 +769,251 @@
             <div class="inline-actions">
               <button type="button" class="btn-soft" id="btn-asr-copy" data-i18n="action.copy">复制文本</button>
               <button type="button" class="btn-soft" id="btn-asr-srt" data-i18n="action.download_srt">导出 SRT</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="voice-pane" id="vtab-profiles">
+          <div class="voice-studio-grid">
+            <!-- Left Panel: Character Roster -->
+            <aside class="surface stack voice-roster-panel">
+              <div class="voice-panel-head">
+                <h2 class="voice-panel-title" data-i18n="voice.roster_title">声音角色</h2>
+                <button type="button" class="btn-cta voice-btn-sm" id="btn-voice-new-char" data-i18n="voice.new_character">+ 新建声音角色</button>
+              </div>
+
+              <form class="voice-inline-form hidden" id="voice-create-form" novalidate>
+                <div class="mini-field">
+                  <label for="voice-new-name" data-i18n="voice.char_name">角色名称</label>
+                  <input type="text" id="voice-new-name" data-i18n-placeholder="voice.char_name_placeholder" placeholder="例如：我的播客声线 / 旁白男声" required />
+                </div>
+                <div class="mini-field">
+                  <label for="voice-new-lang" data-i18n="voice.language">语言</label>
+                  <select id="voice-new-lang">
+                    <option value="chinese" data-i18n="lang.zh">中文</option>
+                    <option value="english" data-i18n="lang.en">English</option>
+                  </select>
+                </div>
+                <div class="mini-field">
+                  <label for="voice-new-desc" data-i18n="voice.char_desc">角色简介（可选）</label>
+                  <input type="text" id="voice-new-desc" data-i18n-placeholder="voice.char_desc_placeholder" placeholder="记录适用场景或音色特点..." />
+                </div>
+                <div class="inline-actions voice-form-actions">
+                  <button type="button" class="btn-soft voice-btn-sm" id="btn-voice-create-cancel" data-i18n="action.cancel">取消</button>
+                  <button type="submit" class="btn-cta voice-btn-sm" id="btn-voice-create-submit" data-i18n="voice.create_character">创建角色</button>
+                </div>
+              </form>
+
+              <div class="voice-roster-list" id="voice-profile-list"></div>
+            </aside>
+
+            <!-- Right Panel: Character Detail & Style Capture Workbench -->
+            <div class="surface stack voice-workbench-panel" id="voice-workbench">
+              <div class="empty-canvas voice-wb-empty" id="voice-wb-empty">
+                <div class="empty-title" data-i18n="voice.workbench_empty_title">选择一个声音角色</div>
+                <div class="empty-sub" data-i18n="voice.workbench_empty_sub">在左侧选择已有角色，或新建个人声音角色以录制/上传风格样本。</div>
+                <div class="inline-actions" style="justify-content:center;margin-top:16px">
+                  <button type="button" class="btn-cta" id="btn-voice-empty-create" data-i18n="voice.new_character">+ 新建声音角色</button>
+                </div>
+              </div>
+
+              <div class="voice-wb-active hidden" id="voice-wb-active">
+                <div class="voice-wb-header" id="voice-wb-header"></div>
+
+                <form class="voice-inline-form hidden" id="voice-edit-form" novalidate>
+                  <div class="voice-form-grid">
+                    <div class="mini-field">
+                      <label for="voice-edit-name" data-i18n="voice.char_name">角色名称</label>
+                      <input type="text" id="voice-edit-name" required />
+                    </div>
+                    <div class="mini-field">
+                      <label for="voice-edit-lang" data-i18n="voice.language">语言</label>
+                      <select id="voice-edit-lang">
+                        <option value="chinese" data-i18n="lang.zh">中文</option>
+                        <option value="english" data-i18n="lang.en">English</option>
+                      </select>
+                    </div>
+                    <div class="mini-field">
+                      <label for="voice-edit-default-style" data-i18n="voice.char_default_style">默认风格</label>
+                      <select id="voice-edit-default-style"></select>
+                    </div>
+                    <div class="mini-field">
+                      <label for="voice-edit-temp" data-i18n="voice.char_default_temp">默认温度</label>
+                      <input type="number" id="voice-edit-temp" step="0.01" min="0.1" max="1.5" value="0.78" />
+                    </div>
+                    <div class="mini-field wide">
+                      <label for="voice-edit-desc" data-i18n="voice.char_desc">角色简介（可选）</label>
+                      <input type="text" id="voice-edit-desc" data-i18n-placeholder="voice.char_desc_placeholder" placeholder="记录适用场景或音色特点..." />
+                    </div>
+                  </div>
+                  <div class="inline-actions voice-form-actions">
+                    <button type="button" class="btn-soft voice-btn-sm" id="btn-voice-edit-cancel" data-i18n="action.cancel">取消</button>
+                    <button type="submit" class="btn-cta voice-btn-sm" id="btn-voice-edit-submit" data-i18n="voice.save_changes">保存修改</button>
+                  </div>
+                </form>
+
+                <!-- Existing Styles Section -->
+                <div class="voice-section-block">
+                  <div class="voice-section-head">
+                    <h3 class="voice-section-title" data-i18n="voice.styles_section_title">已录制风格样本</h3>
+                    <span class="node-foot" id="voice-styles-summary"></span>
+                  </div>
+                  <div class="voice-styles-list" id="voice-styles-list"></div>
+                  <div class="result-well voice-audition-box hidden" id="voice-audition-box">
+                    <div class="node-foot-row">
+                      <strong id="voice-audition-label" data-i18n="voice.audition_title">风格试听合成</strong>
+                      <span class="node-foot" id="voice-audition-meta"></span>
+                    </div>
+                    <audio id="voice-audition-audio" controls style="width:100%"></audio>
+                  </div>
+                </div>
+
+                <!-- Add / Record Style Capture Box -->
+                <div class="voice-capture-box" id="voice-capture-box">
+                  <div class="voice-section-head">
+                    <h3 class="voice-section-title" data-i18n="voice.capture_title">添加情感风格样本</h3>
+                    <div class="seg-mini" id="voice-capture-tabs">
+                      <button type="button" class="seg-btn active" data-capture-mode="record" data-i18n="voice.capture_mode_record">现场提词录制</button>
+                      <button type="button" class="seg-btn" data-capture-mode="upload" data-i18n="voice.capture_mode_upload">上传音频与裁剪</button>
+                    </div>
+                  </div>
+
+                  <!-- Mode 1: Guided Live Recording -->
+                  <div class="voice-capture-pane active" id="voice-capture-record">
+                    <div class="voice-prompt-bar">
+                      <span class="voice-sublabel" data-i18n="voice.prompt_cards_label">选择情绪提词卡</span>
+                      <div class="voice-prompt-cards" id="voice-prompt-cards"></div>
+                    </div>
+
+                    <div class="voice-teleprompter" id="voice-teleprompter">
+                      <div class="voice-teleprompter-cue">
+                        <span class="pill pill-amber" data-i18n="voice.rec_cue_label">表演提示</span>
+                        <span id="voice-prompt-cue-text"></span>
+                      </div>
+                      <p class="voice-teleprompter-script" id="voice-prompt-script-text"></p>
+                    </div>
+
+                    <div class="voice-mic-error hidden" id="voice-mic-error">
+                      <div id="voice-mic-error-msg"></div>
+                      <button type="button" class="btn-soft voice-btn-sm" id="btn-voice-fallback-upload" data-i18n="voice.switch_to_upload">切换到上传音频</button>
+                    </div>
+
+                    <div class="voice-recorder-stage">
+                      <canvas id="voice-rec-canvas" class="voice-wave-canvas" width="640" height="72"></canvas>
+                      <div class="voice-golden-meter">
+                        <div class="voice-golden-track">
+                          <div class="voice-golden-zone" title="6–12s"></div>
+                          <div class="voice-golden-fill" id="voice-rec-fill"></div>
+                        </div>
+                        <div class="voice-golden-foot">
+                          <span class="voice-rec-timer mono-input" id="voice-rec-timer">00:00.0</span>
+                          <span class="voice-rec-hint" id="voice-rec-zone-hint" data-i18n="voice.rec_zone_idle">点击开始，自然朗读 6–12 秒</span>
+                          <span class="voice-golden-tag" data-i18n="voice.rec_golden_zone">黄金区间 6–12s</span>
+                        </div>
+                      </div>
+                      <div class="inline-actions voice-rec-controls">
+                        <button type="button" class="btn-cta" id="btn-voice-rec-start" data-i18n="voice.rec_start">开始录制</button>
+                        <button type="button" class="btn-cta btn-danger-cta hidden" id="btn-voice-rec-stop" data-i18n="voice.rec_stop">停止录制</button>
+                        <button type="button" class="btn-soft hidden" id="btn-voice-rec-reset" data-i18n="voice.rec_rerecord">重新录制</button>
+                      </div>
+                    </div>
+
+                    <div class="result-well voice-rec-preview hidden" id="voice-rec-preview">
+                      <div class="node-foot" id="voice-rec-preview-label"></div>
+                      <audio id="voice-rec-audio" controls style="width:100%"></audio>
+                    </div>
+                  </div>
+
+                  <!-- Mode 2: Upload & Trim -->
+                  <div class="voice-capture-pane" id="voice-capture-upload">
+                    <div class="voice-dropzone" id="voice-upload-dropzone" tabindex="0" role="button">
+                      <input type="file" id="voice-upload-file" class="sr-only" accept=".wav,.m4a,.mp3,.flac,.mp4,.ogg,.webm,audio/*,video/*" />
+                      <div class="voice-dropzone-title" data-i18n="voice.upload_drop_title">拖入音频/视频文件，或点击选择</div>
+                      <div class="voice-dropzone-sub" data-i18n="voice.upload_drop_sub">支持 WAV / M4A / MP3 / FLAC / MP4 / OGG / WEBM，建议截取 6–12 秒清晰人声</div>
+                      <div class="voice-dropzone-file hidden" id="voice-upload-filename"></div>
+                    </div>
+
+                    <div class="voice-trim-box hidden" id="voice-trim-box">
+                      <div class="studio-inline-notice hidden" id="voice-trim-fallback-note" data-i18n="voice.trim_decode_fallback">浏览器无法直接解码该音频波形，仍可填写起止秒数并在保存时由服务端无损裁剪。</div>
+                      <canvas id="voice-trim-canvas" class="voice-wave-canvas" width="640" height="80"></canvas>
+                      <div class="voice-trim-controls">
+                        <div class="mini-field">
+                          <label for="voice-trim-start" data-i18n="voice.trim_start">开始秒数 (s)</label>
+                          <div class="voice-trim-pair">
+                            <input type="range" id="voice-trim-start-range" min="0" max="30" step="0.1" value="0" />
+                            <input type="number" id="voice-trim-start" min="0" step="0.1" value="0" class="voice-trim-num" />
+                          </div>
+                        </div>
+                        <div class="mini-field">
+                          <label for="voice-trim-end" data-i18n="voice.trim_end">结束秒数 (s)</label>
+                          <div class="voice-trim-pair">
+                            <input type="range" id="voice-trim-end-range" min="0" max="30" step="0.1" value="10" />
+                            <input type="number" id="voice-trim-end" min="0" step="0.1" value="10" class="voice-trim-num" />
+                          </div>
+                        </div>
+                      </div>
+                      <div class="composer-bar">
+                        <div class="inline-actions">
+                          <span class="pill" id="voice-trim-duration-pill"></span>
+                          <span class="node-foot" data-i18n="voice.rec_golden_zone">黄金区间 6–12s</span>
+                        </div>
+                        <button type="button" class="btn-soft voice-btn-sm" id="btn-voice-trim-preview" data-i18n="voice.trim_preview">试听截取片段</button>
+                      </div>
+                      <audio id="voice-upload-audio" class="hidden" preload="metadata"></audio>
+                    </div>
+                  </div>
+
+                  <!-- Shared Style Save Form -->
+                  <form class="voice-style-save-form" id="voice-style-form" novalidate>
+                    <div class="voice-form-grid voice-style-meta-grid">
+                      <div class="mini-field">
+                        <label for="voice-style-label" data-i18n="voice.style_name_label">风格名称</label>
+                        <input type="text" id="voice-style-label" data-i18n-placeholder="voice.style_name_placeholder" placeholder="例如：自然旁白 / 热情播客" />
+                      </div>
+                      <div class="mini-field">
+                        <label for="voice-style-mood" data-i18n="voice.style_mood_label">情绪分类</label>
+                        <select id="voice-style-mood"></select>
+                      </div>
+                      <div class="mini-field">
+                        <label for="voice-style-temp" data-i18n="voice.style_temp_label">推荐温度</label>
+                        <input type="number" id="voice-style-temp" step="0.01" min="0.1" max="1.5" value="0.78" />
+                      </div>
+                    </div>
+
+                    <div class="mini-field">
+                      <label for="voice-style-ref-text" data-i18n="voice.ref_text_label">参考音频对应文本</label>
+                      <textarea id="voice-style-ref-text" rows="3" data-i18n-placeholder="voice.ref_text_placeholder" placeholder="录制模式会自动填入提词卡文本；上传模式可留空并开启 ASR 自动识别..."></textarea>
+                    </div>
+
+                    <div class="voice-style-checks">
+                      <label class="check-pill" id="voice-opt-autotranscribe-wrap">
+                        <input type="checkbox" id="voice-opt-auto-transcribe" />
+                        <span data-i18n="voice.opt_auto_transcribe">保存时用本地 ASR 自动识别文本</span>
+                      </label>
+                      <label class="check-pill" id="voice-opt-checkasr-wrap">
+                        <input type="checkbox" id="voice-opt-check-asr" checked />
+                        <span data-i18n="voice.opt_check_asr">ASR 核对读音一致度</span>
+                      </label>
+                      <label class="check-pill">
+                        <input type="checkbox" id="voice-opt-trim-silence" checked />
+                        <span data-i18n="voice.opt_trim_silence">自动裁切首尾静音</span>
+                      </label>
+                      <label class="check-pill">
+                        <input type="checkbox" id="voice-opt-set-default" />
+                        <span data-i18n="voice.opt_set_default">设为该角色默认风格</span>
+                      </label>
+                    </div>
+
+                    <div class="composer-bar">
+                      <span class="node-foot" id="voice-save-status"></span>
+                      <button type="submit" class="btn-cta" id="btn-voice-save-style" data-i18n="voice.save_style">保存风格样本</button>
+                    </div>
+                  </form>
+
+                  <!-- Instant Acoustic Quality Report Card -->
+                  <div class="voice-quality-card hidden" id="voice-quality-report"></div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
