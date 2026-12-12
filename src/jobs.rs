@@ -8,6 +8,26 @@ use tokio::sync::{broadcast, watch};
 
 const MAX_JOB_LOG_LINES: usize = 400;
 
+pub fn is_terminal_status(status: &str) -> bool {
+    matches!(status, "succeeded" | "failed" | "cancelled")
+}
+
+pub fn is_active_status(status: &str) -> bool {
+    matches!(status, "queued" | "running" | "cancelling")
+}
+
+pub fn is_cleanup_pending(job: &ActiveJob) -> bool {
+    job.cleanup_state.as_deref() == Some("pending_confirm")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelOutcome {
+    Requested,
+    AlreadyCancelling,
+    AlreadyTerminal(String),
+    NotFound,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobEvent {
     pub job_id: String,
@@ -32,6 +52,8 @@ pub struct ActiveJob {
     pub artifacts: Vec<String>,
     pub logs: VecDeque<String>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_state: Option<String>,
 }
 
 /// Lightweight view of an active job without the up-to-400-line log ring,
@@ -49,6 +71,8 @@ pub struct ActiveJobSummary {
     pub step_info: Option<String>,
     pub artifacts: Vec<String>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_state: Option<String>,
 }
 
 impl From<&ActiveJob> for ActiveJobSummary {
@@ -65,6 +89,7 @@ impl From<&ActiveJob> for ActiveJobSummary {
             step_info: job.step_info.clone(),
             artifacts: job.artifacts.clone(),
             error: job.error.clone(),
+            cleanup_state: job.cleanup_state.clone(),
         }
     }
 }
@@ -108,13 +133,14 @@ impl JobRegistry {
             artifacts: Vec::new(),
             logs: VecDeque::new(),
             error: None,
+            cleanup_state: None,
         };
         let mut map = self.jobs.write();
-        // Keep in-memory registry bounded to latest 100 jobs
+        // Keep in-memory registry bounded to latest 100 jobs; never evict active or cleanup-pending jobs.
         if map.len() >= 100
             && let Some(oldest_done) = map
                 .values()
-                .filter(|e| e.info.status != "running" && e.info.status != "queued")
+                .filter(|e| !is_active_status(&e.info.status) && !is_cleanup_pending(&e.info))
                 .min_by(|a, b| a.info.created_at.cmp(&b.info.created_at))
                 .map(|e| e.info.id.clone())
         {
@@ -155,6 +181,14 @@ impl JobRegistry {
     pub fn set_status(&self, job_id: &str, status: &str, step_info: String) {
         let mut map = self.jobs.write();
         if let Some(entry) = map.get_mut(job_id) {
+            if is_terminal_status(&entry.info.status) {
+                return;
+            }
+            if (entry.info.status == "cancelling" || *entry.cancel_tx.borrow())
+                && matches!(status, "queued" | "running")
+            {
+                return;
+            }
             entry.info.status = status.to_string();
             let pct = entry.info.progress_pct.unwrap_or(0.0);
             if entry.tx.receiver_count() > 0 {
@@ -175,7 +209,11 @@ impl JobRegistry {
     pub fn set_progress(&self, job_id: &str, pct: f64, step_info: String) {
         let mut map = self.jobs.write();
         if let Some(entry) = map.get_mut(job_id) {
-            entry.info.progress_pct = Some(pct.clamp(0.0, 100.0));
+            if is_terminal_status(&entry.info.status) {
+                return;
+            }
+            let clamped = pct.clamp(0.0, 100.0);
+            entry.info.progress_pct = Some(clamped);
             if entry.tx.receiver_count() > 0 {
                 entry.info.step_info = Some(step_info.clone());
                 let _ = entry.tx.send(JobEvent {
@@ -183,7 +221,10 @@ impl JobRegistry {
                     ts: Utc::now().to_rfc3339(),
                     kind: "status".to_string(),
                     message: step_info,
-                    data: Some(serde_json::json!({ "progress_pct": pct })),
+                    data: Some(serde_json::json!({
+                        "status": entry.info.status,
+                        "progress_pct": clamped,
+                    })),
                 });
             } else {
                 entry.info.step_info = Some(step_info);
@@ -213,57 +254,135 @@ impl JobRegistry {
         artifacts: Vec<String>,
         error: Option<String>,
     ) {
+        let _ = self.finish_job_with_cleanup(job_id, status, artifacts, error, true);
+    }
+
+    pub fn finish_job_checked(
+        &self,
+        job_id: &str,
+        status: &str,
+        artifacts: Vec<String>,
+        error: Option<String>,
+    ) -> bool {
+        self.finish_job_with_cleanup(job_id, status, artifacts, error, true)
+    }
+
+    pub fn finish_job_with_cleanup(
+        &self,
+        job_id: &str,
+        status: &str,
+        artifacts: Vec<String>,
+        error: Option<String>,
+        cleanup_ok: bool,
+    ) -> bool {
         let mut map = self.jobs.write();
-        if let Some(entry) = map.get_mut(job_id) {
-            entry.info.status = status.to_string();
-            entry.info.finished_at = Some(Utc::now().to_rfc3339());
-            if status == "succeeded" {
-                entry.info.progress_pct = Some(100.0);
-            }
-            if entry.tx.receiver_count() > 0 {
-                entry.info.artifacts = artifacts.clone();
-                entry.info.error = error.clone();
-                let _ = entry.tx.send(JobEvent {
-                    job_id: job_id.to_string(),
-                    ts: Utc::now().to_rfc3339(),
-                    kind: if status == "succeeded" {
-                        "done"
-                    } else {
-                        "error"
-                    }
-                    .to_string(),
-                    message: error.unwrap_or_else(|| status.to_string()),
-                    data: Some(serde_json::json!({
-                        "status": status,
-                        "artifacts": artifacts,
-                    })),
-                });
-            } else {
-                entry.info.artifacts = artifacts;
-                entry.info.error = error;
-            }
+        let Some(entry) = map.get_mut(job_id) else {
+            return false;
+        };
+        if is_terminal_status(&entry.info.status) {
+            return false;
         }
+
+        let cancel_requested = entry.info.status == "cancelling" || *entry.cancel_tx.borrow();
+        let (effective_status, effective_artifacts, effective_error) = if cancel_requested {
+            let kept_artifacts = if status == "cancelled" {
+                artifacts
+            } else {
+                Vec::new()
+            };
+            (
+                "cancelled",
+                kept_artifacts,
+                error.or_else(|| Some("cancelled by user".to_string())),
+            )
+        } else {
+            (status, artifacts, error)
+        };
+
+        entry.info.status = effective_status.to_string();
+        entry.info.finished_at = Some(Utc::now().to_rfc3339());
+        entry.info.cleanup_state = if cleanup_ok {
+            None
+        } else {
+            Some("pending_confirm".to_string())
+        };
+        if effective_status == "succeeded" {
+            entry.info.progress_pct = Some(100.0);
+        }
+        if entry.tx.receiver_count() > 0 {
+            let mut data = serde_json::json!({
+                "status": effective_status,
+                "artifacts": effective_artifacts,
+            });
+            if let Some(ref cs) = entry.info.cleanup_state {
+                data["cleanup_state"] = serde_json::json!(cs);
+            }
+            entry.info.artifacts = effective_artifacts;
+            entry.info.error = effective_error.clone();
+            let _ = entry.tx.send(JobEvent {
+                job_id: job_id.to_string(),
+                ts: Utc::now().to_rfc3339(),
+                kind: if effective_status == "succeeded" {
+                    "done"
+                } else {
+                    "error"
+                }
+                .to_string(),
+                message: effective_error.unwrap_or_else(|| effective_status.to_string()),
+                data: Some(data),
+            });
+        } else {
+            entry.info.artifacts = effective_artifacts;
+            entry.info.error = effective_error;
+        }
+        true
+    }
+
+    pub fn cancel_job_detailed(&self, job_id: &str) -> CancelOutcome {
+        let mut map = self.jobs.write();
+        let Some(entry) = map.get_mut(job_id) else {
+            return CancelOutcome::NotFound;
+        };
+        if is_terminal_status(&entry.info.status) {
+            return CancelOutcome::AlreadyTerminal(entry.info.status.clone());
+        }
+        if entry.info.status == "cancelling" {
+            let _ = entry.cancel_tx.send(true);
+            return CancelOutcome::AlreadyCancelling;
+        }
+
+        entry.info.status = "cancelling".to_string();
+        entry.info.finished_at = None;
+        entry.info.step_info = Some("cancellation requested".to_string());
+        let _ = entry.cancel_tx.send(true);
+        if entry.tx.receiver_count() > 0 {
+            let pct = entry.info.progress_pct.unwrap_or(0.0);
+            let _ = entry.tx.send(JobEvent {
+                job_id: job_id.to_string(),
+                ts: Utc::now().to_rfc3339(),
+                kind: "status".to_string(),
+                message: "cancellation requested".to_string(),
+                data: Some(serde_json::json!({
+                    "status": "cancelling",
+                    "progress_pct": pct,
+                })),
+            });
+        }
+        CancelOutcome::Requested
     }
 
     pub fn cancel_job(&self, job_id: &str) -> bool {
-        let mut map = self.jobs.write();
-        if let Some(entry) = map.get_mut(job_id) {
-            let _ = entry.cancel_tx.send(true);
-            entry.info.status = "cancelled".to_string();
-            entry.info.finished_at = Some(Utc::now().to_rfc3339());
-            if entry.tx.receiver_count() > 0 {
-                let _ = entry.tx.send(JobEvent {
-                    job_id: job_id.to_string(),
-                    ts: Utc::now().to_rfc3339(),
-                    kind: "status".to_string(),
-                    message: "cancellation requested".to_string(),
-                    data: None,
-                });
-            }
-            true
-        } else {
-            false
-        }
+        matches!(
+            self.cancel_job_detailed(job_id),
+            CancelOutcome::Requested | CancelOutcome::AlreadyCancelling
+        )
+    }
+
+    pub fn is_cancel_requested(&self, job_id: &str) -> bool {
+        self.jobs
+            .read()
+            .get(job_id)
+            .is_some_and(|e| e.info.status == "cancelling" || *e.cancel_tx.borrow())
     }
 
     pub fn get(&self, job_id: &str) -> Option<ActiveJob> {
@@ -293,6 +412,94 @@ impl JobRegistry {
 
     pub fn subscribe(&self, job_id: &str) -> Option<broadcast::Receiver<JobEvent>> {
         self.jobs.read().get(job_id).map(|e| e.tx.subscribe())
+    }
+}
+
+/// Drop guard attached to every spawned async runner task so a panic or
+/// unexpected early return never strands a job in `"running"` or `"cancelling"`.
+pub struct JobTaskGuard {
+    jobs: Arc<JobRegistry>,
+    ledger: Arc<crate::ledger::Ledger>,
+    job_id: String,
+    modality: String,
+    node: String,
+    model: String,
+    created_at: String,
+    started: std::time::Instant,
+    disarmed: bool,
+}
+
+impl JobTaskGuard {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        jobs: Arc<JobRegistry>,
+        ledger: Arc<crate::ledger::Ledger>,
+        job_id: String,
+        modality: String,
+        node: String,
+        model: String,
+        created_at: String,
+        started: std::time::Instant,
+    ) -> Self {
+        Self {
+            jobs,
+            ledger,
+            job_id,
+            modality,
+            node,
+            model,
+            created_at,
+            started,
+            disarmed: false,
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for JobTaskGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let err_msg = "job task terminated unexpectedly (panic or abort)".to_string();
+        if self.jobs.finish_job_with_cleanup(
+            &self.job_id,
+            "failed",
+            Vec::new(),
+            Some(err_msg.clone()),
+            false,
+        ) {
+            let final_status = self
+                .jobs
+                .get(&self.job_id)
+                .map(|j| j.status)
+                .unwrap_or_else(|| "failed".to_string());
+            self.ledger.record_job_async(crate::ledger::JobRecord {
+                id: self.job_id.clone(),
+                modality: self.modality.clone(),
+                node: self.node.clone(),
+                model: self.model.clone(),
+                status: final_status,
+                created_at: self.created_at.clone(),
+                finished_at: Some(Utc::now().to_rfc3339()),
+                duration_ms: Some(self.started.elapsed().as_millis() as i64),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: None,
+                estimated_cu: None,
+                artifact_path: None,
+                summary: Some("unexpected-exit".to_string()),
+                error: Some(err_msg),
+            });
+        }
     }
 }
 
@@ -414,10 +621,231 @@ mod tests {
         let ev = ev_rx.recv().await.unwrap();
         assert_eq!(ev.kind, "status");
         assert_eq!(ev.message, "cancellation requested");
+        assert_eq!(
+            ev.data.as_ref().and_then(|d| d["status"].as_str()),
+            Some("cancelling")
+        );
 
         let job = reg.get("job-cancel").unwrap();
-        assert_eq!(job.status, "cancelled");
-        assert!(job.finished_at.is_some());
+        assert_eq!(job.status, "cancelling");
+        assert!(job.finished_at.is_none());
+
+        assert!(reg.finish_job_checked("job-cancel", "cancelled", vec![], None));
+        let done = reg.get("job-cancel").unwrap();
+        assert_eq!(done.status, "cancelled");
+        assert!(done.finished_at.is_some());
+    }
+
+    #[test]
+    fn queued_running_repeat_cancel_and_no_status_downgrade() {
+        let reg = JobRegistry::new();
+        let _rx = reg.create_job(
+            "job-q".into(),
+            "video".into(),
+            "wsl_cuda".into(),
+            "h3".into(),
+        );
+        reg.set_status("job-q", "queued", "waiting for GPU".into());
+        assert_eq!(reg.get("job-q").unwrap().status, "queued");
+
+        assert_eq!(reg.cancel_job_detailed("job-q"), CancelOutcome::Requested);
+        assert_eq!(reg.get("job-q").unwrap().status, "cancelling");
+        assert!(reg.get("job-q").unwrap().finished_at.is_none());
+
+        // Repeat cancel while cancelling stays idempotent
+        assert_eq!(
+            reg.cancel_job_detailed("job-q"),
+            CancelOutcome::AlreadyCancelling
+        );
+        assert!(reg.cancel_job("job-q"));
+
+        // Must never downgrade back to running or queued
+        reg.set_status("job-q", "running", "stale running".into());
+        reg.set_status("job-q", "queued", "stale queued".into());
+        assert_eq!(reg.get("job-q").unwrap().status, "cancelling");
+    }
+
+    #[test]
+    fn late_cancel_and_double_finish_after_terminal_are_noops() {
+        let reg = JobRegistry::new();
+        let _rx = reg.create_job(
+            "job-ok".into(),
+            "image".into(),
+            "mac_local".into(),
+            "m".into(),
+        );
+        assert!(reg.finish_job_checked(
+            "job-ok",
+            "succeeded",
+            vec!["/api/artifacts/job-ok/output.png".into()],
+            None,
+        ));
+        let snap = reg.get("job-ok").unwrap();
+        assert_eq!(snap.status, "succeeded");
+        assert!(snap.finished_at.is_some());
+        assert_eq!(snap.artifacts.len(), 1);
+
+        // Late cancel is an idempotent no-op preserving terminal fields
+        assert_eq!(
+            reg.cancel_job_detailed("job-ok"),
+            CancelOutcome::AlreadyTerminal("succeeded".into())
+        );
+        assert!(!reg.cancel_job("job-ok"));
+        // Further updates/finishes are ignored
+        reg.set_status("job-ok", "running", "late".into());
+        reg.set_progress("job-ok", 10.0, "late".into());
+        assert!(!reg.finish_job_checked("job-ok", "failed", vec![], Some("boom".into())));
+
+        let after = reg.get("job-ok").unwrap();
+        assert_eq!(after.status, "succeeded");
+        assert_eq!(after.finished_at, snap.finished_at);
+        assert_eq!(after.artifacts, snap.artifacts);
+        assert_eq!(after.error, None);
+    }
+
+    #[test]
+    fn cancel_vs_finish_race_single_winner_and_never_overwrites_cancelling_with_succeeded() {
+        let reg = JobRegistry::new();
+        let _rx = reg.create_job(
+            "job-race".into(),
+            "image".into(),
+            "wsl_cuda".into(),
+            "m".into(),
+        );
+        assert!(reg.cancel_job("job-race"));
+        assert_eq!(reg.get("job-race").unwrap().status, "cancelling");
+
+        // Runner attempts to finish with succeeded after cancel was requested -> forced cancelled
+        assert!(reg.finish_job_checked(
+            "job-race",
+            "succeeded",
+            vec!["/api/artifacts/job-race/output.png".into()],
+            None,
+        ));
+        let done = reg.get("job-race").unwrap();
+        assert_eq!(done.status, "cancelled");
+        assert!(done.artifacts.is_empty());
+        assert_eq!(done.error.as_deref(), Some("cancelled by user"));
+
+        // Stress-test concurrent cancel_job vs finish_job_checked across threads
+        for i in 0..100 {
+            let id = format!("race-{i}");
+            let _rx = reg.create_job(id.clone(), "image".into(), "local".into(), "m".into());
+            let r1 = Arc::clone(&reg);
+            let r2 = Arc::clone(&reg);
+            let id1 = id.clone();
+            let id2 = id.clone();
+            let t1 = std::thread::spawn(move || r1.cancel_job(&id1));
+            let t2 = std::thread::spawn(move || {
+                r2.finish_job_checked(&id2, "succeeded", vec!["out.png".into()], None)
+            });
+            let cancelled = t1.join().unwrap();
+            let finished = t2.join().unwrap();
+            assert!(finished, "finish must execute exactly once");
+            let final_job = reg.get(&id).unwrap();
+            if cancelled {
+                assert_eq!(final_job.status, "cancelled");
+                assert!(final_job.artifacts.is_empty());
+            } else {
+                assert_eq!(final_job.status, "succeeded");
+                assert_eq!(final_job.artifacts, vec!["out.png".to_string()]);
+            }
+        }
+    }
+
+    #[test]
+    fn eviction_preserves_cancelling_and_cleanup_pending_jobs_at_100_cap() {
+        let reg = JobRegistry::new();
+        let _r1 = reg.create_job(
+            "job-cancelling".into(),
+            "video".into(),
+            "wsl_cuda".into(),
+            "h3".into(),
+        );
+        assert!(reg.cancel_job("job-cancelling"));
+
+        let _r2 = reg.create_job(
+            "job-pending-cleanup".into(),
+            "video".into(),
+            "wsl_cuda".into(),
+            "h3".into(),
+        );
+        assert!(reg.finish_job_with_cleanup(
+            "job-pending-cleanup",
+            "cancelled",
+            vec![],
+            Some("ssh unreachable".into()),
+            false,
+        ));
+        assert!(is_cleanup_pending(&reg.get("job-pending-cleanup").unwrap()));
+
+        for i in 0..105 {
+            let id = format!("job-clean-{i:03}");
+            let _rx = reg.create_job(id.clone(), "image".into(), "wsl_cuda".into(), "z".into());
+            {
+                let mut map = reg.jobs.write();
+                if let Some(entry) = map.get_mut(&id) {
+                    entry.info.created_at = format!("2026-01-01T00:{:02}:{:02}Z", i / 60, i % 60);
+                }
+            }
+            reg.finish_job(&id, "succeeded", vec![], None);
+        }
+
+        assert!(
+            reg.get("job-cancelling").is_some(),
+            "cancelling job must never be evicted"
+        );
+        assert!(
+            reg.get("job-pending-cleanup").is_some(),
+            "cleanup-pending job must never be evicted"
+        );
+        assert_eq!(reg.list().len(), 100);
+    }
+
+    #[tokio::test]
+    async fn job_task_guard_finalizes_and_records_on_panic() {
+        let tmp =
+            std::env::temp_dir().join(format!("mira-guard-panic-{}.db", uuid::Uuid::new_v4()));
+        let ledger = crate::ledger::Ledger::open(&tmp).unwrap();
+        let reg = JobRegistry::new();
+        let _rx = reg.create_job(
+            "job-panic".into(),
+            "image".into(),
+            "mac_local".into(),
+            "m".into(),
+        );
+        let j = Arc::clone(&reg);
+        let l = Arc::clone(&ledger);
+        let handle = tokio::spawn(async move {
+            let _guard = JobTaskGuard::new(
+                j,
+                l,
+                "job-panic".into(),
+                "image".into(),
+                "mac_local".into(),
+                "m".into(),
+                Utc::now().to_rfc3339(),
+                std::time::Instant::now(),
+            );
+            panic!("simulated runner panic");
+        });
+        assert!(handle.await.is_err());
+
+        let snap = reg.get("job-panic").unwrap();
+        assert_eq!(snap.status, "failed");
+        assert!(is_cleanup_pending(&snap));
+        assert!(snap.finished_at.is_some());
+
+        ledger.shutdown().await;
+        let db_row = ledger
+            .get_job("job-panic")
+            .unwrap()
+            .expect("panic must write ledger row");
+        assert_eq!(db_row.status, "failed");
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
     }
 
     #[tokio::test]

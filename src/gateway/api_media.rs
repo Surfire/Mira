@@ -276,8 +276,7 @@ async fn wait_for_job_terminal(
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(job) = state.jobs.get(job_id)
-            && job.status != "running"
-            && job.status != "queued"
+            && !crate::jobs::is_active_status(&job.status)
         {
             return Ok(job);
         }
@@ -814,18 +813,53 @@ pub(crate) async fn api_cancel_job(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if state.jobs.cancel_job(&id) {
-        json_with_cors(
+    match state.jobs.cancel_job_detailed(&id) {
+        crate::jobs::CancelOutcome::Requested | crate::jobs::CancelOutcome::AlreadyCancelling => {
+            json_with_cors(
+                &headers,
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "id": id,
+                    "job_id": id,
+                    "status": "cancelling",
+                    "cancelled": true,
+                }),
+            )
+        }
+        crate::jobs::CancelOutcome::AlreadyTerminal(status) => json_with_cors(
             &headers,
             StatusCode::OK,
-            serde_json::json!({ "ok": true, "job_id": id }),
-        )
-    } else {
-        json_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            format!("job '{id}' not found"),
-        )
+            serde_json::json!({
+                "ok": true,
+                "id": id,
+                "job_id": id,
+                "status": status,
+                "cancelled": false,
+            }),
+        ),
+        crate::jobs::CancelOutcome::NotFound => {
+            if let Ok(Some(rec)) = state.ledger.get_job_async(id.clone()).await
+                && crate::jobs::is_terminal_status(&rec.status)
+            {
+                return json_with_cors(
+                    &headers,
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "ok": true,
+                        "id": id,
+                        "job_id": id,
+                        "status": rec.status,
+                        "cancelled": false,
+                    }),
+                );
+            }
+            json_error(
+                &headers,
+                StatusCode::NOT_FOUND,
+                format!("job '{id}' not found"),
+            )
+        }
     }
 }
 
@@ -844,14 +878,24 @@ pub(crate) async fn api_delete_job(
     {
         return json_error(&headers, StatusCode::BAD_REQUEST, "invalid job id");
     }
-    if let Some(active) = state.jobs.get(&id)
-        && (active.status == "running" || active.status == "queued")
-    {
-        return json_error(
-            &headers,
-            StatusCode::CONFLICT,
-            "cannot delete a running job; cancel it first",
-        );
+    if let Some(active) = state.jobs.get(&id) {
+        if crate::jobs::is_active_status(&active.status) {
+            return json_error(
+                &headers,
+                StatusCode::CONFLICT,
+                format!(
+                    "cannot delete an active job (status: '{}'); wait for completion or cancellation first",
+                    active.status
+                ),
+            );
+        }
+        if crate::jobs::is_cleanup_pending(&active) {
+            return json_error(
+                &headers,
+                StatusCode::CONFLICT,
+                "cannot delete a job while resource cleanup confirmation is pending",
+            );
+        }
     }
 
     let dir = state.outputs_dir.join(&id);

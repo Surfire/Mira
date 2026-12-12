@@ -16,7 +16,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::{MiraConfig, NodeConfig, expand_tilde, parse_duration_secs};
-use crate::jobs::JobRegistry;
+use crate::jobs::{JobRegistry, JobTaskGuard};
 use crate::ledger::{JobRecord, Ledger, WorkflowRecord};
 use crate::telemetry::{TelemetryHub, WslGpuTelemetry};
 
@@ -634,11 +634,10 @@ impl WslRunner {
         self.unload_warm_worker_for_node(None).await
     }
 
-    pub async fn unload_warm_worker_for_node(
-        &self,
-        node_id: Option<&str>,
-    ) -> Result<WslGpuTelemetry> {
-        let (resolved_id, _, host) = self.require_cfg_for(node_id)?;
+    async fn teardown_warm_worker_checked(&self, node_id: Option<&str>) -> bool {
+        let Ok((resolved_id, _, host)) = self.require_cfg_for(node_id) else {
+            return false;
+        };
         self.cancel_pending_idle_probes_for(&resolved_id);
         let cmd = format!(
             "curl -fsS --max-time 3 -X POST http://127.0.0.1:{WSL_WARM_PORT}/shutdown >/dev/null 2>&1 || true; \
@@ -647,7 +646,18 @@ impl WslRunner {
                if [ -f \"$f\" ]; then PGID=$(cat \"$f\"); kill -TERM -$PGID 2>/dev/null || true; sleep 0.4; kill -KILL -$PGID 2>/dev/null || true; rm -f \"$f\"; fi; \
              done"
         );
-        let _ = ssh_command(&host, 5, &cmd).output().await;
+        matches!(
+            ssh_command(&host, 5, &cmd).output().await,
+            Ok(out) if out.status.success()
+        )
+    }
+
+    pub async fn unload_warm_worker_for_node(
+        &self,
+        node_id: Option<&str>,
+    ) -> Result<WslGpuTelemetry> {
+        let (resolved_id, _, _) = self.require_cfg_for(node_id)?;
+        let _ = self.teardown_warm_worker_checked(Some(&resolved_id)).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
         Ok(self.probe_gpu_for_node(Some(&resolved_id), None).await)
     }
@@ -1039,6 +1049,7 @@ impl WslRunner {
         cfg: &NodeConfig,
         host: &str,
         cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+        cleanup_ok: &mut bool,
     ) -> Result<()> {
         if *cancel_rx.borrow() {
             return Err(anyhow!("cancelled by user"));
@@ -1142,7 +1153,7 @@ impl WslRunner {
         let deadline = Instant::now() + Duration::from_secs(180);
         while Instant::now() < deadline {
             if *cancel_rx.borrow() {
-                let _ = self.unload_warm_worker_for_node(Some(node_id)).await;
+                *cleanup_ok = self.teardown_warm_worker_checked(Some(node_id)).await;
                 return Err(anyhow!("cancelled by user"));
             }
             tokio::select! {
@@ -1158,14 +1169,14 @@ impl WslRunner {
                     }
                 }
                 _ = cancel_rx.changed() => {
-                    let _ = self.unload_warm_worker_for_node(Some(node_id)).await;
+                    *cleanup_ok = self.teardown_warm_worker_checked(Some(node_id)).await;
                     return Err(anyhow!("cancelled by user"));
                 }
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 _ = cancel_rx.changed() => {
-                    let _ = self.unload_warm_worker_for_node(Some(node_id)).await;
+                    *cleanup_ok = self.teardown_warm_worker_checked(Some(node_id)).await;
                     return Err(anyhow!("cancelled by user"));
                 }
             }
@@ -1173,6 +1184,85 @@ impl WslRunner {
         Err(anyhow!(
             "timed out waiting for warm CUDA worker on '{node_id}' to boot"
         ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_warm_job(
+        &self,
+        node_name: &str,
+        job_id: &str,
+        modality: &str,
+        model_label: &str,
+        created_at: &str,
+        started: Instant,
+        final_status: &str,
+        artifacts: Vec<String>,
+        primary_art: Option<String>,
+        peak_vram_mb: Option<f64>,
+        avg_power_w: Option<f64>,
+        gpu_seconds: Option<f64>,
+        err_msg: Option<String>,
+        cleanup_ok: bool,
+    ) {
+        let elapsed = started.elapsed().as_secs_f64();
+        let cancelled_late = final_status != "cancelled" && self.jobs.is_cancel_requested(job_id);
+        let (effective_status, effective_artifacts, effective_primary, effective_err) =
+            if cancelled_late {
+                (
+                    "cancelled",
+                    Vec::new(),
+                    None,
+                    err_msg.or_else(|| Some("cancelled by user".to_string())),
+                )
+            } else {
+                (final_status, artifacts, primary_art, err_msg)
+            };
+
+        info!(
+            job_id,
+            node = node_name,
+            modality,
+            status = effective_status,
+            elapsed_s = elapsed,
+            peak_vram_mb = ?peak_vram_mb,
+            cleanup_ok,
+            "remote SSH warm media job finished"
+        );
+        if let Err(commit_err) = self
+            .ledger
+            .record_job_commit(JobRecord {
+                id: job_id.to_string(),
+                modality: modality.to_string(),
+                node: node_name.to_string(),
+                model: model_label.to_string(),
+                status: effective_status.to_string(),
+                created_at: created_at.to_string(),
+                finished_at: Some(Utc::now().to_rfc3339()),
+                duration_ms: Some((elapsed * 1000.0) as i64),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb,
+                avg_power_w,
+                gpu_seconds,
+                estimated_cu: None,
+                artifact_path: effective_primary,
+                summary: Some("warm-wsl".to_string()),
+                error: effective_err.clone(),
+            })
+            .await
+        {
+            warn!(job_id, %commit_err, "failed to commit remote SSH warm media job record");
+        }
+        self.jobs.finish_job_with_cleanup(
+            job_id,
+            effective_status,
+            effective_artifacts,
+            effective_err,
+            cleanup_ok,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1186,15 +1276,62 @@ impl WslRunner {
         timeout_secs: u64,
         mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     ) {
+        let created_at = Utc::now().to_rfc3339();
+        let started = Instant::now();
+        let mut guard = JobTaskGuard::new(
+            Arc::clone(&self.jobs),
+            Arc::clone(&self.ledger),
+            job_id.clone(),
+            modality.clone(),
+            target_node_id.clone(),
+            model_label.clone(),
+            created_at.clone(),
+            started,
+        );
+
         let Ok((node_name, cfg, host)) = self.require_cfg_for(Some(&target_node_id)) else {
-            self.jobs.finish_job(
+            self.finalize_warm_job(
+                &target_node_id,
                 &job_id,
+                &modality,
+                &model_label,
+                &created_at,
+                started,
                 "failed",
                 Vec::new(),
+                None,
+                None,
+                None,
+                None,
                 Some(format!("remote SSH node '{target_node_id}' disabled")),
-            );
+                true,
+            )
+            .await;
+            guard.disarm();
             return;
         };
+
+        if *cancel_rx.borrow() {
+            self.finalize_warm_job(
+                &node_name,
+                &job_id,
+                &modality,
+                &model_label,
+                &created_at,
+                started,
+                "cancelled",
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                Some("cancelled while queued".to_string()),
+                true,
+            )
+            .await;
+            guard.disarm();
+            return;
+        }
 
         let gpu_lock = self.node_gpu_lock(&node_name);
         if gpu_lock.try_lock().is_err() {
@@ -1204,30 +1341,79 @@ impl WslRunner {
                 format!("queued for {node_name} GPU slot"),
             );
         }
-        let _gpu_guard = tokio::select! {
+        let gpu_guard = tokio::select! {
             g = gpu_lock.lock() => g,
             _ = cancel_rx.changed() => {
-                self.jobs.finish_job(
+                self.finalize_warm_job(
+                    &node_name,
                     &job_id,
+                    &modality,
+                    &model_label,
+                    &created_at,
+                    started,
                     "cancelled",
                     Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
                     Some("cancelled while queued".to_string()),
-                );
+                    true,
+                )
+                .await;
+                guard.disarm();
                 return;
             }
         };
+        if *cancel_rx.borrow() {
+            drop(gpu_guard);
+            self.finalize_warm_job(
+                &node_name,
+                &job_id,
+                &modality,
+                &model_label,
+                &created_at,
+                started,
+                "cancelled",
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                Some("cancelled by user".to_string()),
+                true,
+            )
+            .await;
+            guard.disarm();
+            return;
+        }
         self.cancel_pending_idle_probes_for(&node_name);
         self.jobs.set_status(
             &job_id,
             "running",
             format!("preparing warm worker on {node_name}"),
         );
-        let created_at = Utc::now().to_rfc3339();
-        let started = Instant::now();
         let local_out_dir = self.outputs_dir.join(&job_id);
         if let Err(err) = fs::create_dir_all(&local_out_dir) {
-            self.jobs
-                .finish_job(&job_id, "failed", Vec::new(), Some(err.to_string()));
+            drop(gpu_guard);
+            self.finalize_warm_job(
+                &node_name,
+                &job_id,
+                &modality,
+                &model_label,
+                &created_at,
+                started,
+                "failed",
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                Some(err.to_string()),
+                true,
+            )
+            .await;
+            guard.disarm();
             return;
         }
 
@@ -1265,42 +1451,42 @@ impl WslRunner {
         )
         .await;
 
+        let mut cleanup_ok = true;
         if let Err(err) = self
-            .ensure_warm_worker(&node_name, &job_id, &cfg, &host, &mut cancel_rx)
+            .ensure_warm_worker(
+                &node_name,
+                &job_id,
+                &cfg,
+                &host,
+                &mut cancel_rx,
+                &mut cleanup_ok,
+            )
             .await
         {
+            drop(gpu_guard);
             let status = if *cancel_rx.borrow() || err.to_string().contains("cancelled") {
                 "cancelled"
             } else {
                 "failed"
             };
-            let err_msg = err.to_string();
-            self.jobs
-                .finish_job(&job_id, status, Vec::new(), Some(err_msg.clone()));
-            self.ledger
-                .record_job(JobRecord {
-                    id: job_id,
-                    modality,
-                    node: node_name,
-                    model: model_label,
-                    status: status.to_string(),
-                    created_at,
-                    finished_at: Some(Utc::now().to_rfc3339()),
-                    duration_ms: Some(started.elapsed().as_millis() as i64),
-                    ttft_ms: None,
-                    prompt_tokens: None,
-                    completion_tokens: None,
-                    tok_per_sec: None,
-                    rtf: None,
-                    peak_vram_mb: None,
-                    avg_power_w: None,
-                    gpu_seconds: None,
-                    estimated_cu: None,
-                    artifact_path: None,
-                    summary: Some("warm-wsl".to_string()),
-                    error: Some(err_msg),
-                })
-                .await;
+            self.finalize_warm_job(
+                &node_name,
+                &job_id,
+                &modality,
+                &model_label,
+                &created_at,
+                started,
+                status,
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                Some(err.to_string()),
+                cleanup_ok,
+            )
+            .await;
+            guard.disarm();
             return;
         }
 
@@ -1322,33 +1508,25 @@ impl WslRunner {
             Ok(c) => c,
             Err(err) => {
                 let (pk, avg_pw) = poller.stop().await;
-                let err_msg = err.to_string();
-                self.jobs
-                    .finish_job(&job_id, "failed", Vec::new(), Some(err_msg.clone()));
-                self.ledger
-                    .record_job(JobRecord {
-                        id: job_id,
-                        modality,
-                        node: node_name,
-                        model: model_label,
-                        status: "failed".to_string(),
-                        created_at,
-                        finished_at: Some(Utc::now().to_rfc3339()),
-                        duration_ms: Some(started.elapsed().as_millis() as i64),
-                        ttft_ms: None,
-                        prompt_tokens: None,
-                        completion_tokens: None,
-                        tok_per_sec: None,
-                        rtf: None,
-                        peak_vram_mb: if pk > 0.0 { Some(pk) } else { None },
-                        avg_power_w: avg_pw,
-                        gpu_seconds: None,
-                        estimated_cu: None,
-                        artifact_path: None,
-                        summary: Some("warm-wsl".to_string()),
-                        error: Some(err_msg),
-                    })
-                    .await;
+                drop(gpu_guard);
+                self.finalize_warm_job(
+                    &node_name,
+                    &job_id,
+                    &modality,
+                    &model_label,
+                    &created_at,
+                    started,
+                    "failed",
+                    Vec::new(),
+                    None,
+                    if pk > 0.0 { Some(pk) } else { None },
+                    avg_pw,
+                    None,
+                    Some(err.to_string()),
+                    true,
+                )
+                .await;
+                guard.disarm();
                 return;
             }
         };
@@ -1404,19 +1582,24 @@ impl WslRunner {
             _ = cancel_rx.changed() => {
                 cancelled = true;
                 let _ = child.kill().await;
-                let _ = self.unload_warm_worker_for_node(Some(&node_name)).await;
+                let _ = child.wait().await;
+                cleanup_ok = self.teardown_warm_worker_checked(Some(&node_name)).await;
                 None
             }
             _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
                 timed_out = true;
                 let _ = child.kill().await;
-                let _ = self.unload_warm_worker_for_node(Some(&node_name)).await;
+                let _ = child.wait().await;
+                cleanup_ok = self.teardown_warm_worker_checked(Some(&node_name)).await;
                 None
             }
         };
 
         let _ = t_out.await;
         let (pk, avg_pw) = poller.stop().await;
+        if !cancelled && *cancel_rx.borrow() {
+            cancelled = true;
+        }
 
         let mut succeeded = !cancelled && !timed_out && *done_ok.lock().await;
         let mut stream_err: Option<String> = None;
@@ -1460,6 +1643,8 @@ impl WslRunner {
             30,
         );
 
+        drop(gpu_guard);
+
         let elapsed = started.elapsed().as_secs_f64();
         let err_msg = if cancelled {
             Some("cancelled by user".to_string())
@@ -1480,42 +1665,24 @@ impl WslRunner {
             "failed"
         };
 
-        info!(
-            job_id,
-            node = %node_name,
-            modality,
-            status = final_status,
-            elapsed_s = elapsed,
-            peak_vram_mb = pk,
-            "remote SSH warm media job finished"
-        );
-        self.jobs
-            .finish_job(&job_id, final_status, artifacts.clone(), err_msg.clone());
-
-        self.ledger
-            .record_job(JobRecord {
-                id: job_id,
-                modality,
-                node: node_name,
-                model: model_label,
-                status: final_status.to_string(),
-                created_at,
-                finished_at: Some(Utc::now().to_rfc3339()),
-                duration_ms: Some((elapsed * 1000.0) as i64),
-                ttft_ms: None,
-                prompt_tokens: None,
-                completion_tokens: None,
-                tok_per_sec: None,
-                rtf: None,
-                peak_vram_mb: if pk > 0.0 { Some(pk) } else { None },
-                avg_power_w: avg_pw,
-                gpu_seconds: Some((elapsed * 100.0).round() / 100.0),
-                estimated_cu: None,
-                artifact_path: primary_art,
-                summary: Some("warm-wsl".to_string()),
-                error: err_msg,
-            })
-            .await;
+        self.finalize_warm_job(
+            &node_name,
+            &job_id,
+            &modality,
+            &model_label,
+            &created_at,
+            started,
+            final_status,
+            artifacts,
+            primary_art,
+            if pk > 0.0 { Some(pk) } else { None },
+            avg_pw,
+            Some((elapsed * 100.0).round() / 100.0),
+            err_msg,
+            cleanup_ok,
+        )
+        .await;
+        guard.disarm();
     }
 
     /// Spawn an arbitrary Agent-authored PEP 723 Python workflow on a remote SSH node with full isolation.
@@ -1558,15 +1725,56 @@ impl WslRunner {
         unload_before: bool,
         use_system_python: bool,
     ) {
+        let created_at = Utc::now().to_rfc3339();
+        let wf_id = format!("wfr-{}", &Uuid::new_v4().to_string()[..8]);
+        let model_label = req.model.clone().unwrap_or_else(|| req.name.clone());
+        let started = Instant::now();
+        let mut guard = JobTaskGuard::new(
+            Arc::clone(&self.jobs),
+            Arc::clone(&self.ledger),
+            job_id.clone(),
+            req.modality.clone(),
+            target_node_id.clone(),
+            model_label.clone(),
+            created_at.clone(),
+            started,
+        );
+
         let Ok((node_name, cfg, host)) = self.require_cfg_for(Some(&target_node_id)) else {
-            self.jobs.finish_job(
+            self.fail_job(
+                &target_node_id,
                 &job_id,
+                &wf_id,
+                &req,
+                &model_label,
+                &created_at,
+                started,
                 "failed",
-                Vec::new(),
-                Some(format!("remote SSH node '{target_node_id}' disabled")),
-            );
+                format!("remote SSH node '{target_node_id}' disabled"),
+                true,
+            )
+            .await;
+            guard.disarm();
             return;
         };
+
+        if *cancel_rx.borrow() {
+            self.fail_job(
+                &node_name,
+                &job_id,
+                &wf_id,
+                &req,
+                &model_label,
+                &created_at,
+                started,
+                "cancelled",
+                "cancelled while queued".to_string(),
+                true,
+            )
+            .await;
+            guard.disarm();
+            return;
+        }
 
         let gpu_lock = self.node_gpu_lock(&node_name);
         if gpu_lock.try_lock().is_err() {
@@ -1579,18 +1787,44 @@ impl WslRunner {
             self.jobs
                 .set_progress(&job_id, 1.0, format!("acquiring {node_name} GPU slot"));
         }
-        let _gpu_guard = tokio::select! {
+        let gpu_guard = tokio::select! {
             g = gpu_lock.lock() => g,
             _ = cancel_rx.changed() => {
-                self.jobs.finish_job(
+                self.fail_job(
+                    &node_name,
                     &job_id,
+                    &wf_id,
+                    &req,
+                    &model_label,
+                    &created_at,
+                    started,
                     "cancelled",
-                    Vec::new(),
-                    Some("cancelled while queued".to_string()),
-                );
+                    "cancelled while queued".to_string(),
+                    true,
+                )
+                .await;
+                guard.disarm();
                 return;
             }
         };
+        if *cancel_rx.borrow() {
+            drop(gpu_guard);
+            self.fail_job(
+                &node_name,
+                &job_id,
+                &wf_id,
+                &req,
+                &model_label,
+                &created_at,
+                started,
+                "cancelled",
+                "cancelled by user".to_string(),
+                true,
+            )
+            .await;
+            guard.disarm();
+            return;
+        }
         self.cancel_pending_idle_probes_for(&node_name);
         self.jobs.set_status(
             &job_id,
@@ -1602,15 +1836,23 @@ impl WslRunner {
             let _ = self.unload_warm_worker_for_node(Some(&node_name)).await;
         }
 
-        let created_at = Utc::now().to_rfc3339();
-        let wf_id = format!("wfr-{}", &Uuid::new_v4().to_string()[..8]);
-        let model_label = req.model.clone().unwrap_or_else(|| req.name.clone());
-        let started = Instant::now();
-
         let local_out_dir = self.outputs_dir.join(&job_id);
         if let Err(err) = fs::create_dir_all(&local_out_dir) {
-            self.jobs
-                .finish_job(&job_id, "failed", Vec::new(), Some(err.to_string()));
+            drop(gpu_guard);
+            self.fail_job(
+                &node_name,
+                &job_id,
+                &wf_id,
+                &req,
+                &model_label,
+                &created_at,
+                started,
+                "failed",
+                err.to_string(),
+                true,
+            )
+            .await;
+            guard.disarm();
             return;
         }
         let _ = fs::write(local_out_dir.join("workflow.py"), &req.script);
@@ -1729,6 +1971,12 @@ impl WslRunner {
         .await;
 
         if let Err(err) = upload_res {
+            drop(gpu_guard);
+            let status = if *cancel_rx.borrow() {
+                "cancelled"
+            } else {
+                "failed"
+            };
             self.fail_job(
                 &node_name,
                 &job_id,
@@ -1737,9 +1985,12 @@ impl WslRunner {
                 &model_label,
                 &created_at,
                 started,
+                status,
                 err.to_string(),
+                true,
             )
             .await;
+            guard.disarm();
             return;
         }
 
@@ -1803,6 +2054,12 @@ impl WslRunner {
             Ok(c) => c,
             Err(err) => {
                 let _ = poller.stop().await;
+                drop(gpu_guard);
+                let status = if *cancel_rx.borrow() {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
                 self.fail_job(
                     &node_name,
                     &job_id,
@@ -1811,9 +2068,12 @@ impl WslRunner {
                     &model_label,
                     &created_at,
                     started,
+                    status,
                     err.to_string(),
+                    true,
                 )
                 .await;
+                guard.disarm();
                 return;
             }
         };
@@ -1855,16 +2115,33 @@ impl WslRunner {
         let timeout = Duration::from_secs(req.timeout_secs.max(30));
         let mut cancelled = false;
         let mut timed_out = false;
+        let mut cleanup_ok = true;
         let exit_status = tokio::select! {
             status = child.wait() => status.ok(),
-            _ = cancel_rx.changed() => { cancelled = true; let _ = child.kill().await; None }
-            _ = tokio::time::sleep(timeout) => { timed_out = true; let _ = child.kill().await; None }
+            _ = cancel_rx.changed() => {
+                cancelled = true;
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                None
+            }
+            _ = tokio::time::sleep(timeout) => {
+                timed_out = true;
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                None
+            }
         };
 
         let kill_cmd = format!(
             "if [ -f {remote_pid} ]; then PGID=$(cat {remote_pid}); kill -TERM -$PGID 2>/dev/null || true; sleep 1; kill -KILL -$PGID 2>/dev/null || true; fi"
         );
-        let _ = ssh_command(&host, 5, &kill_cmd).output().await;
+        let kill_ok = matches!(
+            ssh_command(&host, 5, &kill_cmd).output().await,
+            Ok(out) if out.status.success()
+        );
+        if cancelled || timed_out {
+            cleanup_ok = kill_ok;
+        }
 
         let _ = stdout_task.await;
         let _ = stderr_task.await;
@@ -1877,6 +2154,9 @@ impl WslRunner {
             300,
             60,
         );
+        if !cancelled && *cancel_rx.borrow() {
+            cancelled = true;
+        }
 
         let mut artifacts: Vec<String> = Vec::new();
         let mut primary_art: Option<String> = None;
@@ -1902,8 +2182,15 @@ impl WslRunner {
             .output()
             .await;
 
+        drop(gpu_guard);
+
         let elapsed = started.elapsed().as_secs_f64();
         let duration_ms = (elapsed * 1000.0) as i64;
+        if !cancelled && self.jobs.is_cancel_requested(&job_id) {
+            cancelled = true;
+            artifacts.clear();
+            primary_art = None;
+        }
         let (final_status, err_msg) = if cancelled {
             ("cancelled", Some("cancelled by user".to_string()))
         } else if timed_out {
@@ -1925,16 +2212,29 @@ impl WslRunner {
             )
         };
 
-        self.jobs
-            .finish_job(&job_id, final_status, artifacts.clone(), err_msg.clone());
         self.ledger
-            .record_job(JobRecord {
-                id: job_id.clone(),
-                modality: req.modality.clone(),
+            .record_workflow(WorkflowRecord {
+                id: wf_id,
+                job_id: job_id.clone(),
+                name: req.name.clone(),
                 node: node_name.clone(),
-                model: model_label,
+                script_source: req.script,
+                args_json: serde_json::to_string(&req.args).unwrap_or_else(|_| "[]".to_string()),
                 status: final_status.to_string(),
                 created_at: created_at.clone(),
+                duration_ms: Some(duration_ms),
+                artifact_dir: Some(local_out_dir.to_string_lossy().into_owned()),
+            })
+            .await;
+        if let Err(commit_err) = self
+            .ledger
+            .record_job_commit(JobRecord {
+                id: job_id.clone(),
+                modality: req.modality,
+                node: node_name,
+                model: model_label,
+                status: final_status.to_string(),
+                created_at,
                 finished_at: Some(Utc::now().to_rfc3339()),
                 duration_ms: Some(duration_ms),
                 ttft_ms: None,
@@ -1947,24 +2247,16 @@ impl WslRunner {
                 gpu_seconds: Some((elapsed * 100.0).round() / 100.0),
                 estimated_cu: None,
                 artifact_path: primary_art,
-                summary: Some(req.name.clone()),
-                error: err_msg,
+                summary: Some(req.name),
+                error: err_msg.clone(),
             })
-            .await;
-        self.ledger
-            .record_workflow(WorkflowRecord {
-                id: wf_id,
-                job_id,
-                name: req.name,
-                node: node_name,
-                script_source: req.script,
-                args_json: serde_json::to_string(&req.args).unwrap_or_else(|_| "[]".to_string()),
-                status: final_status.to_string(),
-                created_at,
-                duration_ms: Some(duration_ms),
-                artifact_dir: Some(local_out_dir.to_string_lossy().into_owned()),
-            })
-            .await;
+            .await
+        {
+            warn!(job_id, %commit_err, "failed to commit remote SSH workflow job record");
+        }
+        self.jobs
+            .finish_job_with_cleanup(&job_id, final_status, artifacts, err_msg, cleanup_ok);
+        guard.disarm();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1977,19 +2269,39 @@ impl WslRunner {
         model_label: &str,
         created_at: &str,
         started: Instant,
+        status: &str,
         error: String,
+        cleanup_ok: bool,
     ) {
-        warn!(job_id, node = node_name, %error, "remote SSH job failed");
-        self.jobs
-            .finish_job(job_id, "failed", Vec::new(), Some(error.clone()));
+        let effective_status = if status == "cancelled" || self.jobs.is_cancel_requested(job_id) {
+            "cancelled"
+        } else {
+            status
+        };
+        warn!(job_id, node = node_name, status = effective_status, %error, "remote SSH job finished unsuccessfully");
         let duration_ms = started.elapsed().as_millis() as i64;
         self.ledger
-            .record_job(JobRecord {
+            .record_workflow(WorkflowRecord {
+                id: wf_id.to_string(),
+                job_id: job_id.to_string(),
+                name: req.name.clone(),
+                node: node_name.to_string(),
+                script_source: req.script.clone(),
+                args_json: serde_json::to_string(&req.args).unwrap_or_else(|_| "[]".to_string()),
+                status: effective_status.to_string(),
+                created_at: created_at.to_string(),
+                duration_ms: Some(duration_ms),
+                artifact_dir: None,
+            })
+            .await;
+        if let Err(commit_err) = self
+            .ledger
+            .record_job_commit(JobRecord {
                 id: job_id.to_string(),
                 modality: req.modality.clone(),
                 node: node_name.to_string(),
                 model: model_label.to_string(),
-                status: "failed".to_string(),
+                status: effective_status.to_string(),
                 created_at: created_at.to_string(),
                 finished_at: Some(Utc::now().to_rfc3339()),
                 duration_ms: Some(duration_ms),
@@ -2004,23 +2316,19 @@ impl WslRunner {
                 estimated_cu: None,
                 artifact_path: None,
                 summary: Some(req.name.clone()),
-                error: Some(error),
+                error: Some(error.clone()),
             })
-            .await;
-        self.ledger
-            .record_workflow(WorkflowRecord {
-                id: wf_id.to_string(),
-                job_id: job_id.to_string(),
-                name: req.name.clone(),
-                node: node_name.to_string(),
-                script_source: req.script.clone(),
-                args_json: serde_json::to_string(&req.args).unwrap_or_else(|_| "[]".to_string()),
-                status: "failed".to_string(),
-                created_at: created_at.to_string(),
-                duration_ms: Some(duration_ms),
-                artifact_dir: None,
-            })
-            .await;
+            .await
+        {
+            warn!(job_id, %commit_err, "failed to commit failed remote SSH workflow job record");
+        }
+        self.jobs.finish_job_with_cleanup(
+            job_id,
+            effective_status,
+            Vec::new(),
+            Some(error),
+            cleanup_ok,
+        );
     }
 }
 
@@ -2112,6 +2420,190 @@ mod tests {
             "primary TelemetryHub must be updated to reachable=false on SSH probe failure"
         );
         assert!(cached.updated_at.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wsl_early_return_queued_cancel_and_mkdir_failure_commit_to_ledger() {
+        let dir = std::env::temp_dir().join(format!("mira-wsl-early-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.nodes.insert(
+            "wsl_cuda".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: KIND_REMOTE_SSH.to_string(),
+                ssh_host: Some("mira_no_such_user@127.0.0.1".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let telemetry = TelemetryHub::new(arbiter, Arc::clone(&ledger), true, false);
+        let jobs = JobRegistry::new();
+        let runner = WslRunner::new(
+            Arc::new(RwLock::new(cfg)),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            telemetry,
+        );
+
+        // Hold per-node GPU lock so both warm media and workflow jobs queue and cancel deterministically.
+        let gpu_lock = runner.node_gpu_lock("wsl_cuda");
+        let held = gpu_lock.lock().await;
+
+        let img_id = runner
+            .spawn_image_job_on_node(
+                Some("wsl_cuda"),
+                crate::wsl::ImageGenRequest {
+                    prompt: "queued cancel image".into(),
+                    node: Some("wsl_cuda".into()),
+                    negative_prompt: None,
+                    model: Some("Tongyi-MAI/Z-Image-Turbo".into()),
+                    width: Some(512),
+                    height: Some(512),
+                    explicit_size: None,
+                    steps: Some(4),
+                    guidance: Some(0.0),
+                    seed: None,
+                    lora: None,
+                    lora_scale: 1.0,
+                    input_image_base64: None,
+                    input_images_base64: Vec::new(),
+                    strength: None,
+                    encoder: None,
+                    response_format: None,
+                    sync: None,
+                },
+            )
+            .unwrap();
+        let wf_id = runner
+            .spawn_workflow_job_on_node(
+                Some("wsl_cuda"),
+                crate::wsl::WorkflowRunRequest {
+                    name: "queued-wf".into(),
+                    script: "print('hi')".into(),
+                    node: Some("wsl_cuda".into()),
+                    args: Vec::new(),
+                    input_files: Vec::new(),
+                    modality: "workflow".into(),
+                    model: None,
+                    timeout_secs: 60,
+                },
+            )
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(jobs.cancel_job(&img_id));
+        assert!(jobs.cancel_job(&wf_id));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let done_img = jobs
+                .get(&img_id)
+                .is_some_and(|j| crate::jobs::is_terminal_status(&j.status));
+            let done_wf = jobs
+                .get(&wf_id)
+                .is_some_and(|j| crate::jobs::is_terminal_status(&j.status));
+            if done_img && done_wf {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(jobs.get(&img_id).unwrap().status, "cancelled");
+        assert_eq!(jobs.get(&wf_id).unwrap().status, "cancelled");
+        assert_eq!(
+            ledger
+                .get_job(&img_id)
+                .unwrap()
+                .expect("warm media queued cancel must commit to SQLite")
+                .status,
+            "cancelled"
+        );
+        assert_eq!(
+            ledger
+                .get_job(&wf_id)
+                .unwrap()
+                .expect("workflow queued cancel must commit to SQLite")
+                .status,
+            "cancelled"
+        );
+
+        drop(held);
+
+        // Also test create_dir_all failure (outputs_dir is a regular file) for warm media
+        let blocker_file = dir.join("not-a-dir");
+        fs::write(&blocker_file, b"file").unwrap();
+        let mut cfg2 = MiraConfig::default();
+        cfg2.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg2.storage.outputs_dir = blocker_file.to_string_lossy().into_owned();
+        cfg2.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg2.nodes.insert(
+            "wsl_cuda".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: KIND_REMOTE_SSH.to_string(),
+                ssh_host: Some("mira_no_such_user@127.0.0.1".to_string()),
+                ..Default::default()
+            },
+        );
+        let arbiter2 = Arbiter::new(cfg2.llm.clone());
+        let telemetry2 = TelemetryHub::new(arbiter2, Arc::clone(&ledger), true, false);
+        let runner2 = WslRunner::new(
+            Arc::new(RwLock::new(cfg2)),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            telemetry2,
+        );
+        let img_fail_id = runner2
+            .spawn_image_job_on_node(
+                Some("wsl_cuda"),
+                crate::wsl::ImageGenRequest {
+                    prompt: "mkdir fail image".into(),
+                    node: Some("wsl_cuda".into()),
+                    negative_prompt: None,
+                    model: Some("Tongyi-MAI/Z-Image-Turbo".into()),
+                    width: Some(512),
+                    height: Some(512),
+                    explicit_size: None,
+                    steps: Some(4),
+                    guidance: Some(0.0),
+                    seed: None,
+                    lora: None,
+                    lora_scale: 1.0,
+                    input_image_base64: None,
+                    input_images_base64: Vec::new(),
+                    strength: None,
+                    encoder: None,
+                    response_format: None,
+                    sync: None,
+                },
+            )
+            .unwrap();
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline2 {
+            if jobs
+                .get(&img_fail_id)
+                .is_some_and(|j| crate::jobs::is_terminal_status(&j.status))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(jobs.get(&img_fail_id).unwrap().status, "failed");
+        assert_eq!(
+            ledger
+                .get_job(&img_fail_id)
+                .unwrap()
+                .expect("warm media create_dir_all failure must commit to SQLite")
+                .status,
+            "failed"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

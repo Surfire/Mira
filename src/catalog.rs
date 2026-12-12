@@ -1220,6 +1220,49 @@ pub fn spawn_mac_download_job(
     tokio::spawn(async move {
         let created_at = Utc::now().to_rfc3339();
         let started = Instant::now();
+        let mut guard = crate::jobs::JobTaskGuard::new(
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            job_id_bg.clone(),
+            "download".to_string(),
+            "mac_local".to_string(),
+            repo_or_url.clone(),
+            created_at.clone(),
+            started,
+        );
+        if *cancel_rx.borrow() {
+            let err = Some("cancelled by user".to_string());
+            if let Err(commit_err) = ledger
+                .record_job_commit(JobRecord {
+                    id: job_id_bg.clone(),
+                    modality: "download".to_string(),
+                    node: "mac_local".to_string(),
+                    model: repo_or_url.clone(),
+                    status: "cancelled".to_string(),
+                    created_at,
+                    finished_at: Some(Utc::now().to_rfc3339()),
+                    duration_ms: Some(started.elapsed().as_millis() as i64),
+                    ttft_ms: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    tok_per_sec: None,
+                    rtf: None,
+                    peak_vram_mb: None,
+                    avg_power_w: None,
+                    gpu_seconds: None,
+                    estimated_cu: None,
+                    artifact_path: None,
+                    summary: Some("mac-download".to_string()),
+                    error: err.clone(),
+                })
+                .await
+            {
+                tracing::warn!(job_id = %job_id_bg, %commit_err, "failed to commit cancelled Mac download job");
+            }
+            jobs.finish_job_with_cleanup(&job_id_bg, "cancelled", Vec::new(), err, true);
+            guard.disarm();
+            return;
+        }
         jobs.set_progress(
             &job_id_bg,
             5.0,
@@ -1331,7 +1374,35 @@ if not used_ms:
             Ok(c) => c,
             Err(err) => {
                 let msg = format!("failed to launch local download process: {err}");
-                jobs.finish_job(&job_id_bg, "failed", Vec::new(), Some(msg));
+                if let Err(commit_err) = ledger
+                    .record_job_commit(JobRecord {
+                        id: job_id_bg.clone(),
+                        modality: "download".to_string(),
+                        node: "mac_local".to_string(),
+                        model: repo_or_url.clone(),
+                        status: "failed".to_string(),
+                        created_at,
+                        finished_at: Some(Utc::now().to_rfc3339()),
+                        duration_ms: Some(started.elapsed().as_millis() as i64),
+                        ttft_ms: None,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        tok_per_sec: None,
+                        rtf: None,
+                        peak_vram_mb: None,
+                        avg_power_w: None,
+                        gpu_seconds: None,
+                        estimated_cu: None,
+                        artifact_path: None,
+                        summary: Some("mac-download".to_string()),
+                        error: Some(msg.clone()),
+                    })
+                    .await
+                {
+                    tracing::warn!(job_id = %job_id_bg, %commit_err, "failed to commit Mac download spawn failure");
+                }
+                jobs.finish_job_with_cleanup(&job_id_bg, "failed", Vec::new(), Some(msg), true);
+                guard.disarm();
                 return;
             }
         };
@@ -1376,16 +1447,21 @@ if not used_ms:
         });
 
         let mut cancelled = false;
+        let mut cleanup_ok = true;
         let exit_ok = tokio::select! {
             st = child.wait() => st.map(|s| s.success()).unwrap_or(false),
             _ = cancel_rx.changed() => {
                 cancelled = true;
                 crate::arbiter::terminate_process_group(&mut child).await;
+                cleanup_ok = matches!(child.try_wait(), Ok(Some(_)));
                 false
             }
         };
         let _ = t_out.await;
         let _ = t_err.await;
+        if !cancelled && *cancel_rx.borrow() {
+            cancelled = true;
+        }
 
         let (status, err) = if cancelled {
             (
@@ -1400,14 +1476,13 @@ if not used_ms:
                 Some("local Mac model download failed".to_string()),
             )
         };
-        jobs.finish_job(&job_id_bg, &status, Vec::new(), err.clone());
-        ledger
-            .record_job(JobRecord {
-                id: job_id_bg,
+        if let Err(commit_err) = ledger
+            .record_job_commit(JobRecord {
+                id: job_id_bg.clone(),
                 modality: "download".to_string(),
                 node: "mac_local".to_string(),
                 model: repo_or_url,
-                status,
+                status: status.clone(),
                 created_at,
                 finished_at: Some(Utc::now().to_rfc3339()),
                 duration_ms: Some(started.elapsed().as_millis() as i64),
@@ -1422,9 +1497,14 @@ if not used_ms:
                 estimated_cu: None,
                 artifact_path: None,
                 summary: Some("mac-download".to_string()),
-                error: err,
+                error: err.clone(),
             })
-            .await;
+            .await
+        {
+            tracing::warn!(job_id = %job_id_bg, %commit_err, "failed to commit Mac download job record");
+        }
+        jobs.finish_job_with_cleanup(&job_id_bg, &status, Vec::new(), err, cleanup_ok);
+        guard.disarm();
     });
 
     Ok(job_id)

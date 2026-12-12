@@ -156,6 +156,10 @@ pub struct OverviewLedgerBundle {
 
 enum LedgerCmd {
     UpsertJob(Box<JobRecord>),
+    UpsertJobCommit(
+        Box<JobRecord>,
+        tokio::sync::oneshot::Sender<Result<(), String>>,
+    ),
     UpsertWorkflow(Box<WorkflowRecord>),
     RecordTelemetry(TelemetrySample),
     DeleteJob(String, Option<tokio::sync::oneshot::Sender<()>>),
@@ -183,7 +187,7 @@ impl Ledger {
         if reconciled > 0 {
             tracing::info!(
                 reconciled,
-                "reconciled stale running/queued jobs after daemon restart"
+                "reconciled stale running/queued/cancelling jobs after daemon restart"
             );
         }
 
@@ -201,6 +205,15 @@ impl Ledger {
                 while let Some(cmd) = rx.blocking_recv() {
                     let res = match cmd {
                         LedgerCmd::UpsertJob(job) => upsert_job(&write_conn, &job),
+                        LedgerCmd::UpsertJobCommit(job, ack) => {
+                            let r = upsert_job(&write_conn, &job);
+                            let ack_res = match &r {
+                                Ok(()) => Ok(()),
+                                Err(err) => Err(err.to_string()),
+                            };
+                            let _ = ack.send(ack_res);
+                            r
+                        }
                         LedgerCmd::UpsertWorkflow(wf) => upsert_workflow(&write_conn, &wf),
                         LedgerCmd::RecordTelemetry(sample) => {
                             let r = record_sample(&write_conn, &sample);
@@ -254,6 +267,20 @@ impl Ledger {
 
     pub async fn record_job(&self, job: JobRecord) {
         let _ = self.tx.send(LedgerCmd::UpsertJob(Box::new(job))).await;
+    }
+
+    /// Durable job commit for async media/workflow lifecycle transitions.
+    /// Awaits SQLite writer confirmation outside any `JobRegistry` lock; never use on LLM streaming hot path.
+    pub async fn record_job_commit(&self, job: JobRecord) -> Result<()> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(LedgerCmd::UpsertJobCommit(Box::new(job), ack_tx))
+            .await
+            .map_err(|_| anyhow::anyhow!("ledger writer channel closed"))?;
+        let res = ack_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("ledger writer dropped commit acknowledgment"))?;
+        res.map_err(|msg| anyhow::anyhow!("ledger job commit failed: {msg}"))
     }
 
     pub async fn record_workflow(&self, wf: WorkflowRecord) {
@@ -838,7 +865,7 @@ fn reconcile_interrupted_jobs(conn: &Connection) -> Result<usize> {
          SET status = 'cancelled',
              finished_at = COALESCE(finished_at, ?1),
              error = COALESCE(NULLIF(error, ''), 'interrupted by daemon restart')
-         WHERE status IN ('running', 'queued')",
+         WHERE status IN ('running', 'queued', 'cancelling')",
         params![now],
     )?;
     Ok(updated)
@@ -1662,6 +1689,132 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+    }
+
+    #[tokio::test]
+    async fn record_job_commit_is_durable_before_returning() {
+        let tmp = std::env::temp_dir().join(format!("mira-commit-{}.db", uuid::Uuid::new_v4()));
+        let ledger = Ledger::open(&tmp).unwrap();
+        let now = Utc::now().to_rfc3339();
+        ledger
+            .record_job_commit(JobRecord {
+                id: "img-commit-1".into(),
+                modality: "image".into(),
+                node: "wsl_cuda".into(),
+                model: "flux".into(),
+                status: "succeeded".into(),
+                created_at: now.clone(),
+                finished_at: Some(now),
+                duration_ms: Some(1234),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: Some(1.2),
+                estimated_cu: None,
+                artifact_path: Some("/api/artifacts/img-commit-1/output.png".into()),
+                summary: Some("warm-wsl".into()),
+                error: None,
+            })
+            .await
+            .expect("commit must succeed");
+
+        // Must be immediately readable without shutdown() or sleep
+        let row = ledger
+            .get_job("img-commit-1")
+            .unwrap()
+            .expect("committed job must be immediately visible");
+        assert_eq!(row.status, "succeeded");
+        assert_eq!(
+            row.artifact_path.as_deref(),
+            Some("/api/artifacts/img-commit-1/output.png")
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_interrupted_jobs_handles_cancelling_and_preserves_artifacts() {
+        let tmp = std::env::temp_dir().join(format!("mira-reconcile-{}.db", uuid::Uuid::new_v4()));
+        {
+            let ledger = Ledger::open(&tmp).unwrap();
+            let now = Utc::now().to_rfc3339();
+            for (id, status, art) in [
+                ("j-run", "running", None),
+                ("j-q", "queued", None),
+                (
+                    "j-canc",
+                    "cancelling",
+                    Some("/api/artifacts/j-canc/partial.png"),
+                ),
+                ("j-ok", "succeeded", Some("/api/artifacts/j-ok/out.png")),
+            ] {
+                ledger
+                    .record_job_commit(JobRecord {
+                        id: id.into(),
+                        modality: "image".into(),
+                        node: "mac_local".into(),
+                        model: "m".into(),
+                        status: status.into(),
+                        created_at: now.clone(),
+                        finished_at: if status == "succeeded" {
+                            Some(now.clone())
+                        } else {
+                            None
+                        },
+                        duration_ms: None,
+                        ttft_ms: None,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        tok_per_sec: None,
+                        rtf: None,
+                        peak_vram_mb: None,
+                        avg_power_w: None,
+                        gpu_seconds: None,
+                        estimated_cu: None,
+                        artifact_path: art.map(ToString::to_string),
+                        summary: None,
+                        error: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+            ledger.shutdown().await;
+        }
+
+        // Reopen simulates daemon restart
+        let reopened = Ledger::open(&tmp).unwrap();
+        for id in ["j-run", "j-q", "j-canc"] {
+            let row = reopened.get_job(id).unwrap().unwrap();
+            assert_eq!(row.status, "cancelled", "{id} must reconcile to cancelled");
+            assert!(row.finished_at.is_some());
+            assert_eq!(row.error.as_deref(), Some("interrupted by daemon restart"));
+        }
+        assert_eq!(
+            reopened
+                .get_job("j-canc")
+                .unwrap()
+                .unwrap()
+                .artifact_path
+                .as_deref(),
+            Some("/api/artifacts/j-canc/partial.png"),
+            "reconcile must preserve any existing artifact_path"
+        );
+        let ok = reopened.get_job("j-ok").unwrap().unwrap();
+        assert_eq!(ok.status, "succeeded");
+        assert_eq!(
+            ok.artifact_path.as_deref(),
+            Some("/api/artifacts/j-ok/out.png")
         );
 
         let _ = std::fs::remove_file(&tmp);

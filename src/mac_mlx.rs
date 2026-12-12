@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::arbiter::{Arbiter, terminate_process_group};
 use crate::config::{MiraConfig, expand_tilde, parse_duration_secs};
-use crate::jobs::JobRegistry;
+use crate::jobs::{JobRegistry, JobTaskGuard};
 use crate::ledger::{JobRecord, Ledger};
 use crate::nodes::MAC_LOCAL_ID;
 
@@ -129,8 +129,9 @@ impl MacMlxRunner {
         Ok(listener.local_addr()?.port())
     }
 
-    async fn kill_warm_worker(&self) {
+    async fn kill_warm_worker(&self) -> bool {
         let worker = self.warm_worker.lock().await.take();
+        let mut ok = true;
         if let Some(mut w) = worker {
             let _ = self
                 .http
@@ -139,8 +140,12 @@ impl MacMlxRunner {
                 .send()
                 .await;
             terminate_process_group(&mut w.child).await;
+            if !matches!(w.child.try_wait(), Ok(Some(_))) {
+                ok = false;
+            }
         }
         *self.active_pgid.lock().unwrap() = None;
+        ok
     }
 
     pub async fn shutdown(&self) {
@@ -480,37 +485,185 @@ impl MacMlxRunner {
         self.jobs.push_log(job_id, line.to_string());
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_job(
+        &self,
+        job_id: &str,
+        task: &MacMlxTask,
+        created_at: &str,
+        started: Instant,
+        final_status: &str,
+        artifacts: Vec<String>,
+        primary_art: Option<String>,
+        err_msg: Option<String>,
+        cleanup_ok: bool,
+    ) {
+        let elapsed = started.elapsed().as_secs_f64();
+        let cancelled_late = final_status != "cancelled" && self.jobs.is_cancel_requested(job_id);
+        let (effective_status, effective_artifacts, effective_primary, effective_err) =
+            if cancelled_late {
+                (
+                    "cancelled",
+                    Vec::new(),
+                    None,
+                    err_msg.or_else(|| Some("cancelled by user".to_string())),
+                )
+            } else {
+                (final_status, artifacts, primary_art, err_msg)
+            };
+
+        info!(
+            job_id,
+            modality = %task.modality,
+            status = effective_status,
+            elapsed_s = elapsed,
+            cleanup_ok,
+            "Mac MLX job finished"
+        );
+        if let Err(err) = self
+            .ledger
+            .record_job_commit(JobRecord {
+                id: job_id.to_string(),
+                modality: task.modality.clone(),
+                node: "mac_local".to_string(),
+                model: task.model.clone(),
+                status: effective_status.to_string(),
+                created_at: created_at.to_string(),
+                finished_at: Some(Utc::now().to_rfc3339()),
+                duration_ms: Some((elapsed * 1000.0) as i64),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: Some((elapsed * 100.0).round() / 100.0),
+                estimated_cu: None,
+                artifact_path: effective_primary,
+                summary: Some("mac-mlx".to_string()),
+                error: effective_err.clone(),
+            })
+            .await
+        {
+            warn!(job_id, %err, "failed to commit Mac MLX job record to ledger");
+        }
+        self.jobs.finish_job_with_cleanup(
+            job_id,
+            effective_status,
+            effective_artifacts,
+            effective_err,
+            cleanup_ok,
+        );
+    }
+
     async fn execute(
         self: Arc<Self>,
         job_id: String,
         task: MacMlxTask,
         mut cancel_rx: tokio::sync::watch::Receiver<bool>,
     ) {
-        self.jobs.set_progress(
-            &job_id,
-            1.0,
-            "waiting for Apple Silicon MLX slot".to_string(),
+        let created_at = Utc::now().to_rfc3339();
+        let started = Instant::now();
+        let mut guard = JobTaskGuard::new(
+            Arc::clone(&self.jobs),
+            Arc::clone(&self.ledger),
+            job_id.clone(),
+            task.modality.clone(),
+            "mac_local".to_string(),
+            task.model.clone(),
+            created_at.clone(),
+            started,
         );
-        let _guard = tokio::select! {
+
+        if *cancel_rx.borrow() {
+            self.finalize_job(
+                &job_id,
+                &task,
+                &created_at,
+                started,
+                "cancelled",
+                Vec::new(),
+                None,
+                Some("cancelled while queued".to_string()),
+                true,
+            )
+            .await;
+            guard.disarm();
+            return;
+        }
+        if self.mlx_lock.try_lock().is_err() {
+            self.jobs.set_status(
+                &job_id,
+                "queued",
+                "waiting for Apple Silicon MLX slot".to_string(),
+            );
+        } else {
+            self.jobs.set_progress(
+                &job_id,
+                1.0,
+                "waiting for Apple Silicon MLX slot".to_string(),
+            );
+        }
+        let mlx_guard = tokio::select! {
             g = self.mlx_lock.lock() => g,
             _ = cancel_rx.changed() => {
-                self.jobs.finish_job(
+                self.finalize_job(
                     &job_id,
+                    &task,
+                    &created_at,
+                    started,
                     "cancelled",
                     Vec::new(),
+                    None,
                     Some("cancelled while queued".to_string()),
-                );
+                    true,
+                )
+                .await;
+                guard.disarm();
                 return;
             }
         };
+        if *cancel_rx.borrow() {
+            drop(mlx_guard);
+            self.finalize_job(
+                &job_id,
+                &task,
+                &created_at,
+                started,
+                "cancelled",
+                Vec::new(),
+                None,
+                Some("cancelled by user".to_string()),
+                true,
+            )
+            .await;
+            guard.disarm();
+            return;
+        }
+        self.jobs.set_status(
+            &job_id,
+            "running",
+            "preparing Apple Silicon MLX runtime".to_string(),
+        );
 
-        let created_at = Utc::now().to_rfc3339();
-        let started = Instant::now();
         let (workers_dir, outputs_dir, hf_endpoint, idle_ttl) = self.runtime_paths();
         let out_dir = outputs_dir.join(&job_id);
         if let Err(err) = fs::create_dir_all(&out_dir) {
-            self.jobs
-                .finish_job(&job_id, "failed", Vec::new(), Some(err.to_string()));
+            drop(mlx_guard);
+            self.finalize_job(
+                &job_id,
+                &task,
+                &created_at,
+                started,
+                "failed",
+                Vec::new(),
+                None,
+                Some(err.to_string()),
+                true,
+            )
+            .await;
+            guard.disarm();
             return;
         }
         let _ = fs::create_dir_all(&self.cache_dir);
@@ -565,6 +718,7 @@ impl MacMlxRunner {
         let mut cancelled = false;
         let mut timed_out = false;
         let mut done_ok = false;
+        let mut cleanup_ok = true;
         let mut run_err: Option<String> = None;
 
         // Try warm worker, with one automatic restart fallback if worker exited right before POST /run
@@ -596,12 +750,12 @@ impl MacMlxRunner {
                 res = self.http.post(&url).json(&payload).send() => Some(res),
                 _ = cancel_rx.changed() => {
                     cancelled = true;
-                    self.kill_warm_worker().await;
+                    cleanup_ok = self.kill_warm_worker().await;
                     None
                 }
                 _ = tokio::time::sleep_until(deadline) => {
                     timed_out = true;
-                    self.kill_warm_worker().await;
+                    cleanup_ok = self.kill_warm_worker().await;
                     None
                 }
             };
@@ -615,7 +769,7 @@ impl MacMlxRunner {
                 Err(err) => {
                     if attempt == 0 {
                         warn!(job_id, %err, "warm Mac MLX worker disconnected; restarting once");
-                        self.kill_warm_worker().await;
+                        let _ = self.kill_warm_worker().await;
                         continue 'attempt;
                     }
                     run_err = Some(format!("warm Mac MLX worker request failed: {err}"));
@@ -636,12 +790,12 @@ impl MacMlxRunner {
                     c = resp.chunk() => Some(c),
                     _ = cancel_rx.changed() => {
                         cancelled = true;
-                        self.kill_warm_worker().await;
+                        cleanup_ok = self.kill_warm_worker().await;
                         None
                     }
                     _ = tokio::time::sleep_until(deadline) => {
                         timed_out = true;
-                        self.kill_warm_worker().await;
+                        cleanup_ok = self.kill_warm_worker().await;
                         None
                     }
                 };
@@ -670,7 +824,7 @@ impl MacMlxRunner {
                     }
                     Err(err) => {
                         run_err = Some(format!("Mac MLX stream error: {err}"));
-                        self.kill_warm_worker().await;
+                        cleanup_ok = self.kill_warm_worker().await;
                         break;
                     }
                 }
@@ -678,6 +832,11 @@ impl MacMlxRunner {
             break 'attempt;
         }
 
+        drop(mlx_guard);
+
+        if !cancelled && *cancel_rx.borrow() {
+            cancelled = true;
+        }
         let mut succeeded = !cancelled && !timed_out && done_ok && run_err.is_none();
         let (artifacts, primary_art) = if succeeded {
             crate::gateway::artifacts::collect_job_artifacts(&job_id, &task.modality, &out_dir)
@@ -692,7 +851,6 @@ impl MacMlxRunner {
             ));
         }
 
-        let elapsed = started.elapsed().as_secs_f64();
         let (final_status, err_msg) = if cancelled {
             ("cancelled", Some("cancelled by user".to_string()))
         } else if timed_out {
@@ -709,39 +867,19 @@ impl MacMlxRunner {
             )
         };
 
-        info!(
-            job_id,
-            modality = %task.modality,
-            status = final_status,
-            elapsed_s = elapsed,
-            "Mac MLX job finished"
-        );
-        self.jobs
-            .finish_job(&job_id, final_status, artifacts.clone(), err_msg.clone());
-        self.ledger
-            .record_job(JobRecord {
-                id: job_id,
-                modality: task.modality,
-                node: "mac_local".to_string(),
-                model: task.model,
-                status: final_status.to_string(),
-                created_at,
-                finished_at: Some(Utc::now().to_rfc3339()),
-                duration_ms: Some((elapsed * 1000.0) as i64),
-                ttft_ms: None,
-                prompt_tokens: None,
-                completion_tokens: None,
-                tok_per_sec: None,
-                rtf: None,
-                peak_vram_mb: None,
-                avg_power_w: None,
-                gpu_seconds: Some((elapsed * 100.0).round() / 100.0),
-                estimated_cu: None,
-                artifact_path: primary_art,
-                summary: Some("mac-mlx".to_string()),
-                error: err_msg,
-            })
-            .await;
+        self.finalize_job(
+            &job_id,
+            &task,
+            &created_at,
+            started,
+            final_status,
+            artifacts,
+            primary_art,
+            err_msg,
+            cleanup_ok,
+        )
+        .await;
+        guard.disarm();
     }
 }
 
@@ -862,5 +1000,100 @@ mod tests {
         assert_eq!(payload["steps"], 25);
         assert_eq!(payload["seed"], 42);
         assert_eq!(payload["out_dir"], "/tmp/mira-out");
+    }
+
+    #[tokio::test]
+    async fn early_return_queued_cancel_and_mkdir_failure_commit_before_finish() {
+        let dir = std::env::temp_dir().join(format!("mira-mac-early-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let jobs = JobRegistry::new();
+        let cfg_arc = Arc::new(RwLock::new(cfg));
+        let runner = MacMlxRunner::new(
+            Arc::clone(&cfg_arc),
+            arbiter,
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+        );
+
+        // 1. Queued cancel while mlx_lock is held must commit "cancelled" to SQLite before finish_job
+        let held = runner.mlx_lock.lock().await;
+        let jid1 = runner
+            .spawn_music_job(MusicGenRequest {
+                prompt: "lo-fi".into(),
+                lyrics: None,
+                instrumental: true,
+                model: None,
+                duration_sec: 10,
+                steps: 10,
+                seed: Some(1),
+            })
+            .unwrap();
+        let mut ev_rx = jobs.subscribe(&jid1).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(jobs.cancel_job(&jid1));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), ev_rx.recv()).await
+                && (ev.kind == "done" || ev.kind == "error")
+            {
+                break;
+            }
+            if jobs
+                .get(&jid1)
+                .is_some_and(|j| crate::jobs::is_terminal_status(&j.status))
+            {
+                break;
+            }
+        }
+        assert_eq!(jobs.get(&jid1).unwrap().status, "cancelled");
+        let db1 = ledger
+            .get_job(&jid1)
+            .unwrap()
+            .expect("queued cancel must commit to SQLite before notifying finish");
+        assert_eq!(db1.status, "cancelled");
+        drop(held);
+
+        // 2. create_dir_all failure (outputs_dir points to a regular file) must commit "failed"
+        let blocker_file = dir.join("not-a-dir");
+        fs::write(&blocker_file, b"file").unwrap();
+        cfg_arc.write().unwrap().storage.outputs_dir = blocker_file.to_string_lossy().into_owned();
+
+        let jid2 = runner
+            .spawn_music_job(MusicGenRequest {
+                prompt: "mkdir fail".into(),
+                lyrics: None,
+                instrumental: true,
+                model: None,
+                duration_sec: 10,
+                steps: 10,
+                seed: Some(2),
+            })
+            .unwrap();
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline2 {
+            if jobs
+                .get(&jid2)
+                .is_some_and(|j| crate::jobs::is_terminal_status(&j.status))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(jobs.get(&jid2).unwrap().status, "failed");
+        let db2 = ledger
+            .get_job(&jid2)
+            .unwrap()
+            .expect("create_dir_all failure must commit to SQLite");
+        assert_eq!(db2.status, "failed");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

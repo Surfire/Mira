@@ -15,6 +15,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::expand_tilde;
+use crate::jobs::JobTaskGuard;
 use crate::ledger::JobRecord;
 use crate::wsl::{ImageGenRequest, VideoGenRequest};
 
@@ -122,13 +123,16 @@ pub(crate) fn find_declarative_workflow_endpoint(
 
 impl ColabClient {
     /// Best-effort interrupt of any active ComfyUI prompt on Colab.
-    async fn interrupt_comfy(&self, base: &str) {
-        let _ = self
-            .http
-            .post(format!("{base}/interrupt"))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await;
+    /// Returns `true` when the remote ComfyUI endpoint confirmed the interrupt.
+    async fn interrupt_comfy(&self, base: &str) -> bool {
+        matches!(
+            self.http
+                .post(format!("{base}/interrupt"))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await,
+            Ok(resp) if resp.status().is_success()
+        )
     }
 
     /// Auto-wake Colab VM if sleeping, free VLM VRAM if occupied, ensure workflow weights are fetched
@@ -464,6 +468,7 @@ impl ColabClient {
 
     /// Prefer declarative `/_gate/profiles` workflow execution when advertised by Gate;
     /// returns `Ok(None)` when Gate does not advertise declarative dispatch (clean fallback to `comfy_graph.rs`).
+    #[allow(clippy::too_many_arguments)]
     async fn try_declarative_profile_dispatch(
         &self,
         base: &str,
@@ -472,6 +477,7 @@ impl ColabClient {
         params: &serde_json::Value,
         timeout: Duration,
         cancel_rx: &mut watch::Receiver<bool>,
+        cleanup_ok: &mut bool,
     ) -> Result<Option<(String, Vec<u8>)>> {
         if *cancel_rx.borrow() {
             return Err(anyhow!("cancelled by user"));
@@ -522,7 +528,7 @@ impl ColabClient {
                 .timeout(timeout)
                 .send() => r,
             _ = cancel_rx.changed() => {
-                self.interrupt_comfy(base).await;
+                *cleanup_ok = self.interrupt_comfy(base).await;
                 return Err(anyhow!("cancelled by user"));
             }
         };
@@ -550,7 +556,7 @@ impl ColabClient {
             let bytes = tokio::select! {
                 b = resp.bytes() => b.context("failed to read declarative workflow media bytes")?.to_vec(),
                 _ = cancel_rx.changed() => {
-                    self.interrupt_comfy(base).await;
+                    *cleanup_ok = self.interrupt_comfy(base).await;
                     return Err(anyhow!("cancelled by user"));
                 }
             };
@@ -563,7 +569,7 @@ impl ColabClient {
         let json = tokio::select! {
             j = resp.json::<serde_json::Value>() => j.context("invalid JSON from declarative workflow endpoint")?,
             _ = cancel_rx.changed() => {
-                self.interrupt_comfy(base).await;
+                *cleanup_ok = self.interrupt_comfy(base).await;
                 return Err(anyhow!("cancelled by user"));
             }
         };
@@ -652,6 +658,7 @@ impl ColabClient {
         expected_ext: &str,
         timeout: Duration,
         cancel_rx: &mut watch::Receiver<bool>,
+        cleanup_ok: &mut bool,
     ) -> Result<(String, Vec<u8>, String)> {
         let prompt_id = Uuid::new_v4().to_string();
         let submit_payload = serde_json::json!({
@@ -684,11 +691,11 @@ impl ColabClient {
         let mut consecutive_errors: u32 = 0;
         let record = loop {
             if *cancel_rx.borrow() {
-                self.interrupt_comfy(base).await;
+                *cleanup_ok = self.interrupt_comfy(base).await;
                 return Err(anyhow!("cancelled by user"));
             }
             if Instant::now() >= deadline {
-                self.interrupt_comfy(base).await;
+                *cleanup_ok = self.interrupt_comfy(base).await;
                 return Err(anyhow!(
                     "Colab ComfyUI prompt {prompt_id} timed out after {}s",
                     timeout.as_secs()
@@ -747,7 +754,7 @@ impl ColabClient {
             tokio::select! {
                 _ = tokio::time::sleep(self.poll_interval) => {}
                 _ = cancel_rx.changed() => {
-                    self.interrupt_comfy(base).await;
+                    *cleanup_ok = self.interrupt_comfy(base).await;
                     return Err(anyhow!("cancelled by user"));
                 }
             }
@@ -903,7 +910,18 @@ impl ColabClient {
         mut cancel_rx: watch::Receiver<bool>,
     ) {
         let created_at = Utc::now().to_rfc3339();
+        let task_started = Instant::now();
         let modality = req.modality();
+        let mut guard = JobTaskGuard::new(
+            Arc::clone(&self.jobs),
+            Arc::clone(&self.ledger),
+            job_id.clone(),
+            modality.to_string(),
+            node_id.clone(),
+            model.clone(),
+            created_at.clone(),
+            task_started,
+        );
         if *cancel_rx.borrow() {
             self.finalize_media_job(
                 node_id,
@@ -911,11 +929,13 @@ impl ColabClient {
                 modality.to_string(),
                 model,
                 created_at,
-                Instant::now(),
+                task_started,
                 Err(anyhow!("cancelled while queued")),
+                true,
                 true,
             )
             .await;
+            guard.disarm();
             return;
         }
         let gpu_lease = self.gpu_lease_for(&node_id);
@@ -923,7 +943,7 @@ impl ColabClient {
             self.jobs
                 .set_status(&job_id, "queued", format!("queued for {node_id} GPU slot"));
         }
-        let _gpu_guard = tokio::select! {
+        let gpu_guard = tokio::select! {
             g = gpu_lease.write_owned() => g,
             _ = cancel_rx.changed() => {
                 self.finalize_media_job(
@@ -932,14 +952,33 @@ impl ColabClient {
                     modality.to_string(),
                     model,
                     created_at,
-                    Instant::now(),
+                    task_started,
                     Err(anyhow!("cancelled while queued")),
+                    true,
                     true,
                 )
                 .await;
+                guard.disarm();
                 return;
             }
         };
+        if *cancel_rx.borrow() {
+            drop(gpu_guard);
+            self.finalize_media_job(
+                node_id,
+                job_id,
+                modality.to_string(),
+                model,
+                created_at,
+                task_started,
+                Err(anyhow!("cancelled by user")),
+                true,
+                true,
+            )
+            .await;
+            guard.disarm();
+            return;
+        }
         self.jobs.set_status(
             &job_id,
             "running",
@@ -952,6 +991,7 @@ impl ColabClient {
         let artifact_name = req.artifact_name();
         let expected_ext = req.expected_ext();
         let timeout = req.timeout();
+        let mut cleanup_ok = true;
 
         let result: Result<(String, serde_json::Value, Vec<String>)> = async {
             tokio::fs::create_dir_all(&local_out_dir)
@@ -1132,6 +1172,7 @@ impl ColabClient {
                     &declarative_payload,
                     timeout,
                     &mut cancel_rx,
+                    &mut cleanup_ok,
                 )
                 .await?
             {
@@ -1146,6 +1187,7 @@ impl ColabClient {
                         expected_ext,
                         timeout,
                         &mut cancel_rx,
+                        &mut cleanup_ok,
                     )
                     .await?;
                 (pid, raw)
@@ -1194,6 +1236,8 @@ impl ColabClient {
         }
         .await;
 
+        drop(gpu_guard);
+
         let was_cancelled = *cancel_rx.borrow();
         self.finalize_media_job(
             node_id,
@@ -1204,8 +1248,10 @@ impl ColabClient {
             total_started,
             result,
             was_cancelled,
+            cleanup_ok,
         )
         .await;
+        guard.disarm();
     }
 
     async fn observe_cu_delta(
@@ -1236,11 +1282,13 @@ impl ColabClient {
         started: Instant,
         result: Result<(String, serde_json::Value, Vec<String>)>,
         was_cancelled: bool,
+        cleanup_ok: bool,
     ) {
         let elapsed = started.elapsed().as_secs_f64();
         let gpu_seconds = round2(elapsed);
+        let cancel_requested = was_cancelled || self.jobs.is_cancel_requested(&job_id);
         let (status, artifacts, summary, error, estimated_cu) = match result {
-            Ok((accel, meta, arts)) => {
+            Ok((accel, meta, arts)) if !cancel_requested => {
                 let observed_delta = meta.get("observed_cu_delta").and_then(|v| v.as_f64());
                 let accel_ref = meta
                     .get("accelerator")
@@ -1255,8 +1303,23 @@ impl ColabClient {
                     Some(est),
                 )
             }
+            Ok((accel, meta, _)) => {
+                let observed_delta = meta.get("observed_cu_delta").and_then(|v| v.as_f64());
+                let accel_ref = meta
+                    .get("accelerator")
+                    .and_then(|v| v.as_str())
+                    .or(Some(accel.as_str()));
+                let est = estimate_colab_cu(accel_ref, gpu_seconds, observed_delta);
+                (
+                    "cancelled".to_string(),
+                    Vec::new(),
+                    None,
+                    Some("cancelled by user".to_string()),
+                    Some(est),
+                )
+            }
             Err(err) => {
-                let st = if was_cancelled || err.to_string().contains("cancelled") {
+                let st = if cancel_requested || err.to_string().contains("cancelled") {
                     "cancelled"
                 } else {
                     "failed"
@@ -1287,19 +1350,19 @@ impl ColabClient {
             status = %status,
             elapsed_s = elapsed,
             estimated_cu = ?estimated_cu,
+            cleanup_ok,
             "Colab ComfyUI media job finished"
         );
-        self.jobs
-            .finish_job(&job_id, &status, artifacts.clone(), error.clone());
         let primary_art = crate::gateway::artifacts::pick_primary_media_url(&modality, &artifacts);
 
-        self.ledger
-            .record_job(JobRecord {
-                id: job_id,
+        if let Err(commit_err) = self
+            .ledger
+            .record_job_commit(JobRecord {
+                id: job_id.clone(),
                 modality,
                 node: node_id,
                 model,
-                status,
+                status: status.clone(),
                 created_at,
                 finished_at: Some(Utc::now().to_rfc3339()),
                 duration_ms: Some((elapsed * 1000.0) as i64),
@@ -1314,9 +1377,14 @@ impl ColabClient {
                 estimated_cu,
                 artifact_path: primary_art,
                 summary,
-                error,
+                error: error.clone(),
             })
-            .await;
+            .await
+        {
+            warn!(job_id = %job_id, %commit_err, "failed to commit Colab media job record to ledger");
+        }
+        self.jobs
+            .finish_job_with_cleanup(&job_id, &status, artifacts, error, cleanup_ok);
     }
 
     /// Spawn a tracked 0-CU Colab Google Drive cache preparation job.
@@ -1351,6 +1419,49 @@ impl ColabClient {
         tokio::spawn(async move {
             let created_at = Utc::now().to_rfc3339();
             let started = Instant::now();
+            let mut guard = JobTaskGuard::new(
+                Arc::clone(&jobs),
+                Arc::clone(&ledger),
+                job_id_bg.clone(),
+                "sync".to_string(),
+                "colab".to_string(),
+                "colab/gdrive-cache".to_string(),
+                created_at.clone(),
+                started,
+            );
+            if *cancel_rx.borrow() {
+                let err = Some("cancelled by user".to_string());
+                if let Err(commit_err) = ledger
+                    .record_job_commit(JobRecord {
+                        id: job_id_bg.clone(),
+                        modality: "sync".to_string(),
+                        node: "colab".to_string(),
+                        model: "colab/gdrive-cache".to_string(),
+                        status: "cancelled".to_string(),
+                        created_at,
+                        finished_at: Some(Utc::now().to_rfc3339()),
+                        duration_ms: Some(started.elapsed().as_millis() as i64),
+                        ttft_ms: None,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        tok_per_sec: None,
+                        rtf: None,
+                        peak_vram_mb: None,
+                        avg_power_w: None,
+                        gpu_seconds: Some(0.0),
+                        estimated_cu: Some(0.0),
+                        artifact_path: None,
+                        summary: Some("0-CU prepare".to_string()),
+                        error: err.clone(),
+                    })
+                    .await
+                {
+                    warn!(job_id = %job_id_bg, %commit_err, "failed to commit cancelled Colab prepare job");
+                }
+                jobs.finish_job_with_cleanup(&job_id_bg, "cancelled", Vec::new(), err, true);
+                guard.disarm();
+                return;
+            }
             jobs.set_progress(
                 &job_id_bg,
                 5.0,
@@ -1373,10 +1484,9 @@ impl ColabClient {
                 Ok(c) => c,
                 Err(err) => {
                     let msg = format!("failed to spawn prepare command: {err}");
-                    jobs.finish_job(&job_id_bg, "failed", Vec::new(), Some(msg.clone()));
-                    ledger
-                        .record_job(JobRecord {
-                            id: job_id_bg,
+                    if let Err(commit_err) = ledger
+                        .record_job_commit(JobRecord {
+                            id: job_id_bg.clone(),
                             modality: "sync".to_string(),
                             node: "colab".to_string(),
                             model: "colab/gdrive-cache".to_string(),
@@ -1395,9 +1505,14 @@ impl ColabClient {
                             estimated_cu: Some(0.0),
                             artifact_path: None,
                             summary: Some("0-CU prepare".to_string()),
-                            error: Some(msg),
+                            error: Some(msg.clone()),
                         })
-                        .await;
+                        .await
+                    {
+                        warn!(job_id = %job_id_bg, %commit_err, "failed to commit Colab prepare spawn failure");
+                    }
+                    jobs.finish_job_with_cleanup(&job_id_bg, "failed", Vec::new(), Some(msg), true);
+                    guard.disarm();
                     return;
                 }
             };
@@ -1426,16 +1541,22 @@ impl ColabClient {
             });
 
             let mut cancelled = false;
+            let mut cleanup_ok = true;
             let exit_ok = tokio::select! {
                 st = child.wait() => st.map(|s| s.success()).unwrap_or(false),
                 _ = cancel_rx.changed() => {
                     cancelled = true;
                     let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    cleanup_ok = matches!(child.try_wait(), Ok(Some(_)));
                     false
                 }
             };
             let _ = t_out.await;
             let _ = t_err.await;
+            if !cancelled && *cancel_rx.borrow() {
+                cancelled = true;
+            }
 
             let (status, error) = if cancelled {
                 (
@@ -1450,14 +1571,13 @@ impl ColabClient {
                     Some("Colab prepare command exited with non-zero status".to_string()),
                 )
             };
-            jobs.finish_job(&job_id_bg, &status, Vec::new(), error.clone());
-            ledger
-                .record_job(JobRecord {
-                    id: job_id_bg,
+            if let Err(commit_err) = ledger
+                .record_job_commit(JobRecord {
+                    id: job_id_bg.clone(),
                     modality: "sync".to_string(),
                     node: "colab".to_string(),
                     model: "colab/gdrive-cache".to_string(),
-                    status,
+                    status: status.clone(),
                     created_at,
                     finished_at: Some(Utc::now().to_rfc3339()),
                     duration_ms: Some(started.elapsed().as_millis() as i64),
@@ -1472,9 +1592,14 @@ impl ColabClient {
                     estimated_cu: Some(0.0),
                     artifact_path: None,
                     summary: Some("0-CU prepare".to_string()),
-                    error,
+                    error: error.clone(),
                 })
-                .await;
+                .await
+            {
+                warn!(job_id = %job_id_bg, %commit_err, "failed to commit Colab prepare job record");
+            }
+            jobs.finish_job_with_cleanup(&job_id_bg, &status, Vec::new(), error, cleanup_ok);
+            guard.disarm();
         });
 
         Ok(job_id)

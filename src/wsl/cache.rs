@@ -10,6 +10,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::config::NodeConfig;
+use crate::jobs::JobTaskGuard;
 use crate::ledger::JobRecord;
 
 use super::runner::WslRunner;
@@ -290,6 +291,54 @@ print(json.dumps({"deleted": deleted}))
         tokio::spawn(async move {
             let created_at = Utc::now().to_rfc3339();
             let started = Instant::now();
+            let mut guard = JobTaskGuard::new(
+                Arc::clone(&runner.jobs),
+                Arc::clone(&runner.ledger),
+                job_id_bg.clone(),
+                "download".to_string(),
+                resolved_node_id.clone(),
+                repo_or_url.clone(),
+                created_at.clone(),
+                started,
+            );
+
+            if *cancel_rx.borrow() {
+                let err = Some("cancelled by user".to_string());
+                if let Err(commit_err) = runner
+                    .ledger
+                    .record_job_commit(JobRecord {
+                        id: job_id_bg.clone(),
+                        modality: "download".to_string(),
+                        node: resolved_node_id.clone(),
+                        model: repo_or_url.clone(),
+                        status: "cancelled".to_string(),
+                        created_at,
+                        finished_at: Some(Utc::now().to_rfc3339()),
+                        duration_ms: Some(started.elapsed().as_millis() as i64),
+                        ttft_ms: None,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        tok_per_sec: None,
+                        rtf: None,
+                        peak_vram_mb: None,
+                        avg_power_w: None,
+                        gpu_seconds: None,
+                        estimated_cu: None,
+                        artifact_path: None,
+                        summary: Some("remote-download".to_string()),
+                        error: err.clone(),
+                    })
+                    .await
+                {
+                    warn!(job_id = %job_id_bg, %commit_err, "failed to commit cancelled remote download job");
+                }
+                runner
+                    .jobs
+                    .finish_job_with_cleanup(&job_id_bg, "cancelled", Vec::new(), err, true);
+                guard.disarm();
+                return;
+            }
+
             runner
                 .ensure_remote_disk_space(
                     Some(&resolved_node_id),
@@ -299,6 +348,42 @@ print(json.dumps({"deleted": deleted}))
                     WSL_MIN_FREE_DISK_GB,
                 )
                 .await;
+            if *cancel_rx.borrow() {
+                let err = Some("cancelled by user".to_string());
+                if let Err(commit_err) = runner
+                    .ledger
+                    .record_job_commit(JobRecord {
+                        id: job_id_bg.clone(),
+                        modality: "download".to_string(),
+                        node: resolved_node_id.clone(),
+                        model: repo_or_url.clone(),
+                        status: "cancelled".to_string(),
+                        created_at,
+                        finished_at: Some(Utc::now().to_rfc3339()),
+                        duration_ms: Some(started.elapsed().as_millis() as i64),
+                        ttft_ms: None,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        tok_per_sec: None,
+                        rtf: None,
+                        peak_vram_mb: None,
+                        avg_power_w: None,
+                        gpu_seconds: None,
+                        estimated_cu: None,
+                        artifact_path: None,
+                        summary: Some("remote-download".to_string()),
+                        error: err.clone(),
+                    })
+                    .await
+                {
+                    warn!(job_id = %job_id_bg, %commit_err, "failed to commit cancelled remote download job");
+                }
+                runner
+                    .jobs
+                    .finish_job_with_cleanup(&job_id_bg, "cancelled", Vec::new(), err, true);
+                guard.disarm();
+                return;
+            }
             runner.jobs.set_progress(
                 &job_id_bg,
                 5.0,
@@ -391,9 +476,42 @@ if not used_ms:
                 Ok(c) => c,
                 Err(err) => {
                     let msg = format!("failed to start remote download: {err}");
-                    runner
-                        .jobs
-                        .finish_job(&job_id_bg, "failed", Vec::new(), Some(msg));
+                    if let Err(commit_err) = runner
+                        .ledger
+                        .record_job_commit(JobRecord {
+                            id: job_id_bg.clone(),
+                            modality: "download".to_string(),
+                            node: resolved_node_id.clone(),
+                            model: repo_or_url.clone(),
+                            status: "failed".to_string(),
+                            created_at,
+                            finished_at: Some(Utc::now().to_rfc3339()),
+                            duration_ms: Some(started.elapsed().as_millis() as i64),
+                            ttft_ms: None,
+                            prompt_tokens: None,
+                            completion_tokens: None,
+                            tok_per_sec: None,
+                            rtf: None,
+                            peak_vram_mb: None,
+                            avg_power_w: None,
+                            gpu_seconds: None,
+                            estimated_cu: None,
+                            artifact_path: None,
+                            summary: Some("remote-download".to_string()),
+                            error: Some(msg.clone()),
+                        })
+                        .await
+                    {
+                        warn!(job_id = %job_id_bg, %commit_err, "failed to commit remote download spawn failure");
+                    }
+                    runner.jobs.finish_job_with_cleanup(
+                        &job_id_bg,
+                        "failed",
+                        Vec::new(),
+                        Some(msg),
+                        true,
+                    );
+                    guard.disarm();
                     return;
                 }
             };
@@ -437,6 +555,7 @@ if not used_ms:
             });
 
             let mut cancelled = false;
+            let mut cleanup_ok = true;
             let exit_ok = tokio::select! {
                 st = child.wait() => st.map(|s| s.success()).unwrap_or(false),
                 _ = cancel_rx.changed() => {
@@ -446,12 +565,18 @@ if not used_ms:
                     let kill_cmd = format!(
                         "if [ -f {remote_pid} ]; then PGID=$(cat {remote_pid}); kill -TERM -$PGID 2>/dev/null || true; sleep 1; kill -KILL -$PGID 2>/dev/null || true; rm -f {remote_pid}; fi"
                     );
-                    let _ = ssh_command(&host, 5, &kill_cmd).output().await;
+                    cleanup_ok = matches!(
+                        ssh_command(&host, 5, &kill_cmd).output().await,
+                        Ok(out) if out.status.success()
+                    );
                     false
                 }
             };
             let _ = t_out.await;
             let _ = t_err.await;
+            if !cancelled && *cancel_rx.borrow() {
+                cancelled = true;
+            }
 
             let (status, err) = if cancelled {
                 (
@@ -469,17 +594,14 @@ if not used_ms:
                     Some("remote SSH model download failed".to_string()),
                 )
             };
-            runner
-                .jobs
-                .finish_job(&job_id_bg, &status, Vec::new(), err.clone());
-            runner
+            if let Err(commit_err) = runner
                 .ledger
-                .record_job(JobRecord {
-                    id: job_id_bg,
+                .record_job_commit(JobRecord {
+                    id: job_id_bg.clone(),
                     modality: "download".to_string(),
                     node: resolved_node_id,
                     model: repo_or_url,
-                    status,
+                    status: status.clone(),
                     created_at,
                     finished_at: Some(Utc::now().to_rfc3339()),
                     duration_ms: Some(started.elapsed().as_millis() as i64),
@@ -494,9 +616,16 @@ if not used_ms:
                     estimated_cu: None,
                     artifact_path: None,
                     summary: Some("remote-download".to_string()),
-                    error: err,
+                    error: err.clone(),
                 })
-                .await;
+                .await
+            {
+                warn!(job_id = %job_id_bg, %commit_err, "failed to commit remote download job record");
+            }
+            runner
+                .jobs
+                .finish_job_with_cleanup(&job_id_bg, &status, Vec::new(), err, cleanup_ok);
+            guard.disarm();
         });
 
         Ok(job_id)

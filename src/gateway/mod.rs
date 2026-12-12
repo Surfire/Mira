@@ -3944,4 +3944,173 @@ mod tests {
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn http_job_cancel_idempotency_and_delete_conflict_guards() {
+        let dir = std::env::temp_dir().join(format!("mira-gw-life-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.server.api_key = "test-life-key".to_string();
+
+        let cfg_path = dir.join("mira.toml");
+        let state = make_test_state(&dir, cfg.clone(), cfg_path, None);
+        let app = build_router(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Active running job -> cancel transitions to cancelling; repeat cancel is idempotent; DELETE returns 409
+        let _rx1 = state.jobs.create_job(
+            "img-act1".into(),
+            "image".into(),
+            "wsl_cuda".into(),
+            "flux".into(),
+        );
+        let c1 = client
+            .post(format!("{base}/api/jobs/img-act1/cancel"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(c1.status(), StatusCode::OK);
+        let c1_json: serde_json::Value = c1.json().await.unwrap();
+        assert_eq!(c1_json["status"], "cancelling");
+        assert_eq!(c1_json["cancelled"], true);
+
+        let c2 = client
+            .post(format!("{base}/api/jobs/img-act1/cancel"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(c2.status(), StatusCode::OK);
+        let c2_json: serde_json::Value = c2.json().await.unwrap();
+        assert_eq!(c2_json["status"], "cancelling");
+        assert_eq!(c2_json["cancelled"], true);
+
+        let del_cancelling = client
+            .delete(format!("{base}/api/jobs/img-act1"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_cancelling.status(), StatusCode::CONFLICT);
+
+        // 2. Terminal job with cleanup_state = pending_confirm still blocks DELETE with 409
+        assert!(state.jobs.finish_job_with_cleanup(
+            "img-act1",
+            "cancelled",
+            Vec::new(),
+            Some("remote teardown unconfirmed".into()),
+            false,
+        ));
+        let c3 = client
+            .post(format!("{base}/api/jobs/img-act1/cancel"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(c3.status(), StatusCode::OK);
+        let c3_json: serde_json::Value = c3.json().await.unwrap();
+        assert_eq!(c3_json["status"], "cancelled");
+        assert_eq!(c3_json["cancelled"], false);
+
+        let del_pending = client
+            .delete(format!("{base}/api/jobs/img-act1"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_pending.status(), StatusCode::CONFLICT);
+
+        // 3. Clean terminal job -> late cancel returns 200 cancelled=false and preserves succeeded; DELETE succeeds
+        let _rx2 = state.jobs.create_job(
+            "img-done2".into(),
+            "image".into(),
+            "mac_local".into(),
+            "m".into(),
+        );
+        state.jobs.finish_job(
+            "img-done2",
+            "succeeded",
+            vec!["/api/artifacts/img-done2/output.png".into()],
+            None,
+        );
+        let c_late = client
+            .post(format!("{base}/api/jobs/img-done2/cancel"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(c_late.status(), StatusCode::OK);
+        let c_late_json: serde_json::Value = c_late.json().await.unwrap();
+        assert_eq!(c_late_json["status"], "succeeded");
+        assert_eq!(c_late_json["cancelled"], false);
+        assert_eq!(state.jobs.get("img-done2").unwrap().status, "succeeded");
+
+        let del_ok = client
+            .delete(format!("{base}/api/jobs/img-done2"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_ok.status(), StatusCode::OK);
+
+        // 4. Ledger-only terminal job returns 200 idempotently with cancelled=false; unknown job returns 404
+        let now = chrono::Utc::now().to_rfc3339();
+        state
+            .ledger
+            .record_job_commit(crate::ledger::JobRecord {
+                id: "img-ledger3".into(),
+                modality: "image".into(),
+                node: "colab".into(),
+                model: "h3".into(),
+                status: "succeeded".into(),
+                created_at: now.clone(),
+                finished_at: Some(now),
+                duration_ms: Some(500),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: None,
+                estimated_cu: None,
+                artifact_path: None,
+                summary: None,
+                error: None,
+            })
+            .await
+            .unwrap();
+        let c_ledger = client
+            .post(format!("{base}/api/jobs/img-ledger3/cancel"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(c_ledger.status(), StatusCode::OK);
+        let c_ledger_json: serde_json::Value = c_ledger.json().await.unwrap();
+        assert_eq!(c_ledger_json["status"], "succeeded");
+        assert_eq!(c_ledger_json["cancelled"], false);
+
+        let c_404 = client
+            .post(format!("{base}/api/jobs/no-such-job/cancel"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(c_404.status(), StatusCode::NOT_FOUND);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
