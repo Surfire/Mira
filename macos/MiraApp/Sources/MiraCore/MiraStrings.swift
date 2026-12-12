@@ -63,6 +63,7 @@ public struct MiraStrings: Sendable, Equatable {
         case statusLive
         case statusOnline
         case statusOffline
+        case statusStale
         case statusPolling
         case statusRealtimeSSE
         case refreshTooltip
@@ -108,6 +109,7 @@ public struct MiraStrings: Sendable, Equatable {
         // Active Jobs
         case sectionActiveJobs
         case jobCancel
+        case jobCancelling
 
         // Footer
         case openDesktopStudio
@@ -361,6 +363,18 @@ public struct MiraStrings: Sendable, Equatable {
         return "今日 \(jobs) 作业 · \(tokens) tok · \(media) 媒体"
     }
 
+    public func lastUpdatedAt(_ time: String) -> String {
+        isEnglish ? "Updated \(time)" : "更新于 \(time)"
+    }
+
+    public func widgetOfflineAt(_ time: String) -> String {
+        isEnglish ? "Offline · \(time)" : "离线 · \(time)"
+    }
+
+    public func widgetStaleAt(_ time: String) -> String {
+        isEnglish ? "Stale · \(time)" : "陈旧 · \(time)"
+    }
+
     public func notificationJobBody(modality: String, model: String, error: String?) -> String {
         if let error, !error.isEmpty {
             return "\(model) (\(modality)) — \(error)"
@@ -398,6 +412,7 @@ public struct MiraStrings: Sendable, Equatable {
         .statusLive: "实时",
         .statusOnline: "在线",
         .statusOffline: "离线",
+        .statusStale: "数据陈旧",
         .statusPolling: "轮询",
         .statusRealtimeSSE: "SSE 实时",
         .refreshTooltip: "刷新状态",
@@ -440,6 +455,7 @@ public struct MiraStrings: Sendable, Equatable {
 
         .sectionActiveJobs: "运行中作业",
         .jobCancel: "取消",
+        .jobCancelling: "取消中…",
 
         .openDesktopStudio: "打开 Mira 桌面工坊",
         .openInBrowser: "在浏览器打开",
@@ -547,6 +563,7 @@ public struct MiraStrings: Sendable, Equatable {
         .statusLive: "Live",
         .statusOnline: "Online",
         .statusOffline: "Offline",
+        .statusStale: "Stale",
         .statusPolling: "Polling",
         .statusRealtimeSSE: "SSE Live",
         .refreshTooltip: "Refresh status",
@@ -589,6 +606,7 @@ public struct MiraStrings: Sendable, Equatable {
 
         .sectionActiveJobs: "Active Jobs",
         .jobCancel: "Cancel",
+        .jobCancelling: "Cancelling…",
 
         .openDesktopStudio: "Open Mira Studio",
         .openInBrowser: "Browser",

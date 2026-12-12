@@ -80,8 +80,12 @@ public final class MiraAPIClient: Sendable {
         try await getJSON("/api/overview", timeout: 8)
     }
 
+    public func fetchJobsList(limit: Int = 8) async throws -> JobsListResponse {
+        try await getJSON("/api/jobs?limit=\(max(1, limit))", timeout: 6)
+    }
+
     public func fetchActiveJobs() async throws -> [ActiveJob] {
-        let list: JobsListResponse = try await getJSON("/api/jobs?limit=5", timeout: 6)
+        let list = try await fetchJobsList(limit: 5)
         return list.active.filter(\.isActive)
     }
 

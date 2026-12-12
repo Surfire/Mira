@@ -255,6 +255,9 @@ public struct ActiveJob: Codable, Sendable, Equatable, Identifiable {
     public let progressPct: Double?
     public let stepInfo: String?
     public let error: String?
+    public let cleanupState: String?
+    public let deliveryState: String?
+    public let fetchRetryable: Bool?
 
     public init(
         id: String,
@@ -266,7 +269,10 @@ public struct ActiveJob: Codable, Sendable, Equatable, Identifiable {
         finishedAt: String? = nil,
         progressPct: Double? = nil,
         stepInfo: String? = nil,
-        error: String? = nil
+        error: String? = nil,
+        cleanupState: String? = nil,
+        deliveryState: String? = nil,
+        fetchRetryable: Bool? = nil
     ) {
         self.id = id
         self.modality = modality
@@ -278,6 +284,9 @@ public struct ActiveJob: Codable, Sendable, Equatable, Identifiable {
         self.progressPct = progressPct
         self.stepInfo = stepInfo
         self.error = error
+        self.cleanupState = cleanupState
+        self.deliveryState = deliveryState
+        self.fetchRetryable = fetchRetryable
     }
 
     enum CodingKeys: String, CodingKey {
@@ -291,10 +300,18 @@ public struct ActiveJob: Codable, Sendable, Equatable, Identifiable {
         case progressPct = "progress_pct"
         case stepInfo = "step_info"
         case error
+        case cleanupState = "cleanup_state"
+        case deliveryState = "delivery_state"
+        case fetchRetryable = "fetch_retryable"
     }
 
     public var isActive: Bool {
-        status == "running" || status == "queued"
+        let s = status.lowercased()
+        return s == "running" || s == "queued" || s == "cancelling"
+    }
+
+    public var isCancelling: Bool {
+        status.lowercased() == "cancelling"
     }
 
     public var normalizedProgress: Double {
@@ -336,6 +353,11 @@ public struct OverviewSummary: Codable, Sendable, Equatable {
     public let avgTokPerSec: Double?
     public let avgTtftMs: Double?
     public let byModality: [OverviewModalityStats]?
+    public let last24hTokens: Int?
+    public let last24hMediaCounts: WidgetMediaCounts?
+    public let allTimeMediaCounts: WidgetMediaCounts?
+    public let totalVoiceChars: Int?
+    public let todayVoiceChars: Int?
 
     enum CodingKeys: String, CodingKey {
         case totalJobs = "total_jobs"
@@ -345,6 +367,11 @@ public struct OverviewSummary: Codable, Sendable, Equatable {
         case avgTokPerSec = "avg_tok_per_sec"
         case avgTtftMs = "avg_ttft_ms"
         case byModality = "by_modality"
+        case last24hTokens = "last_24h_tokens"
+        case last24hMediaCounts = "last_24h_media_counts"
+        case allTimeMediaCounts = "all_time_media_counts"
+        case totalVoiceChars = "total_voice_chars"
+        case todayVoiceChars = "today_voice_chars"
     }
 }
 
@@ -356,6 +383,9 @@ public struct OverviewRecentJob: Codable, Sendable, Equatable, Identifiable {
     public let status: String
     public let createdAt: String
     public let durationMs: Int?
+    public let error: String?
+    public let deliveryState: String?
+    public let fetchRetryable: Bool?
 
     public init(
         id: String,
@@ -364,7 +394,10 @@ public struct OverviewRecentJob: Codable, Sendable, Equatable, Identifiable {
         model: String,
         status: String,
         createdAt: String = "",
-        durationMs: Int? = nil
+        durationMs: Int? = nil,
+        error: String? = nil,
+        deliveryState: String? = nil,
+        fetchRetryable: Bool? = nil
     ) {
         self.id = id
         self.modality = modality
@@ -373,6 +406,9 @@ public struct OverviewRecentJob: Codable, Sendable, Equatable, Identifiable {
         self.status = status
         self.createdAt = createdAt
         self.durationMs = durationMs
+        self.error = error
+        self.deliveryState = deliveryState
+        self.fetchRetryable = fetchRetryable
     }
 
     enum CodingKeys: String, CodingKey {
@@ -383,6 +419,9 @@ public struct OverviewRecentJob: Codable, Sendable, Equatable, Identifiable {
         case status
         case createdAt = "created_at"
         case durationMs = "duration_ms"
+        case error
+        case deliveryState = "delivery_state"
+        case fetchRetryable = "fetch_retryable"
     }
 }
 
@@ -412,6 +451,12 @@ public struct OverviewResponse: Codable, Sendable, Equatable {
 
 public struct JobsListResponse: Codable, Sendable, Equatable {
     public let active: [ActiveJob]
+    public let history: [OverviewRecentJob]?
+
+    public init(active: [ActiveJob], history: [OverviewRecentJob]? = nil) {
+        self.active = active
+        self.history = history
+    }
 }
 
 public struct VersionInfo: Codable, Sendable, Equatable {
@@ -421,6 +466,9 @@ public struct VersionInfo: Codable, Sendable, Equatable {
     public let sloganEn: String
     public let repo: String
     public let license: String
+    public let gitCommit: String?
+    public let webHash: String?
+    public let buildTime: String?
 
     enum CodingKeys: String, CodingKey {
         case name
@@ -429,6 +477,9 @@ public struct VersionInfo: Codable, Sendable, Equatable {
         case sloganEn = "slogan_en"
         case repo
         case license
+        case gitCommit = "git_commit"
+        case webHash = "web_hash"
+        case buildTime = "build_time"
     }
 
     public init(
@@ -437,7 +488,10 @@ public struct VersionInfo: Codable, Sendable, Equatable {
         sloganZh: String,
         sloganEn: String,
         repo: String,
-        license: String
+        license: String,
+        gitCommit: String? = nil,
+        webHash: String? = nil,
+        buildTime: String? = nil
     ) {
         self.name = name
         self.version = version
@@ -445,6 +499,9 @@ public struct VersionInfo: Codable, Sendable, Equatable {
         self.sloganEn = sloganEn
         self.repo = repo
         self.license = license
+        self.gitCommit = gitCommit
+        self.webHash = webHash
+        self.buildTime = buildTime
     }
 
     public static var bundleAppVersion: String {

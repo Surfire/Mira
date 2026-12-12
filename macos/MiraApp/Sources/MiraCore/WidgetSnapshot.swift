@@ -65,23 +65,36 @@ public struct WidgetMediaCounts: Codable, Sendable, Equatable {
     }
 }
 
-/// Rolling 24-hour ("today") aggregate returned by `/api/overview`,
-/// matching the exact semantics of `~/.local/share/mira/widget-snapshot.json`.
+/// Local-calendar "today" aggregate returned by `/api/overview`,
+/// matching the exact semantics of `~/.local/share/mira/widget-snapshot.json`
+/// (`tokens` excludes voice characters; optional `all_time_media_counts` and `window` are additive in Wave 2).
 public struct OverviewTodayStats: Codable, Sendable, Equatable {
     public let jobs: Int
     public let tokens: Int
     public let mediaCounts: WidgetMediaCounts
+    public let allTimeMediaCounts: WidgetMediaCounts?
+    public let window: String?
 
     enum CodingKeys: String, CodingKey {
         case jobs
         case tokens
         case mediaCounts = "media_counts"
+        case allTimeMediaCounts = "all_time_media_counts"
+        case window
     }
 
-    public init(jobs: Int = 0, tokens: Int = 0, mediaCounts: WidgetMediaCounts = WidgetMediaCounts()) {
+    public init(
+        jobs: Int = 0,
+        tokens: Int = 0,
+        mediaCounts: WidgetMediaCounts = WidgetMediaCounts(),
+        allTimeMediaCounts: WidgetMediaCounts? = nil,
+        window: String? = nil
+    ) {
         self.jobs = jobs
         self.tokens = tokens
         self.mediaCounts = mediaCounts
+        self.allTimeMediaCounts = allTimeMediaCounts
+        self.window = window
     }
 
     public init(from decoder: Decoder) throws {
@@ -89,6 +102,8 @@ public struct OverviewTodayStats: Codable, Sendable, Equatable {
         self.jobs = try c.decodeIfPresent(Int.self, forKey: .jobs) ?? 0
         self.tokens = try c.decodeIfPresent(Int.self, forKey: .tokens) ?? 0
         self.mediaCounts = try c.decodeIfPresent(WidgetMediaCounts.self, forKey: .mediaCounts) ?? WidgetMediaCounts()
+        self.allTimeMediaCounts = try c.decodeIfPresent(WidgetMediaCounts.self, forKey: .allTimeMediaCounts)
+        self.window = try c.decodeIfPresent(String.self, forKey: .window)
     }
 }
 
@@ -176,6 +191,7 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
     public let todayJobs: Int
     public let todayTokens: Int
     public let mediaCounts: WidgetMediaCounts
+    public let allTimeMediaCounts: WidgetMediaCounts?
     public let recentJobs: [WidgetRecentJob]
     public let isOnline: Bool
 
@@ -188,6 +204,7 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
         case todayJobs = "today_jobs"
         case todayTokens = "today_tokens"
         case mediaCounts = "media_counts"
+        case allTimeMediaCounts = "all_time_media_counts"
         case recentJobs = "recent_jobs"
     }
 
@@ -200,6 +217,7 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
         todayJobs: Int,
         todayTokens: Int,
         mediaCounts: WidgetMediaCounts,
+        allTimeMediaCounts: WidgetMediaCounts? = nil,
         recentJobs: [WidgetRecentJob],
         isOnline: Bool = true
     ) {
@@ -211,6 +229,7 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
         self.todayJobs = todayJobs
         self.todayTokens = todayTokens
         self.mediaCounts = mediaCounts
+        self.allTimeMediaCounts = allTimeMediaCounts
         self.recentJobs = recentJobs
         self.isOnline = isOnline
     }
@@ -225,6 +244,7 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
         self.todayJobs = try c.decodeIfPresent(Int.self, forKey: .todayJobs) ?? 0
         self.todayTokens = try c.decodeIfPresent(Int.self, forKey: .todayTokens) ?? 0
         self.mediaCounts = try c.decodeIfPresent(WidgetMediaCounts.self, forKey: .mediaCounts) ?? WidgetMediaCounts()
+        self.allTimeMediaCounts = try c.decodeIfPresent(WidgetMediaCounts.self, forKey: .allTimeMediaCounts)
         self.recentJobs = try c.decodeIfPresent([WidgetRecentJob].self, forKey: .recentJobs) ?? []
         self.isOnline = true
     }
@@ -239,6 +259,7 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
         try c.encode(todayJobs, forKey: .todayJobs)
         try c.encode(todayTokens, forKey: .todayTokens)
         try c.encode(mediaCounts, forKey: .mediaCounts)
+        try c.encodeIfPresent(allTimeMediaCounts, forKey: .allTimeMediaCounts)
         try c.encode(recentJobs, forKey: .recentJobs)
     }
 
@@ -252,6 +273,7 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
             todayJobs: todayJobs,
             todayTokens: todayTokens,
             mediaCounts: mediaCounts,
+            allTimeMediaCounts: allTimeMediaCounts,
             recentJobs: recentJobs,
             isOnline: false
         )
@@ -304,17 +326,23 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
         let todayJobs: Int
         let todayTokens: Int
         let mediaCounts: WidgetMediaCounts
+        let allTimeMediaCounts: WidgetMediaCounts?
 
         if let today = overview.today {
+            // Authoritative local-calendar "today" metrics from Rust ledger.
             todayJobs = today.jobs
             todayTokens = today.tokens
             mediaCounts = today.mediaCounts
+            allTimeMediaCounts = today.allTimeMediaCounts ?? overview.summary?.allTimeMediaCounts
         } else {
-            var imageCount = 0
-            var videoCount = 0
-            var musicCount = 0
-            var voiceCount = 0
-            if let modalities = overview.summary?.byModality {
+            // Legacy daemon fallback (pre-`today` payload): prefer explicit rolling 24h fields
+            // when present, falling back to cumulative `summary` only on older daemons.
+            let cumulativeFromModalities: WidgetMediaCounts? = {
+                guard let modalities = overview.summary?.byModality else { return nil }
+                var imageCount = 0
+                var videoCount = 0
+                var musicCount = 0
+                var voiceCount = 0
                 for item in modalities {
                     switch item.modality.lowercased() {
                     case "image":
@@ -329,15 +357,17 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
                         break
                     }
                 }
-            }
+                return WidgetMediaCounts(
+                    image: imageCount,
+                    video: videoCount,
+                    music: musicCount,
+                    voice: voiceCount
+                )
+            }()
             todayJobs = overview.summary?.last24hJobs ?? overview.summary?.totalJobs ?? 0
-            todayTokens = overview.summary?.totalCompletionTokens ?? 0
-            mediaCounts = WidgetMediaCounts(
-                image: imageCount,
-                video: videoCount,
-                music: musicCount,
-                voice: voiceCount
-            )
+            todayTokens = overview.summary?.last24hTokens ?? overview.summary?.totalCompletionTokens ?? 0
+            mediaCounts = overview.summary?.last24hMediaCounts ?? cumulativeFromModalities ?? WidgetMediaCounts()
+            allTimeMediaCounts = overview.summary?.allTimeMediaCounts ?? cumulativeFromModalities
         }
 
         let recent: [WidgetRecentJob] = (overview.recentJobs ?? []).prefix(4).map {
@@ -361,6 +391,7 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
             todayJobs: todayJobs,
             todayTokens: todayTokens,
             mediaCounts: mediaCounts,
+            allTimeMediaCounts: allTimeMediaCounts,
             recentJobs: recent,
             isOnline: true
         )
@@ -505,7 +536,7 @@ public enum WidgetSnapshotLoader {
         return try? decodeSnapshot(from: data)
     }
 
-    public static func isFresh(_ snapshot: WidgetSnapshot, now: Date = .now, maxAgeSeconds: TimeInterval = 45) -> Bool {
+    public static func isFresh(_ snapshot: WidgetSnapshot, now: Date = .now, maxAgeSeconds: TimeInterval = 75) -> Bool {
         guard let updated = snapshot.updatedDate else { return false }
         let age = now.timeIntervalSince(updated)
         return age >= -120 && age <= maxAgeSeconds
@@ -541,7 +572,7 @@ public enum WidgetSnapshotLoader {
         config: MiraConfig = .load(),
         snapshotURL: URL? = nil,
         now: Date = .now,
-        maxLocalAgeSeconds: TimeInterval = 45,
+        maxLocalAgeSeconds: TimeInterval = 75,
         bypassLocalCache: Bool = false,
         actionDateOverride: Date? = nil
     ) async -> WidgetSnapshot {

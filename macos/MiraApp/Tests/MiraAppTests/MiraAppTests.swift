@@ -1281,4 +1281,263 @@ struct WidgetSnapshotTests {
         #expect(zeroSnap.todayTokens == 0)
         #expect(zeroSnap.mediaCounts.total == 0)
     }
+
+    @Test("Decodes legacy v0.2.1 JSON payloads cleanly without any Wave 2 optional keys")
+    func legacyV021BackwardCompatibilityDecoding() throws {
+        let legacyVersionJSON = """
+        {"name":"Mira","version":"0.2.1","slogan_zh":"用爱与 Gemini 打造","slogan_en":"Crafted with ♥ and Gemini","repo":"https://github.com/Surfire/Mira","license":"MIT"}
+        """
+        let version = try JSONDecoder().decode(VersionInfo.self, from: Data(legacyVersionJSON.utf8))
+        #expect(version.version == "0.2.1")
+        #expect(version.gitCommit == nil)
+        #expect(version.webHash == nil)
+        #expect(version.buildTime == nil)
+
+        let legacyJobsJSON = """
+        {"active":[{"id":"img-legacy","modality":"image","node":"wsl_cuda","model":"black-forest-labs/FLUX.2-dev","status":"running","created_at":"2026-12-10T05:00:00Z","progress_pct":45.0,"step_info":"denoising"}]}
+        """
+        let jobs = try JSONDecoder().decode(JobsListResponse.self, from: Data(legacyJobsJSON.utf8))
+        #expect(jobs.active.count == 1)
+        #expect(jobs.history == nil)
+        #expect(jobs.active[0].cleanupState == nil)
+        #expect(jobs.active[0].deliveryState == nil)
+        #expect(jobs.active[0].fetchRetryable == nil)
+
+        let legacyOverviewJSON = """
+        {
+          "version": "0.2.1",
+          "max_hot": 2,
+          "telemetry": {
+            "ts": "2026-12-10T05:15:13Z",
+            "mac": {"total_gb":128.0,"used_gb":64.0,"wired_gb":30.0,"compressed_gb":5.0,"free_gb":64.0,"thermal_state":"nominal","memory_pressure":"normal"},
+            "models": [],
+            "wsl": {"enabled":true,"reachable":true,"active_job_id":null,"gpu_name":"RTX 4070 Ti SUPER","vram_used_mb":512.0,"vram_total_mb":16376.0,"gpu_util_pct":2.0,"temp_c":35.0,"power_w":9.0,"updated_at":"2026-12-10T05:15:00Z"},
+            "colab": {"enabled":true,"state":"sleeping","gpu_model":"A100","cu_balance":2490.0,"cu_today":6.5,"profile":"minimax-h3-studio","detail":"stopped"}
+          },
+          "active_jobs": [],
+          "today": {"jobs": 3, "tokens": 1200, "media_counts": {"image": 1, "video": 0, "music": 1, "voice": 0}},
+          "recent_jobs": [{"id":"img-1","modality":"image","node":"wsl_cuda","model":"FLUX","status":"succeeded","created_at":"2026-12-10T05:10:00Z","duration_ms":3000}]
+        }
+        """
+        let overview = try JSONDecoder().decode(OverviewResponse.self, from: Data(legacyOverviewJSON.utf8))
+        #expect(overview.today?.jobs == 3)
+        #expect(overview.today?.allTimeMediaCounts == nil)
+        #expect(overview.today?.window == nil)
+        #expect(overview.recentJobs?.first?.error == nil)
+        #expect(overview.recentJobs?.first?.deliveryState == nil)
+        #expect(overview.recentJobs?.first?.fetchRetryable == nil)
+
+        let legacyWidgetJSON = """
+        {
+          "updated_at": "2026-12-10T05:15:13Z",
+          "mac": {"total_gb":128.0,"used_gb":64.0,"wired_gb":30.0,"compressed_gb":5.0,"free_gb":64.0,"thermal_state":"nominal","memory_pressure":"normal"},
+          "wsl": {"enabled":false,"reachable":false,"active_job_id":null,"gpu_name":null,"vram_used_mb":0,"vram_total_mb":0,"gpu_util_pct":0,"temp_c":0,"power_w":0,"updated_at":null},
+          "colab": {"enabled":false,"state":"offline","gpu_model":null,"cu_balance":null,"cu_today":null,"profile":null,"detail":null},
+          "loaded_models": [],
+          "today_jobs": 3,
+          "today_tokens": 1200,
+          "media_counts": {"image": 1, "video": 0, "music": 1, "voice": 0},
+          "recent_jobs": []
+        }
+        """
+        let widget = try WidgetSnapshotLoader.decodeSnapshot(from: Data(legacyWidgetJSON.utf8))
+        #expect(widget.todayJobs == 3)
+        #expect(widget.allTimeMediaCounts == nil)
+    }
+
+    @Test("Decodes Wave 2 additive JSON payloads accurately across version, jobs, overview, and widget-snapshot")
+    func wave2AdditivePayloadsDecoding() throws {
+        let versionJSON = """
+        {"name":"Mira","version":"0.2.2","slogan_zh":"用爱与 Gemini 打造","slogan_en":"Crafted with ♥ and Gemini","repo":"https://github.com/Surfire/Mira","license":"MIT","git_commit":"a1b2c3d4","web_hash":"9f8e7d6c","build_time":"2026-12-12T02:00:00Z"}
+        """
+        let version = try JSONDecoder().decode(VersionInfo.self, from: Data(versionJSON.utf8))
+        #expect(version.gitCommit == "a1b2c3d4")
+        #expect(version.webHash == "9f8e7d6c")
+        #expect(version.buildTime == "2026-12-12T02:00:00Z")
+
+        let jobsJSON = """
+        {
+          "active": [
+            {
+              "id": "vid-cancel-1",
+              "modality": "video",
+              "node": "wsl_cuda",
+              "model": "Wan2.2",
+              "status": "cancelling",
+              "created_at": "2026-12-12T02:10:00Z",
+              "progress_pct": 62.5,
+              "step_info": "tearing down CUDA worker",
+              "cleanup_state": "draining",
+              "delivery_state": "pending",
+              "fetch_retryable": false
+            }
+          ],
+          "history": [
+            {
+              "id": "img-fail-2",
+              "modality": "image",
+              "node": "colab",
+              "model": "colab/minimax-h3-image",
+              "status": "failed",
+              "created_at": "2026-12-12T02:05:00Z",
+              "duration_ms": 14200,
+              "error": "Remote artifact download timed out",
+              "delivery_state": "fetch_failed",
+              "fetch_retryable": true
+            }
+          ]
+        }
+        """
+        let jobsList = try JSONDecoder().decode(JobsListResponse.self, from: Data(jobsJSON.utf8))
+        #expect(jobsList.active.count == 1)
+        #expect(jobsList.active[0].status == "cancelling")
+        #expect(jobsList.active[0].isActive)
+        #expect(jobsList.active[0].isCancelling)
+        #expect(jobsList.active[0].cleanupState == "draining")
+        #expect(jobsList.active[0].deliveryState == "pending")
+        #expect(jobsList.active[0].fetchRetryable == false)
+
+        let hist = try #require(jobsList.history?.first)
+        #expect(hist.id == "img-fail-2")
+        #expect(hist.error == "Remote artifact download timed out")
+        #expect(hist.deliveryState == "fetch_failed")
+        #expect(hist.fetchRetryable == true)
+
+        let overviewJSON = """
+        {
+          "version": "0.2.2",
+          "max_hot": 2,
+          "telemetry": {
+            "ts": "2026-12-12T02:15:00Z",
+            "mac": {"total_gb":128.0,"used_gb":58.0,"wired_gb":24.0,"compressed_gb":5.0,"free_gb":70.0,"thermal_state":"nominal","memory_pressure":"normal"},
+            "models": [],
+            "wsl": {"enabled":true,"reachable":true,"active_job_id":null,"gpu_name":"RTX 4070 Ti SUPER","vram_used_mb":512.0,"vram_total_mb":16376.0,"gpu_util_pct":2.0,"temp_c":35.0,"power_w":9.0,"updated_at":"2026-12-12T02:14:50Z"},
+            "colab": {"enabled":true,"state":"sleeping","gpu_model":"A100","cu_balance":2490.0,"cu_today":6.5,"profile":"minimax-h3-studio","detail":"stopped"}
+          },
+          "active_jobs": [],
+          "summary": {
+            "total_jobs": 320,
+            "last_24h_jobs": 14,
+            "total_completion_tokens": 250000,
+            "last_24h_tokens": 9800,
+            "last_24h_media_counts": {"image": 4, "video": 1, "music": 2, "voice": 3},
+            "all_time_media_counts": {"image": 80, "video": 15, "music": 30, "voice": 50},
+            "total_voice_chars": 42000,
+            "today_voice_chars": 1800
+          },
+          "today": {
+            "jobs": 5,
+            "tokens": 3100,
+            "media_counts": {"image": 2, "video": 0, "music": 1, "voice": 1},
+            "all_time_media_counts": {"image": 80, "video": 15, "music": 30, "voice": 50},
+            "window": "local_calendar_today"
+          },
+          "recent_jobs": []
+        }
+        """
+        let overview = try JSONDecoder().decode(OverviewResponse.self, from: Data(overviewJSON.utf8))
+        #expect(overview.today?.window == "local_calendar_today")
+        #expect(overview.summary?.last24hTokens == 9800)
+        #expect(overview.summary?.totalVoiceChars == 42000)
+        #expect(overview.summary?.todayVoiceChars == 1800)
+
+        let snap = WidgetSnapshot.from(overview: overview)
+        #expect(snap.todayJobs == 5)
+        #expect(snap.todayTokens == 3100)
+        #expect(snap.mediaCounts == WidgetMediaCounts(image: 2, video: 0, music: 1, voice: 1))
+        #expect(snap.allTimeMediaCounts == WidgetMediaCounts(image: 80, video: 15, music: 30, voice: 50))
+        #expect(snap.updatedDate != nil)
+    }
+
+    @Test("ActiveJob.isActive treats running, queued, and cancelling as active and terminal states as inactive")
+    func activeJobIsActiveStates() {
+        func makeJob(_ status: String) -> ActiveJob {
+            ActiveJob(id: "j-\(status)", modality: "image", node: "mac_local", model: "FLUX", status: status)
+        }
+        #expect(makeJob("running").isActive)
+        #expect(makeJob("queued").isActive)
+        #expect(makeJob("cancelling").isActive)
+        #expect(makeJob("cancelling").isCancelling)
+        #expect(!makeJob("succeeded").isActive)
+        #expect(!makeJob("failed").isActive)
+        #expect(!makeJob("cancelled").isActive)
+    }
+
+    @Test("JobTransitionTracker propagates error from history/recent and FIFO-evicts oldest notifiedIds")
+    func jobTrackerHistoryErrorAndFIFOEviction() throws {
+        var tracker = JobTransitionTracker(maxNotifiedHistory: 3)
+
+        // Track a job moving through cancelling -> failed via history/recent with error detail.
+        let cancelling = ActiveJob(
+            id: "job-1",
+            modality: "video",
+            node: "wsl_cuda",
+            model: "Wan2.2",
+            status: "cancelling"
+        )
+        let obs1 = tracker.observe(activeJobs: [cancelling], recentJobs: [])
+        #expect(obs1.completed.isEmpty)
+        #expect(tracker.trackedActive["job-1"] != nil)
+
+        let failedRecent = OverviewRecentJob(
+            id: "job-1",
+            modality: "video",
+            node: "wsl_cuda",
+            model: "Wan2.2",
+            status: "failed",
+            durationMs: 9100,
+            error: "CUDA worker aborted cleanly",
+            deliveryState: "failed",
+            fetchRetryable: false
+        )
+        let obs2 = tracker.observe(activeJobs: [], recentJobs: [failedRecent])
+        let event = try #require(obs2.completed.first)
+        #expect(!event.succeeded)
+        #expect(event.error == "CUDA worker aborted cleanly")
+        #expect(tracker.hasNotified("job-1"))
+
+        // Complete 3 more jobs (job-2, job-3, job-4) so cap=3 deterministically evicts oldest ("job-1").
+        for idx in 2...4 {
+            let id = "job-\(idx)"
+            _ = tracker.observe(
+                activeJobs: [ActiveJob(id: id, modality: "image", node: "mac_local", model: "FLUX", status: "running")],
+                recentJobs: []
+            )
+            _ = tracker.observe(
+                activeJobs: [],
+                recentJobs: [OverviewRecentJob(id: id, modality: "image", node: "mac_local", model: "FLUX", status: "succeeded")]
+            )
+        }
+
+        #expect(tracker.notifiedCount == 3)
+        #expect(!tracker.hasNotified("job-1"))
+        #expect(tracker.hasNotified("job-2"))
+        #expect(tracker.hasNotified("job-3"))
+        #expect(tracker.hasNotified("job-4"))
+    }
+
+    @Test("WidgetSnapshotLoader treats 65s-old local snapshot as fresh under default 75s idle window")
+    func widgetLoaderDefault75sIdleFreshnessWindow() throws {
+        let base = Date(timeIntervalSince1970: 1_796_600_000)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+
+        let snap = WidgetSnapshot(
+            updatedAt: iso.string(from: base),
+            mac: WidgetSnapshot.placeholder.mac,
+            wsl: WidgetSnapshot.placeholder.wsl,
+            colab: WidgetSnapshot.placeholder.colab,
+            loadedModels: [],
+            todayJobs: 4,
+            todayTokens: 500,
+            mediaCounts: WidgetMediaCounts(),
+            allTimeMediaCounts: WidgetMediaCounts(image: 10, video: 2, music: 3, voice: 4),
+            recentJobs: [],
+            isOnline: true
+        )
+
+        #expect(WidgetSnapshotLoader.isFresh(snap, now: base.addingTimeInterval(65)))
+        #expect(!WidgetSnapshotLoader.isFresh(snap, now: base.addingTimeInterval(80)))
+        #expect(snap.markedOffline().allTimeMediaCounts == WidgetMediaCounts(image: 10, video: 2, music: 3, voice: 4))
+    }
 }

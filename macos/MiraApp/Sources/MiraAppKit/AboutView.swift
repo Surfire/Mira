@@ -116,6 +116,13 @@ public struct AboutView: View {
 
             Spacer(minLength: 4)
 
+            if let buildMeta = buildMetadataLabel {
+                Text(buildMeta)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(palette.inkTertiary)
+                    .textSelection(.enabled)
+            }
+
             HStack(spacing: 6) {
                 Text("MIT License")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
@@ -131,6 +138,17 @@ public struct AboutView: View {
         .padding(.horizontal, 24)
         .frame(width: 356, height: 386)
         .background(palette.canvasBg)
+    }
+
+    private var buildMetadataLabel: String? {
+        var parts: [String] = []
+        if let commit = store.versionInfo.gitCommit?.trimmingCharacters(in: .whitespacesAndNewlines), !commit.isEmpty {
+            parts.append("commit \(String(commit.prefix(8)))")
+        }
+        if let webHash = store.versionInfo.webHash?.trimmingCharacters(in: .whitespacesAndNewlines), !webHash.isEmpty {
+            parts.append("web \(String(webHash.prefix(8)))")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func updateBadge(_ result: UpdateCheckResult) -> some View {

@@ -24,12 +24,36 @@ public struct CompletedJobEvent: Sendable, Equatable {
 }
 
 /// Pure, deterministic state machine that tracks active job IDs and detects transitions
-/// from active (`queued`/`running`) to terminal (`succeeded`/`failed`) without duplicate notifications.
+/// from active (`queued`/`running`/`cancelling`) to terminal (`succeeded`/`failed`) without duplicate notifications.
 public struct JobTransitionTracker: Sendable {
     public private(set) var trackedActive: [String: ActiveJob] = [:]
     private var notifiedIds: Set<String> = []
+    private var notifiedOrder: [String] = []
+    public let maxNotifiedHistory: Int
 
-    public init() {}
+    public init(maxNotifiedHistory: Int = 256) {
+        self.maxNotifiedHistory = max(1, maxNotifiedHistory)
+    }
+
+    public var notifiedCount: Int {
+        notifiedOrder.count
+    }
+
+    public func hasNotified(_ id: String) -> Bool {
+        notifiedIds.contains(id)
+    }
+
+    private mutating func markNotified(_ id: String) {
+        guard notifiedIds.insert(id).inserted else { return }
+        notifiedOrder.append(id)
+        if notifiedOrder.count > maxNotifiedHistory {
+            let overflow = notifiedOrder.count - maxNotifiedHistory
+            for evicted in notifiedOrder.prefix(overflow) {
+                notifiedIds.remove(evicted)
+            }
+            notifiedOrder.removeFirst(overflow)
+        }
+    }
 
     public mutating func observe(
         activeJobs: [ActiveJob],
@@ -55,10 +79,10 @@ public struct JobTransitionTracker: Sendable {
                             modality: previous.modality,
                             modelName: previous.shortModelName,
                             succeeded: st == "succeeded" || st == "completed",
-                            error: nil
+                            error: recent.error
                         )
                     )
-                    notifiedIds.insert(id)
+                    markNotified(id)
                 }
                 trackedActive.removeValue(forKey: id)
             } else {
@@ -68,11 +92,6 @@ public struct JobTransitionTracker: Sendable {
 
         for (id, job) in currentActiveMap where !notifiedIds.contains(id) {
             trackedActive[id] = job
-        }
-
-        // Bound deduplication cache to prevent unbounded growth in long-running sessions.
-        if notifiedIds.count > 256 {
-            notifiedIds = Set(notifiedIds.prefix(128))
         }
 
         return (completed, disappearedIds)
@@ -86,7 +105,7 @@ public struct JobTransitionTracker: Sendable {
         guard st == "succeeded" || st == "completed" || st == "failed" || st == "error" else {
             return nil
         }
-        notifiedIds.insert(job.id)
+        markNotified(job.id)
         return CompletedJobEvent(
             id: job.id,
             modality: job.modality,

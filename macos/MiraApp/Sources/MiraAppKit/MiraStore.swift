@@ -136,6 +136,16 @@ public final class MiraStore {
         telemetry?.models.filter(\.isLoaded).count ?? 0
     }
 
+    public var telemetryUpdatedDate: Date? {
+        guard let ts = telemetry?.ts else { return nil }
+        return WidgetSnapshot.parseRFC3339(ts)
+    }
+
+    public func isTelemetryStale(now: Date = .now, maxAgeSeconds: TimeInterval = 45) -> Bool {
+        guard let updated = telemetryUpdatedDate else { return false }
+        return now.timeIntervalSince(updated) > maxAgeSeconds
+    }
+
     public var displayAppVersion: String {
         Self.formattedVersionTag(appVersion)
     }
@@ -349,7 +359,10 @@ public final class MiraStore {
                         sloganZh: versionInfo.sloganZh,
                         sloganEn: versionInfo.sloganEn,
                         repo: versionInfo.repo,
-                        license: versionInfo.license
+                        license: versionInfo.license,
+                        gitCommit: versionInfo.gitCommit,
+                        webHash: versionInfo.webHash,
+                        buildTime: versionInfo.buildTime
                     )
                 }
             }
@@ -728,8 +741,8 @@ public final class MiraStore {
                 try? await Task.sleep(for: interval)
                 if Task.isCancelled { break }
                 guard self.gatewayOnline else { continue }
-                if let jobs = try? await apiClient.fetchActiveJobs() {
-                    self.processJobUpdates(active: jobs)
+                if let response = try? await apiClient.fetchJobsList(limit: 8) {
+                    self.processJobUpdates(active: response.active, recent: response.history ?? [])
                 }
             }
         }

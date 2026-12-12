@@ -179,9 +179,21 @@ public struct MenuBarPopoverView: View {
                     Text("·")
                         .foregroundStyle(palette.inkTertiary)
 
-                    Text(isOnline ? (store.sseConnected ? strings.text(.statusLive) : strings.text(.statusOnline)) : strings.text(.statusOffline))
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(isOnline ? palette.green : palette.red)
+                    let isStale = isOnline && store.isTelemetryStale()
+                    Text(
+                        !isOnline
+                            ? strings.text(.statusOffline)
+                            : (isStale ? strings.text(.statusStale) : (store.sseConnected ? strings.text(.statusLive) : strings.text(.statusOnline)))
+                    )
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(!isOnline ? palette.red : (isStale ? palette.amber : palette.green))
+
+                    if (!isOnline || isStale), let updated = store.telemetryUpdatedDate {
+                        Text(updated, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+                            .font(.system(size: 10, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(palette.inkTertiary)
+                    }
                 }
             }
 
@@ -218,6 +230,12 @@ public struct MenuBarPopoverView: View {
                 Text(strings.listeningAddress(store.config.displayAddress))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(palette.inkTertiary)
+                if let updated = store.telemetryUpdatedDate {
+                    Text(strings.lastUpdatedAt(updated.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))))
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.inkTertiary)
+                }
             }
 
             Spacer(minLength: 4)
@@ -640,9 +658,14 @@ public struct MenuBarPopoverView: View {
                             .foregroundStyle(palette.amber)
                     }
 
-                    compactActionButton(title: strings.text(.jobCancel), isBusy: busy, accent: false) {
+                    compactActionButton(
+                        title: job.isCancelling ? strings.text(.jobCancelling) : strings.text(.jobCancel),
+                        isBusy: busy,
+                        accent: false
+                    ) {
                         Task { await store.cancelJob(job) }
                     }
+                    .disabled(job.isCancelling)
                 }
 
                 MiraProgressBar(ratio: job.normalizedProgress, tint: palette.amber, track: palette.wellBg, height: 5)

@@ -206,10 +206,7 @@ struct MiraNodesWidgetView: View {
 
                 Spacer(minLength: 4)
 
-                Text(entry.date, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
-                    .font(.system(size: 9.5, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(palette.inkTertiary)
+                widgetTimestampView(snapshot: snap, now: entry.date, strings: strings, palette: palette)
             }
         }
         .padding(2)
@@ -263,6 +260,8 @@ struct MiraHubWidgetView: View {
                 }
 
                 Spacer(minLength: 4)
+
+                widgetTimestampView(snapshot: snap, now: entry.date, strings: strings, palette: palette)
 
                 Button(intent: RefreshMiraWidgetsIntent()) {
                     Image(systemName: "arrow.clockwise")
@@ -457,7 +456,7 @@ struct MiraHubWidgetView: View {
     private func jobStatusColor(_ status: String) -> Color {
         switch status.lowercased() {
         case "succeeded", "completed": return palette.green
-        case "running", "queued": return palette.amber
+        case "running", "queued", "cancelling": return palette.amber
         case "failed", "error", "cancelled": return palette.red
         default: return palette.inkTertiary
         }
@@ -663,6 +662,43 @@ private struct ThreeNodesRow: View {
 }
 
 // MARK: - Formatting Helpers
+
+@ViewBuilder
+private func widgetTimestampView(
+    snapshot: WidgetSnapshot,
+    now: Date,
+    strings: MiraStrings,
+    palette: MiraPalette
+) -> some View {
+    if let updated = snapshot.updatedDate {
+        let timeStr = updated.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+        let isStale = snapshot.isOnline && !WidgetSnapshotLoader.isFresh(snapshot, now: now, maxAgeSeconds: 90)
+        if !snapshot.isOnline {
+            Text(strings.widgetOfflineAt(timeStr))
+                .font(.system(size: 9.5, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(palette.red)
+                .lineLimit(1)
+        } else if isStale {
+            Text(strings.widgetStaleAt(timeStr))
+                .font(.system(size: 9.5, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(palette.amber)
+                .lineLimit(1)
+        } else {
+            Text(timeStr)
+                .font(.system(size: 9.5, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(palette.inkTertiary)
+                .lineLimit(1)
+        }
+    } else {
+        Text(snapshot.isOnline ? "--:--" : strings.text(.statusOffline))
+            .font(.system(size: 9.5, design: .monospaced))
+            .foregroundStyle(snapshot.isOnline ? palette.inkTertiary : palette.red)
+            .lineLimit(1)
+    }
+}
 
 private func wslDotColor(snap: WidgetSnapshot, palette: MiraPalette) -> Color {
     guard snap.isOnline && snap.wsl.enabled && snap.wsl.reachable else {
