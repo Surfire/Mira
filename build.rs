@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,18 +6,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MIRA_BUILD_GIT_SHA");
     println!("cargo:rerun-if-env-changed=MIRA_BUILD_TIME");
 
-    let git_head = Path::new(".git/HEAD");
-    if git_head.exists() {
-        println!("cargo:rerun-if-changed=.git/HEAD");
-        if let Ok(head_contents) = std::fs::read_to_string(git_head)
-            && let Some(ref_path) = head_contents.trim().strip_prefix("ref:")
-        {
-            let full_ref = Path::new(".git").join(ref_path.trim());
-            if full_ref.exists() {
-                println!("cargo:rerun-if-changed={}", full_ref.display());
-            }
-        }
-    }
+    watch_git_head(Path::new(".git"));
 
     let git_sha = std::env::var("MIRA_BUILD_GIT_SHA")
         .ok()
@@ -34,6 +23,93 @@ fn main() {
         .or_else(current_utc_rfc3339)
         .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=MIRA_BUILD_TIME={build_time}");
+}
+
+fn watch_git_head(dot_git: &Path) {
+    let git_dir = if dot_git.is_dir() {
+        dot_git.to_path_buf()
+    } else if dot_git.is_file() {
+        println!("cargo:rerun-if-changed={}", dot_git.display());
+        let Ok(contents) = std::fs::read_to_string(dot_git) else {
+            return;
+        };
+        let Some(raw_gitdir) = contents
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let parsed = PathBuf::from(raw_gitdir);
+        if parsed.is_absolute() {
+            parsed
+        } else {
+            dot_git
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join(&parsed))
+                .unwrap_or(parsed)
+        }
+    } else {
+        return;
+    };
+
+    let head_path = git_dir.join("HEAD");
+    if !head_path.exists() {
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", head_path.display());
+
+    let Ok(head_contents) = std::fs::read_to_string(&head_path) else {
+        return;
+    };
+    let Some(ref_rel) = head_contents
+        .trim()
+        .strip_prefix("ref:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+
+    let mut watched_ref = false;
+    let direct_ref = git_dir.join(ref_rel);
+    if direct_ref.exists() {
+        println!("cargo:rerun-if-changed={}", direct_ref.display());
+        watched_ref = true;
+    }
+
+    let common_dir = git_dir
+        .join("commondir")
+        .exists()
+        .then(|| std::fs::read_to_string(git_dir.join("commondir")).ok())
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() { p } else { git_dir.join(p) }
+        });
+
+    if let Some(ref common) = common_dir {
+        let common_ref = common.join(ref_rel);
+        if common_ref.exists() {
+            println!("cargo:rerun-if-changed={}", common_ref.display());
+            watched_ref = true;
+        }
+        if !watched_ref {
+            let packed = common.join("packed-refs");
+            if packed.exists() {
+                println!("cargo:rerun-if-changed={}", packed.display());
+            }
+        }
+    } else if !watched_ref {
+        let packed = git_dir.join("packed-refs");
+        if packed.exists() {
+            println!("cargo:rerun-if-changed={}", packed.display());
+        }
+    }
 }
 
 fn detect_git_short_sha() -> Option<String> {

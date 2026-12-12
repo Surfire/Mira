@@ -14,6 +14,11 @@ FORBIDDEN_PATTERNS = [
     ("absolute_macos_user_path", re.compile(r"/Users/[A-Za-z0-9._-]+/")),
     ("absolute_linux_user_path", re.compile(r"/home/[A-Za-z0-9._-]+/")),
     ("rfc1918_192_ip", re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b")),
+    ("rfc1918_10_ip", re.compile(r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b")),
+    (
+        "rfc1918_172_ip",
+        re.compile(r"\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b"),
+    ),
     ("tailscale_cgnat_ip", re.compile(r"\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
     ("tailscale_domain", re.compile(r"\.ts\.net\b")),
     (
@@ -21,9 +26,16 @@ FORBIDDEN_PATTERNS = [
         re.compile(r"\b(?:synapse-omlx|type4me|surfire-server)\b", re.IGNORECASE),
     ),
     ("github_pat", re.compile(r"\bghp_[A-Za-z0-9]{20,}\b")),
+    ("github_fine_grained_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]+\b")),
+    ("anthropic_api_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]+\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{10,}\b")),
     ("openai_proj_key", re.compile(r"\bsk-proj-[A-Za-z0-9_-]{10,}\b")),
 ]
+
+
+# Synthetic placeholder literals intentionally used in unit tests (not real host IPs).
+ALLOWLISTED_TEST_LITERALS = ("user@10.0.0.5",)
 
 
 def main() -> int:
@@ -41,8 +53,11 @@ def main() -> int:
             continue
         rel = path.relative_to(ROOT)
         for lineno, line in enumerate(text.splitlines(), 1):
+            sanitized_line = line
+            for literal in ALLOWLISTED_TEST_LITERALS:
+                sanitized_line = sanitized_line.replace(literal, "")
             for label, pattern in FORBIDDEN_PATTERNS:
-                if pattern.search(line):
+                if pattern.search(sanitized_line):
                     violations.append(f"{rel}:{lineno}: matched {label}")
 
     if violations:
