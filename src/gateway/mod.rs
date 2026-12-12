@@ -2840,4 +2840,652 @@ mod tests {
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn image_dispatch_validates_backend_capabilities_on_manual_mac_and_unreachable_fallback()
+    {
+        let dir = std::env::temp_dir().join(format!("mira-img-cap-{}", Uuid::new_v4()));
+        let outputs_dir = dir.join("outputs");
+        std::fs::create_dir_all(&outputs_dir).unwrap();
+
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "mira-cap-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+        cfg.nodes.insert(
+            "wsl_cuda".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: crate::nodes::KIND_REMOTE_SSH.to_string(),
+                ssh_host: Some("unreachable-wsl.invalid".to_string()),
+                fallback_node: Some("mac_local".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.nodes.insert(
+            "colab".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: crate::nodes::KIND_COLAB_GATE.to_string(),
+                base_url: Some("http://127.0.0.1:19999".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let state = make_test_state(&dir, cfg.clone(), dir.join("mira.toml"), None);
+        // Mark primary remote SSH node unreachable in telemetry so fallback triggers immediately
+        state
+            .telemetry
+            .update_wsl(crate::telemetry::WslGpuTelemetry {
+                enabled: true,
+                reachable: false,
+                updated_at: Some(Utc::now().to_rfc3339()),
+                ..Default::default()
+            });
+        // Hold Mac MLX execution lock so accepted txt2img test jobs pause cleanly before spawning uv
+        let mac_mlx_ref = Arc::clone(&state.mac_mlx);
+        let mlx_guard = mac_mlx_ref.mlx_lock.lock().await;
+        let jobs_ref = Arc::clone(&state.jobs);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. Manual Mac WITH reference image -> MUST reject cleanly (no silent img2img -> txt2img)
+        let mac_ref = client
+            .post(format!("{base}/api/images/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "mac_local",
+                "prompt": "editorial portrait",
+                "input_image_base64": "data:image/png;base64,iVBORw0KGgo="
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mac_ref.status(), StatusCode::BAD_REQUEST);
+        let mac_ref_body: serde_json::Value = mac_ref.json().await.unwrap();
+        let mac_ref_msg = mac_ref_body["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            mac_ref_msg.contains("mac_local") && mac_ref_msg.contains("reference image"),
+            "unexpected error: {mac_ref_msg}"
+        );
+
+        // 2. Manual Mac WITH input_images_base64 + LoRA -> MUST reject naming BOTH parameters
+        let mac_lora = client
+            .post(format!("{base}/v1/images/generations"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "mac_local",
+                "prompt": "editorial portrait",
+                "lora": "style_lora.safetensors",
+                "input_images_base64": ["iVBORw0KGgo="]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mac_lora.status(), StatusCode::BAD_REQUEST);
+        let mac_lora_body: serde_json::Value = mac_lora.json().await.unwrap();
+        let mac_lora_msg = mac_lora_body["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            mac_lora_msg.contains("mac_local")
+                && mac_lora_msg.contains("reference image")
+                && mac_lora_msg.contains("lora"),
+            "unexpected error: {mac_lora_msg}"
+        );
+
+        // 3. Remote unreachable (fallback -> mac_local) WITH reference image -> MUST NOT silently degrade
+        let fb_ref = client
+            .post(format!("{base}/api/images/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "wsl_cuda",
+                "prompt": "relight portrait",
+                "input_image_base64": "data:image/png;base64,iVBORw0KGgo="
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fb_ref.status(), StatusCode::BAD_REQUEST);
+        let fb_ref_body: serde_json::Value = fb_ref.json().await.unwrap();
+        let fb_ref_msg = fb_ref_body["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            fb_ref_msg.contains("wsl_cuda")
+                && fb_ref_msg.contains("mac_local")
+                && fb_ref_msg.contains("reference image"),
+            "unexpected error: {fb_ref_msg}"
+        );
+
+        // 4. Remote unreachable (implicit default -> wsl_cuda -> fallback mac_local) WITH LoRA -> MUST reject
+        let fb_lora = client
+            .post(format!("{base}/api/images/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "prompt": "cyberpunk poster",
+                "lora": "neon_v2.safetensors"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fb_lora.status(), StatusCode::BAD_REQUEST);
+        let fb_lora_body: serde_json::Value = fb_lora.json().await.unwrap();
+        let fb_lora_msg = fb_lora_body["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            fb_lora_msg.contains("wsl_cuda")
+                && fb_lora_msg.contains("mac_local")
+                && fb_lora_msg.contains("lora"),
+            "unexpected error: {fb_lora_msg}"
+        );
+
+        // 5. Colab with 2 reference images or LoRA -> MUST reject naming unsupported params
+        let colab_multi = client
+            .post(format!("{base}/api/images/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "colab",
+                "prompt": "blend two refs",
+                "lora": "custom.safetensors",
+                "input_images_base64": ["iVBORw0KGgo=", "SGVsbG8="]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(colab_multi.status(), StatusCode::BAD_REQUEST);
+        let colab_msg = colab_multi.json::<serde_json::Value>().await.unwrap()["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            colab_msg.contains("colab")
+                && colab_msg.contains("multiple reference images")
+                && colab_msg.contains("lora"),
+            "unexpected error: {colab_msg}"
+        );
+
+        // Zero jobs should have been created by any rejected request
+        assert!(
+            jobs_ref.list_summaries().is_empty(),
+            "rejected capability checks must not spawn jobs"
+        );
+
+        // 6. Manual Mac WITHOUT ref image / LoRA (including standard Web UI default fields) -> 202 Accepted on mac_local
+        let mac_ok = client
+            .post(format!("{base}/api/images/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "mac_local",
+                "prompt": "ceramic vase in morning light",
+                "width": 1024,
+                "height": 1024,
+                "steps": 6,
+                "guidance": 0.0,
+                "lora": null,
+                "lora_scale": 1.0,
+                "negative_prompt": null,
+                "input_images_base64": [],
+                "strength": 0.65,
+                "encoder": "auto"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mac_ok.status(), StatusCode::ACCEPTED);
+        let mac_job_id = mac_ok.json::<serde_json::Value>().await.unwrap()["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(jobs_ref.get(&mac_job_id).unwrap().node, "mac_local");
+        assert!(jobs_ref.cancel_job(&mac_job_id));
+
+        // 7. Remote unreachable (fallback -> mac_local) WITHOUT ref image / LoRA -> 202 Accepted on mac_local
+        let fb_ok = client
+            .post(format!("{base}/api/images/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "wsl_cuda",
+                "prompt": "sunlit forest trail",
+                "width": 1024,
+                "height": 1024,
+                "steps": 6,
+                "guidance": 1.0,
+                "strength": 0.65,
+                "encoder": "auto"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fb_ok.status(), StatusCode::ACCEPTED);
+        let fb_job_id = fb_ok.json::<serde_json::Value>().await.unwrap()["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(jobs_ref.get(&fb_job_id).unwrap().node, "mac_local");
+        assert!(jobs_ref.cancel_job(&fb_job_id));
+
+        drop(mlx_guard);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn explicit_multi_colab_nodes_route_independently_without_crosstalk() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockColabGate {
+            accelerator: &'static str,
+            payload_bytes: &'static [u8],
+            status_calls: AtomicUsize,
+            wake_calls: AtomicUsize,
+            prompt_calls: AtomicUsize,
+            last_wake_body: std::sync::Mutex<Option<serde_json::Value>>,
+            prompts: std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
+            state: std::sync::Mutex<String>,
+        }
+
+        async fn spawn_gate(
+            accelerator: &'static str,
+            payload_bytes: &'static [u8],
+        ) -> (
+            Arc<MockColabGate>,
+            std::net::SocketAddr,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let gate = Arc::new(MockColabGate {
+                accelerator,
+                payload_bytes,
+                status_calls: AtomicUsize::new(0),
+                wake_calls: AtomicUsize::new(0),
+                prompt_calls: AtomicUsize::new(0),
+                last_wake_body: std::sync::Mutex::new(None),
+                prompts: std::sync::Mutex::new(std::collections::HashMap::new()),
+                state: std::sync::Mutex::new("sleeping".to_string()),
+            });
+            let g_st = Arc::clone(&gate);
+            let g_wk = Arc::clone(&gate);
+            let g_pr = Arc::clone(&gate);
+            let g_hi = Arc::clone(&gate);
+            let g_vw = Arc::clone(&gate);
+
+            let app = Router::new()
+                .route(
+                    "/_gate/status",
+                    get(move || {
+                        let g = Arc::clone(&g_st);
+                        async move {
+                            g.status_calls.fetch_add(1, Ordering::SeqCst);
+                            let mut st = g.state.lock().unwrap();
+                            let cur = st.clone();
+                            if *st == "allocating" {
+                                *st = "ready".to_string();
+                            }
+                            Json(serde_json::json!({
+                                "state": cur,
+                                "accelerator": g.accelerator,
+                                "models": { "on_demand": [], "fetching": [] },
+                                "vlm": { "state": "unloaded" }
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/_gate/wake",
+                    post(move |Json(body): Json<serde_json::Value>| {
+                        let g = Arc::clone(&g_wk);
+                        async move {
+                            g.wake_calls.fetch_add(1, Ordering::SeqCst);
+                            *g.last_wake_body.lock().unwrap() = Some(body);
+                            *g.state.lock().unwrap() = "allocating".to_string();
+                            (
+                                StatusCode::ACCEPTED,
+                                Json(serde_json::json!({ "ok": true, "state": "allocating" })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/system_stats",
+                    get(|| async { Json(serde_json::json!({ "system": {} })) }),
+                )
+                .route(
+                    "/object_info/CLIPLoader",
+                    get(|| async {
+                        Json(serde_json::json!({
+                            "CLIPLoader": {
+                                "input": {
+                                    "required": {
+                                        "clip_name": [[crate::colab::H3_CLIP_NVFP4]]
+                                    }
+                                }
+                            }
+                        }))
+                    }),
+                )
+                .route(
+                    "/prompt",
+                    post(move |Json(body): Json<serde_json::Value>| {
+                        let g = Arc::clone(&g_pr);
+                        async move {
+                            g.prompt_calls.fetch_add(1, Ordering::SeqCst);
+                            let pid = body["prompt_id"].as_str().unwrap_or("p1").to_string();
+                            g.prompts.lock().unwrap().insert(pid.clone(), body);
+                            Json(serde_json::json!({ "prompt_id": pid }))
+                        }
+                    }),
+                )
+                .route(
+                    "/history/{prompt_id}",
+                    get(move |Path(pid): Path<String>| {
+                        let g = Arc::clone(&g_hi);
+                        async move {
+                            let map = g.prompts.lock().unwrap();
+                            if let Some(sub) = map.get(&pid) {
+                                let is_video = sub["partial_execution_targets"]
+                                    .as_array()
+                                    .is_some_and(|a| a.iter().any(|x| x == "92"));
+                                let (nid, fname) = if is_video {
+                                    ("92", "out_00001.mp4")
+                                } else {
+                                    ("9", "out_00001.png")
+                                };
+                                Json(serde_json::json!({
+                                    pid: {
+                                        "status": { "status_str": "success" },
+                                        "outputs": {
+                                            nid: {
+                                                "images": [{
+                                                    "filename": fname,
+                                                    "subfolder": "",
+                                                    "type": "output"
+                                                }]
+                                            }
+                                        }
+                                    }
+                                }))
+                            } else {
+                                Json(serde_json::json!({}))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/view",
+                    get(move || {
+                        let bytes = g_vw.payload_bytes.to_vec();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                [(
+                                    header::CONTENT_TYPE,
+                                    HeaderValue::from_static("application/octet-stream"),
+                                )],
+                                bytes,
+                            )
+                        }
+                    }),
+                );
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (gate, addr, handle)
+        }
+
+        let (gate_a, addr_a, srv_a) = spawn_gate("G4", b"\x89PNG-FROM-COLAB-A").await;
+        let (gate_b, addr_b, srv_b) = spawn_gate("H100", b"\x89PNG-FROM-COLAB-B").await;
+
+        let dir = std::env::temp_dir().join(format!("mira-multi-colab-{}", Uuid::new_v4()));
+        let outputs_dir = dir.join("outputs");
+        std::fs::create_dir_all(&outputs_dir).unwrap();
+        let state_a = dir.join("state-a");
+        let state_b = dir.join("state-b");
+        std::fs::create_dir_all(&state_a).unwrap();
+        std::fs::create_dir_all(&state_b).unwrap();
+
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "mira-multi-colab-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.nodes.insert(
+            "colab_a".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: crate::nodes::KIND_COLAB_GATE.to_string(),
+                base_url: Some(format!("http://{addr_a}")),
+                model_cache_dir: Some(state_a.to_string_lossy().into_owned()),
+                accelerator_order: Some(vec!["G4".to_string()]),
+                fallback_timeout_secs: Some(45),
+                idle_timeout_min: Some(8),
+                ..Default::default()
+            },
+        );
+        cfg.nodes.insert(
+            "colab_b".to_string(),
+            NodeConfig {
+                enabled: true,
+                kind: crate::nodes::KIND_COLAB_GATE.to_string(),
+                base_url: Some(format!("http://{addr_b}")),
+                model_cache_dir: Some(state_b.to_string_lossy().into_owned()),
+                accelerator_order: Some(vec!["H100".to_string()]),
+                fallback_timeout_secs: Some(90),
+                idle_timeout_min: Some(15),
+                ..Default::default()
+            },
+        );
+        // Legacy routing array lists Colab nodes first; implicit dispatch must still refuse silent CU spend
+        cfg.routing.image_default = vec!["colab_a".into(), "colab_b".into()];
+        cfg.routing.video_default = vec!["colab_a".into(), "colab_b".into()];
+
+        let state = make_test_state(
+            &dir,
+            cfg.clone(),
+            dir.join("mira.toml"),
+            Some(Duration::from_millis(10)),
+        );
+        let colab_ref = Arc::clone(&state.colab);
+        let ledger_ref = Arc::clone(&state.ledger);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 0. Implicit image request without node/model must NOT silently wake either Colab gate
+        let implicit_resp = client
+            .post(format!("{base}/api/images/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({ "prompt": "no node specified" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(implicit_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(gate_a.status_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(gate_b.status_calls.load(Ordering::SeqCst), 0);
+
+        // 1. Target colab_a explicitly -> ONLY gate_a is called; gate_b remains untouched
+        let job_a_id = client
+            .post(format!("{base}/api/images/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "colab_a",
+                "model": "colab/minimax-h3-image",
+                "prompt": "editorial portrait on colab_a"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        for _ in 0..80 {
+            let st: serde_json::Value = client
+                .get(format!("{base}/api/jobs/{job_a_id}"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st["status"] == "succeeded" {
+                assert_eq!(st["node"], "colab_a");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gate_a.wake_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(gate_a.prompt_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(gate_b.status_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(gate_b.wake_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(gate_b.prompt_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            gate_a.last_wake_body.lock().unwrap().as_ref().unwrap()["accelerator_order"],
+            serde_json::json!(["G4"])
+        );
+        assert_eq!(
+            std::fs::read(outputs_dir.join(&job_a_id).join("output.png")).unwrap(),
+            b"\x89PNG-FROM-COLAB-A"
+        );
+        let meta_a: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(outputs_dir.join(&job_a_id).join("metadata.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_a["node"], "colab_a");
+        assert_eq!(meta_a["accelerator"], "G4");
+
+        // 2. Target colab_b explicitly while HOLDING colab_a's GPU lease -> ONLY gate_b is called & not blocked by A
+        let a_status_before = gate_a.status_calls.load(Ordering::SeqCst);
+        let a_lease = colab_ref.gpu_lease_for("colab_a");
+        let _hold_a = a_lease.write().await;
+
+        let job_b_id = client
+            .post(format!("{base}/api/images/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "colab_b",
+                "model": "colab/minimax-h3-image",
+                "prompt": "editorial portrait on colab_b"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        for _ in 0..80 {
+            let st: serde_json::Value = client
+                .get(format!("{base}/api/jobs/{job_b_id}"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st["status"] == "succeeded" {
+                assert_eq!(st["node"], "colab_b");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gate_b.wake_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(gate_b.prompt_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(gate_a.status_calls.load(Ordering::SeqCst), a_status_before);
+        assert_eq!(gate_a.prompt_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            gate_b.last_wake_body.lock().unwrap().as_ref().unwrap()["accelerator_order"],
+            serde_json::json!(["H100"])
+        );
+        assert_eq!(
+            std::fs::read(outputs_dir.join(&job_b_id).join("output.png")).unwrap(),
+            b"\x89PNG-FROM-COLAB-B"
+        );
+        let meta_b: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(outputs_dir.join(&job_b_id).join("metadata.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_b["node"], "colab_b");
+        assert_eq!(meta_b["accelerator"], "H100");
+
+        // 3. Video job targeting colab_b also routes strictly to gate_b
+        let vid_b_id = client
+            .post(format!("{base}/api/videos/generate"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "node": "colab_b",
+                "model": "colab/sulphur-3",
+                "prompt": "ocean waves on colab_b",
+                "width": 1280,
+                "height": 704,
+                "num_frames": 121,
+                "steps": 8
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        for _ in 0..80 {
+            let st: serde_json::Value = client
+                .get(format!("{base}/api/jobs/{vid_b_id}"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if st["status"] == "succeeded" {
+                assert_eq!(st["node"], "colab_b");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(gate_b.prompt_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(gate_a.prompt_calls.load(Ordering::SeqCst), 1);
+
+        // 4. Ledger records exact execution nodes (colab_a vs colab_b)
+        ledger_ref.shutdown().await;
+        let history = ledger_ref.list_jobs(10, None).unwrap();
+        let rec_a = history.iter().find(|j| j.id == job_a_id).unwrap();
+        let rec_b = history.iter().find(|j| j.id == job_b_id).unwrap();
+        let rec_v = history.iter().find(|j| j.id == vid_b_id).unwrap();
+        assert_eq!(rec_a.node, "colab_a");
+        assert_eq!(rec_b.node, "colab_b");
+        assert_eq!(rec_v.node, "colab_b");
+
+        drop(_hold_a);
+        srv.abort();
+        srv_a.abort();
+        srv_b.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

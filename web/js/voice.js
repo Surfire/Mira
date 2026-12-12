@@ -118,14 +118,22 @@ async function runTts() {
     if (res.verification) {
       diffBox.classList.remove("hidden");
       const v = res.verification;
-      const simPct = (Number(v.similarity || 0) * 100).toFixed(1);
-      const badgeText = t("voice.asr_badge", { pct: simPct, attempts: v.attempts }, `复听 ${simPct}% (${v.attempts}x)`);
-      const badge = `<span class="pill ${v.passed ? "pill-green" : "pill-amber"}">${escapeHtml(badgeText)}</span>`;
-      const allowedOps = new Set(["equal", "delete", "insert", "replace", "missing", "extra"]);
-      const spans = (v.diff || [])
-        .map((s) => `<span class="diff-${allowedOps.has(s.op) ? s.op : "equal"}">${escapeHtml(s.text)}</span>`)
-        .join("");
-      diffBox.innerHTML = `<div class="node-foot-row"><span>${escapeHtml(t("voice.asr_diff_title", "ASR 核字对比"))}</span>${badge}</div><div style="margin-top:6px">${spans}</div>`;
+      if (v.verified === false || v.status === "unverified") {
+        const badgeText = t("voice.asr_unverified", "未核验");
+        const reason = v.error
+          ? escapeHtml(v.error)
+          : escapeHtml(t("voice.asr_unverified_hint", "ASR 复听失败，已返回原始合成音频"));
+        diffBox.innerHTML = `<div class="node-foot-row"><span>${escapeHtml(t("voice.asr_diff_title", "ASR 核字对比"))}</span><span class="pill pill-amber">${escapeHtml(badgeText)}</span></div><div style="margin-top:6px;color:var(--text-secondary)">${reason}</div>`;
+      } else {
+        const simPct = (Number(v.similarity || 0) * 100).toFixed(1);
+        const badgeText = t("voice.asr_badge", { pct: simPct, attempts: v.attempts }, `复听 ${simPct}% (${v.attempts}x)`);
+        const badge = `<span class="pill ${v.passed ? "pill-green" : "pill-amber"}">${escapeHtml(badgeText)}</span>`;
+        const allowedOps = new Set(["equal", "delete", "insert", "replace", "missing", "extra"]);
+        const spans = (v.diff || [])
+          .map((s) => `<span class="diff-${allowedOps.has(s.op) ? s.op : "equal"}">${escapeHtml(s.text)}</span>`)
+          .join("");
+        diffBox.innerHTML = `<div class="node-foot-row"><span>${escapeHtml(t("voice.asr_diff_title", "ASR 核字对比"))}</span>${badge}</div><div style="margin-top:6px">${spans}</div>`;
+      }
     } else {
       diffBox.classList.add("hidden");
     }

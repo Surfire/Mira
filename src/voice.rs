@@ -10,7 +10,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::arbiter::terminate_process_group;
@@ -80,20 +80,103 @@ fn default_min_similarity() -> f64 {
     0.88
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiffSpan {
     pub op: String, // "equal" | "missing" | "extra"
     pub text: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn default_verified_status() -> String {
+    "verified".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AsrVerification {
+    #[serde(default = "default_true")]
+    pub verified: bool,
+    #[serde(default = "default_verified_status")]
+    pub status: String, // "verified" | "unverified"
     pub target_text: String,
     pub recognized_text: String,
-    pub similarity: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similarity: Option<f64>,
     pub passed: bool,
     pub attempts: usize,
     pub diff: Vec<DiffSpan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl AsrVerification {
+    pub fn verified(
+        target_text: String,
+        recognized_text: String,
+        similarity: f64,
+        passed: bool,
+        attempts: usize,
+        diff: Vec<DiffSpan>,
+    ) -> Self {
+        Self {
+            verified: true,
+            status: "verified".to_string(),
+            target_text,
+            recognized_text,
+            similarity: Some((similarity * 1000.0).round() / 1000.0),
+            passed,
+            attempts,
+            diff,
+            error: None,
+        }
+    }
+
+    pub fn unverified(target_text: String, attempts: usize, error: String) -> Self {
+        Self {
+            verified: false,
+            status: "unverified".to_string(),
+            target_text,
+            recognized_text: String::new(),
+            similarity: None,
+            passed: false,
+            attempts,
+            diff: Vec::new(),
+            error: Some(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SpeechCandidate {
+    attempt: usize,
+    path: PathBuf,
+    duration_sec: f64,
+    rtf: f64,
+    sample_rate: u32,
+    verification: Option<AsrVerification>,
+}
+
+/// Select the winning TTS attempt atomically so returned audio, duration/RTF/sample_rate,
+/// and ASR verification metadata always come from the exact same candidate.
+/// Verified candidates strictly outrank unverified candidates; among verified candidates,
+/// highest similarity wins (earlier attempt breaks ties).
+fn select_speech_candidate(candidates: &[SpeechCandidate]) -> Option<&SpeechCandidate> {
+    let mut best_verified: Option<(&SpeechCandidate, f64)> = None;
+    for cand in candidates {
+        if let Some(ref v) = cand.verification
+            && v.verified
+            && let Some(sim) = v.similarity
+        {
+            let is_better = best_verified
+                .map(|(_, prev_sim)| sim > prev_sim)
+                .unwrap_or(true);
+            if is_better {
+                best_verified = Some((cand, sim));
+            }
+        }
+    }
+    if let Some((winner, _)) = best_verified {
+        return Some(winner);
+    }
+    candidates.first()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,7 +213,7 @@ pub struct TranscriptionResult {
 
 struct ManagedWorker {
     port: u16,
-    child: Child,
+    child: Option<Child>,
 }
 
 pub struct VoiceManager {
@@ -139,10 +222,19 @@ pub struct VoiceManager {
     http: reqwest::Client,
     tts_worker: AsyncMutex<Option<ManagedWorker>>,
     asr_worker: AsyncMutex<Option<ManagedWorker>>,
+    asr_timeout: Duration,
 }
 
 impl VoiceManager {
     pub fn new(config: Arc<RwLock<MiraConfig>>, ledger: Arc<Ledger>) -> Arc<Self> {
+        Self::new_with_asr_timeout(config, ledger, Duration::from_secs(300))
+    }
+
+    pub(crate) fn new_with_asr_timeout(
+        config: Arc<RwLock<MiraConfig>>,
+        ledger: Arc<Ledger>,
+        asr_timeout: Duration,
+    ) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .no_proxy()
             .tcp_nodelay(true)
@@ -154,7 +246,20 @@ impl VoiceManager {
             http,
             tts_worker: AsyncMutex::new(None),
             asr_worker: AsyncMutex::new(None),
+            asr_timeout,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn attach_external_workers_for_test(&self, tts_port: u16, asr_port: u16) {
+        *self.tts_worker.lock().await = Some(ManagedWorker {
+            port: tts_port,
+            child: None,
+        });
+        *self.asr_worker.lock().await = Some(ManagedWorker {
+            port: asr_port,
+            child: None,
+        });
     }
 
     fn cfg_snapshot(&self) -> MiraConfig {
@@ -251,7 +356,11 @@ impl VoiceManager {
         }
         let mut slot = self.tts_worker.lock().await;
         if let Some(worker) = slot.as_mut() {
-            if worker.child.try_wait()?.is_none() {
+            let alive = match worker.child.as_mut() {
+                Some(child) => child.try_wait()?.is_none(),
+                None => true,
+            };
+            if alive {
                 return Ok(worker.port);
             }
             *slot = None;
@@ -304,7 +413,10 @@ impl VoiceManager {
             terminate_process_group(&mut child).await;
             return Err(err);
         }
-        *slot = Some(ManagedWorker { port, child });
+        *slot = Some(ManagedWorker {
+            port,
+            child: Some(child),
+        });
         Ok(port)
     }
 
@@ -315,7 +427,11 @@ impl VoiceManager {
         }
         let mut slot = self.asr_worker.lock().await;
         if let Some(worker) = slot.as_mut() {
-            if worker.child.try_wait()?.is_none() {
+            let alive = match worker.child.as_mut() {
+                Some(child) => child.try_wait()?.is_none(),
+                None => true,
+            };
+            if alive {
                 return Ok(worker.port);
             }
             *slot = None;
@@ -360,7 +476,10 @@ impl VoiceManager {
             terminate_process_group(&mut child).await;
             return Err(err);
         }
-        *slot = Some(ManagedWorker { port, child });
+        *slot = Some(ManagedWorker {
+            port,
+            child: Some(child),
+        });
         Ok(port)
     }
 
@@ -411,11 +530,15 @@ impl VoiceManager {
     }
 
     pub async fn shutdown(&self) {
-        if let Some(mut w) = self.tts_worker.lock().await.take() {
-            terminate_process_group(&mut w.child).await;
+        if let Some(mut w) = self.tts_worker.lock().await.take()
+            && let Some(ref mut child) = w.child
+        {
+            terminate_process_group(child).await;
         }
-        if let Some(mut w) = self.asr_worker.lock().await.take() {
-            terminate_process_group(&mut w.child).await;
+        if let Some(mut w) = self.asr_worker.lock().await.take()
+            && let Some(ref mut child) = w.child
+        {
+            terminate_process_group(child).await;
         }
     }
 
@@ -454,11 +577,7 @@ impl VoiceManager {
         let base_seed = req.seed.unwrap_or(102515);
         let temp = req.temperature.unwrap_or(cfg.voice.tts.default_temperature);
 
-        let mut best_path: Option<PathBuf> = None;
-        let mut best_dur = 0.0f64;
-        let mut best_rtf = 0.0f64;
-        let mut best_sample_rate: u32 = 24000;
-        let mut best_verify: Option<AsrVerification> = None;
+        let mut candidates: Vec<SpeechCandidate> = Vec::with_capacity(max_attempts);
         // Skip per-candidate loudnorm during ASR verification retries; normalize only the winner once.
         let attempt_loudnorm = if req.verify_asr { false } else { req.loudnorm };
 
@@ -523,60 +642,93 @@ impl VoiceManager {
                         .await
                         .unwrap_or_else(|_| (0.0, Vec::new()));
                         let passed = sim >= req.min_similarity;
-                        let candidate = AsrVerification {
-                            target_text: text.clone(),
-                            recognized_text: recognized,
-                            similarity: (sim * 1000.0).round() / 1000.0,
+                        let verification = AsrVerification::verified(
+                            text.clone(),
+                            recognized,
+                            sim,
                             passed,
-                            attempts: attempt + 1,
+                            attempt + 1,
                             diff,
-                        };
-                        let is_better = best_verify
-                            .as_ref()
-                            .map(|prev| candidate.similarity > prev.similarity)
-                            .unwrap_or(true);
-                        if is_better {
-                            best_path = Some(out_path.clone());
-                            best_dur = dur;
-                            best_rtf = rtf;
-                            best_sample_rate = sample_rate;
-                            best_verify = Some(candidate);
-                        }
+                        );
+                        candidates.push(SpeechCandidate {
+                            attempt: attempt + 1,
+                            path: out_path,
+                            duration_sec: dur,
+                            rtf,
+                            sample_rate,
+                            verification: Some(verification),
+                        });
                         if passed {
                             break;
                         }
                     }
                     Err(err) => {
-                        warn!(%err, "ASR verification failed; returning raw TTS audio");
-                        best_path = Some(out_path);
-                        best_dur = dur;
-                        best_rtf = rtf;
-                        best_sample_rate = sample_rate;
+                        let err_msg = err.to_string();
+                        warn!(
+                            attempt = attempt + 1,
+                            %err,
+                            "ASR verification failed; recording unverified candidate without overwriting verified winners"
+                        );
+                        candidates.push(SpeechCandidate {
+                            attempt: attempt + 1,
+                            path: out_path,
+                            duration_sec: dur,
+                            rtf,
+                            sample_rate,
+                            verification: Some(AsrVerification::unverified(
+                                text.clone(),
+                                attempt + 1,
+                                err_msg,
+                            )),
+                        });
                         break;
                     }
                 }
             } else {
-                best_path = Some(out_path);
-                best_dur = dur;
-                best_rtf = rtf;
-                best_sample_rate = sample_rate;
+                candidates.push(SpeechCandidate {
+                    attempt: attempt + 1,
+                    path: out_path,
+                    duration_sec: dur,
+                    rtf,
+                    sample_rate,
+                    verification: None,
+                });
                 break;
             }
         }
 
-        let chosen = best_path.ok_or_else(|| anyhow!("no audio generated"))?;
+        let chosen = select_speech_candidate(&candidates)
+            .cloned()
+            .ok_or_else(|| anyhow!("no audio generated"))?;
+        debug!(
+            job_id = %job_id,
+            selected_attempt = chosen.attempt,
+            total_attempts = candidates.len(),
+            verified = chosen.verification.as_ref().map(|v| v.verified),
+            "selected winning TTS candidate"
+        );
         let final_path = job_dir.join("speech.wav");
         if req.verify_asr && req.loudnorm {
-            if let Err(err) = apply_ffmpeg_loudnorm(&chosen, &final_path, best_sample_rate).await {
+            if let Err(err) =
+                apply_ffmpeg_loudnorm(&chosen.path, &final_path, chosen.sample_rate).await
+            {
                 warn!(%err, "final ffmpeg loudnorm failed; copying winning candidate audio");
-                fs::copy(&chosen, &final_path)?;
+                fs::copy(&chosen.path, &final_path)?;
             }
         } else {
-            fs::copy(&chosen, &final_path)?;
+            fs::copy(&chosen.path, &final_path)?;
         }
 
         let elapsed_sec = started.elapsed().as_secs_f64();
         let artifact_url = format!("/api/artifacts/{job_id}/speech.wav");
+        let summary_verify = match chosen.verification.as_ref() {
+            Some(v) if v.verified => v
+                .similarity
+                .map(|s| format!(" asr_sim={s:.3}"))
+                .unwrap_or_default(),
+            Some(_) => " asr=unverified".to_string(),
+            None => String::new(),
+        };
 
         self.ledger
             .record_job(JobRecord {
@@ -592,7 +744,7 @@ impl VoiceManager {
                 prompt_tokens: None,
                 completion_tokens: Some(text.chars().count() as i64),
                 tok_per_sec: None,
-                rtf: Some(best_rtf),
+                rtf: Some(chosen.rtf),
                 peak_vram_mb: None,
                 avg_power_w: None,
                 gpu_seconds: Some(elapsed_sec),
@@ -600,12 +752,7 @@ impl VoiceManager {
                 artifact_path: Some(final_path.to_string_lossy().into_owned()),
                 summary: Some(format!(
                     "voice={} dur={:.2}s{}",
-                    profile.id,
-                    best_dur,
-                    best_verify
-                        .as_ref()
-                        .map(|v| format!(" asr_sim={:.3}", v.similarity))
-                        .unwrap_or_default()
+                    profile.id, chosen.duration_sec, summary_verify
                 )),
                 error: None,
             })
@@ -617,10 +764,10 @@ impl VoiceManager {
             mode: profile.mode,
             artifact_url,
             artifact_path: final_path,
-            duration_sec: best_dur,
+            duration_sec: chosen.duration_sec,
             elapsed_sec: (elapsed_sec * 1000.0).round() / 1000.0,
-            rtf: best_rtf,
-            verification: best_verify,
+            rtf: chosen.rtf,
+            verification: chosen.verification,
         })
     }
 
@@ -637,7 +784,7 @@ impl VoiceManager {
                 "audio_path": audio_path.to_string_lossy(),
                 "language": language,
             }))
-            .timeout(Duration::from_secs(300))
+            .timeout(self.asr_timeout)
             .send()
             .await
             .context("ASR worker request failed")?;
@@ -1082,5 +1229,357 @@ mod tests {
     fn srt_timestamp_formats_correctly() {
         assert_eq!(format_srt_ts(0.0), "00:00:00,000");
         assert_eq!(format_srt_ts(65.432), "00:01:05,432");
+    }
+
+    #[test]
+    fn select_speech_candidate_keeps_audio_metadata_and_verification_atomic() {
+        let verified_low = SpeechCandidate {
+            attempt: 1,
+            path: PathBuf::from("/tmp/attempt_0.wav"),
+            duration_sec: 1.75,
+            rtf: 0.28,
+            sample_rate: 24000,
+            verification: Some(AsrVerification::verified(
+                "你好世界".into(),
+                "你好".into(),
+                0.667,
+                false,
+                1,
+                Vec::new(),
+            )),
+        };
+        let unverified_timeout = SpeechCandidate {
+            attempt: 2,
+            path: PathBuf::from("/tmp/attempt_1.wav"),
+            duration_sec: 3.40,
+            rtf: 0.55,
+            sample_rate: 16000,
+            verification: Some(AsrVerification::unverified(
+                "你好世界".into(),
+                2,
+                "ASR timed out".into(),
+            )),
+        };
+
+        // Round 1 verified below threshold + Round 2 unverified -> must select Round 1 atomically
+        let pair_1 = [verified_low.clone(), unverified_timeout.clone()];
+        let chosen = select_speech_candidate(&pair_1).expect("candidate");
+        assert_eq!(chosen.attempt, 1);
+        assert_eq!(chosen.path, PathBuf::from("/tmp/attempt_0.wav"));
+        assert_eq!(chosen.duration_sec, 1.75);
+        assert_eq!(chosen.rtf, 0.28);
+        assert_eq!(chosen.sample_rate, 24000);
+        let v = chosen.verification.as_ref().unwrap();
+        assert!(v.verified);
+        assert_eq!(v.status, "verified");
+        assert_eq!(v.similarity, Some(0.667));
+        assert!(!v.passed);
+
+        // Verified candidate beats earlier unverified candidate
+        let pair_rev = [unverified_timeout.clone(), verified_low.clone()];
+        let chosen_rev = select_speech_candidate(&pair_rev).expect("candidate");
+        assert_eq!(chosen_rev.attempt, 1);
+        assert_eq!(chosen_rev.path, PathBuf::from("/tmp/attempt_0.wav"));
+
+        // All candidates unverified -> returns raw audio explicitly marked unverified with NO score
+        let unverified_first = SpeechCandidate {
+            attempt: 1,
+            path: PathBuf::from("/tmp/raw_0.wav"),
+            duration_sec: 2.1,
+            rtf: 0.31,
+            sample_rate: 24000,
+            verification: Some(AsrVerification::unverified(
+                "你好世界".into(),
+                1,
+                "ASR offline".into(),
+            )),
+        };
+        let pair_unv = [unverified_first, unverified_timeout];
+        let chosen_unv = select_speech_candidate(&pair_unv).expect("candidate");
+        assert_eq!(chosen_unv.path, PathBuf::from("/tmp/raw_0.wav"));
+        assert_eq!(chosen_unv.duration_sec, 2.1);
+        let vu = chosen_unv.verification.as_ref().unwrap();
+        assert!(!vu.verified);
+        assert_eq!(vu.status, "unverified");
+        assert_eq!(vu.similarity, None);
+        assert!(!vu.passed);
+        assert_eq!(vu.error.as_deref(), Some("ASR offline"));
+
+        // Higher verified score wins over lower verified score
+        let verified_higher = SpeechCandidate {
+            attempt: 2,
+            path: PathBuf::from("/tmp/attempt_2.wav"),
+            duration_sec: 2.0,
+            rtf: 0.30,
+            sample_rate: 24000,
+            verification: Some(AsrVerification::verified(
+                "你好世界".into(),
+                "你好世".into(),
+                0.857,
+                false,
+                2,
+                Vec::new(),
+            )),
+        };
+        let pair_best = [verified_low, verified_higher];
+        let chosen_best = select_speech_candidate(&pair_best).unwrap();
+        assert_eq!(chosen_best.path, PathBuf::from("/tmp/attempt_2.wav"));
+        assert_eq!(
+            chosen_best.verification.as_ref().unwrap().similarity,
+            Some(0.857)
+        );
+    }
+
+    async fn spawn_mock_voice_workers(
+        asr_mode: &'static str,
+    ) -> (
+        u16,
+        u16,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{Json, Router, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tts_calls = Arc::new(AtomicUsize::new(0));
+        let tts_calls_cl = Arc::clone(&tts_calls);
+        let tts_app = Router::new().route(
+            "/synthesize",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let calls = Arc::clone(&tts_calls_cl);
+                async move {
+                    let idx = calls.fetch_add(1, Ordering::SeqCst);
+                    let out_path = body["output_path"].as_str().unwrap();
+                    let (bytes, dur, rtf, sr) = if idx == 0 {
+                        (
+                            b"RIFF-ATTEMPT-1-AUDIO".as_slice(),
+                            1.75_f64,
+                            0.25_f64,
+                            24000_u32,
+                        )
+                    } else {
+                        (
+                            b"RIFF-ATTEMPT-2-AUDIO".as_slice(),
+                            3.90_f64,
+                            0.88_f64,
+                            16000_u32,
+                        )
+                    };
+                    std::fs::write(out_path, bytes).unwrap();
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "duration_sec": dur,
+                        "rtf": rtf,
+                        "sample_rate": sr,
+                    }))
+                }
+            }),
+        );
+        let tts_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tts_port = tts_listener.local_addr().unwrap().port();
+        let tts_srv = tokio::spawn(async move {
+            let _ = axum::serve(tts_listener, tts_app).await;
+        });
+
+        let asr_calls = Arc::new(AtomicUsize::new(0));
+        let asr_calls_cl = Arc::clone(&asr_calls);
+        let asr_app = Router::new().route(
+            "/transcribe",
+            post(move |Json(_body): Json<serde_json::Value>| {
+                let calls = Arc::clone(&asr_calls_cl);
+                async move {
+                    let idx = calls.fetch_add(1, Ordering::SeqCst);
+                    match asr_mode {
+                        "round1_low_round2_timeout" => {
+                            if idx == 0 {
+                                Json(serde_json::json!({
+                                    "ok": true,
+                                    "text": "今天天气",
+                                    "segments": [],
+                                    "duration_sec": 1.75,
+                                    "rtf": 0.1
+                                }))
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(450)).await;
+                                Json(serde_json::json!({
+                                    "ok": true,
+                                    "text": "late response",
+                                    "segments": [],
+                                    "duration_sec": 3.9,
+                                    "rtf": 0.1
+                                }))
+                            }
+                        }
+                        "all_error" => Json(serde_json::json!({
+                            "ok": false,
+                            "error": "simulated ASR backend failure"
+                        })),
+                        "all_timeout" => {
+                            tokio::time::sleep(Duration::from_millis(450)).await;
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "text": "too late",
+                                "segments": [],
+                                "duration_sec": 1.75,
+                                "rtf": 0.1
+                            }))
+                        }
+                        _ => Json(serde_json::json!({
+                            "ok": true,
+                            "text": "今天天气真好适合散步",
+                            "segments": [],
+                            "duration_sec": 1.75,
+                            "rtf": 0.1
+                        })),
+                    }
+                }
+            }),
+        );
+        let asr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let asr_port = asr_listener.local_addr().unwrap().port();
+        let asr_srv = tokio::spawn(async move {
+            let _ = axum::serve(asr_listener, asr_app).await;
+        });
+
+        (tts_port, asr_port, tts_srv, asr_srv)
+    }
+
+    #[tokio::test]
+    async fn synthesize_round1_below_threshold_and_round2_timeout_keeps_round1_audio_and_verification()
+     {
+        let dir = std::env::temp_dir().join(format!("mira-voice-r1r2-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.voices_dir = dir.join("voices").to_string_lossy().into_owned();
+        cfg.voice.tts.enabled = true;
+        cfg.voice.asr.enabled = true;
+
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let vm = VoiceManager::new_with_asr_timeout(
+            Arc::new(RwLock::new(cfg)),
+            Arc::clone(&ledger),
+            Duration::from_millis(120),
+        );
+        let (tts_port, asr_port, tts_srv, asr_srv) =
+            spawn_mock_voice_workers("round1_low_round2_timeout").await;
+        vm.attach_external_workers_for_test(tts_port, asr_port)
+            .await;
+
+        let res = vm
+            .synthesize(SpeechRequest {
+                input: "今天天气真好适合散步".to_string(),
+                voice: "Vivian".to_string(),
+                model: None,
+                language: "chinese".to_string(),
+                temperature: None,
+                max_tokens: None,
+                seed: Some(42),
+                instruct: None,
+                loudnorm: false,
+                verify_asr: true,
+                max_retries: 1,
+                min_similarity: 0.88,
+            })
+            .await
+            .expect("synthesize must succeed with round 1 candidate");
+
+        // Final speech.wav MUST be Attempt 1's exact audio, paired with Attempt 1's metadata & verification
+        let final_bytes = fs::read(&res.artifact_path).unwrap();
+        assert_eq!(final_bytes, b"RIFF-ATTEMPT-1-AUDIO");
+        assert_eq!(res.duration_sec, 1.75);
+        assert_eq!(res.rtf, 0.25);
+
+        let verify = res.verification.expect("expected round 1 verification");
+        assert!(verify.verified);
+        assert_eq!(verify.status, "verified");
+        assert!(!verify.passed);
+        assert_eq!(verify.attempts, 1);
+        assert_eq!(verify.recognized_text, "今天天气");
+        let sim = verify
+            .similarity
+            .expect("verified candidate must carry similarity");
+        assert!(sim > 0.5 && sim < 0.88, "unexpected similarity {sim}");
+        assert!(verify.error.is_none());
+
+        tts_srv.abort();
+        asr_srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn synthesize_all_unverified_returns_raw_audio_marked_unverified_without_score() {
+        for mode in ["all_error", "all_timeout"] {
+            let dir =
+                std::env::temp_dir().join(format!("mira-voice-unv-{mode}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            let mut cfg = MiraConfig::default();
+            cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+            cfg.storage.voices_dir = dir.join("voices").to_string_lossy().into_owned();
+            cfg.voice.tts.enabled = true;
+            cfg.voice.asr.enabled = true;
+
+            let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+            let vm = VoiceManager::new_with_asr_timeout(
+                Arc::new(RwLock::new(cfg)),
+                Arc::clone(&ledger),
+                Duration::from_millis(120),
+            );
+            let (tts_port, asr_port, tts_srv, asr_srv) = spawn_mock_voice_workers(mode).await;
+            vm.attach_external_workers_for_test(tts_port, asr_port)
+                .await;
+
+            let res = vm
+                .synthesize(SpeechRequest {
+                    input: "今天天气真好适合散步".to_string(),
+                    voice: "Vivian".to_string(),
+                    model: None,
+                    language: "chinese".to_string(),
+                    temperature: None,
+                    max_tokens: None,
+                    seed: Some(7),
+                    instruct: None,
+                    loudnorm: false,
+                    verify_asr: true,
+                    max_retries: 2,
+                    min_similarity: 0.88,
+                })
+                .await
+                .expect("raw audio fallback must succeed");
+
+            let final_bytes = fs::read(&res.artifact_path).unwrap();
+            assert_eq!(final_bytes, b"RIFF-ATTEMPT-1-AUDIO");
+            assert_eq!(res.duration_sec, 1.75);
+            assert_eq!(res.rtf, 0.25);
+
+            let verify = res.verification.expect("must explicitly mark unverified");
+            assert!(!verify.verified);
+            assert_eq!(verify.status, "unverified");
+            assert!(!verify.passed);
+            assert_eq!(verify.similarity, None);
+            assert!(verify.recognized_text.is_empty());
+            assert!(verify.diff.is_empty());
+            assert!(verify.error.is_some());
+
+            // Verify serialized JSON omits similarity and explicitly states unverified
+            let serialized = serde_json::to_value(&verify).unwrap();
+            assert_eq!(serialized["verified"], false);
+            assert_eq!(serialized["status"], "unverified");
+            assert!(serialized.get("similarity").is_none());
+
+            // Verify Ledger summary marks asr=unverified instead of attaching a score
+            ledger.shutdown().await;
+            let jobs = ledger.list_jobs(10, Some("tts")).unwrap();
+            assert_eq!(jobs.len(), 1);
+            let summary = jobs[0].summary.as_deref().unwrap_or("");
+            assert!(
+                summary.contains("asr=unverified") && !summary.contains("asr_sim="),
+                "unexpected ledger summary: {summary}"
+            );
+
+            tts_srv.abort();
+            asr_srv.abort();
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

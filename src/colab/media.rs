@@ -134,9 +134,12 @@ impl ColabClient {
     /// Auto-wake Colab VM if sleeping, free VLM VRAM if occupied, ensure workflow weights are fetched
     /// onto the VM, and verify ComfyUI `/system_stats` responds.
     /// Returns `(accelerator, initial_observed_cu_used)`.
+    #[allow(clippy::too_many_arguments)]
     async fn ensure_comfy_ready(
         &self,
+        node_id: &str,
         base: &str,
+        state_dir: &Path,
         job_id: &str,
         workflow_id: &str,
         cancel_rx: &mut watch::Receiver<bool>,
@@ -145,8 +148,9 @@ impl ColabClient {
         let mut initial_cu_used: Option<f64>;
 
         {
-            let _wake_guard = self.wake_lock.lock().await;
-            let mut status = self.fetch_gate_status(base).await?;
+            let wake_lock = self.wake_lock_for(node_id);
+            let _wake_guard = wake_lock.lock().await;
+            let mut status = self.fetch_gate_status_for(Some(node_id), base).await?;
 
             let stop_deadline = Instant::now() + Duration::from_secs(60);
             let mut consecutive_errors: u32 = 0;
@@ -155,7 +159,9 @@ impl ColabClient {
                     return Err(anyhow!("cancelled by user"));
                 }
                 if Instant::now() >= stop_deadline {
-                    return Err(anyhow!("Colab gate remained in 'stopping' state"));
+                    return Err(anyhow!(
+                        "Colab gate '{node_id}' remained in 'stopping' state"
+                    ));
                 }
                 self.jobs
                     .set_progress(job_id, 4.0, "waiting for previous Colab stop".to_string());
@@ -163,7 +169,7 @@ impl ColabClient {
                     _ = tokio::time::sleep(self.poll_interval) => {}
                     _ = cancel_rx.changed() => return Err(anyhow!("cancelled by user")),
                 }
-                match self.fetch_gate_status(base).await {
+                match self.fetch_gate_status_for(Some(node_id), base).await {
                     Ok(s) => {
                         consecutive_errors = 0;
                         status = s;
@@ -173,12 +179,12 @@ impl ColabClient {
                         if consecutive_errors > MAX_CONSECUTIVE_POLL_ERRORS {
                             return Err(err);
                         }
-                        warn!(job_id, %err, consecutive_errors, "transient Colab status poll error during stopping drain; retrying");
+                        warn!(job_id, node_id, %err, consecutive_errors, "transient Colab status poll error during stopping drain; retrying");
                     }
                 }
             }
 
-            let mut log_offset = self.session_log_len().await;
+            let mut log_offset = self.session_log_len_in(state_dir).await;
             let mut recent_boot_lines: Vec<String> = Vec::new();
             let initial_state = status
                 .get("state")
@@ -195,8 +201,9 @@ impl ColabClient {
                         serde_json::json!({ "step": 5, "total": 100, "pct": 5.0, "phase": "waking Colab GPU" })
                     ),
                 );
-                self.wake_inner(ColabWakeOptions::default(), false).await?;
-                status = self.fetch_gate_status(base).await?;
+                self.wake_inner_for(Some(node_id), ColabWakeOptions::default(), false)
+                    .await?;
+                status = self.fetch_gate_status_for(Some(node_id), base).await?;
             }
 
             let vm_deadline = Instant::now() + Duration::from_secs(1200);
@@ -206,8 +213,11 @@ impl ColabClient {
                 if *cancel_rx.borrow() {
                     return Err(anyhow!("cancelled by user"));
                 }
-                for line in self.read_session_log_since(&mut log_offset).await {
-                    self.jobs.push_log(job_id, format!("[colab] {line}"));
+                for line in self
+                    .read_session_log_since_in(state_dir, &mut log_offset)
+                    .await
+                {
+                    self.jobs.push_log(job_id, format!("[{node_id}] {line}"));
                     recent_boot_lines.push(line);
                     if recent_boot_lines.len() > 16 {
                         recent_boot_lines.remove(0);
@@ -232,7 +242,7 @@ impl ColabClient {
                     self.jobs.push_log(
                         job_id,
                         format!(
-                            "[colab] VM ready (accelerator={})",
+                            "[{node_id}] VM ready (accelerator={})",
                             accelerator.as_deref().unwrap_or("unknown")
                         ),
                     );
@@ -244,7 +254,7 @@ impl ColabClient {
                         .and_then(|v| v.as_str())
                         .unwrap_or("unknown");
                     let tail = if recent_boot_lines.is_empty() {
-                        self.read_session_log_tail(12).await
+                        self.read_session_log_tail_in(state_dir, 12).await
                     } else {
                         recent_boot_lines.clone()
                     };
@@ -252,7 +262,7 @@ impl ColabClient {
                 }
                 if Instant::now() >= vm_deadline {
                     return Err(anyhow!(
-                        "timed out waiting for Colab VM to become ready (last state={st})"
+                        "timed out waiting for Colab VM '{node_id}' to become ready (last state={st})"
                     ));
                 }
                 let pct = match st.as_str() {
@@ -281,7 +291,7 @@ impl ColabClient {
                     _ = tokio::time::sleep(self.poll_interval) => {}
                     _ = cancel_rx.changed() => return Err(anyhow!("cancelled by user")),
                 }
-                match self.fetch_gate_status(base).await {
+                match self.fetch_gate_status_for(Some(node_id), base).await {
                     Ok(s) => {
                         consecutive_errors = 0;
                         status = s;
@@ -291,7 +301,7 @@ impl ColabClient {
                         if consecutive_errors > MAX_CONSECUTIVE_POLL_ERRORS {
                             return Err(err);
                         }
-                        warn!(job_id, %err, consecutive_errors, "transient Colab status poll error while booting VM; retrying");
+                        warn!(job_id, node_id, %err, consecutive_errors, "transient Colab status poll error while booting VM; retrying");
                     }
                 }
             }
@@ -306,7 +316,7 @@ impl ColabClient {
             if *cancel_rx.borrow() {
                 return Err(anyhow!("cancelled by user"));
             }
-            let status = match self.fetch_gate_status(base).await {
+            let status = match self.fetch_gate_status_for(Some(node_id), base).await {
                 Ok(s) => {
                     fetch_poll_errors = 0;
                     s
@@ -784,7 +794,18 @@ impl ColabClient {
     }
 
     /// Spawn a tracked Colab ComfyUI Image generation job (`colab/minimax-h3-image`, T2I or I2I edit).
+    #[allow(dead_code)]
     pub fn spawn_image_job(self: &Arc<Self>, req: ImageGenRequest) -> Result<String> {
+        let target_node = req.node.clone();
+        self.spawn_image_job_on_node(target_node.as_deref(), req)
+    }
+
+    /// Spawn a tracked Colab ComfyUI Image generation job targeting a specific configured `colab_gate` node ID.
+    pub fn spawn_image_job_on_node(
+        self: &Arc<Self>,
+        node_id: Option<&str>,
+        req: ImageGenRequest,
+    ) -> Result<String> {
         let model = normalize_colab_image_model(req.model.as_deref());
         let primary_ref =
             select_primary_ref_image(req.input_image_base64.as_deref(), &req.input_images_base64);
@@ -792,11 +813,28 @@ impl ColabClient {
         if req.prompt.trim().is_empty() {
             return Err(anyhow!("prompt must not be empty"));
         }
-        self.spawn_media_job("img", model, ColabMediaRequest::Image(req), input_bytes)
+        self.spawn_media_job(
+            node_id,
+            "img",
+            model,
+            ColabMediaRequest::Image(req),
+            input_bytes,
+        )
     }
 
     /// Spawn a tracked Colab ComfyUI Video generation job (`colab/minimax-h3-video` or `colab/sulphur-3`, T2V or I2V).
+    #[allow(dead_code)]
     pub fn spawn_video_job(self: &Arc<Self>, req: VideoGenRequest) -> Result<String> {
+        let target_node = req.node.clone();
+        self.spawn_video_job_on_node(target_node.as_deref(), req)
+    }
+
+    /// Spawn a tracked Colab ComfyUI Video generation job targeting a specific configured `colab_gate` node ID.
+    pub fn spawn_video_job_on_node(
+        self: &Arc<Self>,
+        node_id: Option<&str>,
+        req: VideoGenRequest,
+    ) -> Result<String> {
         let model = normalize_colab_video_model(req.model.as_deref());
         let primary_ref =
             select_primary_ref_image(req.input_image_base64.as_deref(), &req.input_images_base64);
@@ -804,22 +842,31 @@ impl ColabClient {
         if req.prompt.trim().is_empty() {
             return Err(anyhow!("prompt must not be empty"));
         }
-        self.spawn_media_job("vid", model, ColabMediaRequest::Video(req), input_bytes)
+        self.spawn_media_job(
+            node_id,
+            "vid",
+            model,
+            ColabMediaRequest::Video(req),
+            input_bytes,
+        )
     }
 
     fn spawn_media_job(
         self: &Arc<Self>,
+        node_id: Option<&str>,
         prefix: &str,
         model: String,
         req: ColabMediaRequest,
         input_bytes: Option<Vec<u8>>,
     ) -> Result<String> {
-        let base = self.base_url()?;
+        let (resolved_node_id, node_cfg) = self.resolve_node(node_id)?;
+        let base = Self::base_url_from_node(&node_cfg);
+        let state_dir = Self::state_dir_for_node(&node_cfg);
         let job_id = format!("{prefix}-{}", &Uuid::new_v4().to_string()[..8]);
         let cancel_rx = self.jobs.create_job(
             job_id.clone(),
             req.modality().to_string(),
-            "colab".to_string(),
+            resolved_node_id.clone(),
             model.clone(),
         );
         let client = Arc::clone(self);
@@ -827,16 +874,28 @@ impl ColabClient {
 
         tokio::spawn(async move {
             client
-                .execute_media_job(base, job_id_bg, model, req, input_bytes, cancel_rx)
+                .execute_media_job(
+                    resolved_node_id,
+                    base,
+                    state_dir,
+                    job_id_bg,
+                    model,
+                    req,
+                    input_bytes,
+                    cancel_rx,
+                )
                 .await;
         });
 
         Ok(job_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_media_job(
         &self,
+        node_id: String,
         base: String,
+        state_dir: PathBuf,
         job_id: String,
         model: String,
         req: ColabMediaRequest,
@@ -847,6 +906,7 @@ impl ColabClient {
         let modality = req.modality();
         if *cancel_rx.borrow() {
             self.finalize_media_job(
+                node_id,
                 job_id,
                 modality.to_string(),
                 model,
@@ -858,15 +918,16 @@ impl ColabClient {
             .await;
             return;
         }
-        let gpu_lease = Arc::clone(&self.gpu_lease);
+        let gpu_lease = self.gpu_lease_for(&node_id);
         if gpu_lease.try_write().is_err() {
             self.jobs
-                .set_status(&job_id, "queued", "queued for Colab GPU slot".to_string());
+                .set_status(&job_id, "queued", format!("queued for {node_id} GPU slot"));
         }
         let _gpu_guard = tokio::select! {
             g = gpu_lease.write_owned() => g,
             _ = cancel_rx.changed() => {
                 self.finalize_media_job(
+                    node_id,
                     job_id,
                     modality.to_string(),
                     model,
@@ -882,7 +943,7 @@ impl ColabClient {
         self.jobs.set_status(
             &job_id,
             "running",
-            "preparing Colab GPU runtime".to_string(),
+            format!("preparing Colab GPU runtime ({node_id})"),
         );
         let total_started = Instant::now();
         let local_out_dir = self.outputs_dir.join(&job_id);
@@ -898,7 +959,14 @@ impl ColabClient {
                 .context("failed to create local job output directory")?;
 
             let (accelerator, start_cu_used) = self
-                .ensure_comfy_ready(&base, &job_id, workflow_id, &mut cancel_rx)
+                .ensure_comfy_ready(
+                    &node_id,
+                    &base,
+                    &state_dir,
+                    &job_id,
+                    workflow_id,
+                    &mut cancel_rx,
+                )
                 .await?;
             let load_sec = round2(total_started.elapsed().as_secs_f64());
 
@@ -975,7 +1043,7 @@ impl ColabClient {
                     let meta = serde_json::json!({
                         "modality": "image",
                         "model": model,
-                        "node": "colab",
+                        "node": node_id,
                         "accelerator": accelerator,
                         "prompt": img_req.prompt,
                         "width": width,
@@ -1035,7 +1103,7 @@ impl ColabClient {
                     let meta = serde_json::json!({
                         "modality": "video",
                         "model": model,
-                        "node": "colab",
+                        "node": node_id,
                         "accelerator": accelerator,
                         "prompt": vid_req.prompt,
                         "width": width,
@@ -1083,7 +1151,9 @@ impl ColabClient {
                 (pid, raw)
             };
             let gen_sec = round2(gen_started.elapsed().as_secs_f64());
-            let observed_cu_delta = self.observe_cu_delta(&base, start_cu_used).await;
+            let observed_cu_delta = self
+                .observe_cu_delta(Some(&node_id), &base, start_cu_used)
+                .await;
 
             atomic_write_bytes_async(local_out_dir.join(artifact_name), media_bytes).await?;
 
@@ -1107,7 +1177,7 @@ impl ColabClient {
             }
             artifacts.push(format!("/api/artifacts/{job_id}/metadata.json"));
             Ok((
-                accelerator.unwrap_or_else(|| "colab".to_string()),
+                accelerator.unwrap_or_else(|| node_id.clone()),
                 meta_fields,
                 artifacts,
             ))
@@ -1116,6 +1186,7 @@ impl ColabClient {
 
         let was_cancelled = *cancel_rx.borrow();
         self.finalize_media_job(
+            node_id,
             job_id,
             modality.to_string(),
             model,
@@ -1127,9 +1198,14 @@ impl ColabClient {
         .await;
     }
 
-    async fn observe_cu_delta(&self, base: &str, start_cu_used: Option<f64>) -> Option<f64> {
+    async fn observe_cu_delta(
+        &self,
+        node_id: Option<&str>,
+        base: &str,
+        start_cu_used: Option<f64>,
+    ) -> Option<f64> {
         let start = start_cu_used?;
-        let status = self.fetch_gate_status(base).await.ok()?;
+        let status = self.fetch_gate_status_for(node_id, base).await.ok()?;
         let end = extract_gate_cu_used(&status)?;
         let delta = end - start;
         if delta.is_finite() && delta > 0.0 {
@@ -1142,6 +1218,7 @@ impl ColabClient {
     #[allow(clippy::too_many_arguments)]
     async fn finalize_media_job(
         &self,
+        node_id: String,
         job_id: String,
         modality: String,
         model: String,
@@ -1163,7 +1240,7 @@ impl ColabClient {
                 (
                     "succeeded".to_string(),
                     arts,
-                    Some(format!("colab/{accel}")),
+                    Some(format!("{node_id}/{accel}")),
                     None,
                     Some(est),
                 )
@@ -1174,9 +1251,11 @@ impl ColabClient {
                 } else {
                     "failed"
                 };
-                self.jobs.push_log(&job_id, format!("[colab] {st}: {err}"));
+                self.jobs
+                    .push_log(&job_id, format!("[{node_id}] {st}: {err}"));
                 let fallback_accel = self
-                    .active_node()
+                    .node_config_by_id(&node_id)
+                    .or_else(|| self.active_node())
                     .and_then(|n| n.accelerator_order)
                     .and_then(|v| v.into_iter().next());
                 let est = estimate_colab_cu(fallback_accel.as_deref(), gpu_seconds, None);
@@ -1191,6 +1270,7 @@ impl ColabClient {
         };
 
         info!(
+            node_id = %node_id,
             job_id = %job_id,
             modality = %modality,
             model = %model,
@@ -1211,7 +1291,7 @@ impl ColabClient {
             .record_job(JobRecord {
                 id: job_id,
                 modality,
-                node: "colab".to_string(),
+                node: node_id,
                 model,
                 status,
                 created_at,
@@ -1611,7 +1691,8 @@ mod tests {
         );
 
         // Hold exclusive GPU lease so the queued media job blocks on write_owned().
-        let _held = client.gpu_lease.write().await;
+        let gpu_lease = client.gpu_lease_for("colab");
+        let _held = gpu_lease.write().await;
         let req = ImageGenRequest {
             prompt: "test cancel while queued".to_string(),
             node: Some("colab".to_string()),

@@ -491,6 +491,31 @@ pub fn active_remote_ssh_node(cfg: &MiraConfig) -> Option<(String, NodeConfig)> 
         .map(|(id, n)| (id.clone(), n.clone()))
 }
 
+pub fn colab_gate_node_by_id(cfg: &MiraConfig, node_id: &str) -> Option<(String, NodeConfig)> {
+    let trimmed = node_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(n) = cfg.nodes.get(trimmed)
+        && n.enabled
+        && canonical_node_kind(&n.kind) == Some(KIND_COLAB_GATE)
+    {
+        return Some((trimmed.to_string(), n.clone()));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some((id, n)) = cfg.nodes.iter().find(|(id, n)| {
+        id.eq_ignore_ascii_case(&lower)
+            && n.enabled
+            && canonical_node_kind(&n.kind) == Some(KIND_COLAB_GATE)
+    }) {
+        return Some((id.clone(), n.clone()));
+    }
+    if matches!(lower.as_str(), "colab" | "colab_gate" | "colab-gate") {
+        return active_colab_gate_node(cfg);
+    }
+    None
+}
+
 pub fn active_colab_gate_node(cfg: &MiraConfig) -> Option<(String, NodeConfig)> {
     if let Some(n) = cfg.nodes.get("colab")
         && n.enabled

@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -13,7 +12,8 @@ impl ColabClient {
     /// Acquire a shared Colab VLM GPU lease (mutually exclusive with ComfyUI media runs)
     /// and ensure the Colab VM & VLM are ready before streaming.
     pub async fn acquire_vlm_lease(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<()>> {
-        let lease = Arc::clone(&self.gpu_lease).read_owned().await;
+        let (active_id, _) = self.resolve_node(None)?;
+        let lease = self.gpu_lease_for(&active_id).read_owned().await;
         self.ensure_vlm_ready().await?;
         Ok(lease)
     }
@@ -57,7 +57,8 @@ impl ColabClient {
     }
 
     pub async fn vlm_action(&self, action: &str) -> Result<serde_json::Value> {
-        let base = self.base_url()?;
+        let (active_id, node_cfg) = self.resolve_node(None)?;
+        let base = Self::base_url_from_node(&node_cfg);
         match action {
             "status" => {
                 let resp = self
@@ -85,8 +86,9 @@ impl ColabClient {
                 }))
             }
             "load" | "unload" | "sleep" | "wake" => {
+                let gpu_lease = self.gpu_lease_for(&active_id);
                 let _gpu_guard = if matches!(action, "unload" | "sleep") {
-                    Some(self.gpu_lease.try_write().map_err(|_| {
+                    Some(gpu_lease.try_write().map_err(|_| {
                         anyhow!(
                             "409 Conflict: Colab GPU is busy with an active job; cannot '{action}' VLM while inference is in flight"
                         )
@@ -129,7 +131,9 @@ impl ColabClient {
     /// Ensure the Colab VM is awake AND the VLM is loaded before proxying `/v1/chat/completions`.
     /// Serialized by `wake_lock` so concurrent requests share a single cold boot + VLM load.
     pub async fn ensure_vlm_ready(&self) -> Result<()> {
-        let base = self.base_url()?;
+        let (active_id, node_cfg) = self.resolve_node(None)?;
+        let base = Self::base_url_from_node(&node_cfg);
+        let state_dir = Self::state_dir_for_node(&node_cfg);
         let is_ready = |data: &serde_json::Value| -> bool {
             let gate_st = data.get("state").and_then(|v| v.as_str()).unwrap_or("");
             let vlm_st = data
@@ -145,7 +149,8 @@ impl ColabClient {
             return Ok(());
         }
 
-        let _guard = self.wake_lock.lock().await;
+        let wake_lock = self.wake_lock_for(&active_id);
+        let _guard = wake_lock.lock().await;
         let mut status = self.fetch_gate_status(&base).await?;
         if is_ready(&status) {
             return Ok(());
@@ -179,10 +184,12 @@ impl ColabClient {
             .unwrap_or("sleeping");
         if matches!(initial_state, "sleeping" | "failed") {
             info!(
+                node_id = %active_id,
                 state = initial_state,
                 "auto-waking Colab VM for VLM request"
             );
-            self.wake_inner(ColabWakeOptions::default(), false).await?;
+            self.wake_inner_for(Some(&active_id), ColabWakeOptions::default(), false)
+                .await?;
             status = self.fetch_gate_status(&base).await?;
         }
 
@@ -201,7 +208,7 @@ impl ColabClient {
                     .get("reason")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
-                let tail = self.read_session_log_tail(12).await;
+                let tail = self.read_session_log_tail_in(&state_dir, 12).await;
                 return Err(anyhow!("{}", format_colab_boot_failure(st, reason, &tail)));
             }
             if Instant::now() >= vm_deadline {
