@@ -101,6 +101,32 @@ class TtsRuntime:
         )
         return model
 
+    @staticmethod
+    def _supports_kwarg(sig: inspect.Signature, name: str) -> bool:
+        if name in sig.parameters:
+            return True
+        return any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+
+    @classmethod
+    def _attach_prosody_kwargs(
+        cls,
+        sig: inspect.Signature,
+        kwargs: dict[str, Any],
+        top_p: float | None,
+        top_k: int | None,
+        repetition_penalty: float | None,
+    ) -> None:
+        if top_p is not None and cls._supports_kwarg(sig, "top_p"):
+            kwargs["top_p"] = top_p
+        if top_k is not None and cls._supports_kwarg(sig, "top_k"):
+            kwargs["top_k"] = top_k
+        if repetition_penalty is not None and cls._supports_kwarg(
+            sig, "repetition_penalty"
+        ):
+            kwargs["repetition_penalty"] = repetition_penalty
+
     def synthesize(self, req: dict[str, Any]) -> dict[str, Any]:
         text = str(req.get("text") or "").strip()
         if not text:
@@ -112,7 +138,16 @@ class TtsRuntime:
         output_path = Path(str(req["output_path"]))
         output_path.parent.mkdir(parents=True, exist_ok=True)
         language = str(req.get("language") or "chinese")
-        temperature = float(req.get("temperature", 0.55))
+        temp_raw = req.get("temperature")
+        temperature = float(temp_raw) if temp_raw is not None else 0.78
+        top_p_raw = req.get("top_p")
+        top_p = float(top_p_raw) if top_p_raw is not None else None
+        top_k_raw = req.get("top_k")
+        top_k = int(top_k_raw) if top_k_raw is not None else None
+        rep_pen_raw = req.get("repetition_penalty")
+        repetition_penalty = (
+            float(rep_pen_raw) if rep_pen_raw is not None else None
+        )
         max_tokens = int(req.get("max_tokens", 1400))
         seed = req.get("seed")
         loudnorm = bool(req.get("loudnorm", True))
@@ -132,21 +167,26 @@ class TtsRuntime:
                 ref_text = str(req.get("ref_text") or "").strip()
                 if not ref_audio or not Path(ref_audio).is_file():
                     raise ValueError(f"ref_audio not found: {ref_audio}")
-                gen = model.generate(
-                    text=text,
-                    ref_audio=ref_audio,
-                    ref_text=ref_text,
-                    lang_code=language,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    verbose=False,
+                sig = inspect.signature(model.generate)
+                kwargs: dict[str, Any] = {
+                    "text": text,
+                    "ref_audio": ref_audio,
+                    "ref_text": ref_text,
+                    "lang_code": language,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                    "verbose": False,
+                }
+                self._attach_prosody_kwargs(
+                    sig, kwargs, top_p, top_k, repetition_penalty
                 )
+                gen = model.generate(**kwargs)
             else:
                 speaker = str(req.get("speaker") or "Vivian")
                 instruct = req.get("instruct")
                 if hasattr(model, "generate_custom_voice"):
                     sig = inspect.signature(model.generate_custom_voice)
-                    kwargs: dict[str, Any] = {
+                    kwargs = {
                         "text": text,
                         "speaker": speaker,
                         "temperature": temperature,
@@ -156,12 +196,16 @@ class TtsRuntime:
                         kwargs["language"] = language
                     elif "lang_code" in sig.parameters:
                         kwargs["lang_code"] = language
-                    if instruct and "instruct" in sig.parameters:
+                    if instruct and self._supports_kwarg(sig, "instruct"):
                         kwargs["instruct"] = str(instruct)
-                    if "verbose" in sig.parameters:
+                    if self._supports_kwarg(sig, "verbose"):
                         kwargs["verbose"] = False
+                    self._attach_prosody_kwargs(
+                        sig, kwargs, top_p, top_k, repetition_penalty
+                    )
                     gen = model.generate_custom_voice(**kwargs)
                 else:
+                    sig = inspect.signature(model.generate)
                     kwargs = {
                         "text": text,
                         "voice": speaker,
@@ -170,8 +214,11 @@ class TtsRuntime:
                         "max_tokens": max_tokens,
                         "verbose": False,
                     }
-                    if instruct:
+                    if instruct and self._supports_kwarg(sig, "instruct"):
                         kwargs["instruct"] = str(instruct)
+                    self._attach_prosody_kwargs(
+                        sig, kwargs, top_p, top_k, repetition_penalty
+                    )
                     gen = model.generate(**kwargs)
 
             for chunk in gen:
@@ -213,7 +260,7 @@ class TtsRuntime:
                         "-i",
                         str(tmp_path),
                         "-af",
-                        "loudnorm=I=-18:TP=-2:LRA=9",
+                        "loudnorm=I=-16:TP=-1.5:LRA=11",
                         "-ar",
                         str(sample_rate),
                         str(output_path),

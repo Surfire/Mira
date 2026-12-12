@@ -179,12 +179,18 @@ pub struct TtsArgs {
     /// Voice name (cloned voice or CustomVoice preset, default: Vivian)
     #[arg(long, default_value = "Vivian")]
     pub voice: String,
+    /// Optional style ID for multi-style cloned voices (e.g. natural, warm, enthusiastic)
+    #[arg(long)]
+    pub style: Option<String>,
     /// Spoken language (default: chinese)
     #[arg(long, default_value = "chinese")]
     pub language: String,
     /// Optional style/emotion instruction for CustomVoice presets
     #[arg(long)]
     pub instruct: Option<String>,
+    /// Optional sampling temperature override (default: style or config default)
+    #[arg(long)]
+    pub temperature: Option<f32>,
     /// Automatically verify synthesized speech with Qwen3-ASR
     #[arg(long)]
     pub verify_asr: bool,
@@ -748,6 +754,56 @@ pub async fn run_music(ctx: &CliContext, args: MusicArgs) -> Result<()> {
     .await
 }
 
+pub fn format_voice_list_line(v: &serde_json::Value) -> String {
+    let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("-");
+    let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("-");
+    let lang = v.get("language").and_then(|x| x.as_str()).unwrap_or("");
+    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
+    let styles: Vec<&str> = v
+        .get("styles")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| s.get("id").and_then(|x| x.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let suffix = if !styles.is_empty() {
+        format!("  [styles: {}]", styles.join(", "))
+    } else if v.get("ready").and_then(|x| x.as_bool()) == Some(false) {
+        "  [no styles yet]".to_string()
+    } else {
+        String::new()
+    };
+    format!("{id:<20} {mode:<10} {lang:<10} {name}{suffix}")
+}
+
+pub fn build_tts_request_body(args: &TtsArgs, input_text: String) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "input": input_text,
+        "voice": args.voice,
+        "language": args.language,
+        "verify_asr": args.verify_asr,
+        "loudnorm": !args.no_loudnorm,
+    });
+    if let Some(ref style) = args.style {
+        let trimmed = style.trim();
+        if !trimmed.is_empty() {
+            body["style"] = serde_json::json!(trimmed);
+        }
+    }
+    if let Some(ref inst) = args.instruct {
+        let trimmed = inst.trim();
+        if !trimmed.is_empty() {
+            body["instruct"] = serde_json::json!(trimmed);
+        }
+    }
+    if let Some(temp) = args.temperature {
+        body["temperature"] = serde_json::json!(temp);
+    }
+    body
+}
+
 pub async fn run_tts(ctx: &CliContext, args: TtsArgs) -> Result<()> {
     let client = DaemonClient::from_context(ctx)?;
     if args.list_voices {
@@ -758,29 +814,14 @@ pub async fn run_tts(ctx: &CliContext, args: TtsArgs) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&data)?);
         } else if let Some(voices) = data.get("voices").and_then(|v| v.as_array()) {
             for v in voices {
-                println!(
-                    "{:<20} {:<10} {:<10} {}",
-                    v.get("id").and_then(|x| x.as_str()).unwrap_or("-"),
-                    v.get("mode").and_then(|x| x.as_str()).unwrap_or("-"),
-                    v.get("language").and_then(|x| x.as_str()).unwrap_or(""),
-                    v.get("name").and_then(|x| x.as_str()).unwrap_or("")
-                );
+                println!("{}", format_voice_list_line(v));
             }
         }
         return Ok(());
     }
 
     let input_text = read_prompt_or_stdin(&args.text, "text")?;
-    let mut body = serde_json::json!({
-        "input": input_text,
-        "voice": args.voice,
-        "language": args.language,
-        "verify_asr": args.verify_asr,
-        "loudnorm": !args.no_loudnorm,
-    });
-    if let Some(inst) = args.instruct {
-        body["instruct"] = serde_json::json!(inst);
-    }
+    let body = build_tts_request_body(&args, input_text);
     let mut data = client
         .post_json(
             "/api/voice/synthesize",
@@ -1420,5 +1461,49 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("extra --ref")));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tts_request_body_includes_style_instruct_and_formats_voice_styles() {
+        let args = TtsArgs {
+            text: vec!["你好".into()],
+            voice: "lin_xiaowan".into(),
+            style: Some("enthusiastic".into()),
+            language: "chinese".into(),
+            instruct: Some("开心一点".into()),
+            temperature: Some(0.84),
+            verify_asr: true,
+            no_loudnorm: false,
+            list_voices: false,
+            out: None,
+        };
+        let body = build_tts_request_body(&args, "你好世界".into());
+        assert_eq!(body["input"], "你好世界");
+        assert_eq!(body["voice"], "lin_xiaowan");
+        assert_eq!(body["style"], "enthusiastic");
+        assert_eq!(body["instruct"], "开心一点");
+        assert!((body["temperature"].as_f64().unwrap() - 0.84).abs() < 1e-4);
+        assert_eq!(body["verify_asr"], true);
+        assert_eq!(body["loudnorm"], true);
+
+        let line_with_styles = format_voice_list_line(&serde_json::json!({
+            "id": "lin_xiaowan",
+            "mode": "clone",
+            "language": "chinese",
+            "name": "林小晚",
+            "ready": true,
+            "styles": [{ "id": "natural" }, { "id": "warm" }]
+        }));
+        assert!(line_with_styles.contains("[styles: natural, warm]"));
+
+        let line_unready = format_voice_list_line(&serde_json::json!({
+            "id": "draft_voice",
+            "mode": "clone",
+            "language": "chinese",
+            "name": "Draft",
+            "ready": false,
+            "styles": []
+        }));
+        assert!(line_unready.contains("[no styles yet]"));
     }
 }

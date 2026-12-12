@@ -428,14 +428,19 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "mira_tts",
-            "description": "Synthesize speech locally via Qwen3-TTS (supports cloned voices and ASR verification) or list available voices.",
+            "description": "Synthesize speech locally via Qwen3-TTS (supports multi-style cloned voices, CustomVoice instruct, prosody controls, and ASR verification) or list available voices and styles.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "text": { "type": "string", "description": "Text to synthesize (required unless list_voices=true)" },
                     "voice": { "type": "string", "description": "Voice ID or preset (default: Vivian)" },
+                    "style": { "type": "string", "description": "Optional style ID for multi-style cloned voices (e.g. natural, warm, enthusiastic)" },
                     "language": { "type": "string", "description": "Spoken language (default: chinese)" },
-                    "instruct": { "type": "string" },
+                    "instruct": { "type": "string", "description": "Optional emotion/style instruction for CustomVoice presets" },
+                    "temperature": { "type": "number", "description": "Optional sampling temperature override" },
+                    "top_p": { "type": "number", "description": "Optional nucleus sampling top_p override" },
+                    "top_k": { "type": "integer", "description": "Optional top_k sampling override" },
+                    "repetition_penalty": { "type": "number", "description": "Optional repetition penalty override" },
                     "verify_asr": { "type": "boolean" },
                     "loudnorm": { "type": "boolean" },
                     "list_voices": { "type": "boolean" },
@@ -903,8 +908,24 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                 "verify_asr": opt_bool(args, "verify_asr", false),
                 "loudnorm": opt_bool(args, "loudnorm", true),
             });
-            if let Some(inst) = opt_str(args, "instruct") {
+            if let Some(style) = opt_str(args, "style")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                body["style"] = json!(style);
+            }
+            if let Some(inst) = opt_str(args, "instruct")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
                 body["instruct"] = json!(inst);
+            }
+            for key in ["temperature", "top_p", "top_k", "repetition_penalty"] {
+                if let Some(v) = args.get(key)
+                    && !v.is_null()
+                {
+                    body[key] = v.clone();
+                }
             }
             let mut data = client
                 .post_json(
@@ -1782,6 +1803,153 @@ mod tests {
         assert_eq!(fs::read(&wait_out).unwrap(), b"PNG-BYTES-1");
 
         let _ = fs::remove_dir_all(&dir);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_tts_forwards_style_instruct_and_prosody_params() {
+        use axum::{Json, Router, routing::get, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_cl = Arc::clone(&captured);
+        let app = Router::new()
+            .route(
+                "/api/voices",
+                get(|| async {
+                    Json(json!({
+                        "default_temperature": 0.78,
+                        "voices": [{ "id": "lin_xiaowan", "mode": "clone", "styles": [{ "id": "warm" }] }],
+                        "prompt_cards": []
+                    }))
+                }),
+            )
+            .route(
+                "/api/voice/synthesize",
+                post(move |Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap_cl);
+                    async move {
+                        cap.lock().unwrap().push(body);
+                        Json(json!({
+                            "job_id": "tts-test-1",
+                            "voice": "lin_xiaowan",
+                            "mode": "clone",
+                            "style": "warm",
+                            "artifact_url": "/api/artifacts/tts-test-1/speech.wav",
+                            "artifact_path": "",
+                            "duration_sec": 2.0,
+                            "elapsed_sec": 0.5,
+                            "rtf": 0.25
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = DaemonClient::new(
+            format!("http://{addr}"),
+            "test-key".into(),
+            MiraConfig::default(),
+        )
+        .unwrap();
+
+        // Schema advertises style & instruct & prosody controls
+        let tts_def = tool_definitions()
+            .into_iter()
+            .find(|t| t["name"] == "mira_tts")
+            .unwrap();
+        let props = tts_def["inputSchema"]["properties"].as_object().unwrap();
+        assert!(props.contains_key("style"));
+        assert!(props.contains_key("instruct"));
+        assert!(props.contains_key("temperature"));
+        assert!(props.contains_key("top_p"));
+        assert!(props.contains_key("top_k"));
+        assert!(props.contains_key("repetition_penalty"));
+
+        // 1) Cloned multi-style call
+        let resp1 = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_tts",
+                    "arguments": {
+                        "text": "晚上好",
+                        "voice": "lin_xiaowan",
+                        "style": "warm",
+                        "temperature": 0.75,
+                        "top_p": 0.94,
+                        "top_k": 50,
+                        "repetition_penalty": 1.15
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp1["result"]["isError"], false);
+
+        // 2) CustomVoice instruct call
+        let resp2 = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_tts",
+                    "arguments": {
+                        "text": "欢迎回来",
+                        "voice": "Vivian",
+                        "instruct": "热情明快的播客语气"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp2["result"]["isError"], false);
+
+        // 3) list_voices call
+        let resp3 = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_tts",
+                    "arguments": { "list_voices": true }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp3["result"]["isError"], false);
+        assert!(
+            resp3["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("lin_xiaowan")
+        );
+
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["voice"], "lin_xiaowan");
+        assert_eq!(sent[0]["style"], "warm");
+        assert_eq!(sent[0]["temperature"], 0.75);
+        assert_eq!(sent[0]["top_p"], 0.94);
+        assert_eq!(sent[0]["top_k"], 50);
+        assert_eq!(sent[0]["repetition_penalty"], 1.15);
+        assert_eq!(sent[1]["voice"], "Vivian");
+        assert_eq!(sent[1]["instruct"], "热情明快的播客语气");
+
         server.abort();
     }
 }

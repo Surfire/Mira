@@ -23,7 +23,10 @@ use crate::nodes::{
     enabled_remote_ssh_nodes, image_capabilities_for_kind, video_capabilities_for_target,
 };
 use crate::router::{CapabilityRouter, RouteDecision, RouteModality, RouteTarget};
-use crate::voice::SpeechRequest;
+use crate::voice::{
+    CreateVoiceRequest, SpeechRequest, StyleUploadOptions, UpdateVoiceRequest, VoiceOpError,
+    voice_prompt_cards,
+};
 use crate::wsl::{
     ArtifactRef, ImageGenRequest, VideoGenRequest, WorkflowRunRequest, WslRemoteFetchError,
     is_ref2v_model, is_wsl_h3_model, resolve_wsl_image_defaults,
@@ -34,7 +37,7 @@ use super::artifacts::{
     AudioExportFormat, collect_job_artifacts, encode_image_file_as_base64, ensure_transcoded_audio,
     extract_video_last_frame_png_base64, is_thumbnailable_media_filename, is_valid_media_bytes,
     pick_primary_media_url, pick_valid_primary_media_file, resolve_artifact_file_strict,
-    resolve_job_artifact_readonly,
+    resolve_job_artifact_readonly, serve_file_streaming,
 };
 use super::auth::{check_access, cors_headers, json_error, json_with_cors};
 use super::error::MiraError;
@@ -952,6 +955,25 @@ pub(crate) async fn v1_workflows_run(
 
 // --- Voice, Jobs, Gallery & Studio Media Endpoints (/api/*) ---
 
+fn voice_op_error_response(headers: &HeaderMap, err: VoiceOpError) -> Response {
+    let status = match &err {
+        VoiceOpError::BadRequest(_) => StatusCode::BAD_REQUEST,
+        VoiceOpError::NotFound(_) => StatusCode::NOT_FOUND,
+        VoiceOpError::Conflict(_) => StatusCode::CONFLICT,
+        VoiceOpError::Forbidden(_) => StatusCode::FORBIDDEN,
+        VoiceOpError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    json_error(headers, status, err.to_string())
+}
+
+fn parse_form_bool(raw: &str, default: bool) -> bool {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
 pub(crate) async fn api_list_voices(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -964,9 +986,341 @@ pub(crate) async fn api_list_voices(
         serde_json::json!({
             "tts_enabled": cfg_snap.voice.tts.enabled,
             "asr_enabled": cfg_snap.voice.asr.enabled,
+            "default_temperature": cfg_snap.voice.tts.default_temperature,
             "voices": voices,
+            "prompt_cards": voice_prompt_cards(),
         }),
     )
+}
+
+pub(crate) async fn api_create_voice(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateVoiceRequest>,
+) -> Response {
+    let voice_mgr = Arc::clone(&state.voice);
+    match tokio::task::spawn_blocking(move || voice_mgr.create_voice(req)).await {
+        Ok(Ok(voice)) => json_with_cors(
+            &headers,
+            StatusCode::CREATED,
+            serde_json::json!({ "voice": voice }),
+        ),
+        Ok(Err(err)) => voice_op_error_response(&headers, err),
+        Err(err) => json_error(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("voice create task failed: {err}"),
+        ),
+    }
+}
+
+pub(crate) async fn api_update_voice(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateVoiceRequest>,
+) -> Response {
+    let voice_mgr = Arc::clone(&state.voice);
+    match tokio::task::spawn_blocking(move || voice_mgr.update_voice(&id, req)).await {
+        Ok(Ok(voice)) => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::json!({ "voice": voice }),
+        ),
+        Ok(Err(err)) => voice_op_error_response(&headers, err),
+        Err(err) => json_error(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("voice update task failed: {err}"),
+        ),
+    }
+}
+
+pub(crate) async fn api_delete_voice(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let voice_mgr = Arc::clone(&state.voice);
+    let id_for_resp = id.clone();
+    match tokio::task::spawn_blocking(move || voice_mgr.delete_voice(&id)).await {
+        Ok(Ok(())) => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::json!({ "deleted": true, "id": id_for_resp }),
+        ),
+        Ok(Err(err)) => voice_op_error_response(&headers, err),
+        Err(err) => json_error(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("voice delete task failed: {err}"),
+        ),
+    }
+}
+
+pub(crate) async fn api_upsert_voice_style(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    let mut audio_bytes: Option<Vec<u8>> = None;
+    let mut filename = "clip.wav".to_string();
+    let mut opts = StyleUploadOptions::default();
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or("").to_string();
+        match name.as_str() {
+            "file" => {
+                if let Some(fname) = field.file_name()
+                    && !fname.trim().is_empty()
+                {
+                    filename = fname.to_string();
+                }
+                match field.bytes().await {
+                    Ok(b) => audio_bytes = Some(b.to_vec()),
+                    Err(err) => {
+                        return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
+                    }
+                }
+            }
+            "style_id" => {
+                if let Ok(txt) = field.text().await {
+                    let t = txt.trim();
+                    if !t.is_empty() {
+                        opts.style_id = Some(t.to_string());
+                    }
+                }
+            }
+            "label" => {
+                if let Ok(txt) = field.text().await {
+                    let t = txt.trim();
+                    if !t.is_empty() {
+                        opts.label = Some(t.to_string());
+                    }
+                }
+            }
+            "mood" => {
+                if let Ok(txt) = field.text().await {
+                    let t = txt.trim();
+                    if !t.is_empty() {
+                        opts.mood = Some(t.to_string());
+                    }
+                }
+            }
+            "ref_text" => {
+                if let Ok(txt) = field.text().await {
+                    opts.ref_text = Some(txt);
+                }
+            }
+            "auto_transcribe" => {
+                if let Ok(txt) = field.text().await {
+                    opts.auto_transcribe = parse_form_bool(&txt, false);
+                }
+            }
+            "check_asr" => {
+                if let Ok(txt) = field.text().await {
+                    opts.check_asr = parse_form_bool(&txt, false);
+                }
+            }
+            "trim_silence" => {
+                if let Ok(txt) = field.text().await {
+                    opts.trim_silence = parse_form_bool(&txt, true);
+                }
+            }
+            "set_default" => {
+                if let Ok(txt) = field.text().await {
+                    opts.set_default = parse_form_bool(&txt, false);
+                }
+            }
+            "trim_start" => {
+                if let Ok(txt) = field.text().await {
+                    let t = txt.trim();
+                    if !t.is_empty() {
+                        match t.parse::<f64>() {
+                            Ok(v) => opts.trim_start = Some(v),
+                            Err(_) => {
+                                return json_error(
+                                    &headers,
+                                    StatusCode::BAD_REQUEST,
+                                    format!("invalid trim_start '{t}'"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "trim_end" => {
+                if let Ok(txt) = field.text().await {
+                    let t = txt.trim();
+                    if !t.is_empty() {
+                        match t.parse::<f64>() {
+                            Ok(v) => opts.trim_end = Some(v),
+                            Err(_) => {
+                                return json_error(
+                                    &headers,
+                                    StatusCode::BAD_REQUEST,
+                                    format!("invalid trim_end '{t}'"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "temperature" => {
+                if let Ok(txt) = field.text().await {
+                    let t = txt.trim();
+                    if !t.is_empty() {
+                        match t.parse::<f32>() {
+                            Ok(v) => opts.temperature = Some(v),
+                            Err(_) => {
+                                return json_error(
+                                    &headers,
+                                    StatusCode::BAD_REQUEST,
+                                    format!("invalid temperature '{t}'"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "top_p" => {
+                if let Ok(txt) = field.text().await {
+                    let t = txt.trim();
+                    if !t.is_empty() {
+                        match t.parse::<f32>() {
+                            Ok(v) => opts.top_p = Some(v),
+                            Err(_) => {
+                                return json_error(
+                                    &headers,
+                                    StatusCode::BAD_REQUEST,
+                                    format!("invalid top_p '{t}'"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "top_k" => {
+                if let Ok(txt) = field.text().await {
+                    let t = txt.trim();
+                    if !t.is_empty() {
+                        match t.parse::<u32>() {
+                            Ok(v) => opts.top_k = Some(v),
+                            Err(_) => {
+                                return json_error(
+                                    &headers,
+                                    StatusCode::BAD_REQUEST,
+                                    format!("invalid top_k '{t}'"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "repetition_penalty" => {
+                if let Ok(txt) = field.text().await {
+                    let t = txt.trim();
+                    if !t.is_empty() {
+                        match t.parse::<f32>() {
+                            Ok(v) => opts.repetition_penalty = Some(v),
+                            Err(_) => {
+                                return json_error(
+                                    &headers,
+                                    StatusCode::BAD_REQUEST,
+                                    format!("invalid repetition_penalty '{t}'"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(bytes) = audio_bytes else {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "missing multipart field 'file'",
+        );
+    };
+
+    match state
+        .voice
+        .upsert_voice_style(&id, &bytes, &filename, opts)
+        .await
+    {
+        Ok(res) => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::to_value(res).unwrap_or_default(),
+        ),
+        Err(err) => voice_op_error_response(&headers, err),
+    }
+}
+
+pub(crate) async fn api_delete_voice_style(
+    State(state): State<Arc<AppState>>,
+    Path((id, style_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let voice_mgr = Arc::clone(&state.voice);
+    let sid_resp = style_id.clone();
+    match tokio::task::spawn_blocking(move || voice_mgr.delete_voice_style(&id, &style_id)).await {
+        Ok(Ok(voice)) => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::json!({
+                "voice": voice,
+                "deleted_style": sid_resp,
+            }),
+        ),
+        Ok(Err(err)) => voice_op_error_response(&headers, err),
+        Err(err) => json_error(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("voice style delete task failed: {err}"),
+        ),
+    }
+}
+
+pub(crate) async fn api_serve_voice_style_audio(
+    State(state): State<Arc<AppState>>,
+    Path((id, style_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let voice_mgr = Arc::clone(&state.voice);
+    let resolved = match tokio::task::spawn_blocking(move || {
+        voice_mgr.resolve_style_audio_path(&id, &style_id)
+    })
+    .await
+    {
+        Ok(Ok(path)) => path,
+        Ok(Err(err)) => return voice_op_error_response(&headers, err),
+        Err(err) => {
+            return json_error(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to resolve style audio path: {err}"),
+            );
+        }
+    };
+
+    let mut resp = serve_file_streaming(
+        &resolved,
+        Some(HeaderValue::from_static("audio/wav")),
+        None,
+        &headers,
+    )
+    .await;
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 pub(crate) async fn api_voice_synthesize(

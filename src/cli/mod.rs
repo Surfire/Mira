@@ -341,6 +341,7 @@ _mira() {
         skill) _describe -t skill_cmds 'skill subcommands' skill_cmds ;;
         completions) _values 'shell' $shells ;;
         diagnose) _arguments '--fix[Auto-repair config, storage, and workers]' '--network[Extended remote node probe timeout]' '--json[Output JSON]' ;;
+        tts) _arguments '--voice[Voice ID or preset]:voice:' '--style[Style ID for cloned voice]:style:' '--language[Spoken language]:lang:' '--instruct[Emotion/style instruction for CustomVoice]:text:' '--temperature[Sampling temperature]:num:' '--verify-asr[Verify via Qwen3-ASR]' '--no-loudnorm[Disable EBU R128 loudnorm]' '--list-voices[List available voices and styles]' '-o[Output WAV path]:file:_files' '--out[Output WAV path]:file:_files' ;;
         *) _files ;;
       esac
       ;;
@@ -391,6 +392,9 @@ _mira_completions() {
       ;;
     diagnose)
       COMPREPLY=( $(compgen -W "--fix --network ${global_flags}" -- "${cur}") )
+      ;;
+    tts)
+      COMPREPLY=( $(compgen -W "--voice --style --language --instruct --temperature --verify-asr --no-loudnorm --list-voices --out -o ${global_flags}" -- "${cur}") )
       ;;
     completions)
       COMPREPLY=( $(compgen -W "zsh bash fish" -- "${cur}") )
@@ -447,6 +451,10 @@ complete -c mira -n "__fish_seen_subcommand_from skill" -a "show install"
 complete -c mira -n "__fish_seen_subcommand_from completions" -a "zsh bash fish"
 complete -c mira -n "__fish_seen_subcommand_from diagnose" -l fix -d 'Self-heal config, storage, and workers'
 complete -c mira -n "__fish_seen_subcommand_from diagnose" -l network -d 'Extended remote node probe timeout'
+complete -c mira -n "__fish_seen_subcommand_from tts" -l voice -r -d 'Voice ID or preset'
+complete -c mira -n "__fish_seen_subcommand_from tts" -l style -r -d 'Style ID for multi-style cloned voice'
+complete -c mira -n "__fish_seen_subcommand_from tts" -l instruct -r -d 'Emotion/style instruction for CustomVoice'
+complete -c mira -n "__fish_seen_subcommand_from tts" -l list-voices -d 'List available voices and styles'
 "#;
 
 #[cfg(test)]
@@ -624,5 +632,33 @@ mod tests {
         let fish = render_completions(CompletionShell::Fish);
         assert!(fish.contains("complete -c mira"));
         assert!(fish.contains("diagnose"));
+    }
+
+    #[test]
+    fn parses_tts_style_and_instruct_flags() {
+        let c = Cli::try_parse_from([
+            "mira",
+            "tts",
+            "--voice",
+            "lin_xiaowan",
+            "--style",
+            "warm",
+            "--instruct",
+            "温柔舒缓",
+            "--temperature",
+            "0.78",
+            "你好世界",
+        ])
+        .unwrap();
+        match c.command {
+            Commands::Tts(args) => {
+                assert_eq!(args.voice, "lin_xiaowan");
+                assert_eq!(args.style.as_deref(), Some("warm"));
+                assert_eq!(args.instruct.as_deref(), Some("温柔舒缓"));
+                assert_eq!(args.temperature, Some(0.78));
+                assert_eq!(args.text, vec!["你好世界".to_string()]);
+            }
+            other => panic!("expected Tts, got {other:?}"),
+        }
     }
 }

@@ -269,7 +269,7 @@ fn parse_single_byte_range(headers: &HeaderMap, total_len: u64) -> ByteRangePars
     ByteRangeParse::Valid(start, end)
 }
 
-async fn serve_file_streaming(
+pub(crate) async fn serve_file_streaming(
     path: &StdPath,
     content_type: Option<HeaderValue>,
     content_disposition: Option<HeaderValue>,
@@ -584,7 +584,7 @@ impl AudioExportFormat {
     }
 }
 
-fn resolve_ffmpeg_bin() -> &'static str {
+pub(crate) fn resolve_ffmpeg_bin() -> &'static str {
     for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
         if StdPath::new(candidate).is_file() {
             return candidate;

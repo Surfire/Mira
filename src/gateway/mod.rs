@@ -125,7 +125,27 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/catalog/item",
             delete(api_catalog::api_catalog_delete_item),
         )
-        .route("/voices", get(api_media::api_list_voices))
+        .route(
+            "/voices",
+            get(api_media::api_list_voices).post(api_media::api_create_voice),
+        )
+        .route(
+            "/voices/{id}",
+            put(api_media::api_update_voice).delete(api_media::api_delete_voice),
+        )
+        .route(
+            "/voices/{id}/styles",
+            post(api_media::api_upsert_voice_style)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route(
+            "/voices/{id}/styles/{style_id}",
+            delete(api_media::api_delete_voice_style),
+        )
+        .route(
+            "/voices/{id}/styles/{style_id}/audio",
+            get(api_media::api_serve_voice_style_audio),
+        )
         .route("/voice/synthesize", post(api_media::api_voice_synthesize))
         .route(
             "/voice/transcribe",
@@ -6093,6 +6113,289 @@ mod tests {
                 "video MacLocal capability guard must reject resolved last_frame ref: {body_vid}"
             );
         }
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_pcm16_wav(sample_rate: u32, duration_sec: f64) -> Vec<u8> {
+        let total = (sample_rate as f64 * duration_sec) as usize;
+        let data_bytes = (total * 2) as u32;
+        let mut out = Vec::with_capacity((44 + data_bytes) as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..total {
+            let t = (i as f64) / (sample_rate as f64);
+            let amp = if (t % 1.0) >= 0.75 {
+                0.001
+            } else {
+                0.04 + 0.51 * (0.5 * (1.0 - (2.0 * std::f64::consts::PI * t / 1.5).cos()))
+            };
+            let s = (amp * (2.0 * std::f64::consts::PI * 220.0 * t).sin() * 32767.0) as i16;
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn voice_studio_legacy_compat_crud_style_upload_and_range_streaming() {
+        let dir = std::env::temp_dir().join(format!("mira-gw-voice-{}", Uuid::new_v4()));
+        let voices_dir = dir.join("voices");
+        let legacy_dir = voices_dir.join("legacy_hero");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_wav = make_test_pcm16_wav(24000, 1.0);
+        std::fs::write(legacy_dir.join("ref.wav"), &legacy_wav).unwrap();
+
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "test-voice-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.voices_dir = voices_dir.to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.voice.tts.default_temperature = 0.78;
+
+        let state = make_test_state(&dir, cfg.clone(), dir.join("mira.toml"), None);
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1) Legacy ref.wav-only voice loads cleanly as default style WITHOUT mutating disk
+        let list_resp: serde_json::Value = client
+            .get(format!("{base}/api/voices"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!((list_resp["default_temperature"].as_f64().unwrap() - 0.78).abs() < 1e-4);
+        assert_eq!(list_resp["prompt_cards"].as_array().unwrap().len(), 6);
+        let legacy = list_resp["voices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == "legacy_hero")
+            .expect("legacy voice must appear");
+        assert_eq!(legacy["mode"], "clone");
+        assert_eq!(legacy["ready"], true);
+        assert_eq!(legacy["default_style"], "default");
+        assert_eq!(legacy["styles"][0]["id"], "default");
+        assert_eq!(
+            legacy["styles"][0]["audio_url"],
+            "/api/voices/legacy_hero/styles/default/audio"
+        );
+        assert!(
+            !legacy_dir.join("profile.json").exists(),
+            "GET /api/voices must remain read-only and never mutate legacy directories"
+        );
+
+        // 2) Audio streaming serves legacy ref.wav with HTTP 206 Range and Cache-Control: no-store
+        let range_resp = client
+            .get(format!(
+                "{base}/api/voices/legacy_hero/styles/default/audio"
+            ))
+            .bearer_auth(&cfg.server.api_key)
+            .header(reqwest::header::RANGE, "bytes=0-63")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            range_resp
+                .headers()
+                .get(reqwest::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            range_resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("audio/wav")
+        );
+        let chunk = range_resp.bytes().await.unwrap();
+        assert_eq!(chunk.len(), 64);
+        assert_eq!(&chunk[..], &legacy_wav[..64]);
+
+        // 3) Create Chinese-named voice character (auto-slug) + reject built-in & traversal
+        let create_resp = client
+            .post(format!("{base}/api/voices"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "name": "林小晚",
+                "language": "chinese",
+                "description": "个人播客音色"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created: serde_json::Value = create_resp.json().await.unwrap();
+        let zh_id = created["voice"]["id"].as_str().unwrap().to_string();
+        assert!(zh_id.starts_with("voice-"), "got id {zh_id}");
+        assert_eq!(created["voice"]["ready"], false);
+
+        for bad_id in ["Vivian", "vivian", "../escape", "bad/slash"] {
+            let bad = client
+                .post(format!("{base}/api/voices"))
+                .bearer_auth(&cfg.server.api_key)
+                .json(&serde_json::json!({ "name": "Bad", "id": bad_id }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                bad.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for id={bad_id}"
+            );
+        }
+
+        // Built-in cannot be updated or deleted
+        assert_eq!(
+            client
+                .put(format!("{base}/api/voices/Vivian"))
+                .bearer_auth(&cfg.server.api_key)
+                .json(&serde_json::json!({ "name": "Hacked" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            client
+                .delete(format!("{base}/api/voices/Vivian"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // 4) Update metadata via PUT /api/voices/{id}
+        let upd_resp = client
+            .put(format!("{base}/api/voices/{zh_id}"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "name": "林小晚·播客版",
+                "default_temperature": 0.82
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upd_resp.status(), StatusCode::OK);
+        let upd_json: serde_json::Value = upd_resp.json().await.unwrap();
+        assert_eq!(upd_json["voice"]["name"], "林小晚·播客版");
+
+        // 5) Upload style via multipart POST /api/voices/{id}/styles (when ffmpeg available)
+        if find_test_ffmpeg().is_some() {
+            let clip_wav = make_test_pcm16_wav(24000, 8.0);
+            let boundary = "----MiraVoiceTestBoundary987654";
+            let mut body: Vec<u8> = Vec::new();
+            for (k, v) in [
+                ("style_id", "warm"),
+                ("label", "温柔治愈"),
+                ("mood", "warm"),
+                ("ref_text", "辛苦了一整天，先歇一会儿吧。"),
+                ("trim_silence", "false"),
+                ("temperature", "0.75"),
+                ("top_p", "0.94"),
+                ("set_default", "true"),
+            ] {
+                body.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"warm.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&clip_wav);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+            let up_resp = client
+                .post(format!("{base}/api/voices/{zh_id}/styles"))
+                .bearer_auth(&cfg.server.api_key)
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(up_resp.status(), StatusCode::OK);
+            let up_json: serde_json::Value = up_resp.json().await.unwrap();
+            assert_eq!(up_json["voice"]["ready"], true);
+            assert_eq!(up_json["style"]["id"], "warm");
+            assert_eq!(up_json["quality"]["quality_grade"], "great");
+            assert!(
+                up_json["style"].get("ref_audio").is_none(),
+                "style API must never leak raw host filesystem path"
+            );
+            let audio_url = up_json["style"]["audio_url"].as_str().unwrap();
+            assert_eq!(audio_url, format!("/api/voices/{zh_id}/styles/warm/audio"));
+
+            // Stream the uploaded style audio
+            let play = client
+                .get(format!("{base}{audio_url}"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(play.status(), StatusCode::OK);
+
+            // Delete style via DELETE /api/voices/{id}/styles/{style_id}
+            let del_st = client
+                .delete(format!("{base}/api/voices/{zh_id}/styles/warm"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(del_st.status(), StatusCode::OK);
+            let del_st_json: serde_json::Value = del_st.json().await.unwrap();
+            assert_eq!(del_st_json["deleted_style"], "warm");
+            assert_eq!(del_st_json["voice"]["ready"], false);
+            assert!(!voices_dir.join(&zh_id).join("styles/warm.wav").exists());
+        }
+
+        // 6) Delete voice via DELETE /api/voices/{id}
+        let del_resp = client
+            .delete(format!("{base}/api/voices/{zh_id}"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let del_json: serde_json::Value = del_resp.json().await.unwrap();
+        assert_eq!(del_json["deleted"], true);
+        assert_eq!(del_json["id"], zh_id);
+        assert!(!voices_dir.join(&zh_id).exists());
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);

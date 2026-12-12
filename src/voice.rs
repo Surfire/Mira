@@ -21,6 +21,38 @@ pub const CUSTOM_VOICES: &[&str] = &[
     "Vivian", "Serena", "Ryan", "Aiden", "Uncle_Fu", "Dylan", "Eric", "Ono_Anna", "Sohee",
 ];
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VoiceStyleProfile {
+    pub id: String,
+    pub label: String,
+    pub mood: String,
+    #[serde(default)]
+    pub ref_text: String,
+    pub audio_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repetition_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_range_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voiced_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_grade: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceProfile {
     pub id: String,
@@ -31,6 +63,335 @@ pub struct VoiceProfile {
     pub ref_audio: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ref_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub styles: Vec<VoiceStyleProfile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AudioQualityReport {
+    pub duration_sec: f64,
+    pub sample_rate: u32,
+    pub voiced_ratio: f64,
+    pub dynamic_range_db: f64,
+    pub peak_db: f64,
+    pub clipping_ratio: f64,
+    pub quality_grade: String, // "great" | "fair" | "warn"
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoicePromptCard {
+    pub mood: String,
+    pub label_zh: String,
+    pub label_en: String,
+    pub cue_zh: String,
+    pub cue_en: String,
+    pub text_zh: String,
+    pub text_en: String,
+    pub recommended_temp: f32,
+    pub recommended_top_p: f32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateVoiceRequest {
+    pub name: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub default_temperature: Option<f32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateVoiceRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub default_style: Option<String>,
+    #[serde(default)]
+    pub default_temperature: Option<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StyleUploadOptions {
+    pub style_id: Option<String>,
+    pub label: Option<String>,
+    pub mood: Option<String>,
+    pub ref_text: Option<String>,
+    pub auto_transcribe: bool,
+    pub check_asr: bool,
+    pub trim_start: Option<f64>,
+    pub trim_end: Option<f64>,
+    pub trim_silence: bool,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub repetition_penalty: Option<f32>,
+    pub set_default: bool,
+}
+
+impl Default for StyleUploadOptions {
+    fn default() -> Self {
+        Self {
+            style_id: None,
+            label: None,
+            mood: None,
+            ref_text: None,
+            auto_transcribe: false,
+            check_asr: false,
+            trim_start: None,
+            trim_end: None,
+            trim_silence: true,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            repetition_penalty: None,
+            set_default: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StyleUploadResult {
+    pub voice: VoiceProfile,
+    pub style: VoiceStyleProfile,
+    pub quality: AudioQualityReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asr_check: Option<AsrVerification>,
+    pub asr_used: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum VoiceOpError {
+    BadRequest(String),
+    NotFound(String),
+    Conflict(String),
+    Forbidden(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for VoiceOpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadRequest(m)
+            | Self::NotFound(m)
+            | Self::Conflict(m)
+            | Self::Forbidden(m)
+            | Self::Internal(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for VoiceOpError {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredVoiceStyle {
+    id: String,
+    label: String,
+    mood: String,
+    ref_audio: String, // relative path inside voices/<id>/ (e.g. "styles/natural.wav" or "ref.wav")
+    #[serde(default)]
+    ref_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repetition_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dynamic_range_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voiced_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peak_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quality_grade: Option<String>,
+    #[serde(default)]
+    warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredVoiceProfile {
+    name: String,
+    #[serde(default = "default_language")]
+    language: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_temperature: Option<f32>,
+    #[serde(default)]
+    styles: Vec<StoredVoiceStyle>,
+}
+
+pub fn is_builtin_custom_voice(id: &str) -> bool {
+    let trimmed = id.trim();
+    CUSTOM_VOICES
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(trimmed))
+}
+
+/// Validate a voice or style slug: `[a-zA-Z0-9_-]{1,48}`, rejecting `.`, `..`, `/`, `\`.
+pub fn validate_voice_slug(s: &str) -> Result<String> {
+    if s.is_empty() || s.len() > 48 {
+        return Err(anyhow!(
+            "identifier must be 1..=48 characters using only [a-zA-Z0-9_-]"
+        ));
+    }
+    if s == "." || s == ".." || s.contains("..") || s.contains('/') || s.contains('\\') {
+        return Err(anyhow!("identifier contains forbidden path characters"));
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(anyhow!(
+            "identifier '{s}' must contain only ASCII letters, digits, '-' or '_'"
+        ));
+    }
+    Ok(s.to_string())
+}
+
+/// Derive a safe ASCII slug from a display name, falling back to `voice-<8 hex>` for non-ASCII
+/// names (e.g. Chinese character names) or collisions with built-in CustomVoice presets.
+pub fn slugify_voice_id(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !out.is_empty() && !prev_sep {
+            out.push('-');
+            prev_sep = true;
+        }
+    }
+    let trimmed = out.trim_matches(['-', '_']);
+    let candidate = if trimmed.len() > 40 {
+        trimmed[..40].trim_matches(['-', '_'])
+    } else {
+        trimmed
+    };
+    if candidate.is_empty()
+        || is_builtin_custom_voice(candidate)
+        || validate_voice_slug(candidate).is_err()
+    {
+        let short = &Uuid::new_v4().simple().to_string()[..8];
+        format!("voice-{short}")
+    } else {
+        candidate.to_string()
+    }
+}
+
+pub fn voice_prompt_cards() -> Vec<VoicePromptCard> {
+    vec![
+        VoicePromptCard {
+            mood: "natural".to_string(),
+            label_zh: "自然对话".to_string(),
+            label_en: "Natural".to_string(),
+            cue_zh: "像和老朋友聊天一样放松开口，语速平稳，句尾自然停顿。".to_string(),
+            cue_en: "Speak casually as if chatting with a close friend, with relaxed pacing."
+                .to_string(),
+            text_zh: "今天窗外的光线真舒服，我泡了杯热茶坐下来，顺手把这周的小计划理了一遍，心情轻松多了。"
+                .to_string(),
+            text_en: "The light by the window feels great today. I brewed a warm cup of tea, sorted out my little plans for the week, and already feel much lighter."
+                .to_string(),
+            recommended_temp: 0.78,
+            recommended_top_p: 0.95,
+        },
+        VoicePromptCard {
+            mood: "enthusiastic".to_string(),
+            label_zh: "热情活力".to_string(),
+            label_en: "Enthusiastic".to_string(),
+            cue_zh: "嘴角微扬、语调明亮，读到感叹号时把开心和能量放出来。".to_string(),
+            cue_en: "Smile while speaking, lift your pitch, and bring real energy to the highlights."
+                .to_string(),
+            text_zh: "太棒了！刚才那个方案居然一次就成功了，速度快了一倍多，你快来看看这个效果，简直超出预期！"
+                .to_string(),
+            text_en: "No way, it worked on the very first try! It runs more than twice as fast now—come take a look at this result, it completely beat expectations!"
+                .to_string(),
+            recommended_temp: 0.88,
+            recommended_top_p: 0.98,
+        },
+        VoicePromptCard {
+            mood: "calm".to_string(),
+            label_zh: "沉稳播报".to_string(),
+            label_en: "Calm".to_string(),
+            cue_zh: "呼吸放缓，音色稳重清晰，在逗号和句号处留出干净停顿。".to_string(),
+            cue_en: "Slow your breath, keep your tone grounded and clear, and pause cleanly between clauses."
+                .to_string(),
+            text_zh: "夜色慢慢沉下来，城市的喧嚣也跟着安静了。深吸一口气，放慢脚步，把此刻的思绪轻轻整理好。"
+                .to_string(),
+            text_en: "As evening settles in, the city noise fades into quiet. Take one steady breath, slow your pace, and let every thought fall cleanly into place."
+                .to_string(),
+            recommended_temp: 0.65,
+            recommended_top_p: 0.90,
+        },
+        VoicePromptCard {
+            mood: "warm".to_string(),
+            label_zh: "温柔治愈".to_string(),
+            label_en: "Warm".to_string(),
+            cue_zh: "声音放轻一些，带着安抚和陪伴的笑意，句尾柔和收住。".to_string(),
+            cue_en: "Soften your delivery with gentle reassurance and a warm, comforting cadence."
+                .to_string(),
+            text_zh: "辛苦了一整天，先别急着忙别的，喝口温水歇一会儿吧。其实你已经做得很好了，剩下的我们慢慢来。"
+                .to_string(),
+            text_en: "You have worked hard all day, so pause for a moment and take a sip of warm water. You are already doing wonderfully—we can take the rest one step at a time."
+                .to_string(),
+            recommended_temp: 0.75,
+            recommended_top_p: 0.94,
+        },
+        VoicePromptCard {
+            mood: "playful".to_string(),
+            label_zh: "俏皮轻快".to_string(),
+            label_en: "Playful".to_string(),
+            cue_zh: "节奏轻快有起伏，带一点神秘感和调皮的停顿。".to_string(),
+            cue_en: "Keep a bouncy rhythm with lively inflection and a playful pause before the reveal."
+                .to_string(),
+            text_zh: "嘘，别告诉别人哦！我偷偷藏了个小惊喜在抽屉里，猜猜看是什么？提示一下，跟你最爱的味道有关！"
+                .to_string(),
+            text_en: "Shh, keep this between us! I hid a tiny surprise in the drawer—want to guess what it is? Here is a hint: it has your favorite flavor!"
+                .to_string(),
+            recommended_temp: 0.90,
+            recommended_top_p: 0.98,
+        },
+        VoicePromptCard {
+            mood: "bilingual".to_string(),
+            label_zh: "中英混读".to_string(),
+            label_en: "Bilingual".to_string(),
+            cue_zh: "中英文切换时保持同一声线与气息，不要刻意放慢或生硬停顿。".to_string(),
+            cue_en: "Switch smoothly between Chinese and English while keeping the same voice placement and rhythm."
+                .to_string(),
+            text_zh: "嗨，欢迎来到 Mira Studio！今天我们聊聊 voice cloning，让中文和 English 切换一样自然流畅。"
+                .to_string(),
+            text_en: "Hi, welcome to Mira Studio! Today we are exploring local voice cloning so switching between English and 中文 sounds completely effortless."
+                .to_string(),
+            recommended_temp: 0.78,
+            recommended_top_p: 0.95,
+        },
+    ]
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -43,7 +404,15 @@ pub struct SpeechRequest {
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default)]
+    pub style: Option<String>,
+    #[serde(default)]
     pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
     #[serde(default)]
@@ -184,6 +553,8 @@ pub struct SpeechResult {
     pub job_id: String,
     pub voice: String,
     pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
     pub artifact_url: String,
     pub artifact_path: PathBuf,
     pub duration_sec: f64,
@@ -222,6 +593,7 @@ pub struct VoiceManager {
     http: reqwest::Client,
     tts_worker: AsyncMutex<Option<ManagedWorker>>,
     asr_worker: AsyncMutex<Option<ManagedWorker>>,
+    profile_lock: parking_lot::Mutex<()>,
     asr_timeout: Duration,
 }
 
@@ -246,6 +618,7 @@ impl VoiceManager {
             http,
             tts_worker: AsyncMutex::new(None),
             asr_worker: AsyncMutex::new(None),
+            profile_lock: parking_lot::Mutex::new(()),
             asr_timeout,
         })
     }
@@ -266,10 +639,14 @@ impl VoiceManager {
         self.config.read().unwrap().clone()
     }
 
+    fn voices_dir(&self) -> PathBuf {
+        expand_tilde(&self.cfg_snapshot().storage.voices_dir)
+    }
+
     /// Discover cloned voice profiles under `~/.local/share/mira/voices/<id>/` plus built-in CustomVoice presets.
+    /// Strictly read-only: NEVER modifies legacy `ref.wav` directories on disk.
     pub fn list_voices(&self) -> Vec<VoiceProfile> {
-        let cfg = self.cfg_snapshot();
-        let voices_dir = expand_tilde(&cfg.storage.voices_dir);
+        let voices_dir = self.voices_dir();
         let mut out = Vec::new();
         if voices_dir.is_dir()
             && let Ok(entries) = fs::read_dir(&voices_dir)
@@ -283,50 +660,14 @@ impl VoiceManager {
                 let Some(id) = dir.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if id.starts_with('.') {
+                if id.starts_with('.')
+                    || validate_voice_slug(id).is_err()
+                    || is_builtin_custom_voice(id)
+                {
                     continue;
                 }
-                let profile_path = dir.join("profile.json");
-                let default_wav = dir.join("ref.wav");
-                let mut name = id.to_string();
-                let mut language = "chinese".to_string();
-                let mut ref_audio = if default_wav.is_file() {
-                    Some(default_wav.to_string_lossy().into_owned())
-                } else {
-                    None
-                };
-                let mut ref_text: Option<String> = None;
-
-                if profile_path.is_file()
-                    && let Ok(raw) = fs::read_to_string(&profile_path)
-                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-                {
-                    if let Some(n) = val.get("name").and_then(|v| v.as_str()) {
-                        name = n.to_string();
-                    }
-                    if let Some(l) = val.get("language").and_then(|v| v.as_str()) {
-                        language = l.to_string();
-                    }
-                    if let Some(t) = val.get("ref_text").and_then(|v| v.as_str()) {
-                        ref_text = Some(t.to_string());
-                    }
-                    if let Some(a) = val.get("ref_audio").and_then(|v| v.as_str()) {
-                        let p = PathBuf::from(a);
-                        let resolved = if p.is_absolute() { p } else { dir.join(p) };
-                        if resolved.is_file() {
-                            ref_audio = Some(resolved.to_string_lossy().into_owned());
-                        }
-                    }
-                }
-                if ref_audio.is_some() {
-                    out.push(VoiceProfile {
-                        id: id.to_string(),
-                        name,
-                        mode: "clone".to_string(),
-                        language,
-                        ref_audio,
-                        ref_text,
-                    });
+                if let Some(profile) = load_voice_profile_readonly(id, &dir) {
+                    out.push(profile);
                 }
             }
         }
@@ -339,9 +680,547 @@ impl VoiceManager {
                 language: "chinese".to_string(),
                 ref_audio: None,
                 ref_text: None,
+                description: None,
+                default_style: None,
+                default_temperature: None,
+                ready: Some(true),
+                styles: Vec::new(),
             });
         }
         out
+    }
+
+    pub fn create_voice(
+        &self,
+        req: CreateVoiceRequest,
+    ) -> std::result::Result<VoiceProfile, VoiceOpError> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            return Err(VoiceOpError::BadRequest(
+                "voice name must not be empty".to_string(),
+            ));
+        }
+        if name.chars().count() > 80 {
+            return Err(VoiceOpError::BadRequest(
+                "voice name must be at most 80 characters".to_string(),
+            ));
+        }
+        if let Some(t) = req.default_temperature
+            && (!t.is_finite() || !(0.05..=2.0).contains(&t))
+        {
+            return Err(VoiceOpError::BadRequest(
+                "default_temperature must be between 0.05 and 2.0".to_string(),
+            ));
+        }
+
+        let voices_dir = self.voices_dir();
+        fs::create_dir_all(&voices_dir)
+            .map_err(|e| VoiceOpError::Internal(format!("failed to create voices dir: {e}")))?;
+
+        let _guard = self.profile_lock.lock();
+        let id = if let Some(raw_id) = req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let validated =
+                validate_voice_slug(raw_id).map_err(|e| VoiceOpError::BadRequest(e.to_string()))?;
+            if is_builtin_custom_voice(&validated) {
+                return Err(VoiceOpError::BadRequest(format!(
+                    "voice id '{validated}' is reserved for a built-in CustomVoice preset"
+                )));
+            }
+            if voices_dir.join(&validated).exists() {
+                return Err(VoiceOpError::Conflict(format!(
+                    "voice '{validated}' already exists"
+                )));
+            }
+            validated
+        } else {
+            let base = slugify_voice_id(&name);
+            let mut candidate = base.clone();
+            while voices_dir.join(&candidate).exists() || is_builtin_custom_voice(&candidate) {
+                let suffix = &Uuid::new_v4().simple().to_string()[..4];
+                let prefix_len = base.len().min(43);
+                let prefix = base[..prefix_len].trim_matches(['-', '_']);
+                let prefix = if prefix.is_empty() { "voice" } else { prefix };
+                candidate = format!("{prefix}-{suffix}");
+            }
+            candidate
+        };
+
+        let dir = voices_dir.join(&id);
+        fs::create_dir_all(&dir)
+            .map_err(|e| VoiceOpError::Internal(format!("failed to create voice dir: {e}")))?;
+
+        let language = req
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("chinese")
+            .to_string();
+        let description = req
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let stored = StoredVoiceProfile {
+            name,
+            language,
+            description,
+            default_style: None,
+            default_temperature: req.default_temperature,
+            styles: Vec::new(),
+        };
+        write_stored_profile_atomic(&dir, &stored)?;
+        load_voice_profile_readonly(&id, &dir).ok_or_else(|| {
+            VoiceOpError::Internal("failed to reload newly created voice profile".to_string())
+        })
+    }
+
+    pub fn update_voice(
+        &self,
+        id: &str,
+        req: UpdateVoiceRequest,
+    ) -> std::result::Result<VoiceProfile, VoiceOpError> {
+        let voice_id = validate_mutable_voice_id(id)?;
+        if let Some(t) = req.default_temperature
+            && (!t.is_finite() || !(0.05..=2.0).contains(&t))
+        {
+            return Err(VoiceOpError::BadRequest(
+                "default_temperature must be between 0.05 and 2.0".to_string(),
+            ));
+        }
+
+        let voices_dir = self.voices_dir();
+        let dir = voices_dir.join(&voice_id);
+        let _guard = self.profile_lock.lock();
+        if !dir.is_dir() {
+            return Err(VoiceOpError::NotFound(format!(
+                "voice '{voice_id}' not found"
+            )));
+        }
+
+        let mut stored = load_or_upgrade_stored_profile(&voice_id, &dir)?;
+        if let Some(name) = req.name {
+            let trimmed = name.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(VoiceOpError::BadRequest(
+                    "voice name must not be empty".to_string(),
+                ));
+            }
+            if trimmed.chars().count() > 80 {
+                return Err(VoiceOpError::BadRequest(
+                    "voice name must be at most 80 characters".to_string(),
+                ));
+            }
+            stored.name = trimmed;
+        }
+        if let Some(lang) = req.language {
+            let trimmed = lang.trim();
+            if !trimmed.is_empty() {
+                stored.language = trimmed.to_string();
+            }
+        }
+        if let Some(desc) = req.description {
+            let trimmed = desc.trim();
+            stored.description = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(def_temp) = req.default_temperature {
+            stored.default_temperature = Some(def_temp);
+        }
+        if let Some(def_style) = req.default_style {
+            let trimmed = def_style.trim();
+            if trimmed.is_empty() {
+                stored.default_style = stored.styles.first().map(|s| s.id.clone());
+            } else {
+                let matched = stored
+                    .styles
+                    .iter()
+                    .find(|s| s.id.eq_ignore_ascii_case(trimmed))
+                    .map(|s| s.id.clone())
+                    .ok_or_else(|| {
+                        VoiceOpError::BadRequest(format!(
+                            "style '{trimmed}' not found on voice '{voice_id}'"
+                        ))
+                    })?;
+                stored.default_style = Some(matched);
+            }
+        }
+
+        write_stored_profile_atomic(&dir, &stored)?;
+        load_voice_profile_readonly(&voice_id, &dir).ok_or_else(|| {
+            VoiceOpError::Internal("failed to reload updated voice profile".to_string())
+        })
+    }
+
+    pub fn delete_voice(&self, id: &str) -> std::result::Result<(), VoiceOpError> {
+        let voice_id = validate_mutable_voice_id(id)?;
+        let voices_dir = self.voices_dir();
+        let dir = voices_dir.join(&voice_id);
+        let _guard = self.profile_lock.lock();
+        if !dir.is_dir() {
+            return Err(VoiceOpError::NotFound(format!(
+                "voice '{voice_id}' not found"
+            )));
+        }
+        let canon_root = fs::canonicalize(&voices_dir)
+            .map_err(|e| VoiceOpError::Internal(format!("failed to resolve voices dir: {e}")))?;
+        let canon_dir = fs::canonicalize(&dir)
+            .map_err(|e| VoiceOpError::Internal(format!("failed to resolve voice dir: {e}")))?;
+        if !canon_dir.starts_with(&canon_root) || canon_dir == canon_root {
+            return Err(VoiceOpError::Forbidden(
+                "voice directory escapes voices root".to_string(),
+            ));
+        }
+        fs::remove_dir_all(&canon_dir)
+            .map_err(|e| VoiceOpError::Internal(format!("failed to delete voice dir: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn upsert_voice_style(
+        &self,
+        id: &str,
+        audio_bytes: &[u8],
+        orig_filename: &str,
+        opts: StyleUploadOptions,
+    ) -> std::result::Result<StyleUploadResult, VoiceOpError> {
+        let voice_id = validate_mutable_voice_id(id)?;
+        if audio_bytes.is_empty() {
+            return Err(VoiceOpError::BadRequest(
+                "uploaded audio file must not be empty".to_string(),
+            ));
+        }
+        validate_prosody_params(
+            opts.temperature,
+            opts.top_p,
+            opts.top_k,
+            opts.repetition_penalty,
+        )?;
+
+        let voices_dir = self.voices_dir();
+        let voice_dir = voices_dir.join(&voice_id);
+        let (voice_lang, existing_style_ids) = {
+            let _guard = self.profile_lock.lock();
+            if !voice_dir.is_dir() {
+                return Err(VoiceOpError::NotFound(format!(
+                    "voice '{voice_id}' not found"
+                )));
+            }
+            let stored = load_or_upgrade_stored_profile(&voice_id, &voice_dir)?;
+            let ids: Vec<String> = stored.styles.iter().map(|s| s.id.clone()).collect();
+            (stored.language, ids)
+        };
+
+        let mood = opts
+            .mood
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("natural")
+            .to_ascii_lowercase();
+        let style_id = if let Some(raw_sid) = opts
+            .style_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_voice_slug(raw_sid).map_err(|e| VoiceOpError::BadRequest(e.to_string()))?
+        } else {
+            let base = if validate_voice_slug(&mood).is_ok() {
+                mood.clone()
+            } else {
+                let derived = opts
+                    .label
+                    .as_deref()
+                    .map(slugify_style_id)
+                    .unwrap_or_else(|| "style".to_string());
+                if derived.is_empty() {
+                    "style".to_string()
+                } else {
+                    derived
+                }
+            };
+            if !existing_style_ids
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&base))
+            {
+                base
+            } else {
+                let mut n = 2usize;
+                loop {
+                    let cand = format!("{base}-{n}");
+                    if !existing_style_ids
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(&cand))
+                    {
+                        break cand;
+                    }
+                    n += 1;
+                }
+            }
+        };
+
+        let label = opts
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| style_id.clone());
+
+        let styles_dir = voice_dir.join("styles");
+        fs::create_dir_all(&styles_dir)
+            .map_err(|e| VoiceOpError::Internal(format!("failed to create styles dir: {e}")))?;
+        let dest_wav = styles_dir.join(format!("{style_id}.wav"));
+
+        let mut quality = standardize_voice_audio(
+            audio_bytes,
+            orig_filename,
+            &dest_wav,
+            opts.trim_start,
+            opts.trim_end,
+            opts.trim_silence,
+        )
+        .await?;
+
+        let cfg = self.cfg_snapshot();
+        let asr_lang = if voice_lang.to_ascii_lowercase().starts_with("en") {
+            "English"
+        } else {
+            "Chinese"
+        };
+        let mut ref_text = opts
+            .ref_text
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let mut asr_used = false;
+        let mut asr_check: Option<AsrVerification> = None;
+
+        if ref_text.is_empty() && opts.auto_transcribe && cfg.voice.asr.enabled {
+            match self.transcribe_file_internal(&dest_wav, asr_lang).await {
+                Ok((recognized, _, _, _)) => {
+                    let trimmed = recognized.trim().to_string();
+                    if !trimmed.is_empty() {
+                        ref_text = trimmed;
+                        asr_used = true;
+                    } else if !quality.warnings.iter().any(|w| w == "asr_empty") {
+                        quality.warnings.push("asr_empty".to_string());
+                    }
+                }
+                Err(err) => {
+                    warn!(voice = %voice_id, style = %style_id, %err, "auto_transcribe failed; saving style with warning");
+                    if !quality
+                        .warnings
+                        .iter()
+                        .any(|w| w == "asr_transcribe_failed")
+                    {
+                        quality.warnings.push("asr_transcribe_failed".to_string());
+                    }
+                }
+            }
+        } else if !ref_text.is_empty() && opts.check_asr && cfg.voice.asr.enabled {
+            match self.transcribe_file_internal(&dest_wav, asr_lang).await {
+                Ok((recognized, _, _, _)) => {
+                    let target_for_diff = ref_text.clone();
+                    let recog_for_diff = recognized.clone();
+                    let (sim, diff) = tokio::task::spawn_blocking(move || {
+                        compute_text_diff(&target_for_diff, &recog_for_diff)
+                    })
+                    .await
+                    .unwrap_or_else(|_| (0.0, Vec::new()));
+                    let passed = sim >= 0.85;
+                    asr_used = true;
+                    asr_check = Some(AsrVerification::verified(
+                        ref_text.clone(),
+                        recognized,
+                        sim,
+                        passed,
+                        1,
+                        diff,
+                    ));
+                }
+                Err(err) => {
+                    warn!(voice = %voice_id, style = %style_id, %err, "ASR read-check failed; saving style as unverified");
+                    asr_check = Some(AsrVerification::unverified(
+                        ref_text.clone(),
+                        1,
+                        err.to_string(),
+                    ));
+                }
+            }
+        }
+
+        let created_at = Utc::now().to_rfc3339();
+        let stored_style = StoredVoiceStyle {
+            id: style_id.clone(),
+            label,
+            mood,
+            ref_audio: format!("styles/{style_id}.wav"),
+            ref_text,
+            temperature: opts.temperature,
+            top_p: opts.top_p,
+            top_k: opts.top_k,
+            repetition_penalty: opts.repetition_penalty,
+            duration_sec: Some(quality.duration_sec),
+            dynamic_range_db: Some(quality.dynamic_range_db),
+            voiced_ratio: Some(quality.voiced_ratio),
+            peak_db: Some(quality.peak_db),
+            quality_grade: Some(quality.quality_grade.clone()),
+            warnings: quality.warnings.clone(),
+            created_at: Some(created_at),
+        };
+        let api_style = stored_style.to_api(&voice_id);
+
+        let voice = {
+            let _guard = self.profile_lock.lock();
+            let mut stored = load_or_upgrade_stored_profile(&voice_id, &voice_dir)?;
+            if let Some(existing) = stored
+                .styles
+                .iter_mut()
+                .find(|s| s.id.eq_ignore_ascii_case(&style_id))
+            {
+                *existing = stored_style;
+            } else {
+                stored.styles.push(stored_style);
+            }
+            if opts.set_default || stored.default_style.is_none() || stored.styles.len() == 1 {
+                stored.default_style = Some(style_id.clone());
+            }
+            write_stored_profile_atomic(&voice_dir, &stored)?;
+            load_voice_profile_readonly(&voice_id, &voice_dir).ok_or_else(|| {
+                VoiceOpError::Internal(
+                    "failed to reload voice profile after style save".to_string(),
+                )
+            })?
+        };
+
+        Ok(StyleUploadResult {
+            voice,
+            style: api_style,
+            quality,
+            asr_check,
+            asr_used,
+        })
+    }
+
+    pub fn delete_voice_style(
+        &self,
+        id: &str,
+        style_id: &str,
+    ) -> std::result::Result<VoiceProfile, VoiceOpError> {
+        let voice_id = validate_mutable_voice_id(id)?;
+        let sid =
+            validate_voice_slug(style_id).map_err(|e| VoiceOpError::BadRequest(e.to_string()))?;
+
+        let voices_dir = self.voices_dir();
+        let dir = voices_dir.join(&voice_id);
+        let _guard = self.profile_lock.lock();
+        if !dir.is_dir() {
+            return Err(VoiceOpError::NotFound(format!(
+                "voice '{voice_id}' not found"
+            )));
+        }
+
+        let mut stored = load_or_upgrade_stored_profile(&voice_id, &dir)?;
+        let Some(pos) = stored
+            .styles
+            .iter()
+            .position(|s| s.id.eq_ignore_ascii_case(&sid))
+        else {
+            return Err(VoiceOpError::NotFound(format!(
+                "style '{sid}' not found on voice '{voice_id}'"
+            )));
+        };
+        let removed = stored.styles.remove(pos);
+
+        if let Some(audio_path) =
+            resolve_contained_style_file(&voices_dir, &dir, &removed.ref_audio)
+        {
+            let _ = fs::remove_file(&audio_path);
+        }
+
+        if stored
+            .default_style
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(&removed.id))
+        {
+            stored.default_style = stored.styles.first().map(|s| s.id.clone());
+        }
+        write_stored_profile_atomic(&dir, &stored)?;
+        load_voice_profile_readonly(&voice_id, &dir).ok_or_else(|| {
+            VoiceOpError::Internal("failed to reload voice profile after style delete".to_string())
+        })
+    }
+
+    /// Strictly resolve and canonicalize a style's audio path inside `voices_dir`.
+    pub fn resolve_style_audio_path(
+        &self,
+        id: &str,
+        style_id: &str,
+    ) -> std::result::Result<PathBuf, VoiceOpError> {
+        let voice_id =
+            validate_voice_slug(id).map_err(|e| VoiceOpError::BadRequest(e.to_string()))?;
+        let sid =
+            validate_voice_slug(style_id).map_err(|e| VoiceOpError::BadRequest(e.to_string()))?;
+        if is_builtin_custom_voice(&voice_id) {
+            return Err(VoiceOpError::NotFound(format!(
+                "built-in voice '{voice_id}' does not have local reference audio"
+            )));
+        }
+
+        let voices_dir = self.voices_dir();
+        let dir = voices_dir.join(&voice_id);
+        if !dir.is_dir() {
+            return Err(VoiceOpError::NotFound(format!(
+                "voice '{voice_id}' not found"
+            )));
+        }
+        let canon_root = fs::canonicalize(&voices_dir)
+            .map_err(|_| VoiceOpError::NotFound("voices directory not found".to_string()))?;
+
+        // Check profile.json styles first
+        let profile_path = dir.join("profile.json");
+        if profile_path.is_file()
+            && let Ok(raw) = fs::read_to_string(&profile_path)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            if let Some(styles_arr) = val.get("styles").and_then(|v| v.as_array()) {
+                for item in styles_arr {
+                    if let Ok(st) = serde_json::from_value::<StoredVoiceStyle>(item.clone())
+                        && st.id.eq_ignore_ascii_case(&sid)
+                    {
+                        return canonicalize_contained_audio(&canon_root, &dir, &st.ref_audio);
+                    }
+                }
+                return Err(VoiceOpError::NotFound(format!(
+                    "style '{sid}' not found on voice '{voice_id}'"
+                )));
+            }
+            // Legacy profile.json without styles[]
+            if sid.eq_ignore_ascii_case("default")
+                && let Some(raw_ref) = val.get("ref_audio").and_then(|v| v.as_str())
+            {
+                return canonicalize_contained_audio(&canon_root, &dir, raw_ref);
+            }
+        }
+
+        // Legacy ref.wav fallback for "default"
+        if sid.eq_ignore_ascii_case("default") {
+            let legacy_wav = dir.join("ref.wav");
+            if legacy_wav.is_file() {
+                return canonicalize_contained_audio(&canon_root, &dir, "ref.wav");
+            }
+        }
+
+        Err(VoiceOpError::NotFound(format!(
+            "style '{sid}' audio not found on voice '{voice_id}'"
+        )))
     }
 
     fn alloc_loopback_port() -> Result<u16> {
@@ -559,9 +1438,84 @@ impl VoiceManager {
                 language: req.language.clone(),
                 ref_audio: None,
                 ref_text: None,
+                description: None,
+                default_style: None,
+                default_temperature: None,
+                ready: Some(true),
+                styles: Vec::new(),
             });
 
         let cfg = self.cfg_snapshot();
+        let mut resolved_style_id: Option<String> = None;
+        let mut resolved_ref_audio: Option<String> = None;
+        let mut resolved_ref_text: String = profile.ref_text.clone().unwrap_or_default();
+        let mut style_temp: Option<f32> = None;
+        let mut style_top_p: Option<f32> = None;
+        let mut style_top_k: Option<u32> = None;
+        let mut style_rep_pen: Option<f32> = None;
+
+        if profile.mode == "clone" {
+            if profile.ready == Some(false)
+                || (profile.styles.is_empty() && profile.ref_audio.is_none())
+            {
+                return Err(anyhow!(
+                    "voice '{}' has no recorded reference styles yet; record or upload a style before synthesizing",
+                    profile.id
+                ));
+            }
+            let chosen_style: Option<&VoiceStyleProfile> = if let Some(req_style) = req
+                .style
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let matched = profile
+                    .styles
+                    .iter()
+                    .find(|s| s.id.eq_ignore_ascii_case(req_style));
+                if matched.is_none() {
+                    let avail: Vec<&str> = profile.styles.iter().map(|s| s.id.as_str()).collect();
+                    return Err(anyhow!(
+                        "style '{}' not found on voice '{}' (available: {})",
+                        req_style,
+                        profile.id,
+                        avail.join(", ")
+                    ));
+                }
+                matched
+            } else if let Some(ref def_id) = profile.default_style {
+                profile
+                    .styles
+                    .iter()
+                    .find(|s| s.id.eq_ignore_ascii_case(def_id))
+                    .or_else(|| profile.styles.first())
+            } else {
+                profile.styles.first()
+            };
+
+            if let Some(st) = chosen_style {
+                let disk_path = self
+                    .resolve_style_audio_path(&profile.id, &st.id)
+                    .map_err(|e| anyhow!("{e}"))?;
+                resolved_ref_audio = Some(disk_path.to_string_lossy().into_owned());
+                if !st.ref_text.is_empty() {
+                    resolved_ref_text = st.ref_text.clone();
+                }
+                resolved_style_id = Some(st.id.clone());
+                style_temp = st.temperature;
+                style_top_p = st.top_p;
+                style_top_k = st.top_k;
+                style_rep_pen = st.repetition_penalty;
+            } else if let Some(ref legacy_path) = profile.ref_audio {
+                resolved_ref_audio = Some(legacy_path.clone());
+            } else {
+                return Err(anyhow!(
+                    "voice '{}' has no playable reference audio",
+                    profile.id
+                ));
+            }
+        }
+
         let tts_port = self.ensure_tts_worker().await?;
         let job_id = format!("tts-{}", &Uuid::new_v4().to_string()[..8]);
         let job_dir = expand_tilde(&cfg.storage.outputs_dir).join(&job_id);
@@ -575,7 +1529,14 @@ impl VoiceManager {
             1
         };
         let base_seed = req.seed.unwrap_or(102515);
-        let temp = req.temperature.unwrap_or(cfg.voice.tts.default_temperature);
+        let temp = req
+            .temperature
+            .or(style_temp)
+            .or(profile.default_temperature)
+            .unwrap_or(cfg.voice.tts.default_temperature);
+        let top_p = req.top_p.or(style_top_p);
+        let top_k = req.top_k.or(style_top_k);
+        let repetition_penalty = req.repetition_penalty.or(style_rep_pen);
 
         let mut candidates: Vec<SpeechCandidate> = Vec::with_capacity(max_attempts);
         // Skip per-candidate loudnorm during ASR verification retries; normalize only the winner once.
@@ -583,11 +1544,11 @@ impl VoiceManager {
 
         for attempt in 0..max_attempts {
             let out_path = job_dir.join(format!("attempt_{attempt}.wav"));
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "text": text,
                 "mode": profile.mode,
-                "ref_audio": profile.ref_audio,
-                "ref_text": profile.ref_text.clone().unwrap_or_default(),
+                "ref_audio": resolved_ref_audio,
+                "ref_text": resolved_ref_text,
                 "speaker": profile.id,
                 "instruct": req.instruct,
                 "language": req.language,
@@ -597,6 +1558,17 @@ impl VoiceManager {
                 "loudnorm": attempt_loudnorm,
                 "output_path": out_path.to_string_lossy(),
             });
+            if let Some(obj) = payload.as_object_mut() {
+                if let Some(v) = top_p {
+                    obj.insert("top_p".to_string(), serde_json::json!(v));
+                }
+                if let Some(v) = top_k {
+                    obj.insert("top_k".to_string(), serde_json::json!(v));
+                }
+                if let Some(v) = repetition_penalty {
+                    obj.insert("repetition_penalty".to_string(), serde_json::json!(v));
+                }
+            }
 
             let resp = self
                 .http
@@ -768,6 +1740,7 @@ impl VoiceManager {
             job_id,
             voice: profile.id,
             mode: profile.mode,
+            style: resolved_style_id,
             artifact_url,
             artifact_path: final_path,
             duration_sec: chosen.duration_sec,
@@ -891,18 +1864,816 @@ impl VoiceManager {
     }
 }
 
-async fn apply_ffmpeg_loudnorm(input: &Path, output: &Path, sample_rate: u32) -> Result<()> {
-    let ffmpeg_bin = if Path::new("/opt/homebrew/bin/ffmpeg").is_file() {
-        PathBuf::from("/opt/homebrew/bin/ffmpeg")
+fn resolve_ffmpeg_bin_path() -> PathBuf {
+    for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return p.to_path_buf();
+        }
+    }
+    PathBuf::from("ffmpeg")
+}
+
+impl StoredVoiceStyle {
+    fn to_api(&self, voice_id: &str) -> VoiceStyleProfile {
+        VoiceStyleProfile {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            mood: self.mood.clone(),
+            ref_text: self.ref_text.clone(),
+            audio_url: format!("/api/voices/{voice_id}/styles/{}/audio", self.id),
+            temperature: self.temperature,
+            top_p: self.top_p,
+            top_k: self.top_k,
+            repetition_penalty: self.repetition_penalty,
+            duration_sec: self.duration_sec,
+            dynamic_range_db: self.dynamic_range_db,
+            voiced_ratio: self.voiced_ratio,
+            peak_db: self.peak_db,
+            quality_grade: self.quality_grade.clone(),
+            warnings: self.warnings.clone(),
+            created_at: self.created_at.clone(),
+        }
+    }
+}
+
+fn validate_mutable_voice_id(id: &str) -> std::result::Result<String, VoiceOpError> {
+    let validated = validate_voice_slug(id).map_err(|e| VoiceOpError::BadRequest(e.to_string()))?;
+    if is_builtin_custom_voice(&validated) {
+        return Err(VoiceOpError::BadRequest(format!(
+            "built-in CustomVoice '{validated}' cannot be modified or deleted"
+        )));
+    }
+    Ok(validated)
+}
+
+fn validate_prosody_params(
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<u32>,
+    repetition_penalty: Option<f32>,
+) -> std::result::Result<(), VoiceOpError> {
+    if let Some(t) = temperature
+        && (!t.is_finite() || !(0.05..=2.0).contains(&t))
+    {
+        return Err(VoiceOpError::BadRequest(
+            "temperature must be between 0.05 and 2.0".to_string(),
+        ));
+    }
+    if let Some(p) = top_p
+        && (!p.is_finite() || !(0.05..=1.0).contains(&p))
+    {
+        return Err(VoiceOpError::BadRequest(
+            "top_p must be between 0.05 and 1.0".to_string(),
+        ));
+    }
+    if let Some(k) = top_k
+        && !(1..=500).contains(&k)
+    {
+        return Err(VoiceOpError::BadRequest(
+            "top_k must be between 1 and 500".to_string(),
+        ));
+    }
+    if let Some(r) = repetition_penalty
+        && (!r.is_finite() || !(0.5..=2.5).contains(&r))
+    {
+        return Err(VoiceOpError::BadRequest(
+            "repetition_penalty must be between 0.5 and 2.5".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn slugify_style_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !out.is_empty() && !prev_sep {
+            out.push('-');
+            prev_sep = true;
+        }
+    }
+    let trimmed = out.trim_matches(['-', '_']);
+    if trimmed.len() > 36 {
+        trimmed[..36].trim_matches(['-', '_']).to_string()
     } else {
-        PathBuf::from("ffmpeg")
+        trimmed.to_string()
+    }
+}
+
+fn is_safe_relative_audio_path(raw: &str) -> bool {
+    let p = Path::new(raw);
+    if p.is_absolute() || raw.is_empty() || raw.contains('\\') {
+        return false;
+    }
+    p.components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+fn resolve_contained_style_file(voices_dir: &Path, voice_dir: &Path, raw: &str) -> Option<PathBuf> {
+    let canon_root = fs::canonicalize(voices_dir).ok()?;
+    canonicalize_contained_audio(&canon_root, voice_dir, raw).ok()
+}
+
+fn canonicalize_contained_audio(
+    canon_voices_root: &Path,
+    voice_dir: &Path,
+    raw_ref: &str,
+) -> std::result::Result<PathBuf, VoiceOpError> {
+    let candidate = {
+        let p = PathBuf::from(raw_ref);
+        if p.is_absolute() {
+            p
+        } else {
+            if !is_safe_relative_audio_path(raw_ref) {
+                return Err(VoiceOpError::Forbidden(
+                    "invalid style audio relative path".to_string(),
+                ));
+            }
+            voice_dir.join(p)
+        }
     };
+    let canon = fs::canonicalize(&candidate)
+        .map_err(|_| VoiceOpError::NotFound("style audio file not found".to_string()))?;
+    if !canon.starts_with(canon_voices_root) || !canon.is_file() {
+        return Err(VoiceOpError::Forbidden(
+            "style audio path escapes voices directory".to_string(),
+        ));
+    }
+    Ok(canon)
+}
+
+fn load_voice_profile_readonly(id: &str, dir: &Path) -> Option<VoiceProfile> {
+    let profile_path = dir.join("profile.json");
+    let default_wav = dir.join("ref.wav");
+
+    if profile_path.is_file()
+        && let Ok(raw) = fs::read_to_string(&profile_path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        // Multi-style schema (including newly created 0-style characters with `"styles": []`)
+        if val.get("styles").and_then(|v| v.as_array()).is_some()
+            && let Ok(stored) = serde_json::from_value::<StoredVoiceProfile>(val.clone())
+        {
+            let mut styles: Vec<VoiceStyleProfile> = Vec::new();
+            for st in &stored.styles {
+                if is_safe_relative_audio_path(&st.ref_audio) && dir.join(&st.ref_audio).is_file() {
+                    styles.push(st.to_api(id));
+                }
+            }
+            let ready = !styles.is_empty();
+            let default_style = stored
+                .default_style
+                .as_deref()
+                .and_then(|d| {
+                    styles
+                        .iter()
+                        .find(|s| s.id.eq_ignore_ascii_case(d))
+                        .map(|s| s.id.clone())
+                })
+                .or_else(|| styles.first().map(|s| s.id.clone()));
+            let ref_text = default_style
+                .as_deref()
+                .and_then(|def_id| styles.iter().find(|s| s.id == def_id))
+                .map(|s| s.ref_text.clone())
+                .filter(|t| !t.is_empty());
+
+            return Some(VoiceProfile {
+                id: id.to_string(),
+                name: stored.name,
+                mode: "clone".to_string(),
+                language: stored.language,
+                ref_audio: None,
+                ref_text,
+                description: stored.description,
+                default_style,
+                default_temperature: stored.default_temperature,
+                ready: Some(ready),
+                styles,
+            });
+        }
+
+        // Legacy profile.json without `styles[]`
+        let name = val
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(id)
+            .to_string();
+        let language = val
+            .get("language")
+            .and_then(|v| v.as_str())
+            .unwrap_or("chinese")
+            .to_string();
+        let ref_text = val
+            .get("ref_text")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let description = val
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let default_temperature = val
+            .get("default_temperature")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32);
+        let mut ref_audio = if default_wav.is_file() {
+            Some(default_wav.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        if let Some(a) = val.get("ref_audio").and_then(|v| v.as_str()) {
+            let p = PathBuf::from(a);
+            let resolved = if p.is_absolute() { p } else { dir.join(p) };
+            if resolved.is_file() {
+                ref_audio = Some(resolved.to_string_lossy().into_owned());
+            }
+        }
+        if ref_audio.is_some() {
+            let legacy_style = VoiceStyleProfile {
+                id: "default".to_string(),
+                label: "Default".to_string(),
+                mood: "natural".to_string(),
+                ref_text: ref_text.clone().unwrap_or_default(),
+                audio_url: format!("/api/voices/{id}/styles/default/audio"),
+                temperature: default_temperature,
+                top_p: None,
+                top_k: None,
+                repetition_penalty: None,
+                duration_sec: None,
+                dynamic_range_db: None,
+                voiced_ratio: None,
+                peak_db: None,
+                quality_grade: None,
+                warnings: Vec::new(),
+                created_at: None,
+            };
+            return Some(VoiceProfile {
+                id: id.to_string(),
+                name,
+                mode: "clone".to_string(),
+                language,
+                ref_audio,
+                ref_text,
+                description,
+                default_style: Some("default".to_string()),
+                default_temperature,
+                ready: Some(true),
+                styles: vec![legacy_style],
+            });
+        }
+        return None;
+    }
+
+    // Legacy ref.wav-only directory (no profile.json)
+    if default_wav.is_file() {
+        let legacy_style = VoiceStyleProfile {
+            id: "default".to_string(),
+            label: "Default".to_string(),
+            mood: "natural".to_string(),
+            ref_text: String::new(),
+            audio_url: format!("/api/voices/{id}/styles/default/audio"),
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            repetition_penalty: None,
+            duration_sec: None,
+            dynamic_range_db: None,
+            voiced_ratio: None,
+            peak_db: None,
+            quality_grade: None,
+            warnings: Vec::new(),
+            created_at: None,
+        };
+        return Some(VoiceProfile {
+            id: id.to_string(),
+            name: id.to_string(),
+            mode: "clone".to_string(),
+            language: "chinese".to_string(),
+            ref_audio: Some(default_wav.to_string_lossy().into_owned()),
+            ref_text: None,
+            description: None,
+            default_style: Some("default".to_string()),
+            default_temperature: None,
+            ready: Some(true),
+            styles: vec![legacy_style],
+        });
+    }
+
+    None
+}
+
+fn load_or_upgrade_stored_profile(
+    id: &str,
+    dir: &Path,
+) -> std::result::Result<StoredVoiceProfile, VoiceOpError> {
+    let profile_path = dir.join("profile.json");
+    if profile_path.is_file() {
+        let raw = fs::read_to_string(&profile_path)
+            .map_err(|e| VoiceOpError::Internal(format!("failed to read profile.json: {e}")))?;
+        let val: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| VoiceOpError::Internal(format!("invalid profile.json: {e}")))?;
+        if val.get("styles").and_then(|v| v.as_array()).is_some() {
+            return serde_json::from_value::<StoredVoiceProfile>(val)
+                .map_err(|e| VoiceOpError::Internal(format!("failed to parse profile.json: {e}")));
+        }
+        // Upgrade legacy profile.json in memory, preserving ref.wav
+        let name = val
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(id)
+            .to_string();
+        let language = val
+            .get("language")
+            .and_then(|v| v.as_str())
+            .unwrap_or("chinese")
+            .to_string();
+        let description = val
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let default_temperature = val
+            .get("default_temperature")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32);
+        let ref_text = val
+            .get("ref_text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut styles = Vec::new();
+        let legacy_rel = val
+            .get("ref_audio")
+            .and_then(|v| v.as_str())
+            .filter(|s| is_safe_relative_audio_path(s) && dir.join(s).is_file())
+            .map(ToString::to_string)
+            .or_else(|| dir.join("ref.wav").is_file().then(|| "ref.wav".to_string()));
+        if let Some(rel) = legacy_rel {
+            styles.push(StoredVoiceStyle {
+                id: "default".to_string(),
+                label: "Default".to_string(),
+                mood: "natural".to_string(),
+                ref_audio: rel,
+                ref_text,
+                temperature: default_temperature,
+                top_p: None,
+                top_k: None,
+                repetition_penalty: None,
+                duration_sec: None,
+                dynamic_range_db: None,
+                voiced_ratio: None,
+                peak_db: None,
+                quality_grade: None,
+                warnings: Vec::new(),
+                created_at: None,
+            });
+        }
+        let default_style = styles.first().map(|s| s.id.clone());
+        return Ok(StoredVoiceProfile {
+            name,
+            language,
+            description,
+            default_style,
+            default_temperature,
+            styles,
+        });
+    }
+
+    // Legacy ref.wav-only dir
+    let mut styles = Vec::new();
+    if dir.join("ref.wav").is_file() {
+        styles.push(StoredVoiceStyle {
+            id: "default".to_string(),
+            label: "Default".to_string(),
+            mood: "natural".to_string(),
+            ref_audio: "ref.wav".to_string(),
+            ref_text: String::new(),
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            repetition_penalty: None,
+            duration_sec: None,
+            dynamic_range_db: None,
+            voiced_ratio: None,
+            peak_db: None,
+            quality_grade: None,
+            warnings: Vec::new(),
+            created_at: None,
+        });
+    }
+    let default_style = styles.first().map(|s| s.id.clone());
+    Ok(StoredVoiceProfile {
+        name: id.to_string(),
+        language: "chinese".to_string(),
+        description: None,
+        default_style,
+        default_temperature: None,
+        styles,
+    })
+}
+
+fn write_stored_profile_atomic(
+    dir: &Path,
+    stored: &StoredVoiceProfile,
+) -> std::result::Result<(), VoiceOpError> {
+    let serialized = serde_json::to_string_pretty(stored)
+        .map_err(|e| VoiceOpError::Internal(format!("failed to serialize profile.json: {e}")))?;
+    let tmp_path = dir.join(format!(
+        ".profile.json.tmp-{}",
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let dest = dir.join("profile.json");
+    if let Err(e) = fs::write(&tmp_path, serialized) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VoiceOpError::Internal(format!(
+            "failed to write temp profile.json: {e}"
+        )));
+    }
+    if let Err(e) = fs::rename(&tmp_path, &dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VoiceOpError::Internal(format!(
+            "failed to commit profile.json: {e}"
+        )));
+    }
+    Ok(())
+}
+
+const SILENCE_TRIM_FILTER: &str = "silenceremove=start_periods=1:start_silence=0.15:start_threshold=-42dB,areverse,silenceremove=start_periods=1:start_silence=0.15:start_threshold=-42dB,areverse";
+
+async fn run_ffmpeg_standardize(
+    ffmpeg_bin: &Path,
+    src_path: &Path,
+    out_wav: &Path,
+    trim_start: Option<f64>,
+    trim_end: Option<f64>,
+    with_silence_trim: bool,
+) -> std::result::Result<(), String> {
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args(["-loglevel", "error", "-y", "-i"]).arg(src_path);
+    match (trim_start, trim_end) {
+        (Some(s), Some(e)) => {
+            cmd.args(["-ss", &format!("{s:.3}"), "-t", &format!("{:.3}", e - s)]);
+        }
+        (Some(s), None) => {
+            cmd.args(["-ss", &format!("{s:.3}")]);
+        }
+        (None, Some(e)) => {
+            cmd.args(["-t", &format!("{e:.3}")]);
+        }
+        (None, None) => {}
+    }
+    cmd.args(["-vn", "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le"]);
+    if with_silence_trim {
+        cmd.args(["-af", SILENCE_TRIM_FILTER]);
+    }
+    cmd.arg(out_wav)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("failed to spawn ffmpeg: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!("ffmpeg failed ({}): {stderr}", output.status));
+    }
+    Ok(())
+}
+
+/// Standardize any uploaded/recorded audio clip into 24kHz mono 16-bit PCM WAV via `ffmpeg`,
+/// writing atomically to `dest_wav` and returning its pure-Rust acoustic quality report.
+pub async fn standardize_voice_audio(
+    input_bytes: &[u8],
+    orig_filename: &str,
+    dest_wav: &Path,
+    trim_start: Option<f64>,
+    trim_end: Option<f64>,
+    trim_silence: bool,
+) -> std::result::Result<AudioQualityReport, VoiceOpError> {
+    if input_bytes.is_empty() {
+        return Err(VoiceOpError::BadRequest(
+            "audio upload cannot be empty".to_string(),
+        ));
+    }
+    if let Some(s) = trim_start
+        && (!s.is_finite() || s < 0.0)
+    {
+        return Err(VoiceOpError::BadRequest(
+            "trim_start must be a finite non-negative number".to_string(),
+        ));
+    }
+    if let Some(e) = trim_end
+        && (!e.is_finite() || e <= 0.0)
+    {
+        return Err(VoiceOpError::BadRequest(
+            "trim_end must be a finite positive number".to_string(),
+        ));
+    }
+    if let (Some(s), Some(e)) = (trim_start, trim_end)
+        && e <= s
+    {
+        return Err(VoiceOpError::BadRequest(
+            "trim_end must be strictly greater than trim_start".to_string(),
+        ));
+    }
+
+    let parent = dest_wav
+        .parent()
+        .ok_or_else(|| VoiceOpError::Internal("invalid destination wav path".to_string()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| VoiceOpError::Internal(format!("failed to create style directory: {e}")))?;
+
+    let ext = Path::new(orig_filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| "bin".to_string());
+    let nonce = &Uuid::new_v4().simple().to_string()[..8];
+    let raw_tmp = parent.join(format!(".tmp-upload-{nonce}.{ext}"));
+    let wav_tmp = parent.join(format!(".tmp-{nonce}.wav"));
+
+    tokio::fs::write(&raw_tmp, input_bytes)
+        .await
+        .map_err(|e| VoiceOpError::Internal(format!("failed to stage upload: {e}")))?;
+
+    let ffmpeg_bin = resolve_ffmpeg_bin_path();
+    let result: std::result::Result<AudioQualityReport, VoiceOpError> = async {
+        let mut report_opt: Option<AudioQualityReport> = None;
+        if trim_silence
+            && run_ffmpeg_standardize(&ffmpeg_bin, &raw_tmp, &wav_tmp, trim_start, trim_end, true)
+                .await
+                .is_ok()
+        {
+            let wav_check = wav_tmp.clone();
+            if let Ok(Ok(rep)) =
+                tokio::task::spawn_blocking(move || analyze_pcm16_wav(&wav_check)).await
+                && rep.duration_sec >= 1.0
+            {
+                report_opt = Some(rep);
+            }
+        }
+        let report = match report_opt {
+            Some(rep) => rep,
+            None => {
+                run_ffmpeg_standardize(
+                    &ffmpeg_bin,
+                    &raw_tmp,
+                    &wav_tmp,
+                    trim_start,
+                    trim_end,
+                    false,
+                )
+                .await
+                .map_err(|msg| {
+                    VoiceOpError::BadRequest(format!(
+                        "failed to decode or standardize audio: {msg}"
+                    ))
+                })?;
+                let wav_check = wav_tmp.clone();
+                tokio::task::spawn_blocking(move || analyze_pcm16_wav(&wav_check))
+                    .await
+                    .map_err(|e| VoiceOpError::Internal(format!("wav analysis panicked: {e}")))?
+                    .map_err(|e| {
+                        VoiceOpError::BadRequest(format!("standardized audio is invalid WAV: {e}"))
+                    })?
+            }
+        };
+
+        tokio::fs::rename(&wav_tmp, dest_wav)
+            .await
+            .map_err(|e| VoiceOpError::Internal(format!("failed to commit style wav: {e}")))?;
+        Ok(report)
+    }
+    .await;
+
+    let _ = tokio::fs::remove_file(&raw_tmp).await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&wav_tmp).await;
+    }
+    result
+}
+
+/// Pure-Rust RIFF/WAV 16-bit PCM acoustic quality inspector (zero external crates).
+pub fn analyze_pcm16_wav(path: &Path) -> Result<AudioQualityReport> {
+    let bytes =
+        fs::read(path).with_context(|| format!("failed to read WAV file {}", path.display()))?;
+    analyze_pcm16_wav_bytes(&bytes)
+}
+
+pub fn analyze_pcm16_wav_bytes(bytes: &[u8]) -> Result<AudioQualityReport> {
+    if bytes.len() < 44 {
+        return Err(anyhow!("WAV file too small ({} bytes)", bytes.len()));
+    }
+    if (&bytes[0..4] != b"RIFF" && &bytes[0..4] != b"RF64") || &bytes[8..12] != b"WAVE" {
+        return Err(anyhow!("invalid RIFF/WAVE header"));
+    }
+
+    let mut offset = 12usize;
+    let mut audio_format: Option<u16> = None;
+    let mut channels: Option<u16> = None;
+    let mut sample_rate: Option<u32> = None;
+    let mut bits_per_sample: Option<u16> = None;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while offset + 8 <= bytes.len() {
+        let chunk_id = &bytes[offset..offset + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        offset += 8;
+        let avail = bytes.len().saturating_sub(offset);
+        let actual_len = chunk_size.min(avail);
+        let chunk = &bytes[offset..offset + actual_len];
+
+        if chunk_id == b"fmt " && chunk.len() >= 16 {
+            let fmt = u16::from_le_bytes([chunk[0], chunk[1]]);
+            let ch = u16::from_le_bytes([chunk[2], chunk[3]]);
+            let sr = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let bps = u16::from_le_bytes([chunk[14], chunk[15]]);
+            // Support PCM (1) and WAVE_FORMAT_EXTENSIBLE (0xFFFE) with PCM subformat GUID
+            let is_pcm = fmt == 1
+                || (fmt == 0xFFFE
+                    && chunk.len() >= 40
+                    && u16::from_le_bytes([chunk[24], chunk[25]]) == 1);
+            if !is_pcm {
+                return Err(anyhow!(
+                    "unsupported WAV audio format: {fmt} (expected PCM16)"
+                ));
+            }
+            audio_format = Some(fmt);
+            channels = Some(ch);
+            sample_rate = Some(sr);
+            bits_per_sample = Some(bps);
+        } else if chunk_id == b"data" {
+            data_slice = Some(chunk);
+            if audio_format.is_some() {
+                break;
+            }
+        }
+
+        // RIFF chunks are word-aligned (padded to even byte boundary)
+        let advance = chunk_size.saturating_add(chunk_size & 1);
+        offset = offset.saturating_add(advance);
+    }
+
+    let ch = channels
+        .filter(|&c| c >= 1)
+        .ok_or_else(|| anyhow!("missing or invalid WAV fmt chunk"))?;
+    let sr = sample_rate
+        .filter(|&r| r > 0)
+        .ok_or_else(|| anyhow!("missing or invalid WAV sample_rate"))?;
+    let bps = bits_per_sample.unwrap_or(0);
+    if bps != 16 {
+        return Err(anyhow!(
+            "unsupported WAV bit depth: {bps} (expected 16-bit PCM)"
+        ));
+    }
+    let data = data_slice.ok_or_else(|| anyhow!("missing WAV data chunk"))?;
+
+    let frame_bytes = (ch as usize) * 2;
+    let total_frames = data.len() / frame_bytes;
+    let mut mono_samples = Vec::with_capacity(total_frames);
+    let mut peak_abs: f64 = 0.0;
+    let mut clipped_samples: usize = 0;
+    let mut total_raw_samples: usize = 0;
+
+    for frame in data.chunks_exact(frame_bytes) {
+        let mut acc = 0.0f64;
+        for ch_bytes in frame.chunks_exact(2) {
+            let s = i16::from_le_bytes([ch_bytes[0], ch_bytes[1]]);
+            if s.unsigned_abs() >= 32700 {
+                clipped_samples += 1;
+            }
+            total_raw_samples += 1;
+            let norm = (s as f64) / 32768.0;
+            let abs_v = norm.abs();
+            if abs_v > peak_abs {
+                peak_abs = abs_v;
+            }
+            acc += norm;
+        }
+        mono_samples.push(acc / (ch as f64));
+    }
+
+    let duration_sec = (total_frames as f64) / (sr as f64);
+    let peak_db = if peak_abs > 1e-9 {
+        20.0 * peak_abs.log10()
+    } else {
+        -96.0
+    };
+    let clipping_ratio = (clipped_samples as f64) / (total_raw_samples.max(1) as f64);
+
+    // 50ms analysis frames
+    let win_len = ((sr as usize) * 50 / 1000).max(1);
+    let mut frame_count: usize = 0;
+    let mut voiced_rms_dbs: Vec<f64> = Vec::new();
+    for chunk in mono_samples.chunks(win_len) {
+        if chunk.is_empty() {
+            continue;
+        }
+        // Skip tiny residual tail (<25% of frame) when at least one full frame exists
+        if frame_count > 0 && chunk.len() * 4 < win_len {
+            continue;
+        }
+        frame_count += 1;
+        let sum_sq: f64 = chunk.iter().map(|&x| x * x).sum();
+        let rms = (sum_sq / (chunk.len() as f64)).sqrt();
+        if rms > 0.015 {
+            voiced_rms_dbs.push(20.0 * rms.log10());
+        }
+    }
+
+    let voiced_ratio = if frame_count > 0 {
+        (voiced_rms_dbs.len() as f64) / (frame_count as f64)
+    } else {
+        0.0
+    };
+
+    let dynamic_range_db = if voiced_rms_dbs.len() >= 2 {
+        voiced_rms_dbs.sort_by(|a, b| a.total_cmp(b));
+        let p10 = percentile_sorted(&voiced_rms_dbs, 0.10);
+        let p90 = percentile_sorted(&voiced_rms_dbs, 0.90);
+        (p90 - p10).max(0.0)
+    } else {
+        0.0
+    };
+
+    let mut warnings: Vec<String> = Vec::new();
+    if duration_sec < 3.0 {
+        warnings.push("too_short".to_string());
+    }
+    if duration_sec > 16.0 {
+        warnings.push("too_long".to_string());
+    }
+    if dynamic_range_db < 8.0 {
+        warnings.push("flat_dynamics".to_string());
+    }
+    if peak_db < -18.0 {
+        warnings.push("low_volume".to_string());
+    }
+    if clipping_ratio > 0.005 {
+        warnings.push("clipping".to_string());
+    }
+    if voiced_ratio < 0.45 {
+        warnings.push("excessive_silence".to_string());
+    }
+    if voiced_ratio > 0.96 {
+        warnings.push("high_noise_floor".to_string());
+    }
+
+    let has_severe = warnings
+        .iter()
+        .any(|w| matches!(w.as_str(), "too_short" | "clipping" | "flat_dynamics"));
+    let quality_grade = if warnings.is_empty() && (5.5..=14.0).contains(&duration_sec) {
+        "great".to_string()
+    } else if has_severe || warnings.len() >= 2 {
+        "warn".to_string()
+    } else {
+        "fair".to_string()
+    };
+
+    Ok(AudioQualityReport {
+        duration_sec: (duration_sec * 100.0).round() / 100.0,
+        sample_rate: sr,
+        voiced_ratio: (voiced_ratio * 1000.0).round() / 1000.0,
+        dynamic_range_db: (dynamic_range_db * 10.0).round() / 10.0,
+        peak_db: (peak_db * 10.0).round() / 10.0,
+        clipping_ratio: (clipping_ratio * 10000.0).round() / 10000.0,
+        quality_grade,
+        warnings,
+    })
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let idx = p.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = idx - (lo as f64);
+    sorted[lo] + (sorted[hi] - sorted[lo]) * frac
+}
+
+async fn apply_ffmpeg_loudnorm(input: &Path, output: &Path, sample_rate: u32) -> Result<()> {
+    let ffmpeg_bin = resolve_ffmpeg_bin_path();
     let status = Command::new(&ffmpeg_bin)
         .args(["-loglevel", "error", "-y", "-i"])
         .arg(input)
         .args([
             "-af",
-            "loudnorm=I=-18:TP=-2:LRA=9",
+            "loudnorm=I=-16:TP=-1.5:LRA=11",
             "-ar",
             &sample_rate.max(8000).to_string(),
         ])
@@ -1484,7 +3255,11 @@ mod tests {
                 voice: "Vivian".to_string(),
                 model: None,
                 language: "chinese".to_string(),
+                style: None,
                 temperature: None,
+                top_p: None,
+                top_k: None,
+                repetition_penalty: None,
                 max_tokens: None,
                 seed: Some(42),
                 instruct: None,
@@ -1547,7 +3322,11 @@ mod tests {
                     voice: "Vivian".to_string(),
                     model: None,
                     language: "chinese".to_string(),
+                    style: None,
                     temperature: None,
+                    top_p: None,
+                    top_k: None,
+                    repetition_penalty: None,
                     max_tokens: None,
                     seed: Some(7),
                     instruct: None,
@@ -1599,5 +3378,496 @@ mod tests {
             asr_srv.abort();
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    fn build_pcm16_wav_bytes(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
+        let data_bytes = (samples.len() * 2) as u32;
+        let byte_rate = sample_rate * (channels as u32) * 2;
+        let block_align = channels * 2;
+        let riff_size = 36 + data_bytes;
+        let mut out = Vec::with_capacity((44 + data_bytes) as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    /// Generate expressive speech-like synthetic PCM16 samples (~75% voiced bursts with rich
+    /// dynamic range across 0.05..0.55 amplitude and no clipping).
+    fn synth_expressive_samples(sample_rate: u32, duration_sec: f64) -> Vec<i16> {
+        let total = (sample_rate as f64 * duration_sec) as usize;
+        let mut out = Vec::with_capacity(total);
+        for i in 0..total {
+            let t = (i as f64) / (sample_rate as f64);
+            // 1.0s cadence: 0.75s voiced, 0.25s pause -> ~75% voiced_ratio
+            let phase_in_sec = t % 1.0;
+            let amp = if phase_in_sec >= 0.75 {
+                0.001
+            } else {
+                // Smoothly vary syllable loudness between 0.04 and 0.55 for >14 dB dynamic range
+                0.04 + 0.51 * (0.5 * (1.0 - (2.0 * std::f64::consts::PI * t / 1.5).cos()))
+            };
+            let carrier = (2.0 * std::f64::consts::PI * 220.0 * t).sin();
+            out.push((amp * carrier * 32767.0).clamp(-32767.0, 32767.0) as i16);
+        }
+        out
+    }
+
+    #[test]
+    fn voice_slug_validation_and_prompt_cards() {
+        assert_eq!(
+            validate_voice_slug("alice_01-warm").unwrap(),
+            "alice_01-warm"
+        );
+        assert!(validate_voice_slug("").is_err());
+        assert!(validate_voice_slug(".").is_err());
+        assert!(validate_voice_slug("..").is_err());
+        assert!(validate_voice_slug("../etc").is_err());
+        assert!(validate_voice_slug("a/b").is_err());
+        assert!(validate_voice_slug("a\\b").is_err());
+        assert!(validate_voice_slug("林小晚").is_err());
+        assert!(validate_voice_slug(&"a".repeat(49)).is_err());
+        assert!(is_builtin_custom_voice("Vivian"));
+        assert!(is_builtin_custom_voice("vivian"));
+        assert!(!is_builtin_custom_voice("my_voice"));
+
+        // Non-ASCII Chinese name falls back to voice-<hex>
+        let zh_slug = slugify_voice_id("林小晚");
+        assert!(zh_slug.starts_with("voice-"), "got {zh_slug}");
+        assert!(validate_voice_slug(&zh_slug).is_ok());
+        // Built-in name collision also falls back
+        let builtin_slug = slugify_voice_id("Vivian");
+        assert!(builtin_slug.starts_with("voice-"));
+        // Normal ASCII name slugifies cleanly
+        assert_eq!(slugify_voice_id("Studio Host 01"), "studio-host-01");
+
+        let cards = voice_prompt_cards();
+        assert_eq!(cards.len(), 6);
+        let moods: Vec<&str> = cards.iter().map(|c| c.mood.as_str()).collect();
+        assert_eq!(
+            moods,
+            vec![
+                "natural",
+                "enthusiastic",
+                "calm",
+                "warm",
+                "playful",
+                "bilingual"
+            ]
+        );
+        for c in &cards {
+            assert!(!c.text_zh.is_empty() && !c.text_en.is_empty());
+            assert!(c.recommended_temp >= 0.6 && c.recommended_temp <= 0.95);
+            assert!(c.recommended_top_p >= 0.85 && c.recommended_top_p <= 1.0);
+        }
+    }
+
+    #[test]
+    fn analyze_pcm16_wav_grades_great_too_short_flat_and_clipping() {
+        let dir = std::env::temp_dir().join(format!("mira-wav-qc-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1) Great: 8s expressive clip
+        let great_path = dir.join("great.wav");
+        fs::write(
+            &great_path,
+            build_pcm16_wav_bytes(24000, 1, &synth_expressive_samples(24000, 8.0)),
+        )
+        .unwrap();
+        let great = analyze_pcm16_wav(&great_path).unwrap();
+        assert_eq!(great.quality_grade, "great", "got report: {great:?}");
+        assert!(great.warnings.is_empty(), "warnings: {:?}", great.warnings);
+        assert!(great.dynamic_range_db >= 8.0);
+        assert!(great.voiced_ratio >= 0.45 && great.voiced_ratio <= 0.96);
+
+        // 2) Too short: 1.5s clip
+        let short_path = dir.join("short.wav");
+        fs::write(
+            &short_path,
+            build_pcm16_wav_bytes(24000, 1, &synth_expressive_samples(24000, 1.5)),
+        )
+        .unwrap();
+        let short = analyze_pcm16_wav(&short_path).unwrap();
+        assert_eq!(short.quality_grade, "warn");
+        assert!(short.warnings.iter().any(|w| w == "too_short"));
+
+        // 3) Flat dynamics: constant amplitude 0.25 with pauses
+        let mut flat_samples = Vec::with_capacity(24000 * 8);
+        for i in 0..(24000 * 8) {
+            let t = (i as f64) / 24000.0;
+            let amp = if (t % 1.0) >= 0.75 { 0.0 } else { 0.25 };
+            let s = (amp * (2.0 * std::f64::consts::PI * 220.0 * t).sin() * 32767.0) as i16;
+            flat_samples.push(s);
+        }
+        let flat_path = dir.join("flat.wav");
+        fs::write(&flat_path, build_pcm16_wav_bytes(24000, 1, &flat_samples)).unwrap();
+        let flat = analyze_pcm16_wav(&flat_path).unwrap();
+        assert_eq!(flat.quality_grade, "warn");
+        assert!(
+            flat.warnings.iter().any(|w| w == "flat_dynamics"),
+            "flat report: {flat:?}"
+        );
+
+        // 4) Clipping: saturated square wave peaks
+        let mut clip_samples = synth_expressive_samples(24000, 8.0);
+        for s in clip_samples.iter_mut().step_by(4) {
+            *s = 32767;
+        }
+        let clip_path = dir.join("clip.wav");
+        fs::write(&clip_path, build_pcm16_wav_bytes(24000, 1, &clip_samples)).unwrap();
+        let clip = analyze_pcm16_wav(&clip_path).unwrap();
+        assert_eq!(clip.quality_grade, "warn");
+        assert!(clip.clipping_ratio > 0.005);
+        assert!(clip.warnings.iter().any(|w| w == "clipping"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standardize_voice_audio_with_ffmpeg_trims_and_resamples_to_24k_mono() {
+        let ffmpeg = resolve_ffmpeg_bin_path();
+        let has_ffmpeg = std::process::Command::new(&ffmpeg)
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !has_ffmpeg {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("mira-wav-std-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Build a 12s 44.1kHz stereo WAV, then trim 2.0..10.0 -> expect 8.0s 24kHz mono WAV
+        let mono_44k = synth_expressive_samples(44100, 12.0);
+        let mut stereo = Vec::with_capacity(mono_44k.len() * 2);
+        for s in mono_44k {
+            stereo.push(s);
+            stereo.push(s);
+        }
+        let raw_wav = build_pcm16_wav_bytes(44100, 2, &stereo);
+        let dest = dir.join("styles").join("trimmed.wav");
+
+        let report =
+            standardize_voice_audio(&raw_wav, "source.wav", &dest, Some(2.0), Some(10.0), false)
+                .await
+                .expect("ffmpeg standardization must succeed");
+        assert!(dest.is_file());
+        assert_eq!(report.sample_rate, 24000);
+        assert!(
+            (report.duration_sec - 8.0).abs() <= 0.25,
+            "expected ~8.0s trimmed clip, got {}",
+            report.duration_sec
+        );
+        assert_eq!(report.quality_grade, "great", "report: {report:?}");
+
+        // Invalid trim range rejected upfront
+        let bad =
+            standardize_voice_audio(&raw_wav, "source.wav", &dest, Some(5.0), Some(3.0), false)
+                .await
+                .unwrap_err();
+        assert!(matches!(bad, VoiceOpError::BadRequest(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_style_synthesize_sends_style_prosody_and_custom_instruct_and_asr_hooks() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::Mutex;
+
+        let captured_tts: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_cl = Arc::clone(&captured_tts);
+        let tts_app = Router::new().route(
+            "/synthesize",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let cap = Arc::clone(&cap_cl);
+                async move {
+                    let out_path = body["output_path"].as_str().unwrap().to_string();
+                    cap.lock().unwrap().push(body);
+                    fs::write(&out_path, b"RIFF-SYNTH-OK").unwrap();
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "duration_sec": 2.4,
+                        "rtf": 0.2,
+                        "sample_rate": 24000,
+                    }))
+                }
+            }),
+        );
+        let tts_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tts_port = tts_listener.local_addr().unwrap().port();
+        let tts_srv = tokio::spawn(async move {
+            let _ = axum::serve(tts_listener, tts_app).await;
+        });
+
+        let asr_app = Router::new().route(
+            "/transcribe",
+            post(|| async {
+                Json(serde_json::json!({
+                    "ok": true,
+                    "text": "太棒了刚才那个方案一次成功",
+                    "segments": [],
+                    "duration_sec": 8.0,
+                    "rtf": 0.1
+                }))
+            }),
+        );
+        let asr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let asr_port = asr_listener.local_addr().unwrap().port();
+        let asr_srv = tokio::spawn(async move {
+            let _ = axum::serve(asr_listener, asr_app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mira-voice-multi-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.voices_dir = dir.join("voices").to_string_lossy().into_owned();
+        cfg.voice.tts.enabled = true;
+        cfg.voice.tts.default_temperature = 0.78;
+        cfg.voice.asr.enabled = true;
+
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let vm = VoiceManager::new(Arc::new(RwLock::new(cfg)), Arc::clone(&ledger));
+        vm.attach_external_workers_for_test(tts_port, asr_port)
+            .await;
+
+        // 1) Create character with 0 styles -> synthesize rejects cleanly
+        let created = vm
+            .create_voice(CreateVoiceRequest {
+                name: "林小晚".into(),
+                id: Some("lin_xiaowan".into()),
+                language: Some("chinese".into()),
+                description: Some("播客主理人".into()),
+                default_temperature: Some(0.76),
+            })
+            .unwrap();
+        assert_eq!(created.id, "lin_xiaowan");
+        assert_eq!(created.ready, Some(false));
+        assert!(created.styles.is_empty());
+
+        let empty_err = vm
+            .synthesize(SpeechRequest {
+                input: "测试空音色".into(),
+                voice: "lin_xiaowan".into(),
+                model: None,
+                language: "chinese".into(),
+                style: None,
+                temperature: None,
+                top_p: None,
+                top_k: None,
+                repetition_penalty: None,
+                max_tokens: None,
+                seed: Some(1),
+                instruct: None,
+                loudnorm: false,
+                verify_asr: false,
+                max_retries: 0,
+                min_similarity: 0.88,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            empty_err
+                .to_string()
+                .contains("no recorded reference styles")
+        );
+
+        // 2) Upload two styles (requires ffmpeg; fallback to manual profile write if ffmpeg absent)
+        let ffmpeg = resolve_ffmpeg_bin_path();
+        let has_ffmpeg = std::process::Command::new(&ffmpeg)
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let wav_bytes = build_pcm16_wav_bytes(24000, 1, &synth_expressive_samples(24000, 8.0));
+        if has_ffmpeg {
+            let up1 = vm
+                .upsert_voice_style(
+                    "lin_xiaowan",
+                    &wav_bytes,
+                    "excited.wav",
+                    StyleUploadOptions {
+                        style_id: Some("enthusiastic".into()),
+                        label: Some("热情活力".into()),
+                        mood: Some("enthusiastic".into()),
+                        ref_text: None,
+                        auto_transcribe: true,
+                        check_asr: false,
+                        trim_start: None,
+                        trim_end: None,
+                        trim_silence: false,
+                        temperature: Some(0.88),
+                        top_p: Some(0.98),
+                        top_k: Some(60),
+                        repetition_penalty: Some(1.18),
+                        set_default: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(up1.asr_used);
+            assert_eq!(up1.style.ref_text, "太棒了刚才那个方案一次成功");
+            assert_eq!(up1.voice.ready, Some(true));
+            assert_eq!(
+                up1.style.audio_url,
+                "/api/voices/lin_xiaowan/styles/enthusiastic/audio"
+            );
+
+            // Second style with ASR read-check
+            let up2 = vm
+                .upsert_voice_style(
+                    "lin_xiaowan",
+                    &wav_bytes,
+                    "calm.wav",
+                    StyleUploadOptions {
+                        style_id: Some("calm".into()),
+                        label: Some("沉稳".into()),
+                        mood: Some("calm".into()),
+                        ref_text: Some("太棒了刚才那个方案一次成功".into()),
+                        auto_transcribe: false,
+                        check_asr: true,
+                        trim_start: None,
+                        trim_end: None,
+                        trim_silence: false,
+                        temperature: Some(0.65),
+                        top_p: Some(0.90),
+                        top_k: Some(40),
+                        repetition_penalty: Some(1.10),
+                        set_default: true,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(up2.asr_used);
+            assert!(
+                up2.asr_check
+                    .as_ref()
+                    .is_some_and(|v| v.verified && v.passed)
+            );
+            assert_eq!(up2.voice.default_style.as_deref(), Some("calm"));
+        } else {
+            let st_dir = dir.join("voices/lin_xiaowan/styles");
+            fs::create_dir_all(&st_dir).unwrap();
+            fs::write(st_dir.join("enthusiastic.wav"), &wav_bytes).unwrap();
+            let stored = StoredVoiceProfile {
+                name: "林小晚".into(),
+                language: "chinese".into(),
+                description: None,
+                default_style: Some("enthusiastic".into()),
+                default_temperature: Some(0.76),
+                styles: vec![StoredVoiceStyle {
+                    id: "enthusiastic".into(),
+                    label: "热情活力".into(),
+                    mood: "enthusiastic".into(),
+                    ref_audio: "styles/enthusiastic.wav".into(),
+                    ref_text: "太棒了刚才那个方案一次成功".into(),
+                    temperature: Some(0.88),
+                    top_p: Some(0.98),
+                    top_k: Some(60),
+                    repetition_penalty: Some(1.18),
+                    duration_sec: Some(8.0),
+                    dynamic_range_db: Some(14.0),
+                    voiced_ratio: Some(0.75),
+                    peak_db: Some(-5.2),
+                    quality_grade: Some("great".into()),
+                    warnings: vec![],
+                    created_at: None,
+                }],
+            };
+            write_stored_profile_atomic(&dir.join("voices/lin_xiaowan"), &stored).unwrap();
+        }
+
+        // 3) Synthesize selecting `enthusiastic` style -> inherits style prosody
+        let res1 = vm
+            .synthesize(SpeechRequest {
+                input: "欢迎来到新节目".into(),
+                voice: "lin_xiaowan".into(),
+                model: None,
+                language: "chinese".into(),
+                style: Some("enthusiastic".into()),
+                temperature: None,
+                top_p: None,
+                top_k: None,
+                repetition_penalty: None,
+                max_tokens: None,
+                seed: Some(9),
+                instruct: None,
+                loudnorm: false,
+                verify_asr: false,
+                max_retries: 0,
+                min_similarity: 0.88,
+            })
+            .await
+            .unwrap();
+        assert_eq!(res1.style.as_deref(), Some("enthusiastic"));
+
+        // 4) Synthesize CustomVoice with instruct + explicit overrides
+        let res2 = vm
+            .synthesize(SpeechRequest {
+                input: "晚上好各位听众".into(),
+                voice: "Vivian".into(),
+                model: None,
+                language: "chinese".into(),
+                style: None,
+                temperature: Some(0.82),
+                top_p: Some(0.96),
+                top_k: Some(45),
+                repetition_penalty: Some(1.12),
+                max_tokens: None,
+                seed: Some(10),
+                instruct: Some("温柔舒缓地朗读".into()),
+                loudnorm: false,
+                verify_asr: false,
+                max_retries: 0,
+                min_similarity: 0.88,
+            })
+            .await
+            .unwrap();
+        assert_eq!(res2.mode, "custom");
+        assert_eq!(res2.style, None);
+
+        let sent = captured_tts.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["mode"], "clone");
+        assert!(
+            sent[0]["ref_audio"]
+                .as_str()
+                .unwrap()
+                .ends_with("styles/enthusiastic.wav")
+        );
+        assert_eq!(sent[0]["ref_text"], "太棒了刚才那个方案一次成功");
+        assert!((sent[0]["temperature"].as_f64().unwrap() - 0.88).abs() < 1e-4);
+        assert!((sent[0]["top_p"].as_f64().unwrap() - 0.98).abs() < 1e-4);
+        assert_eq!(sent[0]["top_k"], 60);
+        assert!((sent[0]["repetition_penalty"].as_f64().unwrap() - 1.18).abs() < 1e-4);
+
+        assert_eq!(sent[1]["mode"], "custom");
+        assert_eq!(sent[1]["speaker"], "Vivian");
+        assert_eq!(sent[1]["instruct"], "温柔舒缓地朗读");
+        assert!((sent[1]["temperature"].as_f64().unwrap() - 0.82).abs() < 1e-4);
+        assert!((sent[1]["top_p"].as_f64().unwrap() - 0.96).abs() < 1e-4);
+        assert_eq!(sent[1]["top_k"], 45);
+        assert!((sent[1]["repetition_penalty"].as_f64().unwrap() - 1.12).abs() < 1e-4);
+
+        tts_srv.abort();
+        asr_srv.abort();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
