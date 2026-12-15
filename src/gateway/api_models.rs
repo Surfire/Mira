@@ -16,6 +16,11 @@ struct PinBody {
     pinned: bool,
 }
 
+#[derive(Deserialize)]
+struct GpuShareBody {
+    gpu_share: i64,
+}
+
 #[derive(Deserialize, Default)]
 pub(crate) struct ModelsQuery {
     #[serde(default)]
@@ -167,6 +172,7 @@ pub(crate) async fn api_list_models(
         serde_json::json!({
             "default_model": state.arbiter.default_model_cached(),
             "max_hot": max_hot,
+            "gpu_share": state.arbiter.gpu_share(),
             "models": models,
         }),
     )
@@ -246,4 +252,77 @@ pub(crate) async fn api_model_action(
             format!("unknown action '{action}'"),
         ),
     }
+}
+
+pub(crate) async fn api_get_gpu_share(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "gpu_share": state.arbiter.gpu_share(),
+        }),
+    )
+}
+
+pub(crate) async fn api_set_gpu_share(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let parsed: GpuShareBody = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return MiraError::bad_request(
+                "invalid request body: expected JSON {\"gpu_share\": <50..=100>}",
+            )
+            .with_code("invalid_gpu_share")
+            .into_response_with_cors(&headers);
+        }
+    };
+    if !(50..=100).contains(&parsed.gpu_share) {
+        return MiraError::bad_request(format!(
+            "gpu_share must be between 50 and 100 (got {})",
+            parsed.gpu_share
+        ))
+        .with_code("invalid_gpu_share")
+        .into_response_with_cors(&headers);
+    }
+    let percent = parsed.gpu_share as u8;
+    let applied = match state.arbiter.set_gpu_share(percent).await {
+        Ok(res) => res,
+        Err(err) => {
+            return MiraError::bad_request(err.to_string())
+                .with_code("invalid_gpu_share")
+                .into_response_with_cors(&headers);
+        }
+    };
+    let persisted = match state.persist_llm_gpu_share_serialized(percent).await {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to persist llm.gpu_share to mira.toml");
+            false
+        }
+    };
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "gpu_share": applied.gpu_share,
+            "applied": applied.applied,
+            "skipped": applied.skipped,
+            "failed": applied.failed,
+            "persisted": persisted,
+        }),
+    )
 }

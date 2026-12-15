@@ -466,6 +466,66 @@ pub async fn run_models(ctx: &CliContext, action: Option<ModelsAction>) -> Resul
     Ok(())
 }
 
+pub async fn run_gpu_share(ctx: &CliContext, percent: Option<u8>) -> Result<()> {
+    if let Some(p) = percent
+        && !(50..=100).contains(&p)
+    {
+        return Err(CliError::Usage(format!(
+            "gpu-share percent must be between 50 and 100 (got {p})"
+        ))
+        .into());
+    }
+    let client = DaemonClient::from_context(ctx)?;
+    match percent {
+        None => {
+            let data = client.get_gpu_share().await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                let share = data
+                    .get("gpu_share")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(100);
+                println!("Splash GPU share: {share}%");
+            }
+        }
+        Some(p) => {
+            let data = client.set_gpu_share(p).await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                let share = data
+                    .get("gpu_share")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(u64::from(p));
+                let applied = data
+                    .get("applied")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let skipped = data
+                    .get("skipped")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let failed = data
+                    .get("failed")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let persisted = data
+                    .get("persisted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                println!(
+                    "Splash GPU share: {share}% (applied={applied}, skipped={skipped}, failed={failed}, persisted={persisted})"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn run_colab(ctx: &CliContext, action: Option<ColabAction>) -> Result<()> {
     let client = DaemonClient::from_context(ctx)?;
     match action.unwrap_or(ColabAction::Status) {
@@ -791,6 +851,85 @@ mod tests {
         let pruned = fetch_wsl_cache_report(&client, true).await.unwrap();
         assert_eq!(pruned["pruned"][0], "models--a");
         assert!((cache_entry_size_gb(&pruned["entries"][0]) - 0.5).abs() < 1e-6);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gpu_share_client_gets_sets_and_validates_bounds() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        };
+
+        let share = Arc::new(AtomicU8::new(100));
+        let share_get = Arc::clone(&share);
+        let share_post = Arc::clone(&share);
+
+        let app = Router::new().route(
+            "/api/llm/gpu-share",
+            get(move || {
+                let s = Arc::clone(&share_get);
+                async move {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "gpu_share": s.load(Ordering::SeqCst),
+                    }))
+                }
+            })
+            .post(move |Json(body): Json<serde_json::Value>| {
+                let s = Arc::clone(&share_post);
+                async move {
+                    let pct = body.get("gpu_share").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+                    if !(50..=100).contains(&pct) {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({ "error": { "message": "out of range" } })),
+                        );
+                    }
+                    s.store(pct, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "gpu_share": pct,
+                            "applied": ["incoai/Qwen4-35B-A3B-Splash"],
+                            "skipped": [],
+                            "failed": [],
+                            "persisted": true,
+                        })),
+                    )
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = DaemonClient::new(
+            format!("http://{addr}"),
+            "test-key".into(),
+            MiraConfig::default(),
+        )
+        .unwrap();
+
+        let initial = client.get_gpu_share().await.unwrap();
+        assert_eq!(initial["gpu_share"], 100);
+
+        let err_low = client.set_gpu_share(40).await.unwrap_err();
+        assert_eq!(
+            super::super::client::exit_code_and_kind(&err_low),
+            (super::super::client::EXIT_USAGE, "usage")
+        );
+
+        let updated = client.set_gpu_share(75).await.unwrap();
+        assert_eq!(updated["gpu_share"], 75);
+        assert_eq!(updated["persisted"], true);
+        assert_eq!(client.get_gpu_share().await.unwrap()["gpu_share"], 75);
 
         server.abort();
     }

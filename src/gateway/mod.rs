@@ -50,8 +50,8 @@ pub type TranscodeLockMap =
 pub struct AppState {
     pub config_path: PathBuf,
     pub config: Arc<RwLock<MiraConfig>>,
-    /// Serializes all `mira.toml` read-modify-write persistence (`persist_pinned_models` & `persist_nodes`)
-    /// so concurrent `pin` + `nodes` mutations can never lose updates.
+    /// Serializes all `mira.toml` read-modify-write persistence (`persist_pinned_models`, `persist_llm_gpu_share`, & `persist_nodes`)
+    /// so concurrent config mutations can never lose updates.
     pub config_write_lock: Arc<tokio::sync::Mutex<()>>,
     pub session_token: String,
     pub outputs_dir: PathBuf,
@@ -99,6 +99,19 @@ impl AppState {
         .await??;
         Ok(())
     }
+
+    pub async fn persist_llm_gpu_share_serialized(&self, gpu_share: u8) -> anyhow::Result<()> {
+        let _guard = self.config_write_lock.lock().await;
+        let cfg_snapshot = {
+            let mut cfg_guard = self.config.write().unwrap();
+            cfg_guard.llm.gpu_share = Some(gpu_share);
+            cfg_guard.clone()
+        };
+        let path = self.config_path.clone();
+        tokio::task::spawn_blocking(move || cfg_snapshot.persist_llm_gpu_share(&path, gpu_share))
+            .await??;
+        Ok(())
+    }
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -119,6 +132,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/nodes/{id}/probe", post(api_nodes::api_probe_saved_node))
         .route("/models", get(api_models::api_list_models))
         .route("/models/{*id_action}", post(api_models::api_model_action))
+        .route(
+            "/llm/gpu-share",
+            get(api_models::api_get_gpu_share).post(api_models::api_set_gpu_share),
+        )
         .route("/catalog", get(api_catalog::api_catalog))
         .route("/catalog/add", post(api_catalog::api_catalog_add))
         .route(
@@ -468,6 +485,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&outputs_dir);
         let ledger = Ledger::open(dir.join("mira.db")).unwrap();
         let arbiter = Arbiter::new(cfg.llm.clone());
+        arbiter.set_logs_dir(dir.join("logs"));
         let live_config = Arc::new(RwLock::new(cfg.clone()));
         let colab_enabled = nodes::has_enabled_colab_gate(&cfg);
         let wsl_enabled = nodes::has_enabled_remote_ssh(&cfg);
@@ -6398,6 +6416,164 @@ mod tests {
         assert!(!voices_dir.join(&zh_id).exists());
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn api_llm_gpu_share_validates_auth_applies_live_and_persists_to_toml() {
+        use std::collections::BTreeMap;
+
+        use crate::discovery::ModelSpec;
+
+        let dir = std::env::temp_dir().join(format!("mira-gw-gpu-share-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+        std::fs::write(&cfg_path, include_str!("../../mira.example.toml")).unwrap();
+
+        let mut cfg = MiraConfig::load_or_default(&cfg_path).unwrap();
+        cfg.server.api_key = "gpu-share-test-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+
+        // Mock Splash 1.8.2 backend accepting strictly {"percent": N}
+        let splash_seen = Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
+        let splash_seen_srv = Arc::clone(&splash_seen);
+        let splash_app = Router::new().route(
+            "/v1/gpu-share",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let log = Arc::clone(&splash_seen_srv);
+                async move {
+                    log.lock().push(body.clone());
+                    let pct = body.get("percent").and_then(|v| v.as_u64()).unwrap_or(0);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "gpu_share": { "percent": pct } })),
+                    )
+                }
+            }),
+        );
+        let splash_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let splash_port = splash_listener.local_addr().unwrap().port();
+        let splash_srv = tokio::spawn(async move {
+            let _ = axum::serve(splash_listener, splash_app).await;
+        });
+
+        let state = make_test_state(&dir, cfg.clone(), cfg_path.clone(), None);
+        let spec = ModelSpec {
+            model_id: "incoai/Qwen4-35B-A3B-Splash".to_string(),
+            port: splash_port,
+            service: "qwen4".to_string(),
+            family: "Qwen4-35B-A3B".to_string(),
+            model_dir: "/models/qwen4".to_string(),
+            draft_dir: None,
+            max_memory: "52G".to_string(),
+            extra_args: Vec::new(),
+            weight_key: "/models/qwen4/model.safetensors".to_string(),
+        };
+        let mut specs = BTreeMap::new();
+        specs.insert(spec.model_id.clone(), spec.clone());
+        state
+            .arbiter
+            .set_test_catalog(specs, vec![spec.model_id.clone()]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state_ref = Arc::clone(&state);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1) Unauthorized requests are rejected.
+        let unauth_get = client
+            .get(format!("{base}/api/llm/gpu-share"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_get.status(), StatusCode::UNAUTHORIZED);
+        let unauth_post = client
+            .post(format!("{base}/api/llm/gpu-share"))
+            .json(&serde_json::json!({ "gpu_share": 75 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_post.status(), StatusCode::UNAUTHORIZED);
+
+        // 2) Out-of-range and malformed payloads return 400 Bad Request.
+        for bad_body in [
+            serde_json::json!({ "gpu_share": 49 }),
+            serde_json::json!({ "gpu_share": 101 }),
+            serde_json::json!({ "gpu_share": -10 }),
+            serde_json::json!({}),
+        ] {
+            let bad = client
+                .post(format!("{base}/api/llm/gpu-share"))
+                .bearer_auth(&cfg.server.api_key)
+                .json(&bad_body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "body={bad_body}");
+        }
+
+        // 3) Valid POST applies live to mock Splash, updates in-memory config, and persists to TOML.
+        let ok_resp = client
+            .post(format!("{base}/api/llm/gpu-share"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({ "gpu_share": 65 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_json: serde_json::Value = ok_resp.json().await.unwrap();
+        assert_eq!(ok_json["ok"], true);
+        assert_eq!(ok_json["gpu_share"], 65);
+        assert_eq!(
+            ok_json["applied"],
+            serde_json::json!(["incoai/Qwen4-35B-A3B-Splash"])
+        );
+        assert_eq!(ok_json["skipped"], serde_json::json!([]));
+        assert_eq!(ok_json["failed"], serde_json::json!([]));
+        assert_eq!(ok_json["persisted"], true);
+        assert_eq!(
+            *splash_seen.lock(),
+            vec![serde_json::json!({ "percent": 65 })]
+        );
+        assert_eq!(state_ref.cfg_snapshot().llm.gpu_share, Some(65));
+
+        // 4) GET /api/llm/gpu-share and GET /api/models both reflect 65; mira.toml persisted 65.
+        let get_json: serde_json::Value = client
+            .get(format!("{base}/api/llm/gpu-share"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(get_json, serde_json::json!({ "ok": true, "gpu_share": 65 }));
+
+        let models_json: serde_json::Value = client
+            .get(format!("{base}/api/models"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(models_json["gpu_share"], 65);
+
+        let reloaded = MiraConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(reloaded.llm.gpu_share, Some(65));
+
+        srv.abort();
+        splash_srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -275,6 +275,23 @@ impl DaemonClient {
         .await
     }
 
+    pub async fn get_gpu_share(&self) -> Result<serde_json::Value> {
+        self.get_json("/api/llm/gpu-share", Duration::from_secs(10))
+            .await
+    }
+
+    pub async fn set_gpu_share(&self, percent: u8) -> Result<serde_json::Value> {
+        if !(50..=100).contains(&percent) {
+            return Err(CliError::Usage(format!(
+                "gpu-share percent must be between 50 and 100 (got {percent})"
+            ))
+            .into());
+        }
+        let body = serde_json::json!({ "gpu_share": percent });
+        self.post_json("/api/llm/gpu-share", Some(&body), Duration::from_secs(15))
+            .await
+    }
+
     pub async fn download_artifact_url(
         &self,
         artifact_url: &str,

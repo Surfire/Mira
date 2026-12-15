@@ -23,6 +23,10 @@ hf_cache = "~/.cache/huggingface/hub"
 max_hot = 2
 idle_release = "10m"
 pinned_models = []
+# Optional Splash 1.8+ tuning (leave commented for defaults & Splash 1.7.x compatibility):
+# kv_format = "nvfp4"      # "auto" | "int8" | "bf16" | "nvfp4" (nvfp4 applies to Qwen4-35B-A3B only)
+# activations = "bf16"     # "auto" | "bf16"
+# gpu_share = 100          # Energy Mode GPU share percent: 50..100 (100 = full speed)
 
 # Optional: local MLX Qwen3-TTS voice synthesis / cloning.
 # To enable, set enabled = true and configure python_bin and local model directories.

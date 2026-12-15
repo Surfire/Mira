@@ -172,6 +172,7 @@ fn make_contract_state(dir: &Path, cfg: MiraConfig, cfg_path: PathBuf) -> Arc<Ap
     std::fs::create_dir_all(&outputs_dir).expect("create outputs dir");
     let ledger = Ledger::open(dir.join("mira.db")).expect("open ledger");
     let arbiter = Arbiter::new(cfg.llm.clone());
+    arbiter.set_logs_dir(dir.join("logs"));
     let live_config = Arc::new(RwLock::new(cfg.clone()));
     let wsl_enabled = nodes::has_enabled_remote_ssh(&cfg);
     let colab_enabled = nodes::has_enabled_colab_gate(&cfg);
@@ -538,7 +539,7 @@ async fn golden_rust_to_swift_codable_contract_backward_and_current() {
         .into_owned();
     cfg.llm.hf_cache = guard.path().join("empty-hf").to_string_lossy().into_owned();
 
-    let state = make_contract_state(guard.path(), cfg.clone(), cfg_path);
+    let state = make_contract_state(guard.path(), cfg.clone(), cfg_path.clone());
     let now = Utc::now().to_rfc3339();
 
     // Seed real artifact files for image, video, and music jobs so /api/gallery returns them.
@@ -1034,6 +1035,87 @@ async fn golden_rust_to_swift_codable_contract_backward_and_current() {
         "widget-snapshot.json.all_time_media_counts",
     );
     let _recent_jobs = assert_array(&widget, "recent_jobs", "widget-snapshot.json");
+
+    // --- 8. /api/models + /api/llm/gpu-share (Energy Mode contract) ---
+    let models_resp: Value = client
+        .get(format!("{base}/api/models"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models_resp["gpu_share"].as_u64(), Some(100));
+
+    let gpu_get: Value = client
+        .get(format!("{base}/api/llm/gpu-share"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gpu_get["ok"], Value::Bool(true));
+    assert_eq!(gpu_get["gpu_share"].as_u64(), Some(100));
+
+    let bad_low = client
+        .post(format!("{base}/api/llm/gpu-share"))
+        .bearer_auth(key)
+        .json(&serde_json::json!({ "gpu_share": 49 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_low.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let bad_high = client
+        .post(format!("{base}/api/llm/gpu-share"))
+        .bearer_auth(key)
+        .json(&serde_json::json!({ "gpu_share": 101 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_high.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let gpu_set: Value = client
+        .post(format!("{base}/api/llm/gpu-share"))
+        .bearer_auth(key)
+        .json(&serde_json::json!({ "gpu_share": 75 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gpu_set["ok"], Value::Bool(true));
+    assert_eq!(gpu_set["gpu_share"].as_u64(), Some(75));
+    assert_array(&gpu_set, "applied", "POST /api/llm/gpu-share");
+    assert_array(&gpu_set, "skipped", "POST /api/llm/gpu-share");
+    assert_array(&gpu_set, "failed", "POST /api/llm/gpu-share");
+    assert_eq!(gpu_set["persisted"], Value::Bool(true));
+
+    let models_after: Value = client
+        .get(format!("{base}/api/models"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models_after["gpu_share"].as_u64(), Some(75));
+
+    let persisted_cfg = MiraConfig::load_or_default(&cfg_path).expect("reload mira.toml");
+    assert_eq!(persisted_cfg.llm.gpu_share, Some(75));
 
     server.abort();
 }

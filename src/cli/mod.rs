@@ -113,6 +113,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<ModelsAction>,
     },
+    /// Get or set Splash Energy Mode GPU share percent (50-100)
+    GpuShare {
+        /// Target GPU share percent (50-100; omit to show current value)
+        percent: Option<u8>,
+    },
     /// Control the elastic Colab GPU gateway and 27B VLM lifecycle
     Colab {
         #[command(subcommand)]
@@ -174,6 +179,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Commands::Update => nodes::run_update(&ctx).await?,
         Commands::Nodes { action } => nodes::run_nodes(&ctx, action).await?,
         Commands::Models { action } => nodes::run_models(&ctx, action).await?,
+        Commands::GpuShare { percent } => nodes::run_gpu_share(&ctx, percent).await?,
         Commands::Colab { action } => nodes::run_colab(&ctx, action).await?,
         Commands::Enhance(args) => chat::run_enhance(&ctx, args).await?,
         Commands::Image(args) => media::run_image(&ctx, args).await?,
@@ -298,6 +304,7 @@ _mira() {
     'update:Check GitHub Releases for a newer version of Mira'
     'nodes:Manage and probe compute nodes'
     'models:Inspect, add, or delete models across nodes'
+    'gpu-share:Get or set Splash Energy Mode GPU share percent (50-100)'
     'colab:Control elastic Colab GPU gateway and VLM'
     'enhance:Enhance an image or video prompt via local Splash LLM'
     'image:Generate or edit an image'
@@ -361,7 +368,7 @@ _mira_completions() {
   cmd="${COMP_WORDS[1]}"
 
   local global_flags="--config --json --host --port --help --version"
-  local commands="serve status diagnose init-config daemon mcp completions run jobs cache update nodes models colab enhance image char video music tts asr chat skill"
+  local commands="serve status diagnose init-config daemon mcp completions run jobs cache update nodes models gpu-share colab enhance image char video music tts asr chat skill"
 
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${commands} ${global_flags}" -- "${cur}") )
@@ -410,7 +417,7 @@ complete -o default -F _mira_completions mira
 
 const FISH_COMPLETIONS: &str = r#"# Mira CLI fish completions — add via: mira completions fish | source
 
-set -l mira_cmds serve status diagnose init-config daemon mcp completions run jobs cache update nodes models colab enhance image char video music tts asr chat skill
+set -l mira_cmds serve status diagnose init-config daemon mcp completions run jobs cache update nodes models gpu-share colab enhance image char video music tts asr chat skill
 
 complete -c mira -l config -r -d 'Path to mira.toml'
 complete -c mira -l json -d 'Output machine-readable JSON'
@@ -430,6 +437,7 @@ complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a cache -d 'In
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a update -d 'Check GitHub Releases for updates'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a nodes -d 'Manage and probe compute nodes'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a models -d 'Unified model catalog CRUD'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a gpu-share -d 'Get or set Splash Energy Mode GPU share (50-100)'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a colab -d 'Control Colab GPU gateway and VLM'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a enhance -d 'Enhance prompt via local Splash LLM'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a image -d 'Generate or edit an image'
@@ -659,6 +667,27 @@ mod tests {
                 assert_eq!(args.text, vec!["你好世界".to_string()]);
             }
             other => panic!("expected Tts, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_gpu_share_command_and_emits_completions() {
+        let q = Cli::try_parse_from(["mira", "gpu-share"]).unwrap();
+        assert!(matches!(q.command, Commands::GpuShare { percent: None }));
+
+        let s = Cli::try_parse_from(["mira", "gpu-share", "75", "--json"]).unwrap();
+        assert!(s.json);
+        assert!(matches!(
+            s.command,
+            Commands::GpuShare { percent: Some(75) }
+        ));
+
+        for shell in [
+            CompletionShell::Zsh,
+            CompletionShell::Bash,
+            CompletionShell::Fish,
+        ] {
+            assert!(render_completions(shell).contains("gpu-share"));
         }
     }
 }

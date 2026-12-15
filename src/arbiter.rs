@@ -3,8 +3,9 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 #[cfg(test)]
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::{Duration, Instant};
 
 const MAX_SPLASH_LOG_BYTES: u64 = 10 * 1024 * 1024;
@@ -370,6 +371,14 @@ pub struct HealthSnapshot {
     pub skipped: Vec<SkippedModel>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuShareApplyResult {
+    pub gpu_share: u8,
+    pub applied: Vec<String>,
+    pub skipped: Vec<String>,
+    pub failed: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SplashProbe {
     pub state: ResidencyState,
@@ -457,6 +466,7 @@ impl Drop for SplashInflightLease {
 
 pub struct Arbiter {
     cfg: LlmConfig,
+    gpu_share: AtomicU8,
     models_root: PathBuf,
     hf_cache: PathBuf,
     logs_dir: Mutex<PathBuf>,
@@ -475,7 +485,11 @@ impl Arbiter {
     pub fn new(cfg: LlmConfig) -> Arc<Self> {
         let models_root = expand_tilde(&cfg.models_root);
         let hf_cache = expand_tilde(&cfg.hf_cache);
+        #[cfg(test)]
+        let logs_dir = std::env::temp_dir().join(format!("mira-test-logs-{}", std::process::id()));
+        #[cfg(not(test))]
         let logs_dir = expand_tilde("~/.local/share/mira/logs");
+        let initial_gpu_share = cfg.gpu_share.map(|v| v.clamp(50, 100)).unwrap_or(100);
         let core = ArbiterCore::new(cfg.max_hot, cfg.pinned_models.clone());
         let http = reqwest::Client::builder()
             .no_proxy()
@@ -487,6 +501,7 @@ impl Arbiter {
 
         let arbiter = Arc::new(Self {
             cfg,
+            gpu_share: AtomicU8::new(initial_gpu_share),
             models_root,
             hf_cache,
             logs_dir: Mutex::new(logs_dir),
@@ -519,6 +534,129 @@ impl Arbiter {
 
     pub fn set_logs_dir(&self, dir: PathBuf) {
         *self.logs_dir.lock() = dir;
+    }
+
+    pub fn gpu_share(&self) -> u8 {
+        self.gpu_share.load(Ordering::Acquire)
+    }
+
+    /// Update the live Energy Mode GPU share target (`50..=100`) and concurrently push it to
+    /// running Splash 1.8.1+ backends via `POST /v1/gpu-share` (`{"percent": N}`).
+    pub async fn set_gpu_share(&self, percent: u8) -> Result<GpuShareApplyResult> {
+        if !(50..=100).contains(&percent) {
+            return Err(anyhow!(
+                "gpu_share must be between 50 and 100 (got {percent})"
+            ));
+        }
+        self.gpu_share.store(percent, Ordering::Release);
+
+        // Reuse fresh cached catalog without disk I/O on warm path.
+        let _ = self.refresh_models_async(false).await;
+
+        let targets: Vec<(String, u16)> = {
+            let guard = self.inner.lock();
+            let mut merged: BTreeMap<String, u16> = BTreeMap::new();
+            for (id, spec) in &guard.specs {
+                merged.insert(id.clone(), spec.port);
+            }
+            for (id, spec) in &guard.retiring_specs {
+                merged.entry(id.clone()).or_insert(spec.port);
+            }
+            merged.into_iter().collect()
+        };
+
+        enum ApplyOutcome {
+            Applied(String),
+            Skipped(String),
+            Failed(String),
+        }
+
+        let payload = serde_json::json!({ "percent": percent });
+        let outcomes = join_all(targets.into_iter().map(|(model_id, port)| {
+            let body = payload.clone();
+            async move {
+                let url = format!("http://127.0.0.1:{port}/v1/gpu-share");
+                match self
+                    .http
+                    .post(&url)
+                    .json(&body)
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status == reqwest::StatusCode::OK
+                            || status == reqwest::StatusCode::ACCEPTED
+                        {
+                            info!(
+                                model = %model_id,
+                                port,
+                                gpu_share = percent,
+                                status = %status,
+                                "updated Splash GPU share"
+                            );
+                            ApplyOutcome::Applied(model_id)
+                        } else if matches!(
+                            status,
+                            reqwest::StatusCode::NOT_FOUND
+                                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                                | reqwest::StatusCode::NOT_IMPLEMENTED
+                        ) {
+                            info!(
+                                model = %model_id,
+                                port,
+                                status = %status,
+                                "Splash backend does not support /v1/gpu-share; skipping"
+                            );
+                            ApplyOutcome::Skipped(model_id)
+                        } else {
+                            warn!(
+                                model = %model_id,
+                                port,
+                                gpu_share = percent,
+                                status = %status,
+                                "Splash /v1/gpu-share rejected request"
+                            );
+                            ApplyOutcome::Failed(model_id)
+                        }
+                    }
+                    Err(err) if err.is_connect() => {
+                        // Not currently listening; next Splash spawn will inherit live gpu_share.
+                        ApplyOutcome::Skipped(model_id)
+                    }
+                    Err(err) => {
+                        warn!(
+                            model = %model_id,
+                            port,
+                            gpu_share = percent,
+                            %err,
+                            "Splash /v1/gpu-share request failed"
+                        );
+                        ApplyOutcome::Failed(model_id)
+                    }
+                }
+            }
+        }))
+        .await;
+
+        let mut applied = Vec::new();
+        let mut skipped = Vec::new();
+        let mut failed = Vec::new();
+        for outcome in outcomes {
+            match outcome {
+                ApplyOutcome::Applied(id) => applied.push(id),
+                ApplyOutcome::Skipped(id) => skipped.push(id),
+                ApplyOutcome::Failed(id) => failed.push(id),
+            }
+        }
+
+        Ok(GpuShareApplyResult {
+            gpu_share: percent,
+            applied,
+            skipped,
+            failed,
+        })
     }
 
     fn cache_ttl_for(&self, is_empty: bool) -> Duration {
@@ -891,7 +1029,7 @@ impl Arbiter {
         );
 
         let mut cmd = Command::new(&splash_bin);
-        cmd.args(build_splash_serve_args(spec));
+        cmd.args(build_splash_serve_args(spec, &self.cfg, self.gpu_share()));
         for key in [
             "ALL_PROXY",
             "HTTPS_PROXY",
@@ -1404,7 +1542,45 @@ pub(crate) async fn terminate_process_group(child: &mut Child) {
     let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
 }
 
-fn build_splash_serve_args(spec: &ModelSpec) -> Vec<String> {
+fn normalize_kv_format(cfg: &LlmConfig, family: &str) -> Option<&'static str> {
+    let raw = cfg.kv_format.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "auto" => None,
+        "int8" => Some("int8"),
+        "bf16" => Some("bf16"),
+        "nvfp4" => (family == "Qwen4-35B-A3B").then_some("nvfp4"),
+        other => {
+            warn!(
+                kv_format = other,
+                family, "ignoring unsupported [llm].kv_format"
+            );
+            None
+        }
+    }
+}
+
+fn normalize_activations(cfg: &LlmConfig) -> Option<&'static str> {
+    let raw = cfg.activations.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "auto" => Some("auto"),
+        "bf16" => Some("bf16"),
+        other => {
+            warn!(
+                activations = other,
+                "ignoring unsupported [llm].activations"
+            );
+            None
+        }
+    }
+}
+
+fn build_splash_serve_args(spec: &ModelSpec, cfg: &LlmConfig, gpu_share: u8) -> Vec<String> {
     let mut args = vec![
         "serve".to_string(),
         "--port".to_string(),
@@ -1435,7 +1611,44 @@ fn build_splash_serve_args(spec: &ModelSpec) -> Vec<String> {
         "--persistent-cache".to_string(),
         "--no-webui".to_string(),
     ]);
-    args.extend(spec.extra_args.iter().cloned());
+
+    let act_override = normalize_activations(cfg);
+    let kv_override = normalize_kv_format(cfg, &spec.family);
+    let gpu_share_arg = (50..100).contains(&gpu_share).then_some(gpu_share);
+
+    let mut i = 0;
+    while i < spec.extra_args.len() {
+        let arg = &spec.extra_args[i];
+        let skip_pair = (act_override.is_some() && arg == "--activations")
+            || (kv_override.is_some() && arg == "--kv-format")
+            || (gpu_share_arg.is_some() && arg == "--gpu-share");
+        if skip_pair {
+            i += 2;
+            continue;
+        }
+        let skip_eq = (act_override.is_some() && arg.starts_with("--activations="))
+            || (kv_override.is_some() && arg.starts_with("--kv-format="))
+            || (gpu_share_arg.is_some() && arg.starts_with("--gpu-share="));
+        if skip_eq {
+            i += 1;
+            continue;
+        }
+        args.push(arg.clone());
+        i += 1;
+    }
+
+    if let Some(act) = act_override {
+        args.push("--activations".to_string());
+        args.push(act.to_string());
+    }
+    if let Some(kv) = kv_override {
+        args.push("--kv-format".to_string());
+        args.push(kv.to_string());
+    }
+    if let Some(share) = gpu_share_arg {
+        args.push("--gpu-share".to_string());
+        args.push(share.to_string());
+    }
     args
 }
 
@@ -1560,10 +1773,16 @@ mod tests {
             model_dir: "/models/qwen4".into(),
             draft_dir: Some("/hf/dflash2".into()),
             max_memory: "52G".into(),
-            extra_args: vec!["--activations".into(), "auto".into()],
+            extra_args: vec![
+                "--ple-memory".into(),
+                "off".into(),
+                "--weights".into(),
+                "auto".into(),
+            ],
             weight_key: "/models/qwen4/w.safetensors".into(),
         };
-        let args = build_splash_serve_args(&spec);
+        let cfg = LlmConfig::default();
+        let args = build_splash_serve_args(&spec, &cfg, 100);
         assert!(
             args.windows(2)
                 .any(|w| w == ["--draft-model", "/hf/dflash2"])
@@ -1571,7 +1790,10 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--idle-release", "off"]));
         assert!(args.windows(2).any(|w| w == ["--max-context", "auto"]));
         assert!(args.iter().any(|a| a == "--persistent-cache"));
-        assert!(args.windows(2).any(|w| w == ["--activations", "auto"]));
+        // Default config stays 100% Splash 1.7.x compatible (omits --kv-format, --gpu-share, --activations for Qwen4).
+        assert!(!args.iter().any(|a| a == "--activations"));
+        assert!(!args.iter().any(|a| a == "--kv-format"));
+        assert!(!args.iter().any(|a| a == "--gpu-share"));
     }
 
     #[test]
@@ -1587,13 +1809,97 @@ mod tests {
             extra_args: vec!["--activations".into(), "auto".into()],
             weight_key: "/models/qwen38/w.safetensors".into(),
         };
-        let args = build_splash_serve_args(&spec);
+        let cfg = LlmConfig::default();
+        let args = build_splash_serve_args(&spec, &cfg, 100);
         assert!(!args.iter().any(|a| a == "--draft-model"));
         assert!(
             args.windows(2)
                 .any(|w| w == ["--model-dir", "/models/qwen38"])
         );
         assert!(args.windows(2).any(|w| w == ["--idle-release", "off"]));
+        assert!(args.windows(2).any(|w| w == ["--activations", "auto"]));
+    }
+
+    #[test]
+    fn splash_serve_args_apply_kv_format_activations_and_gpu_share_safely() {
+        let qwen4 = ModelSpec {
+            model_id: "incoai/Qwen4-35B-A3B-Splash".into(),
+            port: 8007,
+            service: "qwen4".into(),
+            family: "Qwen4-35B-A3B".into(),
+            model_dir: "/models/qwen4".into(),
+            draft_dir: None,
+            max_memory: "52G".into(),
+            extra_args: vec![
+                "--ple-memory".into(),
+                "off".into(),
+                "--weights".into(),
+                "auto".into(),
+            ],
+            weight_key: "/models/qwen4/w.safetensors".into(),
+        };
+        let qwen38 = ModelSpec {
+            model_id: "incoai/Qwen3.8-27B-Splash".into(),
+            port: 8001,
+            service: "qwen38".into(),
+            family: "Qwen3.8-27B".into(),
+            model_dir: "/models/qwen38".into(),
+            draft_dir: None,
+            max_memory: "44G".into(),
+            extra_args: vec![
+                "--activations".into(),
+                "auto".into(),
+                "--weights".into(),
+                "auto".into(),
+            ],
+            weight_key: "/models/qwen38/w.safetensors".into(),
+        };
+
+        // 1) nvfp4 applies ONLY to Qwen4-35B-A3B; bf16 activations overrides Qwen3.8 without duplication; gpu_share < 100 emits flag.
+        let cfg_nvfp4 = LlmConfig {
+            kv_format: Some("nvfp4".into()),
+            activations: Some("bf16".into()),
+            gpu_share: Some(75),
+            ..Default::default()
+        };
+        let q4_args = build_splash_serve_args(&qwen4, &cfg_nvfp4, 75);
+        assert!(q4_args.windows(2).any(|w| w == ["--kv-format", "nvfp4"]));
+        assert!(q4_args.windows(2).any(|w| w == ["--activations", "bf16"]));
+        assert_eq!(q4_args.iter().filter(|a| *a == "--activations").count(), 1);
+        assert!(q4_args.windows(2).any(|w| w == ["--gpu-share", "75"]));
+
+        let q38_args = build_splash_serve_args(&qwen38, &cfg_nvfp4, 75);
+        assert!(
+            !q38_args.iter().any(|a| a == "--kv-format"),
+            "nvfp4 must be omitted for non-Qwen4-35B-A3B families"
+        );
+        assert!(q38_args.windows(2).any(|w| w == ["--activations", "bf16"]));
+        assert_eq!(
+            q38_args.iter().filter(|a| *a == "--activations").count(),
+            1,
+            "configured activations must replace existing extra_args --activations without duplicates"
+        );
+        assert!(q38_args.windows(2).any(|w| w == ["--gpu-share", "75"]));
+
+        // 2) int8 / bf16 kv_format apply to any family; gpu_share == 100 omits --gpu-share.
+        let cfg_bf16_kv = LlmConfig {
+            kv_format: Some("bf16".into()),
+            activations: None,
+            gpu_share: Some(100),
+            ..Default::default()
+        };
+        let q38_bf16 = build_splash_serve_args(&qwen38, &cfg_bf16_kv, 100);
+        assert!(q38_bf16.windows(2).any(|w| w == ["--kv-format", "bf16"]));
+        assert!(!q38_bf16.iter().any(|a| a == "--gpu-share"));
+
+        // 3) kv_format = "auto" omits --kv-format.
+        let cfg_auto_kv = LlmConfig {
+            kv_format: Some("auto".into()),
+            ..Default::default()
+        };
+        let q4_auto = build_splash_serve_args(&qwen4, &cfg_auto_kv, 50);
+        assert!(!q4_auto.iter().any(|a| a == "--kv-format"));
+        assert!(q4_auto.windows(2).any(|w| w == ["--gpu-share", "50"]));
     }
 
     #[test]
@@ -1807,8 +2113,13 @@ mod tests {
             idle_release: idle_release.to_string(),
             scan_ttl_secs: 60,
             pinned_models: pinned,
+            kv_format: None,
+            activations: None,
+            gpu_share: None,
         };
-        Arbiter::new(cfg)
+        let arbiter = Arbiter::new(cfg);
+        arbiter.set_logs_dir(dir.join("logs"));
+        arbiter
     }
 
     #[test]
@@ -2159,5 +2470,142 @@ mod tests {
             3,
             "non-empty catalog within full scan_ttl_secs must remain cached"
         );
+    }
+
+    #[tokio::test]
+    async fn set_gpu_share_validates_clamps_and_fans_out_exact_splash_182_schema() {
+        use axum::routing::post;
+
+        // Initialization clamps configured gpu_share into 50..=100 and defaults to 100.
+        let dir = std::env::temp_dir().join(format!("mira-gpu-share-{}", uuid::Uuid::new_v4()));
+        let base_cfg = |share: Option<u8>| LlmConfig {
+            models_root: dir.join("models").to_string_lossy().into_owned(),
+            hf_cache: dir.join("hf").to_string_lossy().into_owned(),
+            gpu_share: share,
+            ..Default::default()
+        };
+        assert_eq!(Arbiter::new(base_cfg(None)).gpu_share(), 100);
+        assert_eq!(Arbiter::new(base_cfg(Some(10))).gpu_share(), 50);
+        assert_eq!(Arbiter::new(base_cfg(Some(200))).gpu_share(), 100);
+        assert_eq!(Arbiter::new(base_cfg(Some(75))).gpu_share(), 75);
+
+        // Mock Splash 1.8.2 server returning 200 OK only when body is strictly {"percent": <50..=100>}.
+        let seen_200 = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_200_srv = Arc::clone(&seen_200);
+        let app_200 = axum::Router::new().route(
+            "/v1/gpu-share",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let log = Arc::clone(&seen_200_srv);
+                async move {
+                    log.lock().push(body.clone());
+                    let obj = body.as_object().unwrap();
+                    if obj.len() != 1 || !obj.contains_key("percent") {
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            axum::Json(serde_json::json!({ "error": "unexpected field" })),
+                        );
+                    }
+                    let pct = obj["percent"].as_u64().unwrap();
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({ "gpu_share": { "percent": pct } })),
+                    )
+                }
+            }),
+        );
+        let l200 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_200 = l200.local_addr().unwrap().port();
+        let s200 = tokio::spawn(async move {
+            let _ = axum::serve(l200, app_200).await;
+        });
+
+        // Mock Splash 1.8.2 busy server returning 202 Accepted (queued while running a command).
+        let app_202 = axum::Router::new().route(
+            "/v1/gpu-share",
+            post(|| async {
+                (
+                    axum::http::StatusCode::ACCEPTED,
+                    axum::Json(serde_json::json!({ "gpu_share": { "percent": 75 } })),
+                )
+            }),
+        );
+        let l202 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_202 = l202.local_addr().unwrap().port();
+        let s202 = tokio::spawn(async move {
+            let _ = axum::serve(l202, app_202).await;
+        });
+
+        // Mock legacy Splash 1.7.8 server without /v1/gpu-share (404 -> skipped).
+        let app_404 = axum::Router::new();
+        let l404 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_404 = l404.local_addr().unwrap().port();
+        let s404 = tokio::spawn(async move {
+            let _ = axum::serve(l404, app_404).await;
+        });
+
+        // Mock failing Splash server (503 -> failed).
+        let app_503 = axum::Router::new().route(
+            "/v1/gpu-share",
+            post(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+        );
+        let l503 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_503 = l503.local_addr().unwrap().port();
+        let s503 = tokio::spawn(async move {
+            let _ = axum::serve(l503, app_503).await;
+        });
+
+        // Ephemeral closed port (stopped backend -> skipped).
+        let ldead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_dead = ldead.local_addr().unwrap().port();
+        drop(ldead);
+
+        let arbiter = make_test_arbiter(2, Vec::new(), "off");
+        let mut specs = BTreeMap::new();
+        let ordered = vec![
+            "m/1-ok200".to_string(),
+            "m/2-busy202".to_string(),
+            "m/3-legacy404".to_string(),
+            "m/4-stopped".to_string(),
+            "m/5-err503".to_string(),
+        ];
+        specs.insert("m/1-ok200".into(), make_mock_spec("m/1-ok200", port_200));
+        specs.insert(
+            "m/2-busy202".into(),
+            make_mock_spec("m/2-busy202", port_202),
+        );
+        specs.insert(
+            "m/3-legacy404".into(),
+            make_mock_spec("m/3-legacy404", port_404),
+        );
+        specs.insert(
+            "m/4-stopped".into(),
+            make_mock_spec("m/4-stopped", port_dead),
+        );
+        specs.insert("m/5-err503".into(), make_mock_spec("m/5-err503", port_503));
+        arbiter.set_test_catalog(specs, ordered);
+
+        // Out-of-range values fail without mutating stored gpu_share.
+        assert!(arbiter.set_gpu_share(49).await.is_err());
+        assert!(arbiter.set_gpu_share(101).await.is_err());
+        assert_eq!(arbiter.gpu_share(), 100);
+
+        let res = arbiter.set_gpu_share(75).await.unwrap();
+        assert_eq!(res.gpu_share, 75);
+        assert_eq!(arbiter.gpu_share(), 75);
+        assert_eq!(
+            res.applied,
+            vec!["m/1-ok200".to_string(), "m/2-busy202".to_string()]
+        );
+        assert_eq!(
+            res.skipped,
+            vec!["m/3-legacy404".to_string(), "m/4-stopped".to_string()]
+        );
+        assert_eq!(res.failed, vec!["m/5-err503".to_string()]);
+        assert_eq!(*seen_200.lock(), vec![serde_json::json!({ "percent": 75 })]);
+
+        s200.abort();
+        s202.abort();
+        s404.abort();
+        s503.abort();
     }
 }

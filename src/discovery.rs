@@ -43,7 +43,7 @@ pub struct DiscoveryResult {
 }
 
 struct FamilySpec {
-    draft_repo_dir: &'static str,
+    draft_repo_dirs: &'static [&'static str],
     max_memory: &'static str,
     extra_args: &'static [&'static str],
 }
@@ -60,39 +60,40 @@ fn known_by_basename(basename: &str) -> Option<(&'static str, u16, &'static str)
 fn family_spec(family: &str) -> Option<FamilySpec> {
     match family {
         "Qwen4-35B-A3B" => Some(FamilySpec {
-            draft_repo_dir: "models--RadixArk--Qwen4-35B-A3B-Dflash2",
-            max_memory: "52G",
-            extra_args: &[
-                "--ple-memory",
-                "off",
-                "--activations",
-                "auto",
-                "--weights",
-                "auto",
+            draft_repo_dirs: &[
+                "models--incoai--Qwen4-35B-A3B-DFlash2",
+                "models--RadixArk--Qwen4-35B-A3B-Dflash2",
             ],
+            max_memory: "52G",
+            extra_args: &["--ple-memory", "off", "--weights", "auto"],
+        }),
+        "Qwen3.8-Flash-Next" => Some(FamilySpec {
+            draft_repo_dirs: &["models--incoai--Qwen3.8-Flash-Next-DFlash2"],
+            max_memory: "52G",
+            extra_args: &["--ple-memory", "off", "--weights", "auto"],
         }),
         "Qwen3.8-27B" => Some(FamilySpec {
-            draft_repo_dir: "models--incoai--Qwen3.8-27B-DFlash2",
+            draft_repo_dirs: &["models--incoai--Qwen3.8-27B-DFlash2"],
             max_memory: "44G",
             extra_args: &["--activations", "auto", "--weights", "auto"],
         }),
         "Qwen3.6-35B-A3B" => Some(FamilySpec {
-            draft_repo_dir: "models--incoai--Qwen3.6-35B-A3B-DFlash2",
+            draft_repo_dirs: &["models--incoai--Qwen3.6-35B-A3B-DFlash2"],
             max_memory: "44G",
             extra_args: &["--activations", "auto", "--weights", "auto"],
         }),
         "Qwen3.5-122B-A10B" => Some(FamilySpec {
-            draft_repo_dir: "models--incoai--Ornith-1.5-122B-DFlash2",
+            draft_repo_dirs: &["models--incoai--Ornith-1.5-122B-DFlash2"],
             max_memory: "96G",
             extra_args: &["--activations", "auto", "--weights", "auto"],
         }),
         "Flint" => Some(FamilySpec {
-            draft_repo_dir: "models--incoai--Flint-DFlash2",
+            draft_repo_dirs: &["models--incoai--Flint-DFlash2"],
             max_memory: "44G",
             extra_args: &[],
         }),
         "Inkling-2-Mini" => Some(FamilySpec {
-            draft_repo_dir: "models--incoai--Inkling-2-Mini-DFlash2",
+            draft_repo_dirs: &["models--incoai--Inkling-2-Mini-DFlash2"],
             max_memory: "44G",
             extra_args: &[],
         }),
@@ -119,6 +120,7 @@ fn detect_family(config: &serde_json::Value) -> Option<&'static str> {
         "qwen4_moe" | "qwen4_moe_text" if hidden == Some(2048) && layers == Some(40) => {
             Some("Qwen4-35B-A3B")
         }
+        "qwen4_exp" | "qwen4_exp_text" => Some("Qwen3.8-Flash-Next"),
         "qwen3_5" | "qwen3_5_text" if hidden == Some(5120) && layers == Some(64) => {
             Some("Qwen3.8-27B")
         }
@@ -176,11 +178,13 @@ fn find_draft_in_caches(
     hf_caches: &[&Path],
     selection_drafts: &HashMap<String, String>,
     family: &str,
-    repo_dir_name: &str,
+    repo_dir_names: &[&str],
 ) -> Option<String> {
-    for cache in hf_caches {
-        if let Some(found) = find_draft_snapshot(cache, repo_dir_name) {
-            return Some(found);
+    for repo_dir_name in repo_dir_names {
+        for cache in hf_caches {
+            if let Some(found) = find_draft_snapshot(cache, repo_dir_name) {
+                return Some(found);
+            }
         }
     }
     selection_drafts.get(family).cloned()
@@ -491,7 +495,7 @@ pub fn discover_models_with_roots(
             continue;
         }
         let draft_dir =
-            find_draft_in_caches(hf_caches, &selection_drafts, family, fspec.draft_repo_dir);
+            find_draft_in_caches(hf_caches, &selection_drafts, family, fspec.draft_repo_dirs);
 
         let dir_str = model_dir.to_string_lossy().into_owned();
         let (model_id, port, service, priority) =
@@ -786,6 +790,111 @@ mod tests {
         );
         assert!(res.specs.contains_key("local/Flint-4bit"));
         assert!(res.specs["local/Flint-4bit"].draft_dir.is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn qwen4_prefers_incoai_draft_over_radixark_across_caches_and_omits_forced_activations() {
+        let tmp = std::env::temp_dir().join(format!("mira_disc_qwen4_{}", uuid::Uuid::new_v4()));
+        let models = tmp.join("models");
+        let primary_hf = tmp.join("primary_hf");
+        let extra_hf = tmp.join("extra_hf");
+
+        let m = models.join("mlx-community").join("Qwen4-35B-A3B-4bit");
+        fs::create_dir_all(&m).unwrap();
+        fs::write(
+            m.join("config.json"),
+            r#"{"text_config":{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":40}}"#,
+        )
+        .unwrap();
+        fs::write(m.join("model.safetensors"), b"weights").unwrap();
+        fs::write(m.join("tokenizer.json"), "{}").unwrap();
+        fs::write(m.join("tokenizer_config.json"), "{}").unwrap();
+
+        // Put legacy RadixArk draft in primary_hf and preferred Inco draft in extra_hf:
+        // priority order MUST pick Inco draft across all HF caches before falling back to RadixArk.
+        let radix_draft = primary_hf
+            .join("models--RadixArk--Qwen4-35B-A3B-Dflash2")
+            .join("snapshots")
+            .join("old");
+        fs::create_dir_all(&radix_draft).unwrap();
+        fs::write(radix_draft.join("config.json"), "{}").unwrap();
+        fs::write(radix_draft.join("model.safetensors"), b"radix").unwrap();
+
+        let inco_draft = extra_hf
+            .join("models--incoai--Qwen4-35B-A3B-DFlash2")
+            .join("snapshots")
+            .join("new");
+        fs::create_dir_all(&inco_draft).unwrap();
+        fs::write(inco_draft.join("config.json"), "{}").unwrap();
+        fs::write(inco_draft.join("model.safetensors"), b"inco").unwrap();
+
+        let res = discover_models_with_roots(
+            &[models.as_path()],
+            &[primary_hf.as_path(), extra_hf.as_path()],
+            &[],
+        );
+        let spec = &res.specs["incoai/Qwen4-35B-A3B-Splash"];
+        assert_eq!(
+            spec.draft_dir.as_deref(),
+            Some(inco_draft.to_string_lossy().as_ref())
+        );
+        assert!(
+            !spec.extra_args.iter().any(|a| a == "--activations"),
+            "Qwen4-35B-A3B should defer --activations default to Splash 1.8.2"
+        );
+        assert_eq!(
+            spec.extra_args,
+            vec!["--ple-memory", "off", "--weights", "auto"]
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn discovers_qwen38_flash_next_with_official_draft() {
+        let tmp = std::env::temp_dir().join(format!("mira_disc_flash_{}", uuid::Uuid::new_v4()));
+        let models = tmp.join("models");
+        let hf = tmp.join("hf");
+
+        let m = models.join("org").join("Qwen3.8-Flash-Next-4bit");
+        fs::create_dir_all(&m).unwrap();
+        fs::write(
+            m.join("config.json"),
+            r#"{"text_config":{"model_type":"qwen4_exp_text","hidden_size":2048,"num_hidden_layers":48}}"#,
+        )
+        .unwrap();
+        fs::write(m.join("model.safetensors"), b"flash-weights").unwrap();
+        fs::write(m.join("tokenizer.json"), "{}").unwrap();
+        fs::write(m.join("tokenizer_config.json"), "{}").unwrap();
+
+        let draft = hf
+            .join("models--incoai--Qwen3.8-Flash-Next-DFlash2")
+            .join("snapshots")
+            .join("d1");
+        fs::create_dir_all(&draft).unwrap();
+        fs::write(draft.join("config.json"), "{}").unwrap();
+        fs::write(draft.join("model.safetensors"), b"draft").unwrap();
+
+        let res = discover_models(&models, &hf);
+        let spec = &res.specs["local/Qwen3.8-Flash-Next-4bit"];
+        assert_eq!(spec.family, "Qwen3.8-Flash-Next");
+        assert_eq!(spec.max_memory, "52G");
+        assert_eq!(
+            spec.extra_args,
+            vec!["--ple-memory", "off", "--weights", "auto"]
+        );
+        assert_eq!(
+            spec.draft_dir.as_deref(),
+            Some(draft.to_string_lossy().as_ref())
+        );
+
+        // Also confirm flat qwen4_exp model_type is detected.
+        assert_eq!(
+            detect_family(&serde_json::json!({"model_type": "qwen4_exp"})),
+            Some("Qwen3.8-Flash-Next")
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -72,6 +72,12 @@ pub struct LlmConfig {
     pub pinned_models: Vec<String>,
     #[serde(default = "default_scan_ttl_secs")]
     pub scan_ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activations: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_share: Option<u8>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -289,6 +295,9 @@ impl Default for LlmConfig {
             idle_release: default_idle_release(),
             pinned_models: Vec::new(),
             scan_ttl_secs: default_scan_ttl_secs(),
+            kv_format: None,
+            activations: None,
+            gpu_share: None,
         }
     }
 }
@@ -458,30 +467,23 @@ impl MiraConfig {
         Ok(())
     }
 
-    /// Atomically persist only the `[nodes]` table into `path`, preserving all other config sections.
-    pub fn persist_nodes(&self, path: &Path) -> Result<()> {
-        let mut root: toml::Table = if path.exists() {
+    fn load_or_encode_toml_table(&self, path: &Path) -> Result<toml::Table> {
+        if path.exists() {
             let raw = fs::read_to_string(path)
                 .with_context(|| format!("failed to read config at {}", path.display()))?;
             toml::from_str(&raw)
-                .with_context(|| format!("failed to parse existing TOML at {}", path.display()))?
+                .with_context(|| format!("failed to parse existing TOML at {}", path.display()))
         } else {
             match toml::Value::try_from(self).context("failed to encode default config")? {
-                toml::Value::Table(t) => t,
-                _ => toml::Table::new(),
+                toml::Value::Table(t) => Ok(t),
+                _ => Ok(toml::Table::new()),
             }
-        };
-
-        let mut nodes_tbl = toml::Table::new();
-        for (id, node) in &self.nodes {
-            let val = toml::Value::try_from(node)
-                .with_context(|| format!("failed to encode node '{id}'"))?;
-            nodes_tbl.insert(id.clone(), val);
         }
-        root.insert("nodes".to_string(), toml::Value::Table(nodes_tbl));
+    }
 
+    fn write_toml_table_atomic(path: &Path, root: &toml::Table) -> Result<()> {
         let serialized =
-            toml::to_string_pretty(&root).context("failed to serialize updated mira.toml")?;
+            toml::to_string_pretty(root).context("failed to serialize updated mira.toml")?;
 
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -524,19 +526,24 @@ impl MiraConfig {
         write_result
     }
 
+    /// Atomically persist only the `[nodes]` table into `path`, preserving all other config sections.
+    pub fn persist_nodes(&self, path: &Path) -> Result<()> {
+        let mut root = self.load_or_encode_toml_table(path)?;
+
+        let mut nodes_tbl = toml::Table::new();
+        for (id, node) in &self.nodes {
+            let val = toml::Value::try_from(node)
+                .with_context(|| format!("failed to encode node '{id}'"))?;
+            nodes_tbl.insert(id.clone(), val);
+        }
+        root.insert("nodes".to_string(), toml::Value::Table(nodes_tbl));
+
+        Self::write_toml_table_atomic(path, &root)
+    }
+
     /// Atomically persist only `[llm].pinned_models` into `path`, preserving all other config sections.
     pub fn persist_pinned_models(&self, path: &Path, pinned: &[String]) -> Result<()> {
-        let mut root: toml::Table = if path.exists() {
-            let raw = fs::read_to_string(path)
-                .with_context(|| format!("failed to read config at {}", path.display()))?;
-            toml::from_str(&raw)
-                .with_context(|| format!("failed to parse existing TOML at {}", path.display()))?
-        } else {
-            match toml::Value::try_from(self).context("failed to encode default config")? {
-                toml::Value::Table(t) => t,
-                _ => toml::Table::new(),
-            }
-        };
+        let mut root = self.load_or_encode_toml_table(path)?;
 
         let llm_tbl = root
             .entry("llm".to_string())
@@ -549,36 +556,27 @@ impl MiraConfig {
             tbl.insert("pinned_models".to_string(), toml::Value::Array(arr));
         }
 
-        let serialized =
-            toml::to_string_pretty(&root).context("failed to serialize updated mira.toml")?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create config dir {}", parent.display()))?;
+        Self::write_toml_table_atomic(path, &root)
+    }
+
+    /// Atomically persist only `[llm].gpu_share` into `path`, preserving all other config sections.
+    pub fn persist_llm_gpu_share(&self, path: &Path, gpu_share: u8) -> Result<()> {
+        if !(50..=100).contains(&gpu_share) {
+            anyhow::bail!("gpu_share must be between 50 and 100 (got {gpu_share})");
         }
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("mira.toml");
-        let tmp_name = format!(
-            ".{file_name}.tmp.{}.{}",
-            std::process::id(),
-            &Uuid::new_v4().to_string()[..8]
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        let write_result = (|| -> Result<()> {
-            let mut file = fs::File::create(&tmp_path)?;
-            file.write_all(serialized.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp_path, path)?;
-            Ok(())
-        })();
-        if write_result.is_err() {
-            let _ = fs::remove_file(&tmp_path);
+        let mut root = self.load_or_encode_toml_table(path)?;
+
+        let llm_tbl = root
+            .entry("llm".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(tbl) = llm_tbl {
+            tbl.insert(
+                "gpu_share".to_string(),
+                toml::Value::Integer(i64::from(gpu_share)),
+            );
         }
-        write_result
+
+        Self::write_toml_table_atomic(path, &root)
     }
 }
 
@@ -730,5 +728,55 @@ idle_unload_secs = 600
             .expect("legacy mira.toml with removed ghost keys must still parse");
         assert_eq!(cfg.server.api_key, "legacy-key");
         assert!(cfg.nodes.contains_key("colab"));
+    }
+
+    #[test]
+    fn parses_optional_splash_182_llm_fields_and_persists_gpu_share_preserving_other_sections() {
+        let dir = std::env::temp_dir().join(format!("mira-cfg-gpu-share-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+
+        let initial = r#"
+[server]
+host = "127.0.0.1"
+port = 8003
+api_key = "test-preserve-key"
+
+[llm]
+max_hot = 2
+pinned_models = ["incoai/Qwen4-35B-A3B-Splash"]
+kv_format = "nvfp4"
+activations = "bf16"
+
+[nodes.wsl_cuda]
+enabled = true
+kind = "ssh-ephemeral-cuda"
+ssh_host = "my-gpu"
+"#;
+        fs::write(&cfg_path, initial).unwrap();
+
+        let cfg = MiraConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(cfg.llm.kv_format.as_deref(), Some("nvfp4"));
+        assert_eq!(cfg.llm.activations.as_deref(), Some("bf16"));
+        assert_eq!(cfg.llm.gpu_share, None);
+
+        // Out-of-range gpu_share must fail cleanly without modifying disk.
+        assert!(cfg.persist_llm_gpu_share(&cfg_path, 49).is_err());
+        assert!(cfg.persist_llm_gpu_share(&cfg_path, 101).is_err());
+
+        // Valid gpu_share persists atomically and preserves every other key & section.
+        cfg.persist_llm_gpu_share(&cfg_path, 75).unwrap();
+        let reloaded = MiraConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(reloaded.llm.gpu_share, Some(75));
+        assert_eq!(reloaded.llm.kv_format.as_deref(), Some("nvfp4"));
+        assert_eq!(reloaded.llm.activations.as_deref(), Some("bf16"));
+        assert_eq!(
+            reloaded.llm.pinned_models,
+            vec!["incoai/Qwen4-35B-A3B-Splash".to_string()]
+        );
+        assert_eq!(reloaded.server.api_key, "test-preserve-key");
+        assert!(reloaded.nodes.contains_key("wsl_cuda"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
