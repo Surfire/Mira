@@ -4,6 +4,22 @@
 
 ---
 
+## v0.2.2
+
+### 语音工坊 MLX 单线程稳定性根治与多风格声音克隆工作室
+- **MLX 语音 Worker 单线程亲和加固与轮转日志**：将 `tts_worker.py` 与 `asr_worker.py` 全部 MLX 加载、推理、卸载与空闲回收操作固定至单一常驻 `mlx-worker` 线程（并将纯 NumPy/Python 产物拷贝出线程），彻底根治 Python 3.14 线程销毁 `SIGSEGV`（`CompilerCache::~CompilerCache`）与 MLX 0.32 `Stream(gpu, 2)` 跨线程报错，同时保持 `/health` 非阻塞及 `ffmpeg`/WAV CPU 后处理零阻塞；`src/voice.rs` 接入 `PYTHONUNBUFFERED=1` 与 5 MiB 轮转日志（`<data_dir>/logs/voice-{tts,asr}.log`）。
+- **多风格声音克隆工作室与表现力控制**：新增多风格声音档案管理（`/api/voice/profiles`）、语调/节奏/情绪韵律参数控制（`top_p`/`top_k`/`repetition_penalty`）、本地化平坦动态与 ASR 核字告警、对齐 `default_tts_temperature = 0.78`，以及 macOS `WKWebView` 回环域原生麦克风录制授权与 CLI/MCP 对齐。
+
+### Splash 1.8.2 深度集成与 Energy Mode（`gpu_share`）全栈联动
+- **新一代草稿权重、`nvfp4` KV 与模型家族扩展**：`discovery` 支持有序草稿候选列表，`Qwen4-35B-A3B` 跨缓存优先选用官方 `incoai/Qwen4-35B-A3B-DFlash2` 并自动回退至 `RadixArk`；移除 `Qwen4-35B-A3B` 硬编码 `--activations auto` 以启用 Splash 1.8.2 原生 `bf16` 默认值；新增 `Qwen3.8-Flash-Next` 支持及 `[llm]` 可选 `kv_format`（`nvfp4` 严格限定于 `Qwen4-35B-A3B`）、`activations`、`gpu_share` 配置与 Splash 1.7.x 零破坏向后兼容。
+- **全栈实时功耗档位（Energy Mode）与测试日志隔离**：落地零热路径税 `AtomicU8` `gpu_share` 控制与并发 `POST /v1/gpu-share` 扇出（兼容 `200`/`202`）、鉴权保护 `GET/POST /api/llm/gpu-share` + 原子 TOML 持久化、`GET /api/models` 增量字段、`mira gpu-share [50..100]` CLI，以及 macOS 设置页与 Web Studio 模型中心三档（`100% / 75% / 50%`）快捷切换；修复 `Arbiter` 单元测试向真实 `~/.local/share/mira/logs/` 泄漏日志的问题。
+
+### 角色一致性、流式 CLI/MCP、全链路性能与可观测性升级
+- **多模态创作与节点预设**：新增角色一致性档案（`mira char` / `--pose-ref` 隔离与画幅/步数护栏）、WSL `Sulphur-3 Q4` 视频预设、最终节点视频能力校验、多 Colab 节点路由及解耦显存锁的异步产物拉取重试恢复；恢复 `POST /v1/` 路由并支持 Anthropic `x-api-key` 头。
+- **流式 CLI/MCP 与控制面韧性**：新增 `mira chat` 实时流式输出、原子流式产物下载、`mira jobs` CLI 与 `mira_jobs` MCP 工具；实现 `Arbiter` 发现合并与 RAII 在途租约、`single-shot` 作业终态原子提交、多模态主产物统一筛选；新增晚到 SSE 补帧、懒加载图库缩略图、拆分 TTFT/生成延迟遥测、统一 2h 双轴内存趋势图与构建摘要；补齐契约兼容测试与 CI 冒烟门禁。
+
+---
+
 ## v0.2.1
 
 ### 安全边界收口、并发竞态消除与零拷贝热路径加固

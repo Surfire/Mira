@@ -507,7 +507,7 @@ public struct VersionInfo: Codable, Sendable, Equatable {
     public static var bundleAppVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .nonEmpty ?? "0.2.1"
+            .nonEmpty ?? "0.2.2"
     }
 
     public static let fallback = VersionInfo(
