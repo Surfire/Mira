@@ -610,6 +610,11 @@
   "catalog.add_submitting": "Submitting...",
   "catalog.add_saved": "Model added to Model Center",
   "catalog.add_need_repo": "Please enter a model repo ID or direct URL",
+  "catalog.energy_label": "Splash GPU Share",
+  "catalog.energy_hint": "Tune local power draw & fan noise live",
+  "catalog.energy_full": "Full 100%",
+  "catalog.energy_balanced": "Balanced 75%",
+  "catalog.energy_quiet": "Quiet 50%",
   "cache.title": "WSL Remote LRU Weight Cache",
   "cache.hint": "Click Refresh to inspect remote ~/.cache/mira/models usage",
   "cache.loading": "Reading WSL cache...",
@@ -687,5 +692,7 @@
   "toast.fetch_retry_failed": "Retry fetch failed",
   "toast.video_frame_added": "Attached as video first frame (server-side ref)",
   "toast.sent_to_chat": "Image attached to Chat",
-  "toast.last_frame_chained": "Linked last frame — server will extract seamlessly on submit"
+  "toast.last_frame_chained": "Linked last frame — server will extract seamlessly on submit",
+  "toast.gpu_share_updated": "Splash GPU share set to {pct}%",
+  "toast.gpu_share_failed": "Failed to update GPU share"
 }

@@ -24,6 +24,71 @@ private struct ErrorEnvelope: Decodable {
     let error: Inner?
 }
 
+public struct GpuShareStatus: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let gpuShare: Int
+
+    public init(ok: Bool = true, gpuShare: Int) {
+        self.ok = ok
+        self.gpuShare = gpuShare
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case gpuShare = "gpu_share"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try container.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.gpuShare = try container.decodeIfPresent(Int.self, forKey: .gpuShare) ?? 100
+    }
+}
+
+public struct GpuShareUpdateResponse: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let gpuShare: Int
+    public let applied: [String]
+    public let skipped: [String]
+    public let failed: [String]
+    public let persisted: Bool
+
+    public init(
+        ok: Bool = true,
+        gpuShare: Int,
+        applied: [String] = [],
+        skipped: [String] = [],
+        failed: [String] = [],
+        persisted: Bool = true
+    ) {
+        self.ok = ok
+        self.gpuShare = gpuShare
+        self.applied = applied
+        self.skipped = skipped
+        self.failed = failed
+        self.persisted = persisted
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case gpuShare = "gpu_share"
+        case applied
+        case skipped
+        case failed
+        case persisted
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.ok = try container.decodeIfPresent(Bool.self, forKey: .ok) ?? true
+        self.gpuShare = try container.decodeIfPresent(Int.self, forKey: .gpuShare) ?? 100
+        self.applied = try container.decodeIfPresent([String].self, forKey: .applied) ?? []
+        self.skipped = try container.decodeIfPresent([String].self, forKey: .skipped) ?? []
+        self.failed = try container.decodeIfPresent([String].self, forKey: .failed) ?? []
+        self.persisted = try container.decodeIfPresent(Bool.self, forKey: .persisted) ?? false
+    }
+}
+
 /// Thin loopback HTTP + SSE client for Mira's `/api/*` control plane.
 /// Uses an ephemeral, proxy-bypassed `URLSession` so RAM stays minimal and system proxies never intercept `127.0.0.1`.
 public final class MiraAPIClient: Sendable {
@@ -260,6 +325,20 @@ public final class MiraAPIClient: Sendable {
         try await postAction("/api/models/\(Self.encodePathPreservingSlashes(modelId))/pin", body: payload, timeout: 10)
     }
 
+    public static func clampGpuShare(_ value: Int) -> Int {
+        min(max(value, 50), 100)
+    }
+
+    public func fetchGpuShare() async throws -> GpuShareStatus {
+        try await getJSON("/api/llm/gpu-share", timeout: 5)
+    }
+
+    public func setGpuShare(_ gpuShare: Int) async throws -> GpuShareUpdateResponse {
+        let clamped = Self.clampGpuShare(gpuShare)
+        let payload = try JSONSerialization.data(withJSONObject: ["gpu_share": clamped])
+        return try await postJSON("/api/llm/gpu-share", body: payload, timeout: 15)
+    }
+
     public func cancelJob(_ jobId: String) async throws {
         let encoded = jobId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#%"))) ?? jobId
         try await postAction("/api/jobs/\(encoded)/cancel", body: nil, timeout: 10)
@@ -331,6 +410,17 @@ public final class MiraAPIClient: Sendable {
         }
         let (data, response) = try await restSession.data(for: req)
         try validateHTTP(response: response, data: data)
+    }
+
+    private func postJSON<T: Decodable>(_ path: String, body: Data?, timeout: TimeInterval) async throws -> T {
+        var req = makeRequest(path: path, method: "POST", timeout: timeout)
+        if let body {
+            req.httpBody = body
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (data, response) = try await restSession.data(for: req)
+        try validateHTTP(response: response, data: data)
+        return try JSONDecoder().decode(T.self, from: data)
     }
 
     private func validateHTTP(response: URLResponse, data: Data) throws {

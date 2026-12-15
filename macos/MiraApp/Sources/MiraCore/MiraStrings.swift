@@ -134,6 +134,12 @@ public struct MiraStrings: Sendable, Equatable {
         case settingsGlobalHotkeySubtitle
         case settingsNotificationsTitle
         case settingsNotificationsSubtitle
+        case settingsEnergyModeTitle
+        case settingsEnergyModeSubtitle
+        case settingsEnergyFull
+        case settingsEnergyBalanced
+        case settingsEnergyQuiet
+        case settingsEnergyOfflineHint
         case settingsOpenConfig
         case settingsReloadConfig
         case settingsFooterHint
@@ -285,6 +291,14 @@ public struct MiraStrings: Sendable, Equatable {
 
     public func bannerModelPinFailed(_ detail: String) -> String {
         isEnglish ? "Failed to update pin: \(detail)" : "更新常驻状态失败: \(detail)"
+    }
+
+    public func bannerGpuShareUpdated(_ pct: Int) -> String {
+        isEnglish ? "Splash GPU share set to \(pct)%" : "Splash GPU 占比已调整为 \(pct)%"
+    }
+
+    public func bannerGpuShareFailed(_ detail: String) -> String {
+        isEnglish ? "Failed to update GPU share: \(detail)" : "更新 GPU 占比失败: \(detail)"
     }
 
     public func bannerJobCancelRequested(_ name: String) -> String {
@@ -478,6 +492,12 @@ public struct MiraStrings: Sendable, Equatable {
         .settingsGlobalHotkeySubtitle: "在任意应用中快速呼出或隐藏 Mira 桌面工坊",
         .settingsNotificationsTitle: "作业完成系统通知",
         .settingsNotificationsSubtitle: "媒体与工作流作业完成或失败时推送 macOS 通知",
+        .settingsEnergyModeTitle: "本地算力节能模式",
+        .settingsEnergyModeSubtitle: "动态调节 Splash GPU 占比，降低风扇噪音与功耗",
+        .settingsEnergyFull: "全速 100%",
+        .settingsEnergyBalanced: "均衡 75%",
+        .settingsEnergyQuiet: "静音 50%",
+        .settingsEnergyOfflineHint: "网关离线或版本不支持，恢复在线后可实时调节",
         .settingsOpenConfig: "打开配置文件",
         .settingsReloadConfig: "重新加载配置",
         .settingsFooterHint: "提示：关闭工坊窗口后 30 秒内可零延迟热恢复，超时自动销毁 WebView 回收内存；退出客户端不会停止后台网关 mira serve。",
@@ -629,6 +649,12 @@ public struct MiraStrings: Sendable, Equatable {
         .settingsGlobalHotkeySubtitle: "Toggle Mira Studio window from any app",
         .settingsNotificationsTitle: "Job Completion Notifications",
         .settingsNotificationsSubtitle: "Send macOS notifications when media jobs finish or fail",
+        .settingsEnergyModeTitle: "Local Energy Mode",
+        .settingsEnergyModeSubtitle: "Adjust live Splash GPU share to reduce fan noise and heat",
+        .settingsEnergyFull: "Full 100%",
+        .settingsEnergyBalanced: "Balanced 75%",
+        .settingsEnergyQuiet: "Quiet 50%",
+        .settingsEnergyOfflineHint: "Gateway offline or unsupported; available when online",
         .settingsOpenConfig: "Open Config",
         .settingsReloadConfig: "Reload Config",
         .settingsFooterHint: "Tip: Studio stays warm for 30s after closing for instant reopen, then destroys WebView to keep idle RAM minimal. Quitting Mira leaves mira serve running.",

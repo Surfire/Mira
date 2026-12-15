@@ -183,6 +183,36 @@ struct MiraAPIClientTests {
         #expect(!MiraAPIClient.isNewerVersion("0.1.0-rc.1", than: "0.1.0"))
         #expect(!MiraAPIClient.isNewerVersion("0.1.0", than: "0.1.0"))
     }
+
+    @Test("Decodes /api/llm/gpu-share GET/POST payloads with defaults and clamps out-of-range values")
+    func decodeGpuSharePayloadsAndClamp() throws {
+        let getJSON = """
+        {"ok":true,"gpu_share":75}
+        """
+        let status = try JSONDecoder().decode(GpuShareStatus.self, from: Data(getJSON.utf8))
+        #expect(status.ok)
+        #expect(status.gpuShare == 75)
+
+        let minimalGet = try JSONDecoder().decode(GpuShareStatus.self, from: Data("{}".utf8))
+        #expect(minimalGet.ok)
+        #expect(minimalGet.gpuShare == 100)
+
+        let postJSON = """
+        {"ok":true,"gpu_share":50,"applied":["qwen4"],"skipped":[],"failed":[],"persisted":true}
+        """
+        let updated = try JSONDecoder().decode(GpuShareUpdateResponse.self, from: Data(postJSON.utf8))
+        #expect(updated.ok)
+        #expect(updated.gpuShare == 50)
+        #expect(updated.applied == ["qwen4"])
+        #expect(updated.skipped.isEmpty)
+        #expect(updated.failed.isEmpty)
+        #expect(updated.persisted)
+
+        #expect(MiraAPIClient.clampGpuShare(10) == 50)
+        #expect(MiraAPIClient.clampGpuShare(50) == 50)
+        #expect(MiraAPIClient.clampGpuShare(75) == 75)
+        #expect(MiraAPIClient.clampGpuShare(120) == 100)
+    }
 }
 
 // MARK: - 3. MiraTheme Suite (Lumen Editorial 2.0 Bit-for-Bit Parity)
@@ -575,6 +605,50 @@ struct MiraStoreTests {
             try? await Task.sleep(for: .milliseconds(15))
         }
         #expect(probeCount > probesBeforeWake)
+    }
+
+    @Test("Syncs, updates, reverts on error, and degrades gracefully on 404 for Energy Mode gpu_share")
+    @MainActor
+    func energyModeGpuShareLifecycle() async {
+        let store = MiraStore(config: MiraConfig(host: "127.0.0.1", port: 8003, defaultLocale: "en-US"))
+        store.gatewayOnline = true
+        #expect(store.gpuShare == 100)
+        #expect(store.gpuShareSupported)
+
+        // 1. Refresh from gateway
+        store.fetchGpuShareOverride = { GpuShareStatus(ok: true, gpuShare: 75) }
+        await store.refreshGpuShare()
+        #expect(store.gpuShare == 75)
+        #expect(store.gpuShareSupported)
+
+        // 2. Successful update persists and shows success banner
+        var requestedTarget: Int?
+        store.setGpuShareOverride = { target in
+            requestedTarget = target
+            return GpuShareUpdateResponse(ok: true, gpuShare: target, applied: ["qwen4"], persisted: true)
+        }
+        await store.updateGpuShare(50)
+        #expect(requestedTarget == 50)
+        #expect(store.gpuShare == 50)
+        #expect(store.banner?.tone == .success)
+        #expect(store.banner?.message == "Splash GPU share set to 50%")
+
+        // 3. Transient failure reverts optimistic value and reports error banner
+        store.setGpuShareOverride = { _ in
+            throw MiraAPIError.httpError(statusCode: 500, message: "splash busy")
+        }
+        await store.updateGpuShare(100)
+        #expect(store.gpuShare == 50)
+        #expect(store.gpuShareSupported)
+        #expect(store.banner?.tone == .error)
+
+        // 4. 404 on older daemon degrades gracefully and resets default to 100
+        store.fetchGpuShareOverride = {
+            throw MiraAPIError.httpError(statusCode: 404, message: "Not Found")
+        }
+        await store.refreshGpuShare()
+        #expect(!store.gpuShareSupported)
+        #expect(store.gpuShare == 100)
     }
 }
 

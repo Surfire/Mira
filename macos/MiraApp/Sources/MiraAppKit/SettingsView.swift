@@ -18,6 +18,24 @@ public struct SettingsView: View {
         store.strings
     }
 
+    private var energyPresets: [(share: Int, key: MiraStrings.Key)] {
+        [
+            (100, .settingsEnergyFull),
+            (75, .settingsEnergyBalanced),
+            (50, .settingsEnergyQuiet),
+        ]
+    }
+
+    private var activeEnergyPreset: Int {
+        if store.gpuShare >= 88 { return 100 }
+        if store.gpuShare >= 63 { return 75 }
+        return 50
+    }
+
+    private var isEnergyControlEnabled: Bool {
+        store.gatewayOnline && store.gpuShareSupported && !store.isUpdatingGpuShare
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
@@ -87,6 +105,76 @@ public struct SettingsView: View {
                 .toggleStyle(.switch)
             }
 
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(strings.text(.settingsEnergyModeTitle))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(palette.inkPrimary)
+                        Text(strings.text(.settingsEnergyModeSubtitle))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.inkTertiary)
+                    }
+                    Spacer()
+                    if store.isUpdatingGpuShare {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+
+                HStack(spacing: 4) {
+                    ForEach(energyPresets, id: \.share) { preset in
+                        let selected = activeEnergyPreset == preset.share
+                        Button {
+                            guard store.gpuShare != preset.share else { return }
+                            Task { await store.updateGpuShare(preset.share) }
+                        } label: {
+                            Text(strings.text(preset.key))
+                                .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(
+                                    selected
+                                        ? (colorScheme == .dark ? palette.amber : palette.inkPrimary)
+                                        : palette.inkSecondary
+                                )
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(
+                                    selected
+                                        ? (colorScheme == .dark ? palette.amberSoft : palette.surfaceBg)
+                                        : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(
+                                            selected
+                                                ? (colorScheme == .dark ? palette.amber.opacity(0.45) : palette.surfaceBorder)
+                                                : Color.clear,
+                                            lineWidth: 1
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!isEnergyControlEnabled)
+                    }
+                }
+                .padding(3)
+                .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .opacity(store.gatewayOnline && store.gpuShareSupported ? 1.0 : 0.55)
+
+                if !store.gatewayOnline || !store.gpuShareSupported {
+                    Text(strings.text(.settingsEnergyOfflineHint))
+                        .font(.system(size: 10))
+                        .foregroundStyle(palette.inkTertiary)
+                }
+            }
+            .padding(12)
+            .background(palette.surfaceBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(palette.surfaceBorder, lineWidth: 1)
+            )
+
             HStack(spacing: 8) {
                 Button {
                     let url = URL(fileURLWithPath: store.config.configFilePath)
@@ -131,9 +219,14 @@ public struct SettingsView: View {
                 .foregroundStyle(palette.inkTertiary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(18)
-        .frame(width: 420, height: 396)
+        .padding(16)
+        .frame(width: 420, height: 472)
         .background(palette.canvasBg)
+        .task {
+            if store.gatewayOnline {
+                await store.refreshGpuShare()
+            }
+        }
     }
 
     private func rowItem(

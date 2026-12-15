@@ -49,6 +49,9 @@ public final class MiraStore {
     public var isCheckingUpdate: Bool = false
     public var isRefreshing: Bool = false
     public var isStartingGateway: Bool = false
+    public var gpuShare: Int = 100
+    public var gpuShareSupported: Bool = true
+    public var isUpdatingGpuShare: Bool = false
     public var busyActions: Set<String> = []
     public var banner: StatusBanner?
     public var isPopoverVisible: Bool = false
@@ -98,9 +101,11 @@ public final class MiraStore {
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private var started = false
 
-    /// Test hooks allowing deterministic SSE stream and lightweight offline probe injection without live network.
+    /// Test hooks allowing deterministic SSE stream, offline probe, and GPU share injection without live network.
     @ObservationIgnored public var telemetryStreamFactory: (() -> AsyncThrowingStream<TelemetrySnapshot, Error>)?
     @ObservationIgnored public var lightweightProbeOverride: (() async -> Bool)?
+    @ObservationIgnored public var fetchGpuShareOverride: (() async throws -> GpuShareStatus)?
+    @ObservationIgnored public var setGpuShareOverride: ((Int) async throws -> GpuShareUpdateResponse)?
 
     public init(
         config: MiraConfig = .load(),
@@ -257,7 +262,9 @@ public final class MiraStore {
     /// Applies an incoming SSE `TelemetrySnapshot`, deferring SwiftUI observation updates
     /// while the popover is hidden and menu bar memory % is disabled.
     public func applyTelemetrySnapshot(_ snapshot: TelemetrySnapshot) {
-        gatewayOnline = true
+        if !gatewayOnline {
+            gatewayOnline = true
+        }
         if shouldDeferTelemetryUpdates {
             deferredTelemetry = snapshot
         } else {
@@ -278,13 +285,17 @@ public final class MiraStore {
     public func consumeTelemetryStreamOnce(_ stream: AsyncThrowingStream<TelemetrySnapshot, Error>) async -> Bool {
         var receivedAny = false
         defer {
-            self.sseConnected = false
+            if self.sseConnected {
+                self.sseConnected = false
+            }
         }
         do {
             for try await snapshot in stream {
                 if Task.isCancelled { break }
                 receivedAny = true
-                self.sseConnected = true
+                if !self.sseConnected {
+                    self.sseConnected = true
+                }
                 self.applyTelemetrySnapshot(snapshot)
             }
         } catch {
@@ -296,7 +307,9 @@ public final class MiraStore {
     /// Processes active/recent job updates and triggers macOS completion notifications when a tracked job finishes.
     public func processJobUpdates(active: [ActiveJob], recent: [OverviewRecentJob] = []) {
         let filteredActive = active.filter(\.isActive)
-        activeJobs = filteredActive
+        if activeJobs != filteredActive {
+            activeJobs = filteredActive
+        }
 
         let result = jobTracker.observe(activeJobs: filteredActive, recentJobs: recent)
         if !filteredActive.isEmpty && jobNotificationsEnabled {
@@ -338,6 +351,9 @@ public final class MiraStore {
         defer { isRefreshing = false }
         await refreshOverview(quiet: false)
         await refreshVersion()
+        if gatewayOnline {
+            await refreshGpuShare()
+        }
     }
 
     public func refreshOverview(quiet: Bool) async {
@@ -384,6 +400,63 @@ public final class MiraStore {
         if let info = try? await client.fetchVersion() {
             versionInfo = info
             daemonVersion = info.version
+        }
+    }
+
+    public func refreshGpuShare() async {
+        guard gatewayOnline || fetchGpuShareOverride != nil else { return }
+        do {
+            let status: GpuShareStatus
+            if let override = fetchGpuShareOverride {
+                status = try await override()
+            } else {
+                status = try await client.fetchGpuShare()
+            }
+            let clamped = MiraAPIClient.clampGpuShare(status.gpuShare)
+            if gpuShare != clamped {
+                gpuShare = clamped
+            }
+            if !gpuShareSupported {
+                gpuShareSupported = true
+            }
+        } catch let MiraAPIError.httpError(statusCode, _) where statusCode == 404 {
+            if gpuShareSupported {
+                gpuShareSupported = false
+            }
+            if gpuShare != 100 {
+                gpuShare = 100
+            }
+        } catch {
+            // Degrade gracefully when gateway is offline or unreachable.
+        }
+    }
+
+    public func updateGpuShare(_ target: Int) async {
+        let clamped = MiraAPIClient.clampGpuShare(target)
+        guard !isUpdatingGpuShare else { return }
+        guard gatewayOnline || setGpuShareOverride != nil else { return }
+
+        let previous = gpuShare
+        gpuShare = clamped
+        isUpdatingGpuShare = true
+        defer { isUpdatingGpuShare = false }
+
+        do {
+            let response: GpuShareUpdateResponse
+            if let override = setGpuShareOverride {
+                response = try await override(clamped)
+            } else {
+                response = try await client.setGpuShare(clamped)
+            }
+            gpuShare = MiraAPIClient.clampGpuShare(response.gpuShare)
+            gpuShareSupported = true
+            showBanner(strings.bannerGpuShareUpdated(gpuShare), tone: .success)
+        } catch let MiraAPIError.httpError(statusCode, _) where statusCode == 404 {
+            gpuShare = previous
+            gpuShareSupported = false
+        } catch {
+            gpuShare = previous
+            showBanner(strings.bannerGpuShareFailed(error.localizedDescription), tone: .error)
         }
     }
 

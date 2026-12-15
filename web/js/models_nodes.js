@@ -4,6 +4,34 @@ import { apiJson, safeUrl, watchJobEvents } from "./api.js";
 import { openModal, closeModal, showToast, confirmDialog } from "./modal.js";
 
 let pendingSelectRefresh = false;
+let currentGpuShare = 100;
+let gpuShareBusy = false;
+
+function normalizeGpuShare(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 100;
+  return Math.max(50, Math.min(100, Math.round(n)));
+}
+
+function activeEnergyPreset(share) {
+  const v = normalizeGpuShare(share);
+  if (v >= 88) return 100;
+  if (v >= 63) return 75;
+  return 50;
+}
+
+function syncGpuSharePills(share = currentGpuShare) {
+  const group = $("mac-energy-pills");
+  if (!group) return;
+  const preset = activeEnergyPreset(share);
+  group.querySelectorAll("button[data-gpu-share]").forEach((btn) => {
+    const val = Number(btn.dataset.gpuShare);
+    const active = val === preset;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+    btn.disabled = gpuShareBusy;
+  });
+}
 
 /**
  * Resolve display metadata for a catalog node ID, preferring live node labels
@@ -383,6 +411,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
 
   const filter = state.catalogFilter || "all";
   $("wsl-cache-inline")?.classList.toggle("hidden", filter !== "wsl_cuda");
+  $("mac-energy-inline")?.classList.toggle("hidden", filter !== "all" && filter !== "mac_local");
   syncCatalogToolbarButtons();
 
   // Skip offscreen table rebuild if patchOnly and Models view isn't visible
@@ -527,6 +556,8 @@ export async function refreshModels() {
   try {
     const data = await apiJson("/api/models");
     state.models = data.models || [];
+    currentGpuShare = normalizeGpuShare(data.gpu_share ?? 100);
+    syncGpuSharePills(currentGpuShare);
     state.lastModelsFingerprint = modelsFingerprint(state.models);
     populateModelSelects();
     renderModelsTable();
@@ -1845,6 +1876,38 @@ export function bindModelsNodesEvents() {
     if (state.catalogFilter === "wsl_cuda" && hasEnabledRemoteSshNode()) refreshWslCache(false);
   });
 
+  $("mac-energy-pills")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-gpu-share]");
+    if (!btn || gpuShareBusy) return;
+    const target = normalizeGpuShare(btn.dataset.gpuShare);
+    if (target === activeEnergyPreset(currentGpuShare) && target === currentGpuShare) return;
+
+    const prev = currentGpuShare;
+    gpuShareBusy = true;
+    syncGpuSharePills(target);
+    try {
+      const res = await apiJson("/api/llm/gpu-share", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ gpu_share: target }),
+      });
+      currentGpuShare = normalizeGpuShare(res?.gpu_share ?? target);
+      showToast({
+        message: t("toast.gpu_share_updated", { pct: currentGpuShare }, `Splash GPU 占比已调整为 ${currentGpuShare}%`),
+        type: "ok",
+      });
+    } catch (err) {
+      currentGpuShare = prev;
+      showToast({
+        message: err?.message || t("toast.gpu_share_failed", "更新 GPU 占比失败"),
+        type: "error",
+      });
+    } finally {
+      gpuShareBusy = false;
+      syncGpuSharePills(currentGpuShare);
+    }
+  });
+
   $("models-tbody")?.addEventListener("click", async (e) => {
     const emptyAct = e.target.closest("button[data-empty-act]");
     if (emptyAct) {
@@ -1854,6 +1917,8 @@ export function bindModelsNodesEvents() {
         try {
           const data = await apiJson("/api/models?refresh=true");
           state.models = data.models || [];
+          currentGpuShare = normalizeGpuShare(data.gpu_share ?? 100);
+          syncGpuSharePills(currentGpuShare);
           state.lastModelsFingerprint = modelsFingerprint(state.models);
           await Promise.all([refreshCatalog(false), refreshV1Models()]);
           renderModelsTable();

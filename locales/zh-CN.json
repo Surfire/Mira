@@ -610,6 +610,11 @@
   "catalog.add_submitting": "正在提交...",
   "catalog.add_saved": "模型已添加到模型中心",
   "catalog.add_need_repo": "请填写模型仓库 ID 或直链 URL",
+  "catalog.energy_label": "Splash GPU 占比",
+  "catalog.energy_hint": "实时调节本地能耗与风扇噪音",
+  "catalog.energy_full": "全速 100%",
+  "catalog.energy_balanced": "均衡 75%",
+  "catalog.energy_quiet": "静音 50%",
   "cache.title": "WSL 远端 LRU 权重缓存",
   "cache.hint": "点击刷新查看远端 ~/.cache/mira/models 占用情况",
   "cache.loading": "正在读取 WSL 缓存...",
@@ -687,5 +692,7 @@
   "toast.fetch_retry_failed": "重新取回失败",
   "toast.video_frame_added": "已设为视频首帧参考（零上传引用）",
   "toast.sent_to_chat": "已将图片附加到对话",
-  "toast.last_frame_chained": "已关联尾帧续镜，提交时由服务端自动提取尾帧"
+  "toast.last_frame_chained": "已关联尾帧续镜，提交时由服务端自动提取尾帧",
+  "toast.gpu_share_updated": "Splash GPU 占比已调整为 {pct}%",
+  "toast.gpu_share_failed": "更新 GPU 占比失败"
 }
