@@ -20,18 +20,18 @@ default_model = "incoai/Qwen4-35B-A3B-Splash"
 max_hot = 2
 idle_release = "10m"
 pinned_models = ["incoai/Qwen4-35B-A3B-Splash"]
-# Splash 1.8+ 可选进阶参数（均向后兼容 1.7.x）：
-# kv_format = "nvfp4"            # 仅对 Qwen4-35B-A3B 生效，KV 容量提升约 1.71×
-# activations = "auto"           # "auto"（M5+ 启用 8-bit 预填充加速）| "bf16"（Qwen4 默认）
+# Splash 1.8+ 可选显式覆盖（留空即启用硬件与 Splash 能力自适应，向下兼容 M1–M4、小内存与 Splash 1.7.x）：
+# kv_format = "auto"             # 默认自适应：Splash 1.8.2+ 对 Qwen4 自动启用 nvfp4；可显式指定 "int8"|"bf16"|"nvfp4"
+# activations = "adaptive"       # 默认自适应：仅 Apple M5+ 自动启用 auto 8-bit 预填充；M1–M4 保持 Splash 默认；可显式指定 "auto"|"bf16"
 # gpu_share = 100                # 节能降噪档位（50..=100），支持运行时实时切换
-# max_concurrent_requests = 4    # Splash 并发解码槽位（1..=8，默认 4；大内存 Mac 可设 8 消除 5-8 路排队）
+# max_concurrent_requests = 4    # 默认自适应：>=96 GB 内存自动 8 槽，其余机型保持默认 4 槽；可显式指定 1..=8
 ```
 
 ### 自动探测与 Splash 1.8.2 加速机制
 - Mira 自动扫描 `models_root`、`~/.cache/huggingface/hub` 以及 Splash 原生目录 `~/Library/Application Support/Splash/models` 中包含有效 `config.json`、`tokenizer.json`、`tokenizer_config.json` 与 `.safetensors` / `.gguf` 权重的模型目录（覆盖 `Qwen4-35B-A3B`、`Qwen3.8-Flash-Next`、`Qwen3.8-27B`、`Qwen3.6-35B-A3B`、`Flint`、`Inkling-2-Mini` 等家族）。
 - **优先新 DFlash2 草稿**：对 `Qwen4-35B-A3B` 优先匹配官方微调草稿 `incoai/Qwen4-35B-A3B-DFlash2`（缺失时自动回退至 `RadixArk/Qwen4-35B-A3B-Dflash2`），并启用持久化 SSD KV 缓存；若无草稿权重也能正常启动，不再跳过模型。
 - **Energy Mode 实时节能降噪**：通过 `mira gpu-share 100|75|50`、macOS `Mira.app` 设置页或 Web Studio 模型中心一键调节 GPU 占比，实时透传至运行中的 Splash 1.8+ 实例（`POST /v1/gpu-share`）并原子写回 `mira.toml`。
-- 在 Apple M5 Max（128 GB 统一内存）上，实测 `Qwen4-35B-A3B-4bit` + `Splash 1.8.2` + `Inco DFlash2` + `nvfp4` KV 原生支持 **1M 上下文**、KV 槽位容量达 **3.17M tokens**，流式解码实测 **204–285 tok/s**、p50 TTFT **31–72 ms**。
+- 在 Apple M5 Max（128 GB 统一内存）上，零手动调优配置下自动激活 `Splash 1.8.2` + `Inco DFlash2` + `nvfp4` KV + `activations=auto` + 8 并发槽，实测单流 **242–366 tok/s**、4.8K 冷预填充 **5,830 tok/s**、8 路纯代码并发聚合 **707.9 tok/s**（TTFT `162 ms`）。
 
 ---
 

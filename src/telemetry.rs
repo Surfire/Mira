@@ -552,6 +552,17 @@ async fn sample_mac_memory_fast() -> MacMemoryTelemetry {
     }
 }
 
+pub(crate) fn detect_total_memory_bytes() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        detect_macos_total_bytes_sysctl()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn detect_macos_total_bytes_sysctl() -> u64 {
     static TOTAL_MEM_BYTES: OnceLock<u64> = OnceLock::new();

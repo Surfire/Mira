@@ -44,7 +44,7 @@ Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Musi
   - Custom community HuggingFace / ModelScope checkpoints and acceleration LoRAs are supported via `--model` and `--lora`.
 - **NEVER wake or route to Colab (`--node colab`, `--model colab/...`, or `mira colab wake`) unless the user explicitly asks for Colab.** Colab GPU capacity is often contended; always use WSL by default.
 - **LLM/VLM chat, Music (`MiniMax-Music3`), Voice Cloning TTS (`Qwen3-TTS`), and ASR (`Qwen3-ASR`) default to local Apple Silicon Mac** (`Splash 1.8.2` + `MLX`):
-  - Splash 1.8.2 automatically pairs official `incoai/Qwen4-35B-A3B-DFlash2` (falling back to `RadixArk`), uses `bf16` default activations for Qwen4, supports Qwen4-only `kv_format = "nvfp4"` (1.71× KV capacity) in `[llm]`, and supports live Energy Mode throttling (`mira gpu-share 100|75|50`).
+  - Splash 1.8.2 automatically pairs official `incoai/Qwen4-35B-A3B-DFlash2` (falling back to `RadixArk`), adapts `--kv-format nvfp4` (Qwen4-only), M5+ `--activations auto`, and high-RAM (`>=96 GB`) `--max-concurrent-requests 8` via hardware + `splash serve --help` probing (while keeping M1–M4, `<96 GB` Macs, and Splash 1.7.x on safe defaults, all overridable in `[llm]`), and supports live Energy Mode throttling (`mira gpu-share 100|75|50`).
 
 ## One-Line Multimodal CLI (Preferred for Agents)
 

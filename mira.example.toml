@@ -23,11 +23,13 @@ hf_cache = "~/.cache/huggingface/hub"
 max_hot = 2
 idle_release = "10m"
 pinned_models = []
-# Optional Splash 1.8+ tuning (leave commented for defaults & Splash 1.7.x compatibility):
-# kv_format = "nvfp4"            # "auto" | "int8" | "bf16" | "nvfp4" (nvfp4 applies to Qwen4-35B-A3B only)
-# activations = "auto"           # "auto" (8-bit prefill speedup on M5+) | "bf16" (default on Qwen4)
+# Optional Splash 1.8+ overrides (leave commented for hardware- & Splash-adaptive defaults):
+#   - Auto on Splash 1.8.2+: Qwen4-35B-A3B uses nvfp4 KV; Apple M5+ enables --activations auto; >=96 GB Macs use 8 decode lanes.
+#   - Older Macs (M1-M4, <96 GB) and Splash 1.7.x automatically stay on safe defaults; set any key below to override explicitly.
+# kv_format = "auto"             # "auto" (adaptive) | "int8" | "bf16" | "nvfp4" (nvfp4 applies to Qwen4-35B-A3B only)
+# activations = "adaptive"       # "adaptive" (M5+ -> auto; M1-M4 -> Splash default) | "auto" | "bf16"
 # gpu_share = 100                # Energy Mode GPU share percent: 50..100 (100 = full speed)
-# max_concurrent_requests = 4    # Active Splash decode lanes: 1..8 (default: 4; up to 8 on high-RAM Macs)
+# max_concurrent_requests = 4    # Active Splash decode lanes: 1..8 (adaptive: 8 on >=96 GB Macs, 4 otherwise)
 
 # Optional: local MLX Qwen3-TTS voice synthesis / cloning.
 # To enable, set enabled = true and configure python_bin and local model directories.

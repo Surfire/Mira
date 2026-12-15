@@ -2,15 +2,18 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_SPLASH_LOG_BYTES: u64 = 10 * 1024 * 1024;
 const SPLASH_POLL_INITIAL_MS: u64 = 50;
 const SPLASH_POLL_MAX_MS: u64 = 400;
+const ADAPTIVE_ACTIVATIONS_MIN_APPLE_SILICON_GEN: u8 = 5;
+const ADAPTIVE_HIGH_CONCURRENCY_MIN_MEM_GIB: u64 = 96;
+const ADAPTIVE_HIGH_CONCURRENCY_LANES: u8 = 8;
 
 use anyhow::{Context, Result, anyhow};
 use futures_util::future::join_all;
@@ -472,6 +475,7 @@ pub struct Arbiter {
     logs_dir: Mutex<PathBuf>,
     http: reqwest::Client,
     inner: Mutex<ArbiterInner>,
+    splash_caps: Mutex<HashMap<PathBuf, SplashCapabilities>>,
     scan_lock: AsyncMutex<()>,
     switch_lock: AsyncMutex<()>,
     children: AsyncMutex<HashMap<String, Child>>,
@@ -516,6 +520,7 @@ impl Arbiter {
                 #[cfg(test)]
                 test_catalog_override: None,
             }),
+            splash_caps: Mutex::new(HashMap::new()),
             scan_lock: AsyncMutex::new(()),
             switch_lock: AsyncMutex::new(()),
             children: AsyncMutex::new(HashMap::new()),
@@ -1016,20 +1021,80 @@ impl Arbiter {
         configured
     }
 
+    async fn probe_splash_capabilities(&self, splash_bin: &Path) -> SplashCapabilities {
+        if let Some(&cached) = self.splash_caps.lock().get(splash_bin) {
+            return cached;
+        }
+        let probed = tokio::time::timeout(
+            Duration::from_secs(3),
+            Command::new(splash_bin)
+                .args(["serve", "--help"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await;
+        match probed {
+            Ok(Ok(output)) if output.status.success() => {
+                let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+                if !output.stderr.is_empty() {
+                    text.push('\n');
+                    text.push_str(&String::from_utf8_lossy(&output.stderr));
+                }
+                let caps = SplashCapabilities::parse_help(&text);
+                self.splash_caps
+                    .lock()
+                    .insert(splash_bin.to_path_buf(), caps);
+                caps
+            }
+            Ok(Ok(output)) => {
+                warn!(
+                    bin = %splash_bin.display(),
+                    status = ?output.status.code(),
+                    "splash serve --help probe exited non-zero; skipping adaptive flags"
+                );
+                SplashCapabilities::unprobed()
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    bin = %splash_bin.display(),
+                    %err,
+                    "splash serve --help probe failed; skipping adaptive flags"
+                );
+                SplashCapabilities::unprobed()
+            }
+            Err(_) => {
+                warn!(
+                    bin = %splash_bin.display(),
+                    "splash serve --help probe timed out; skipping adaptive flags"
+                );
+                SplashCapabilities::unprobed()
+            }
+        }
+    }
+
     async fn spawn_splash(&self, spec: &ModelSpec) -> Result<()> {
         let splash_bin = self.resolve_splash_bin();
+        let hw = detect_host_hardware();
+        let caps = self.probe_splash_capabilities(&splash_bin).await;
+        let serve_args =
+            build_splash_serve_args_for_host(spec, &self.cfg, self.gpu_share(), hw, caps);
         let logs_dir = self.logs_dir.lock().clone();
         let (stdout_io, stderr_io, log_path) = open_splash_log_stdio(&logs_dir, &spec.service);
         info!(
             model = %spec.model_id,
             port = spec.port,
             bin = %splash_bin.display(),
+            apple_silicon_gen = ?hw.apple_silicon_gen,
+            total_memory_gib = hw.total_memory_gib,
+            splash_probed = caps.probed,
             log = %log_path.display(),
             "cold-starting Splash backend"
         );
 
         let mut cmd = Command::new(&splash_bin);
-        cmd.args(build_splash_serve_args(spec, &self.cfg, self.gpu_share()));
+        cmd.args(serve_args);
         for key in [
             "ALL_PROXY",
             "HTTPS_PROXY",
@@ -1542,17 +1607,167 @@ pub(crate) async fn terminate_process_group(child: &mut Child) {
     let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
 }
 
-fn normalize_kv_format(cfg: &LlmConfig, family: &str) -> Option<&'static str> {
-    let raw = cfg.kv_format.as_deref()?.trim();
-    if raw.is_empty() {
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct HostHardwareProfile {
+    /// Apple Silicon generation parsed from `machdep.cpu.brand_string` (e.g., `Apple M5 Max` -> `Some(5)`).
+    pub apple_silicon_gen: Option<u8>,
+    /// Total unified memory in GiB (`0` when unknown/non-macOS).
+    pub total_memory_gib: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct SplashCapabilities {
+    pub probed: bool,
+    pub supports_activations: bool,
+    pub supports_kv_format: bool,
+    pub supports_kv_nvfp4: bool,
+    pub supports_max_concurrent_requests: bool,
+    pub supports_gpu_share: bool,
+}
+
+impl SplashCapabilities {
+    pub(crate) const fn unprobed() -> Self {
+        Self {
+            probed: false,
+            supports_activations: false,
+            supports_kv_format: false,
+            supports_kv_nvfp4: false,
+            supports_max_concurrent_requests: false,
+            supports_gpu_share: false,
+        }
+    }
+
+    pub(crate) fn parse_help(help: &str) -> Self {
+        let supports_kv_format = help.contains("--kv-format");
+        Self {
+            probed: true,
+            supports_activations: help.contains("--activations"),
+            supports_kv_format,
+            supports_kv_nvfp4: supports_kv_format && help.contains("nvfp4"),
+            supports_max_concurrent_requests: help.contains("--max-concurrent-requests"),
+            supports_gpu_share: help.contains("--gpu-share"),
+        }
+    }
+}
+
+pub(crate) fn parse_apple_silicon_gen(brand: &str) -> Option<u8> {
+    let mut tokens = brand.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok.eq_ignore_ascii_case("Apple")
+            && let Some(chip) = tokens.next()
+            && let Some(rest) = chip.strip_prefix('M').or_else(|| chip.strip_prefix('m'))
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            return rest.parse::<u8>().ok().filter(|&g| g > 0);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_cpu_brand() -> Option<String> {
+    let name = std::ffi::CString::new("machdep.cpu.brand_string").ok()?;
+    let mut size: usize = 0;
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size == 0 || size > 512 {
         return None;
     }
-    match raw.to_ascii_lowercase().as_str() {
-        "auto" => None,
-        "int8" => Some("int8"),
-        "bf16" => Some("bf16"),
-        "nvfp4" => (family == "Qwen4-35B-A3B").then_some("nvfp4"),
-        other => {
+    let mut buf = vec![0u8; size];
+    let rc2 = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc2 != 0 {
+        return None;
+    }
+    if let Some(nul) = buf.iter().position(|&b| b == 0) {
+        buf.truncate(nul);
+    }
+    let brand = String::from_utf8_lossy(&buf).trim().to_string();
+    (!brand.is_empty()).then_some(brand)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_macos_cpu_brand() -> Option<String> {
+    None
+}
+
+fn detect_host_hardware() -> &'static HostHardwareProfile {
+    static HW: OnceLock<HostHardwareProfile> = OnceLock::new();
+    HW.get_or_init(|| {
+        let apple_silicon_gen = detect_macos_cpu_brand()
+            .as_deref()
+            .and_then(parse_apple_silicon_gen);
+        let total_memory_gib = crate::telemetry::detect_total_memory_bytes() / (1024 * 1024 * 1024);
+        HostHardwareProfile {
+            apple_silicon_gen,
+            total_memory_gib,
+        }
+    })
+}
+
+fn resolve_kv_format(
+    cfg: &LlmConfig,
+    family: &str,
+    caps: SplashCapabilities,
+) -> Option<&'static str> {
+    let explicit = cfg
+        .kv_format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match explicit.map(str::to_ascii_lowercase).as_deref() {
+        Some("int8") => {
+            if caps.probed && !caps.supports_kv_format {
+                warn!(
+                    "installed Splash does not support --kv-format; ignoring [llm].kv_format=int8"
+                );
+                None
+            } else {
+                Some("int8")
+            }
+        }
+        Some("bf16") => {
+            if caps.probed && !caps.supports_kv_format {
+                warn!(
+                    "installed Splash does not support --kv-format; ignoring [llm].kv_format=bf16"
+                );
+                None
+            } else {
+                Some("bf16")
+            }
+        }
+        Some("nvfp4") => {
+            if family != "Qwen4-35B-A3B" {
+                None
+            } else if caps.probed && !caps.supports_kv_nvfp4 {
+                warn!(
+                    family,
+                    "installed Splash does not support --kv-format nvfp4; ignoring [llm].kv_format"
+                );
+                None
+            } else {
+                Some("nvfp4")
+            }
+        }
+        None | Some("auto") | Some("adaptive") => {
+            (family == "Qwen4-35B-A3B" && caps.supports_kv_nvfp4).then_some("nvfp4")
+        }
+        Some(other) => {
             warn!(
                 kv_format = other,
                 family, "ignoring unsupported [llm].kv_format"
@@ -1562,15 +1777,44 @@ fn normalize_kv_format(cfg: &LlmConfig, family: &str) -> Option<&'static str> {
     }
 }
 
-fn normalize_activations(cfg: &LlmConfig) -> Option<&'static str> {
-    let raw = cfg.activations.as_deref()?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    match raw.to_ascii_lowercase().as_str() {
-        "auto" => Some("auto"),
-        "bf16" => Some("bf16"),
-        other => {
+fn resolve_activations(
+    cfg: &LlmConfig,
+    hw: &HostHardwareProfile,
+    caps: SplashCapabilities,
+) -> Option<&'static str> {
+    let explicit = cfg
+        .activations
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match explicit.map(str::to_ascii_lowercase).as_deref() {
+        Some("auto") => {
+            if caps.probed && !caps.supports_activations {
+                warn!(
+                    "installed Splash does not support --activations; ignoring [llm].activations=auto"
+                );
+                None
+            } else {
+                Some("auto")
+            }
+        }
+        Some("bf16") => {
+            if caps.probed && !caps.supports_activations {
+                warn!(
+                    "installed Splash does not support --activations; ignoring [llm].activations=bf16"
+                );
+                None
+            } else {
+                Some("bf16")
+            }
+        }
+        None | Some("adaptive") => {
+            let is_m5_or_newer = hw
+                .apple_silicon_gen
+                .is_some_and(|g| g >= ADAPTIVE_ACTIVATIONS_MIN_APPLE_SILICON_GEN);
+            (is_m5_or_newer && caps.supports_activations).then_some("auto")
+        }
+        Some(other) => {
             warn!(
                 activations = other,
                 "ignoring unsupported [llm].activations"
@@ -1580,20 +1824,65 @@ fn normalize_activations(cfg: &LlmConfig) -> Option<&'static str> {
     }
 }
 
-fn normalize_max_concurrent_requests(cfg: &LlmConfig) -> Option<u8> {
-    let value = cfg.max_concurrent_requests?;
-    if (1..=8).contains(&value) {
-        Some(value)
-    } else {
-        warn!(
-            max_concurrent_requests = value,
-            "ignoring out-of-range [llm].max_concurrent_requests (expected 1..=8)"
-        );
-        None
+fn resolve_max_concurrent_requests(
+    cfg: &LlmConfig,
+    hw: &HostHardwareProfile,
+    caps: SplashCapabilities,
+) -> Option<u8> {
+    if let Some(value) = cfg.max_concurrent_requests {
+        if !(1..=8).contains(&value) {
+            warn!(
+                max_concurrent_requests = value,
+                "ignoring out-of-range [llm].max_concurrent_requests (expected 1..=8)"
+            );
+            return None;
+        }
+        if caps.probed && !caps.supports_max_concurrent_requests {
+            warn!(
+                max_concurrent_requests = value,
+                "installed Splash does not support --max-concurrent-requests; ignoring"
+            );
+            return None;
+        }
+        return Some(value);
     }
+    (hw.total_memory_gib >= ADAPTIVE_HIGH_CONCURRENCY_MIN_MEM_GIB
+        && caps.supports_max_concurrent_requests)
+        .then_some(ADAPTIVE_HIGH_CONCURRENCY_LANES)
 }
 
+fn resolve_gpu_share(gpu_share: u8, caps: SplashCapabilities) -> Option<u8> {
+    if !(50..100).contains(&gpu_share) {
+        return None;
+    }
+    if caps.probed && !caps.supports_gpu_share {
+        warn!(
+            gpu_share,
+            "installed Splash does not support --gpu-share; omitting flag"
+        );
+        return None;
+    }
+    Some(gpu_share)
+}
+
+#[cfg(test)]
 fn build_splash_serve_args(spec: &ModelSpec, cfg: &LlmConfig, gpu_share: u8) -> Vec<String> {
+    build_splash_serve_args_for_host(
+        spec,
+        cfg,
+        gpu_share,
+        &HostHardwareProfile::default(),
+        SplashCapabilities::unprobed(),
+    )
+}
+
+fn build_splash_serve_args_for_host(
+    spec: &ModelSpec,
+    cfg: &LlmConfig,
+    gpu_share: u8,
+    hw: &HostHardwareProfile,
+    caps: SplashCapabilities,
+) -> Vec<String> {
     let mut args = vec![
         "serve".to_string(),
         "--port".to_string(),
@@ -1625,10 +1914,10 @@ fn build_splash_serve_args(spec: &ModelSpec, cfg: &LlmConfig, gpu_share: u8) -> 
         "--no-webui".to_string(),
     ]);
 
-    let act_override = normalize_activations(cfg);
-    let kv_override = normalize_kv_format(cfg, &spec.family);
-    let gpu_share_arg = (50..100).contains(&gpu_share).then_some(gpu_share);
-    let max_conc_arg = normalize_max_concurrent_requests(cfg);
+    let act_override = resolve_activations(cfg, hw, caps);
+    let kv_override = resolve_kv_format(cfg, &spec.family, caps);
+    let gpu_share_arg = resolve_gpu_share(gpu_share, caps);
+    let max_conc_arg = resolve_max_concurrent_requests(cfg, hw, caps);
 
     let mut i = 0;
     while i < spec.extra_args.len() {
@@ -1951,6 +2240,187 @@ mod tests {
                 "out-of-range max_concurrent_requests={bad} must be omitted"
             );
         }
+    }
+
+    #[test]
+    fn apple_silicon_brand_parser_covers_m1_through_future_and_non_apple_cpus() {
+        assert_eq!(parse_apple_silicon_gen("Apple M1"), Some(1));
+        assert_eq!(parse_apple_silicon_gen("Apple M2 Pro"), Some(2));
+        assert_eq!(parse_apple_silicon_gen("Apple M3 Max"), Some(3));
+        assert_eq!(parse_apple_silicon_gen("Apple M4 Ultra"), Some(4));
+        assert_eq!(parse_apple_silicon_gen("Apple M5 Max"), Some(5));
+        assert_eq!(parse_apple_silicon_gen("Apple M10 Ultra"), Some(10));
+        assert_eq!(parse_apple_silicon_gen("Apple A18 Pro"), None);
+        assert_eq!(
+            parse_apple_silicon_gen("Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz"),
+            None
+        );
+        assert_eq!(parse_apple_silicon_gen("VirtualApple @ 2.50GHz"), None);
+        assert_eq!(parse_apple_silicon_gen(""), None);
+    }
+
+    #[test]
+    fn splash_adaptive_tuning_respects_cpu_generation_memory_and_engine_capabilities() {
+        let qwen4 = ModelSpec {
+            model_id: "incoai/Qwen4-35B-A3B-Splash".into(),
+            port: 8007,
+            service: "qwen4".into(),
+            family: "Qwen4-35B-A3B".into(),
+            model_dir: "/models/qwen4".into(),
+            draft_dir: Some("/hf/dflash2".into()),
+            max_memory: "52G".into(),
+            extra_args: vec![
+                "--ple-memory".into(),
+                "off".into(),
+                "--weights".into(),
+                "auto".into(),
+            ],
+            weight_key: "/models/qwen4/w.safetensors".into(),
+        };
+        let qwen38 = ModelSpec {
+            model_id: "incoai/Qwen3.8-27B-Splash".into(),
+            port: 8001,
+            service: "qwen38".into(),
+            family: "Qwen3.8-27B".into(),
+            model_dir: "/models/qwen38".into(),
+            draft_dir: None,
+            max_memory: "44G".into(),
+            extra_args: vec![
+                "--activations".into(),
+                "auto".into(),
+                "--weights".into(),
+                "auto".into(),
+            ],
+            weight_key: "/models/qwen38/w.safetensors".into(),
+        };
+
+        let caps_182 = SplashCapabilities::parse_help(
+            "--kv-format {int8,bf16,nvfp4} --activations {auto,bf16} --max-concurrent-requests REQUESTS --gpu-share PERCENT",
+        );
+        let caps_178 =
+            SplashCapabilities::parse_help("--kv-format {int8,bf16} --activations {auto,bf16}");
+        let default_cfg = LlmConfig::default();
+
+        // 1) M5 Max 128 GB + Splash 1.8.2 -> automatically enables activations=auto, kv_format=nvfp4, max_concurrent_requests=8
+        let hw_m5_128 = HostHardwareProfile {
+            apple_silicon_gen: Some(5),
+            total_memory_gib: 128,
+        };
+        let args_m5_128 =
+            build_splash_serve_args_for_host(&qwen4, &default_cfg, 100, &hw_m5_128, caps_182);
+        assert!(
+            args_m5_128
+                .windows(2)
+                .any(|w| w == ["--activations", "auto"])
+        );
+        assert!(
+            args_m5_128
+                .windows(2)
+                .any(|w| w == ["--kv-format", "nvfp4"])
+        );
+        assert!(
+            args_m5_128
+                .windows(2)
+                .any(|w| w == ["--max-concurrent-requests", "8"])
+        );
+        // Non-Qwen4 on M5 Max 128 GB must NOT receive nvfp4 and must NOT duplicate --activations
+        let q38_m5_128 =
+            build_splash_serve_args_for_host(&qwen38, &default_cfg, 100, &hw_m5_128, caps_182);
+        assert!(!q38_m5_128.iter().any(|a| a == "--kv-format"));
+        assert_eq!(
+            q38_m5_128.iter().filter(|a| *a == "--activations").count(),
+            1
+        );
+        assert!(
+            q38_m5_128
+                .windows(2)
+                .any(|w| w == ["--max-concurrent-requests", "8"])
+        );
+
+        // 2) M5 Pro 48 GB + Splash 1.8.2 -> enables activations=auto & nvfp4, omits 8-lane concurrency (<96 GiB)
+        let hw_m5_48 = HostHardwareProfile {
+            apple_silicon_gen: Some(5),
+            total_memory_gib: 48,
+        };
+        let args_m5_48 =
+            build_splash_serve_args_for_host(&qwen4, &default_cfg, 100, &hw_m5_48, caps_182);
+        assert!(
+            args_m5_48
+                .windows(2)
+                .any(|w| w == ["--activations", "auto"])
+        );
+        assert!(args_m5_48.windows(2).any(|w| w == ["--kv-format", "nvfp4"]));
+        assert!(!args_m5_48.iter().any(|a| a == "--max-concurrent-requests"));
+
+        // 3) M4 Max 128 GB + Splash 1.8.2 -> omits M5-only --activations auto, keeps nvfp4 + 8 lanes
+        let hw_m4_128 = HostHardwareProfile {
+            apple_silicon_gen: Some(4),
+            total_memory_gib: 128,
+        };
+        let args_m4_128 =
+            build_splash_serve_args_for_host(&qwen4, &default_cfg, 100, &hw_m4_128, caps_182);
+        assert!(!args_m4_128.iter().any(|a| a == "--activations"));
+        assert!(
+            args_m4_128
+                .windows(2)
+                .any(|w| w == ["--kv-format", "nvfp4"])
+        );
+        assert!(
+            args_m4_128
+                .windows(2)
+                .any(|w| w == ["--max-concurrent-requests", "8"])
+        );
+
+        // 4) M2 Max 32 GB + Splash 1.8.2 -> omits M5 activations and 8 lanes, keeps Qwen4 nvfp4
+        let hw_m2_32 = HostHardwareProfile {
+            apple_silicon_gen: Some(2),
+            total_memory_gib: 32,
+        };
+        let args_m2_32 =
+            build_splash_serve_args_for_host(&qwen4, &default_cfg, 100, &hw_m2_32, caps_182);
+        assert!(!args_m2_32.iter().any(|a| a == "--activations"));
+        assert!(args_m2_32.windows(2).any(|w| w == ["--kv-format", "nvfp4"]));
+        assert!(!args_m2_32.iter().any(|a| a == "--max-concurrent-requests"));
+
+        // 5) M5 Max 128 GB + older Splash 1.7.8 -> safely drops unsupported nvfp4 / max-concurrent / gpu-share even if configured!
+        let explicit_182_cfg = LlmConfig {
+            kv_format: Some("nvfp4".into()),
+            activations: None,
+            max_concurrent_requests: Some(8),
+            gpu_share: Some(75),
+            ..Default::default()
+        };
+        let args_178 =
+            build_splash_serve_args_for_host(&qwen4, &explicit_182_cfg, 75, &hw_m5_128, caps_178);
+        assert!(args_178.windows(2).any(|w| w == ["--activations", "auto"]));
+        assert!(!args_178.iter().any(|a| a == "--kv-format"));
+        assert!(!args_178.iter().any(|a| a == "--max-concurrent-requests"));
+        assert!(!args_178.iter().any(|a| a == "--gpu-share"));
+
+        // 6) Explicit user overrides on M5 Max 128 GB always win over adaptive defaults
+        let override_cfg = LlmConfig {
+            kv_format: Some("int8".into()),
+            activations: Some("bf16".into()),
+            max_concurrent_requests: Some(4),
+            ..Default::default()
+        };
+        let args_override =
+            build_splash_serve_args_for_host(&qwen4, &override_cfg, 100, &hw_m5_128, caps_182);
+        assert!(
+            args_override
+                .windows(2)
+                .any(|w| w == ["--activations", "bf16"])
+        );
+        assert!(
+            args_override
+                .windows(2)
+                .any(|w| w == ["--kv-format", "int8"])
+        );
+        assert!(
+            args_override
+                .windows(2)
+                .any(|w| w == ["--max-concurrent-requests", "4"])
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 # 快速安装与首次启动
 
-本指南介绍如何在 Apple Silicon Mac 上安装 **Mira v0.2.2**、完成首次配置文件初始化、启动内置 Web Studio 与原生菜单栏客户端 `Mira.app`。
+本指南介绍如何在 Apple Silicon Mac 上安装 **Mira v0.2.3**、完成首次配置文件初始化、启动内置 Web Studio 与原生菜单栏客户端 `Mira.app`。
 
 ---
 

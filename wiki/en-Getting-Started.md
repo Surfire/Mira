@@ -2,7 +2,7 @@
 
 # Installation & Quick Start
 
-This guide covers installing **Mira v0.2.2** on Apple Silicon macOS, initializing your first configuration, launching the embedded Web Studio, and enabling the native `Mira.app` MenuBar client and desktop widgets.
+This guide covers installing **Mira v0.2.3** on Apple Silicon macOS, initializing your first configuration, launching the embedded Web Studio, and enabling the native `Mira.app` MenuBar client and desktop widgets.
 
 ---
 

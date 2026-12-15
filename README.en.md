@@ -127,7 +127,7 @@ mira update [--json]                                     # Check GitHub Releases
 
 ### 01 · Thin Rust Control Plane + Adaptive Apple Silicon Arbiter
 - **Zero-Hot-Path-Tax Single Binary**: Built on `Rust 2024 + axum + tokio + rusqlite (bundled)` with the same engineering discipline as [Lumen](https://github.com/Surfire/Lumen). The 95% streaming LLM/VLM proxy hot path never runs per-request disk walks or synchronous subprocesses; telemetry and ledger writes stay strictly asynchronous.
-- **Native Splash 1.8.2 Acceleration & Energy Mode**: Automatically discovers quantized weights in `~/models` and HuggingFace caches (including `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`), prefers official `incoai/Qwen4-35B-A3B-DFlash2` drafts (falling back to `RadixArk`), enables native **1M context**, Qwen4-exclusive **`--kv-format nvfp4`** (1.71× KV capacity) with `bf16` default activations, **persistent SSD KV cache**, and live Energy Mode throttling (`100% / 75% / 50%`) via `mira gpu-share`, macOS Settings, or Web Studio.
+- **Hardware-Adaptive Splash 1.8.2 Acceleration & Energy Mode**: Automatically discovers quantized weights in `~/models` and HuggingFace caches (including `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`), prefers official `incoai/Qwen4-35B-A3B-DFlash2` drafts (falling back to `RadixArk`), and probes host hardware plus `splash serve --help` capabilities at cold start to auto-enable Qwen4-exclusive **`nvfp4` KV** (1.71× capacity), Apple **M5+ 8-bit prefill activations**, and **8 concurrent decode lanes on ≥96 GB Macs**—while keeping M1–M4, `<96 GB` Macs, and Splash 1.7.x on safe defaults (all explicitly overridable in `mira.toml`)—alongside **persistent SSD KV caching** and live `100% / 75% / 50%` Energy Mode throttling.
 - **Deterministic `Arbiter` State Machine**: Enforces `max_hot` LRU residency limits, persistent `pinned_models` protection, strict in-flight request safety (never evicting an active stream), instant `POST /v1/memory/release` weight unloading, and configurable idle reclamation.
 
 ### 02 · Ephemeral Zero-Resident Remote WSL / Linux CUDA Node
@@ -216,7 +216,7 @@ flowchart LR
 
 | Workload | Model & Runtime | Measured Throughput / Latency | Memory & Cache Behavior |
 | :--- | :--- | :--- | :--- |
-| **Local LLM Streaming** | `Qwen4-35B-A3B-4bit` (`Splash 1.8.2` + `Inco DFlash2` + `nvfp4` KV) | **~204–285 tok/s** avg decode · **~2,238–3,264 tok/s** prefill · p50 TTFT **31–72 ms** | Native **1M context** · **3.17M token** `nvfp4` KV capacity · live `gpu-share` Energy Mode |
+| **Local LLM Streaming** | `Qwen4-35B-A3B-4bit` (`Splash 1.8.2` + `Inco DFlash2` + adaptive `nvfp4`/`M5 auto`/8 lanes) | **242–366 tok/s** single-stream · **707.9 tok/s** 8-way code concurrency · **5,830 tok/s** 4.8K cold prefill · **39–61 ms** TTFT | Native **1M context** · **3.17M token** `nvfp4` KV capacity · live `gpu-share` Energy Mode |
 | **WSL Image Gen & Edit** | `MiniMax-H3-Image` (16 GB `Q4_K_M` + SageAttention + Plato's Key) | `1024×1024` 6-step **~27–30s** warm (**~70–85s** cold) | Auto-releases to **298 MiB** idle VRAM after Idle-TTL |
 | **WSL Synced A/V Video** | `MiniMax-H3-Video` (16 GB `Q4_K_M` + 8-step Turbo LoRA) | `832×480` 24fps 3s w/ **32 kHz stereo audio** in **~81–100s** | Process-group teardown guarantees zero orphan GPU memory |
 | **Local Voice Cloning TTS** | `Qwen3-TTS` 1.7B 8-bit (Apple M5 Max MLX) | **RTF ~0.52** (~2× faster than real time) | Auto-unloads when idle; supports live `Qwen3-ASR` verification |

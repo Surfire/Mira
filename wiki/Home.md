@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/Surfire/Mira/main/docs/brand/mira-logo.svg" width="64" height="64" alt="Mira Logo">
 </p>
 
-<h1 align="center">Mira Wiki (v0.2.2)</h1>
+<h1 align="center">Mira Wiki (v0.2.3)</h1>
 
 <p align="center">
   <strong>简体中文使用文档</strong> · <strong>English Documentation</strong><br>
@@ -22,7 +22,7 @@
 
 ## 🇨🇳 简体中文文档导航
 
-欢迎使用 **Mira v0.2.2**！如果你刚安装好 Mira，建议先花 2 分钟浏览 **快速安装与上手**，然后按你的硬件拓扑查阅对应指南：
+欢迎使用 **Mira v0.2.3**！如果你刚安装好 Mira，建议先花 2 分钟浏览 **快速安装与上手**，然后按你的硬件拓扑查阅对应指南：
 
 | 主题分类 | 文档页面 | 你将了解 |
 | :--- | :--- | :--- |
@@ -38,7 +38,7 @@
 
 ## 🇺🇸 English Documentation
 
-Welcome to the **Mira v0.2.2** Wiki! Start with **Installation & Quick Start**, then explore the guides matching your local Apple Silicon and remote GPU setup:
+Welcome to the **Mira v0.2.3** Wiki! Start with **Installation & Quick Start**, then explore the guides matching your local Apple Silicon and remote GPU setup:
 
 | Category | Guide | What You Will Learn |
 | :--- | :--- | :--- |

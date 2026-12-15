@@ -4,6 +4,17 @@
 
 ---
 
+## v0.2.3
+
+### Apple Silicon 硬件与 Splash 引擎能力自适应调优
+- **硬件画像与引擎能力单次探测（零热路径税）**：`Arbiter` 在冷启动阶段通过 `sysctl`（`OnceLock`）自动识别本机 Apple Silicon 代际（`M1`–`M5+` / 非 Apple CPU）与统一内存容量，并单次探测 `<splash_bin> serve --help` 真实支持的 CLI 标志（缓存复用），确保同一安装包在不同 Mac 芯片、不同内存规格及 Splash 1.7.x / 1.8.2+ 上均零配置安全自适应。
+- **三轴正交自适应策略 + 显式配置优先**：
+  - **KV 缓存（`kv_format`）**：当本机 Splash 支持 `nvfp4` 且模型为 `Qwen4-35B-A3B` 时默认启用原生 `--kv-format nvfp4`（约 0.58× `int8` 内存）；旧版 Splash 或其他模型家族自动跳过，配置 `kv_format = "int8"|"bf16"` 可随时覆盖。
+  - **M5+ 激活加速（`activations`）**：仅在检测到 **Apple M5 及更新芯片**且 Splash 支持 `--activations` 时自动启用 `--activations auto`（M5 Max 上 4.8K 冷预填充提速 **+22.5%** 至 `~5,830 tok/s`，单步解码再降 6–16%）；M1–M4 与其他 CPU 保持 Splash 默认精度，不强行启用无效选项。
+  - **高内存高并发槽位（`max_concurrent_requests`）**：新增可选 `[llm].max_concurrent_requests`（`1..=8` 边界校验与去重透传）；未配置时，仅在 **≥96 GB 统一内存**且 Splash 支持该参数时自动启用 `8` 并发槽（M5 Max 128 GB 上 8 路并发最慢 TTFT 从 `3.49s` 降至 **`257 ms`**、8 路代码并发聚合吞吐达 **`707.9 tok/s`** 且零权重换出），小内存机型保持 Splash 默认 `4` 槽避免额外内存开销。
+
+---
+
 ## v0.2.2
 
 ### 语音工坊 MLX 单线程稳定性根治与多风格声音克隆工作室

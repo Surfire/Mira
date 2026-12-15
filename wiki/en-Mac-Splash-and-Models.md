@@ -20,18 +20,18 @@ default_model = "incoai/Qwen4-35B-A3B-Splash"
 max_hot = 2
 idle_release = "10m"
 pinned_models = ["incoai/Qwen4-35B-A3B-Splash"]
-# Optional Splash 1.8+ tuning (100% backward-compatible with Splash 1.7.x):
-# kv_format = "nvfp4"            # Applied strictly to Qwen4-35B-A3B (~1.71x KV capacity)
-# activations = "auto"           # "auto" (8-bit prefill speedup on M5+) | "bf16" (Qwen4 default)
+# Optional Splash 1.8+ explicit overrides (leave commented for hardware- & Splash-adaptive defaults across M1–M5+ and Splash 1.7.x–1.8.x):
+# kv_format = "auto"             # Adaptive default: nvfp4 on Qwen4 with Splash 1.8.2+; explicit "int8"|"bf16"|"nvfp4"
+# activations = "adaptive"       # Adaptive default: auto (8-bit prefill) on Apple M5+ only; M1–M4 keep Splash default; explicit "auto"|"bf16"
 # gpu_share = 100                # Live Energy Mode throttling (50..=100)
-# max_concurrent_requests = 4    # Active Splash decode lanes (1..=8, default 4; set 8 on high-RAM Macs)
+# max_concurrent_requests = 4    # Adaptive default: 8 lanes on >=96 GB Macs, 4 otherwise; explicit 1..=8
 ```
 
 ### Discovery & Splash 1.8.2 Acceleration
 - Mira automatically scans `models_root`, `~/.cache/huggingface/hub`, and Splash's native `~/Library/Application Support/Splash/models` directory for valid `config.json`, `tokenizer.json`, `tokenizer_config.json`, and non-empty `.safetensors` / `.gguf` weights (covering `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, `Flint`, and `Inkling-2-Mini`).
 - **Official Inco DFlash2 Draft Priority**: For `Qwen4-35B-A3B`, Mira prefers `incoai/Qwen4-35B-A3B-DFlash2` across all HF caches before falling back to `RadixArk/Qwen4-35B-A3B-Dflash2`, alongside **persistent SSD KV caching**; models without a local draft still launch cleanly.
 - **Live Energy Mode (`gpu-share`)**: Switch between **100% Full**, **75% Balanced**, and **50% Quiet** via `mira gpu-share`, macOS `Mira.app` Settings, or Web Studio's Model Center—forwarded live to running Splash 1.8+ servers (`POST /v1/gpu-share`) and persisted atomically to `mira.toml`.
-- On Apple M5 Max (128 GB unified memory), `Qwen4-35B-A3B-4bit` + `Splash 1.8.2` + `Inco DFlash2` + `nvfp4` KV supports **1M native context**, **3.17M-token** KV capacity, **204–285 tok/s** decode, and **31–72 ms** p50 TTFT.
+- On Apple M5 Max (128 GB unified memory), zero-config adaptive tuning automatically activates `Splash 1.8.2` + `Inco DFlash2` + `nvfp4` KV + `activations=auto` + 8 concurrent lanes—measured at **242–366 tok/s** single-stream, **5,830 tok/s** 4.8K cold prefill, and **707.9 tok/s** aggregate across 8 concurrent code streams (`162 ms` TTFT).
 
 ---
 
