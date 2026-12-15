@@ -1,4 +1,4 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,6 +20,45 @@ use crate::ledger::{JobRecord, Ledger};
 pub const CUSTOM_VOICES: &[&str] = &[
     "Vivian", "Serena", "Ryan", "Aiden", "Uncle_Fu", "Dylan", "Eric", "Ono_Anna", "Sohee",
 ];
+
+const MAX_VOICE_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+fn voice_log_path(data_dir: &Path, worker_name: &str) -> PathBuf {
+    let safe: String = worker_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if safe.is_empty() { "worker" } else { &safe };
+    data_dir.join("logs").join(format!("voice-{stem}.log"))
+}
+
+fn open_voice_log_stdio(data_dir: &Path, worker_name: &str) -> (Stdio, Stdio, PathBuf) {
+    let path = voice_log_path(data_dir, worker_name);
+    if let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return (Stdio::null(), Stdio::null(), path);
+    }
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.len() >= MAX_VOICE_LOG_BYTES
+    {
+        let prev = path.with_extension("log.prev");
+        let _ = fs::rename(&path, prev);
+    }
+    match OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(out_file) => match out_file.try_clone() {
+            Ok(err_file) => (Stdio::from(out_file), Stdio::from(err_file), path),
+            Err(_) => (Stdio::from(out_file), Stdio::null(), path),
+        },
+        Err(_) => (Stdio::null(), Stdio::null(), path),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VoiceStyleProfile {
@@ -1258,7 +1297,15 @@ impl VoiceManager {
         let clone_dir = expand_tilde(&cfg.voice.tts.clone_model_dir);
         let custom_dir = expand_tilde(&cfg.voice.tts.custom_voice_model_dir);
 
-        info!(port, script = %script.display(), "starting isolated TTS worker");
+        let data_dir = expand_tilde(&cfg.storage.data_dir);
+        let (stdout_io, stderr_io, log_path) = open_voice_log_stdio(&data_dir, "tts");
+
+        info!(
+            port,
+            script = %script.display(),
+            log = %log_path.display(),
+            "starting isolated TTS worker"
+        );
         let mut cmd = Command::new(&py);
         cmd.arg(&script)
             .arg("--port")
@@ -1269,9 +1316,10 @@ impl VoiceManager {
             .arg(&custom_dir)
             .arg("--idle-unload-secs")
             .arg(idle_secs.to_string())
+            .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(stdout_io)
+            .stderr(stderr_io)
             .kill_on_drop(true);
         #[cfg(unix)]
         {
@@ -1289,6 +1337,12 @@ impl VoiceManager {
         }
         let mut child = cmd.spawn().context("failed to spawn tts_worker.py")?;
         if let Err(err) = self.wait_worker_health(port, &mut child, 45).await {
+            warn!(
+                port,
+                log = %log_path.display(),
+                error = %err,
+                "isolated TTS worker failed to become healthy"
+            );
             terminate_process_group(&mut child).await;
             return Err(err);
         }
@@ -1329,12 +1383,21 @@ impl VoiceManager {
         let model = expand_tilde(&cfg.voice.asr.model_id);
         let args = build_asr_worker_args(&script, port, &model, idle_secs);
 
-        info!(port, script = %script.display(), "starting isolated ASR worker");
+        let data_dir = expand_tilde(&cfg.storage.data_dir);
+        let (stdout_io, stderr_io, log_path) = open_voice_log_stdio(&data_dir, "asr");
+
+        info!(
+            port,
+            script = %script.display(),
+            log = %log_path.display(),
+            "starting isolated ASR worker"
+        );
         let mut cmd = Command::new(&py);
         cmd.args(&args)
+            .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(stdout_io)
+            .stderr(stderr_io)
             .kill_on_drop(true);
         #[cfg(unix)]
         {
@@ -1352,6 +1415,12 @@ impl VoiceManager {
         }
         let mut child = cmd.spawn().context("failed to spawn asr_worker.py")?;
         if let Err(err) = self.wait_worker_health(port, &mut child, 45).await {
+            warn!(
+                port,
+                log = %log_path.display(),
+                error = %err,
+                "isolated ASR worker failed to become healthy"
+            );
             terminate_process_group(&mut child).await;
             return Err(err);
         }
@@ -3868,6 +3937,85 @@ mod tests {
 
         tts_srv.abort();
         asr_srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_log_file_creates_under_data_dir_and_rotates_oversized_log() {
+        let dir = std::env::temp_dir().join(format!("mira-voice-log-{}", Uuid::new_v4()));
+
+        let (tts_out, tts_err, tts_path) = open_voice_log_stdio(&dir, "tts");
+        drop((tts_out, tts_err));
+        assert_eq!(tts_path, dir.join("logs").join("voice-tts.log"));
+        assert!(tts_path.is_file());
+
+        let (asr_out, asr_err, asr_path) = open_voice_log_stdio(&dir, "asr");
+        drop((asr_out, asr_err));
+        assert_eq!(asr_path, dir.join("logs").join("voice-asr.log"));
+        assert!(asr_path.is_file());
+
+        // Sanitize unexpected worker names safely
+        let (_, _, safe_path) = open_voice_log_stdio(&dir, "tts/v2");
+        assert_eq!(safe_path.file_name().unwrap(), "voice-tts_v2.log");
+
+        // Oversized log rotates to .log.prev on next open
+        let f = fs::File::create(&tts_path).unwrap();
+        f.set_len(MAX_VOICE_LOG_BYTES + 1).unwrap();
+        drop(f);
+        let (_, _, rotated_path) = open_voice_log_stdio(&dir, "tts");
+        assert_eq!(rotated_path, tts_path);
+        assert!(tts_path.with_extension("log.prev").is_file());
+        assert_eq!(
+            fs::metadata(tts_path.with_extension("log.prev"))
+                .unwrap()
+                .len(),
+            MAX_VOICE_LOG_BYTES + 1
+        );
+        assert_eq!(fs::metadata(&tts_path).unwrap().len(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn voice_worker_spawn_captures_stdout_and_stderr_into_data_dir_logs() {
+        let dir = std::env::temp_dir().join(format!("mira-voice-spawn-log-{}", Uuid::new_v4()));
+        let workers_dir = dir.join("workers");
+        fs::create_dir_all(&workers_dir).unwrap();
+        let fake_py = dir.join("fake-py.sh");
+        fs::write(
+            &fake_py,
+            "#!/bin/sh\necho '[fake-worker] stdout line'\necho '[fake-worker] stderr line' >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(workers_dir.join("tts_worker.py"), "# dummy\n").unwrap();
+        fs::write(workers_dir.join("asr_worker.py"), "# dummy\n").unwrap();
+
+        let mut cfg = MiraConfig::default();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.workers_dir = Some(workers_dir.to_string_lossy().into_owned());
+        cfg.voice.tts.enabled = true;
+        cfg.voice.tts.python_bin = fake_py.to_string_lossy().into_owned();
+        cfg.voice.asr.enabled = true;
+        cfg.voice.asr.python_bin = fake_py.to_string_lossy().into_owned();
+
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let vm = VoiceManager::new(Arc::new(RwLock::new(cfg)), ledger);
+
+        assert!(vm.ensure_tts_worker().await.is_err());
+        let tts_log = fs::read_to_string(dir.join("logs").join("voice-tts.log")).unwrap();
+        assert!(tts_log.contains("[fake-worker] stdout line"));
+        assert!(tts_log.contains("[fake-worker] stderr line"));
+
+        assert!(vm.ensure_asr_worker().await.is_err());
+        let asr_log = fs::read_to_string(dir.join("logs").join("voice-asr.log")).unwrap();
+        assert!(asr_log.contains("[fake-worker] stdout line"));
+        assert!(asr_log.contains("[fake-worker] stderr line"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

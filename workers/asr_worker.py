@@ -8,9 +8,11 @@ releases Metal memory after idle timeout.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -35,32 +37,79 @@ def _probe_wav_duration(path: Path) -> float:
 
 
 class AsrRuntime:
-    def __init__(self, model_path: str, idle_unload_secs: int) -> None:
+    def __init__(
+        self,
+        model_path: str,
+        idle_unload_secs: int,
+        idle_check_interval: float | None = None,
+    ) -> None:
         self.model_path = model_path
         self.idle_unload_secs = max(0, idle_unload_secs)
-        self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        # Route all MLX operations through a single persistent OS thread so MLX
+        # streams and thread-local Metal/compiler state remain pinned to one thread.
+        self._mlx_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="mlx-worker",
+        )
         self._model: Any = None
+        self._loaded = False
         self._last_used = time.monotonic()
+        self._in_flight = 0
+        self._stop_event = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
+        self._idle_check_interval = (
+            float(idle_check_interval)
+            if idle_check_interval is not None
+            else (
+                min(15.0, max(0.1, float(self.idle_unload_secs) / 2.0))
+                if self.idle_unload_secs > 0
+                else 15.0
+            )
+        )
 
         if self.idle_unload_secs > 0:
-            t = threading.Thread(target=self._idle_watchdog, daemon=True)
-            t.start()
+            self._watchdog_thread = threading.Thread(
+                target=self._idle_watchdog,
+                name="asr-idle-watchdog",
+                daemon=True,
+            )
+            self._watchdog_thread.start()
 
     def _idle_watchdog(self) -> None:
-        while True:
-            time.sleep(15)
-            with self._lock:
-                if (
-                    self._model is not None
+        while not self._stop_event.wait(self._idle_check_interval):
+            with self._state_lock:
+                should_check = (
+                    self._loaded
+                    and self._in_flight == 0
                     and self.idle_unload_secs > 0
                     and (time.monotonic() - self._last_used) >= self.idle_unload_secs
-                ):
-                    self._unload_locked()
+                )
+            if should_check:
+                try:
+                    self._mlx_executor.submit(self._idle_unload_if_expired_mlx).result()
+                except RuntimeError:
+                    return
+                except Exception as exc:
+                    print(f"[asr-worker] idle unload error: {exc}", flush=True)
+
+    def _idle_unload_if_expired_mlx(self) -> None:
+        if self._model is None or self.idle_unload_secs <= 0:
+            return
+        with self._state_lock:
+            expired = (
+                self._in_flight == 0
+                and (time.monotonic() - self._last_used) >= self.idle_unload_secs
+            )
+        if expired:
+            self._unload_locked()
 
     def _unload_locked(self) -> None:
         if self._model is None:
             return
         self._model = None
+        with self._state_lock:
+            self._loaded = False
         gc.collect()
         if hasattr(mx, "clear_cache"):
             mx.clear_cache()
@@ -69,14 +118,23 @@ class AsrRuntime:
         print("[asr-worker] unloaded ASR model and cleared Metal cache", flush=True)
 
     def unload(self) -> None:
-        with self._lock:
-            self._unload_locked()
+        self._mlx_executor.submit(self._unload_locked).result()
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+            self._watchdog_thread.join(timeout=2.0)
+        try:
+            self._mlx_executor.submit(self._unload_locked).result(timeout=10.0)
+        except Exception:
+            pass
+        self._mlx_executor.shutdown(wait=True, cancel_futures=True)
 
     def status(self) -> dict[str, Any]:
-        with self._lock:
+        with self._state_lock:
             return {
                 "status": "ok",
-                "loaded": self._model is not None,
+                "loaded": self._loaded,
                 "idle_secs": round(time.monotonic() - self._last_used, 1),
             }
 
@@ -85,11 +143,45 @@ class AsrRuntime:
             t0 = time.monotonic()
             print(f"[asr-worker] loading {self.model_path}", flush=True)
             self._model = load_model(self.model_path)
+            with self._state_lock:
+                self._loaded = True
             print(
                 f"[asr-worker] loaded in {time.monotonic() - t0:.2f}s",
                 flush=True,
             )
         return self._model
+
+    def _transcribe_mlx(
+        self, input_path: str, language: str
+    ) -> tuple[str, list[dict[str, Any]], float]:
+        with self._state_lock:
+            self._in_flight += 1
+            self._last_used = time.monotonic()
+        try:
+            model = self._get_model_locked()
+            t0 = time.monotonic()
+            if language.lower() in ("auto", ""):
+                res = model.generate(input_path)
+            else:
+                res = model.generate(input_path, language=language)
+            elapsed_sec = time.monotonic() - t0
+            text = str(getattr(res, "text", "") or "").strip()
+            raw_segments = getattr(res, "segments", None) or []
+            segments: list[dict[str, Any]] = []
+            for seg in raw_segments:
+                if isinstance(seg, dict):
+                    segments.append(
+                        {
+                            "start": float(seg.get("start", 0.0)),
+                            "end": float(seg.get("end", 0.0)),
+                            "text": str(seg.get("text", "")),
+                        }
+                    )
+            return text, segments, elapsed_sec
+        finally:
+            with self._state_lock:
+                self._in_flight -= 1
+                self._last_used = time.monotonic()
 
     def transcribe(self, req: dict[str, Any]) -> dict[str, Any]:
         audio_path = Path(str(req.get("audio_path") or ""))
@@ -127,29 +219,9 @@ class AsrRuntime:
 
         try:
             duration_sec = _probe_wav_duration(input_path)
-            with self._lock:
-                self._last_used = time.monotonic()
-                model = self._get_model_locked()
-                t0 = time.monotonic()
-                if language.lower() in ("auto", ""):
-                    res = model.generate(str(input_path))
-                else:
-                    res = model.generate(str(input_path), language=language)
-                elapsed_sec = time.monotonic() - t0
-                self._last_used = time.monotonic()
-
-            text = str(getattr(res, "text", "") or "").strip()
-            raw_segments = getattr(res, "segments", None) or []
-            segments: list[dict[str, Any]] = []
-            for seg in raw_segments:
-                if isinstance(seg, dict):
-                    segments.append(
-                        {
-                            "start": float(seg.get("start", 0.0)),
-                            "end": float(seg.get("end", 0.0)),
-                            "text": str(seg.get("text", "")),
-                        }
-                    )
+            text, segments, elapsed_sec = self._mlx_executor.submit(
+                self._transcribe_mlx, str(input_path), language
+            ).result()
             if not segments and text:
                 segments.append(
                     {"start": 0.0, "end": round(duration_sec, 3), "text": text}
@@ -219,8 +291,23 @@ def main() -> None:
         idle_unload_secs=args.idle_unload_secs,
     )
     server = ThreadingHTTPServer((args.host, args.port), make_handler(runtime))
+    server.daemon_threads = True
+    shutting_down = threading.Event()
+
+    def _handle_sigterm(signum: int, frame: Any) -> None:
+        if not shutting_down.is_set():
+            shutting_down.set()
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     print(f"[asr-worker] listening on http://{args.host}:{args.port}", flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        runtime.shutdown()
 
 
 if __name__ == "__main__":
