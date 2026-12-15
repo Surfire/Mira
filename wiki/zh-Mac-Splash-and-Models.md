@@ -21,9 +21,10 @@ max_hot = 2
 idle_release = "10m"
 pinned_models = ["incoai/Qwen4-35B-A3B-Splash"]
 # Splash 1.8+ 可选进阶参数（均向后兼容 1.7.x）：
-# kv_format = "nvfp4"   # 仅对 Qwen4-35B-A3B 生效，KV 容量提升约 1.71×
-# activations = "bf16"  # 覆盖默认激活精度（Qwen4 默认尊重 Splash 1.8.2 的 bf16）
-# gpu_share = 100       # 节能降噪档位（50..=100），支持运行时实时切换
+# kv_format = "nvfp4"            # 仅对 Qwen4-35B-A3B 生效，KV 容量提升约 1.71×
+# activations = "auto"           # "auto"（M5+ 启用 8-bit 预填充加速）| "bf16"（Qwen4 默认）
+# gpu_share = 100                # 节能降噪档位（50..=100），支持运行时实时切换
+# max_concurrent_requests = 4    # Splash 并发解码槽位（1..=8，默认 4；大内存 Mac 可设 8 消除 5-8 路排队）
 ```
 
 ### 自动探测与 Splash 1.8.2 加速机制

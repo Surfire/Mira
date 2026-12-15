@@ -21,9 +21,10 @@ max_hot = 2
 idle_release = "10m"
 pinned_models = ["incoai/Qwen4-35B-A3B-Splash"]
 # Optional Splash 1.8+ tuning (100% backward-compatible with Splash 1.7.x):
-# kv_format = "nvfp4"   # Applied strictly to Qwen4-35B-A3B (~1.71x KV capacity)
-# activations = "bf16"  # Override default activations (Qwen4 respects Splash 1.8.2 bf16 default)
-# gpu_share = 100       # Live Energy Mode throttling (50..=100)
+# kv_format = "nvfp4"            # Applied strictly to Qwen4-35B-A3B (~1.71x KV capacity)
+# activations = "auto"           # "auto" (8-bit prefill speedup on M5+) | "bf16" (Qwen4 default)
+# gpu_share = 100                # Live Energy Mode throttling (50..=100)
+# max_concurrent_requests = 4    # Active Splash decode lanes (1..=8, default 4; set 8 on high-RAM Macs)
 ```
 
 ### Discovery & Splash 1.8.2 Acceleration

@@ -1580,6 +1580,19 @@ fn normalize_activations(cfg: &LlmConfig) -> Option<&'static str> {
     }
 }
 
+fn normalize_max_concurrent_requests(cfg: &LlmConfig) -> Option<u8> {
+    let value = cfg.max_concurrent_requests?;
+    if (1..=8).contains(&value) {
+        Some(value)
+    } else {
+        warn!(
+            max_concurrent_requests = value,
+            "ignoring out-of-range [llm].max_concurrent_requests (expected 1..=8)"
+        );
+        None
+    }
+}
+
 fn build_splash_serve_args(spec: &ModelSpec, cfg: &LlmConfig, gpu_share: u8) -> Vec<String> {
     let mut args = vec![
         "serve".to_string(),
@@ -1615,20 +1628,23 @@ fn build_splash_serve_args(spec: &ModelSpec, cfg: &LlmConfig, gpu_share: u8) -> 
     let act_override = normalize_activations(cfg);
     let kv_override = normalize_kv_format(cfg, &spec.family);
     let gpu_share_arg = (50..100).contains(&gpu_share).then_some(gpu_share);
+    let max_conc_arg = normalize_max_concurrent_requests(cfg);
 
     let mut i = 0;
     while i < spec.extra_args.len() {
         let arg = &spec.extra_args[i];
         let skip_pair = (act_override.is_some() && arg == "--activations")
             || (kv_override.is_some() && arg == "--kv-format")
-            || (gpu_share_arg.is_some() && arg == "--gpu-share");
+            || (gpu_share_arg.is_some() && arg == "--gpu-share")
+            || (max_conc_arg.is_some() && arg == "--max-concurrent-requests");
         if skip_pair {
             i += 2;
             continue;
         }
         let skip_eq = (act_override.is_some() && arg.starts_with("--activations="))
             || (kv_override.is_some() && arg.starts_with("--kv-format="))
-            || (gpu_share_arg.is_some() && arg.starts_with("--gpu-share="));
+            || (gpu_share_arg.is_some() && arg.starts_with("--gpu-share="))
+            || (max_conc_arg.is_some() && arg.starts_with("--max-concurrent-requests="));
         if skip_eq {
             i += 1;
             continue;
@@ -1648,6 +1664,10 @@ fn build_splash_serve_args(spec: &ModelSpec, cfg: &LlmConfig, gpu_share: u8) -> 
     if let Some(share) = gpu_share_arg {
         args.push("--gpu-share".to_string());
         args.push(share.to_string());
+    }
+    if let Some(max_conc) = max_conc_arg {
+        args.push("--max-concurrent-requests".to_string());
+        args.push(max_conc.to_string());
     }
     args
 }
@@ -1790,10 +1810,11 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--idle-release", "off"]));
         assert!(args.windows(2).any(|w| w == ["--max-context", "auto"]));
         assert!(args.iter().any(|a| a == "--persistent-cache"));
-        // Default config stays 100% Splash 1.7.x compatible (omits --kv-format, --gpu-share, --activations for Qwen4).
+        // Default config stays 100% Splash 1.7.x compatible (omits --kv-format, --gpu-share, --activations, --max-concurrent-requests for Qwen4).
         assert!(!args.iter().any(|a| a == "--activations"));
         assert!(!args.iter().any(|a| a == "--kv-format"));
         assert!(!args.iter().any(|a| a == "--gpu-share"));
+        assert!(!args.iter().any(|a| a == "--max-concurrent-requests"));
     }
 
     #[test]
@@ -1892,14 +1913,44 @@ mod tests {
         assert!(q38_bf16.windows(2).any(|w| w == ["--kv-format", "bf16"]));
         assert!(!q38_bf16.iter().any(|a| a == "--gpu-share"));
 
-        // 3) kv_format = "auto" omits --kv-format.
+        // 3) kv_format = "auto" omits --kv-format; max_concurrent_requests validates 1..=8 and deduplicates extra_args.
         let cfg_auto_kv = LlmConfig {
             kv_format: Some("auto".into()),
+            max_concurrent_requests: Some(8),
             ..Default::default()
         };
-        let q4_auto = build_splash_serve_args(&qwen4, &cfg_auto_kv, 50);
+        let mut qwen4_with_conc = qwen4.clone();
+        qwen4_with_conc
+            .extra_args
+            .extend(["--max-concurrent-requests".into(), "4".into()]);
+        let q4_auto = build_splash_serve_args(&qwen4_with_conc, &cfg_auto_kv, 50);
         assert!(!q4_auto.iter().any(|a| a == "--kv-format"));
         assert!(q4_auto.windows(2).any(|w| w == ["--gpu-share", "50"]));
+        assert!(
+            q4_auto
+                .windows(2)
+                .any(|w| w == ["--max-concurrent-requests", "8"])
+        );
+        assert_eq!(
+            q4_auto
+                .iter()
+                .filter(|a| *a == "--max-concurrent-requests")
+                .count(),
+            1
+        );
+
+        // 4) Out-of-range max_concurrent_requests (0 or 9) is safely ignored.
+        for bad in [0u8, 9u8] {
+            let cfg_bad = LlmConfig {
+                max_concurrent_requests: Some(bad),
+                ..Default::default()
+            };
+            let args_bad = build_splash_serve_args(&qwen4, &cfg_bad, 100);
+            assert!(
+                !args_bad.iter().any(|a| a == "--max-concurrent-requests"),
+                "out-of-range max_concurrent_requests={bad} must be omitted"
+            );
+        }
     }
 
     #[test]
@@ -2116,6 +2167,7 @@ mod tests {
             kv_format: None,
             activations: None,
             gpu_share: None,
+            max_concurrent_requests: None,
         };
         let arbiter = Arbiter::new(cfg);
         arbiter.set_logs_dir(dir.join("logs"));
