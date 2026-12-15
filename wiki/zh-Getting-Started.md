@@ -2,7 +2,7 @@
 
 # 快速安装与首次启动
 
-本指南介绍如何在 Apple Silicon Mac 上安装 **Mira v0.1.0**、完成首次配置文件初始化、启动内置 Web Studio 与原生菜单栏客户端 `Mira.app`。
+本指南介绍如何在 Apple Silicon Mac 上安装 **Mira v0.2.2**、完成首次配置文件初始化、启动内置 Web Studio 与原生菜单栏客户端 `Mira.app`。
 
 ---
 
@@ -11,7 +11,7 @@
 | 组件 | 推荐要求 | 说明 |
 | :--- | :--- | :--- |
 | **本机控制面（必选）** | Apple Silicon Mac（M1–M5）· **macOS 14 Sonoma+** | 运行 Rust 核心守护进程、`Mira.app` 菜单栏端、`WidgetKit` 小组件与本地 Splash / MLX 引擎 |
-| **本地 LLM 引擎（推荐）** | `Splash` 1.7.8+ | 通过 Homebrew 安装：`brew install incoai/tap/splash` |
+| **本地 LLM 引擎（推荐）** | `Splash` 1.8.2+（兼容 1.7.x） | 通过 Homebrew 安装/升级：`brew install incoai/tap/splash` |
 | **远端 CUDA 节点（可选）** | Windows WSL2 / Linux + NVIDIA GPU（16 GB+ 显存推荐） | 通过免密 SSH + `uv` 按需调度，任务结束自动归零显存 |
 | **媒体工具（推荐）** | `ffmpeg` | 用于 FLAC/MP3/M4A 音频转码与 `--from-last-frame` 视频尾帧提取 |
 
@@ -104,7 +104,9 @@ Mira 严格隔离配置、模型权重与产出资产，不会污染仓库目录
 | `~/.config/mira/models.json` | 通过 Web Studio 或 CLI 注册的自定义模型清单 |
 | `~/.local/share/mira/mira.db` | SQLite 任务与算力遥测账本（WAL 模式，自动保留 72h 采样） |
 | `~/.local/share/mira/outputs/` | 生图、生视频、音乐、配音与工作流输出归档 |
-| `~/.local/share/mira/voices/` | 个人声音克隆参考音频目录（永不上传） |
+| `~/.local/share/mira/voices/` | 个人多风格声音克隆参考音频目录（永不上传） |
+| `~/.local/share/mira/characters/` | 角色一致性档案与 1024×1024 头部锚点目录 |
+| `~/.local/share/mira/logs/` | 守护进程、Splash 与语音 Worker 独立滚动日志（`voice-{tts,asr}.log`） |
 | `~/.local/share/mira/widget-snapshot.json` | `WidgetKit` 桌面小组件零延迟快照 |
 
 ---

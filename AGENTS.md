@@ -37,7 +37,7 @@ Before implementing any new feature, schema change, node adapter, or API contrac
 
 - Follow the Editorial Warm-Paper Light (`#F5F2ED` / `#FAF8F5` / `#FFFFFF` / `#C47B29`) and Warm-Dark (`#161618` / `#1C1C1F` / `#232327` / `#E09843`) palette with strict `4/8/12/16/24px` spacing and bilingual `zh-CN` / `en-US` localization verified by `scripts/check-i18n.py`.
 
-## Verification Gates
+## Verification & Release Gates
 
 ```sh
 cargo fmt --check
@@ -45,4 +45,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
+python3 -B scripts/check-release-readiness.py
+swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```
+
+- Every **RC / GA release** MUST follow the 5-stage checklist in [docs/RELEASING.md](docs/RELEASING.md) (syncing `skills/mira/SKILL.md`, `CHANGELOG.md`, `README*`, and bilingual `wiki/*.md`, passing `scripts/check-release-readiness.py` preflight before tagging, and running `scripts/sync-wiki.sh --push` + `check-release-readiness.py --post-release` after GA publish).

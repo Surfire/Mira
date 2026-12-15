@@ -409,7 +409,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "mira_music",
-            "description": "Generate music locally on Apple Silicon MLX (ACE-Step) with optional FLAC/MP3/M4A/WAV export.",
+            "description": "Generate music locally on Apple Silicon MLX (MiniMax-Music3) with optional FLAC/MP3/M4A/WAV export.",
             "inputSchema": {
                 "type": "object",
                 "required": ["prompt"],

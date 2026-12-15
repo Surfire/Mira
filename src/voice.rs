@@ -2616,8 +2616,8 @@ pub fn analyze_pcm16_wav_bytes(bytes: &[u8]) -> Result<AudioQualityReport> {
 
     for frame in data.chunks_exact(frame_bytes) {
         let mut acc = 0.0f64;
-        for ch_bytes in frame.chunks_exact(2) {
-            let s = i16::from_le_bytes([ch_bytes[0], ch_bytes[1]]);
+        for &ch_bytes in frame.as_chunks::<2>().0 {
+            let s = i16::from_le_bytes(ch_bytes);
             if s.unsigned_abs() >= 32700 {
                 clipped_samples += 1;
             }

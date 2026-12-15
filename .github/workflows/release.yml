@@ -63,9 +63,11 @@ jobs:
           cargo test --locked
           bash -n scripts/build-macos-app.sh
           sh -n scripts/package-release.sh
+          sh -n scripts/sync-wiki.sh
           python3 -B -m py_compile scripts/*.py workers/*.py
           python3 -B scripts/check-i18n.py
           python3 -B scripts/check-sanitized.py
+          python3 -B scripts/check-release-readiness.py --self-test
           SWIFT_TEST_OUT="$(swift test --package-path macos/MiraApp --scratch-path target/swift-macos 2>&1)"
           printf '%s\n' "$SWIFT_TEST_OUT"
           if ! printf '%s\n' "$SWIFT_TEST_OUT" | grep -Eq 'Test run with [1-9][0-9]* tests?( in [0-9]+ suites?)? passed'; then
@@ -80,6 +82,7 @@ jobs:
             echo "error: release tag version '$TARGET_VERSION' (from '$TAG') does not match Cargo.toml version '$CARGO_VER'" >&2
             exit 1
           fi
+          python3 -B scripts/check-release-readiness.py --version "$TARGET_VERSION"
 
       - name: Prepare release metadata and signing mode
         id: meta

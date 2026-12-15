@@ -6,7 +6,7 @@ Mira 在本机 Apple Silicon 上采用「零热路径税的控制面 + 隔离推
 
 ---
 
-## 一、自适应模型发现与 Splash 1.7.8
+## 一、自适应模型发现与 Splash 1.8.2
 
 Mira 不会要求你手工维护一份容易过时的模型清单，而是以磁盘目录与实时 `/status` 为单一真相源：
 
@@ -20,12 +20,17 @@ default_model = "incoai/Qwen4-35B-A3B-Splash"
 max_hot = 2
 idle_release = "10m"
 pinned_models = ["incoai/Qwen4-35B-A3B-Splash"]
+# Splash 1.8+ 可选进阶参数（均向后兼容 1.7.x）：
+# kv_format = "nvfp4"   # 仅对 Qwen4-35B-A3B 生效，KV 容量提升约 1.71×
+# activations = "bf16"  # 覆盖默认激活精度（Qwen4 默认尊重 Splash 1.8.2 的 bf16）
+# gpu_share = 100       # 节能降噪档位（50..=100），支持运行时实时切换
 ```
 
-### 自动探测机制
-- Mira 自动扫描 `models_root`、`~/.cache/huggingface/hub` 以及 Splash 1.7.8 原生目录 `~/Library/Application Support/Splash/models` 中包含有效 `config.json`、`tokenizer.json`、`tokenizer_config.json` 与 `.safetensors` / `.gguf` 权重的模型目录。
-- 若 `hf_cache` 中存在对应的 **DFlash2 投机解码草稿模型**（例如 `Qwen4-35B-A3B`、`Qwen3.8-27B`、`Qwen3.6-35B-A3B` 等家族），Mira 会自动挂载并注入 `--activations auto --weights auto` 与持久化 SSD KV 缓存；若无草稿权重也能正常直接启动，不再跳过模型。
-- 在 Apple M5 Max（128 GB 统一内存）上，实测 `Qwen4-35B-A3B-4bit` + `DFlash2` 解码均速 **~234–285 tok/s**、预填充 **~2,238–3,264 tok/s**、p50 TTFT **31–72 ms**，原生支持 **1M 上下文**且多轮对话缓存复用率达 **96.7%**。
+### 自动探测与 Splash 1.8.2 加速机制
+- Mira 自动扫描 `models_root`、`~/.cache/huggingface/hub` 以及 Splash 原生目录 `~/Library/Application Support/Splash/models` 中包含有效 `config.json`、`tokenizer.json`、`tokenizer_config.json` 与 `.safetensors` / `.gguf` 权重的模型目录（覆盖 `Qwen4-35B-A3B`、`Qwen3.8-Flash-Next`、`Qwen3.8-27B`、`Qwen3.6-35B-A3B`、`Flint`、`Inkling-2-Mini` 等家族）。
+- **优先新 DFlash2 草稿**：对 `Qwen4-35B-A3B` 优先匹配官方微调草稿 `incoai/Qwen4-35B-A3B-DFlash2`（缺失时自动回退至 `RadixArk/Qwen4-35B-A3B-Dflash2`），并启用持久化 SSD KV 缓存；若无草稿权重也能正常启动，不再跳过模型。
+- **Energy Mode 实时节能降噪**：通过 `mira gpu-share 100|75|50`、macOS `Mira.app` 设置页或 Web Studio 模型中心一键调节 GPU 占比，实时透传至运行中的 Splash 1.8+ 实例（`POST /v1/gpu-share`）并原子写回 `mira.toml`。
+- 在 Apple M5 Max（128 GB 统一内存）上，实测 `Qwen4-35B-A3B-4bit` + `Splash 1.8.2` + `Inco DFlash2` + `nvfp4` KV 原生支持 **1M 上下文**、KV 槽位容量达 **3.17M tokens**，流式解码实测 **204–285 tok/s**、p50 TTFT **31–72 ms**。
 
 ---
 
@@ -51,7 +56,7 @@ python_bin = "~/.local/share/mira/venvs/tts/bin/python"
 clone_model_dir = "~/models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit"
 custom_voice_model_dir = "~/models/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit"
 idle_unload = "10m"
-default_temperature = 0.55
+default_temperature = 0.78
 
 [voice.asr]
 enabled = false                         # 按需配置本地 Python 虚拟环境后开启
@@ -60,13 +65,13 @@ model_id = "~/models/mlx-community/Qwen3-ASR-1.7B-4bit"
 idle_unload = "10m"
 ```
 
-### 使用个人声音克隆
-- 将干净的 5–15 秒人声参考样本（`.wav` + 同名参考文本 `.txt`）放入 `~/.local/share/mira/voices/`（该目录永远留在本机，绝不纳入版本控制）。
-- 在 Web Studio「语音」页或通过 CLI 选择该音色并勾选 **ASR 复听核字**（`--verify-asr`）与 **响度归一化**：
+### 多风格声音克隆与自动核字
+- 可在 Web Studio「语音 → 声音档案」通过本机麦克风录音或上传 5–15 秒干净参考音频创建多风格音色（`natural` / `warm` / `enthusiastic` 等），所有样本留在本机 `~/.local/share/mira/voices/` 永不上传。
+- TTS 与 ASR Worker 均采用单一常驻 MLX 推理线程并输出滚动日志至 `~/.local/share/mira/logs/voice-{tts,asr}.log`；通过 CLI 选择音色、风格并开启 **ASR 复听核字**（`--verify-asr`）：
   ```sh
-  mira tts "欢迎使用 Mira 本地多模态算力中枢" --voice narrator --verify-asr -o ./hello.wav
+  mira tts "欢迎使用 Mira 本地多模态算力中枢" --voice narrator --style natural --verify-asr -o ./hello.wav
   ```
-- Apple M5 Max 上 `Qwen3-TTS` 1.7B 8-bit 实测 **RTF ~0.52**（接近实时速度的 2 倍），若 ASR 核字发现漏字/错字会自动展示字符级 Diff 并支持重试。
+- Apple M5 Max 上 `Qwen3-TTS` 1.7B 8-bit 实测 **RTF ~0.41–0.52**，开启 `--verify-asr` 后自动复听并输出字符级 Diff 差异，支持自动重试选优与 EBU R128 响度归一化。
 
 ---
 

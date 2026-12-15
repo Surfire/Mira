@@ -2,7 +2,7 @@
 
 # Installation & Quick Start
 
-This guide covers installing **Mira v0.1.0** on Apple Silicon macOS, initializing your first configuration, launching the embedded Web Studio, and enabling the native `Mira.app` MenuBar client and desktop widgets.
+This guide covers installing **Mira v0.2.2** on Apple Silicon macOS, initializing your first configuration, launching the embedded Web Studio, and enabling the native `Mira.app` MenuBar client and desktop widgets.
 
 ---
 
@@ -11,7 +11,7 @@ This guide covers installing **Mira v0.1.0** on Apple Silicon macOS, initializin
 | Component | Recommended Spec | Notes |
 | :--- | :--- | :--- |
 | **Local Control Plane (Required)** | Apple Silicon Mac (M1–M5) · **macOS 14 Sonoma+** | Runs the Rust daemon, `Mira.app`, `WidgetKit` widgets, and local Splash / MLX workers |
-| **Local LLM Engine (Recommended)** | `Splash` 1.7.8+ | Install via Homebrew: `brew install incoai/tap/splash` |
+| **Local LLM Engine (Recommended)** | `Splash` 1.8.2+ (1.7.x compatible) | Install via Homebrew: `brew install incoai/tap/splash` |
 | **Remote CUDA Node (Optional)** | Windows WSL2 / Linux + NVIDIA GPU (16 GB+ VRAM recommended) | On-demand SSH + `uv` execution; releases VRAM to idle automatically |
 | **Media Helper (Recommended)** | `ffmpeg` | Used for FLAC/MP3/M4A audio export and `--from-last-frame` video chaining |
 
@@ -102,7 +102,9 @@ Once running:
 | `~/.config/mira/models.json` | Custom model catalog entries registered via Web Studio or CLI |
 | `~/.local/share/mira/mira.db` | SQLite job & compute telemetry ledger (WAL mode, 72h sample pruning) |
 | `~/.local/share/mira/outputs/` | Generated images, videos, music tracks, speech WAVs, and workflow artifacts |
-| `~/.local/share/mira/voices/` | Private reference voice audio files for cloning (never uploaded) |
+| `~/.local/share/mira/voices/` | Private multi-style reference voice audio files for cloning (never uploaded) |
+| `~/.local/share/mira/characters/` | Local character consistency profiles and 1024×1024 head anchors |
+| `~/.local/share/mira/logs/` | Rotating logs for daemon, Splash, and voice workers (`voice-{tts,asr}.log`) |
 | `~/.local/share/mira/widget-snapshot.json` | Atomic telemetry feed for macOS `WidgetKit` widgets |
 
 ---

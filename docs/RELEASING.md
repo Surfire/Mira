@@ -1,46 +1,92 @@
 # 发布与分发指南（Releasing Mira）
 
-Mira 对齐 [Lumen](https://github.com/Surfire/Lumen) 的双轨发布流水线，支持 **RC 预发布验证（`vX.Y.Z-rc.N`）** 与 **GA 正式发版（`vX.Y.Z`）**，同时兼容 **Path B（无开发者账号社区分发）** 与 **Path A（Apple Developer ID 签名 + 公证）**，共用同一套 GitHub Actions 工作流（[`.github/workflows/release.yml`](../.github/workflows/release.yml)）与打包脚本（[`scripts/package-release.sh`](../scripts/package-release.sh)）。
+Mira 对齐 [Lumen](https://github.com/Surfire/Lumen) 的双轨标准化发布流水线，支持 **RC 预发布验证（`vX.Y.Z-rc.N`）** 与 **GA 正式发版（`vX.Y.Z`）**，同时兼容 **Path B（无开发者账号社区分发）** 与 **Path A（Apple Developer ID 签名 + 公证）**，共用 [`.github/workflows/release.yml`](../.github/workflows/release.yml)、[`scripts/package-release.sh`](../scripts/package-release.sh)、[`scripts/check-release-readiness.py`](../scripts/check-release-readiness.py) 与 [`scripts/sync-wiki.sh`](../scripts/sync-wiki.sh)。
+
+> **强制铁律**：任何 **RC / GA 正式发布**在打 tag 推送前，必须先跑通自动化门禁 [`scripts/check-release-readiness.py`](../scripts/check-release-readiness.py)，并将完整发布包清单呈交项目维护者明确确认后方可放行，**禁止未经确认自动打标发布**。
 
 ---
 
-## 1. RC 预发布与 GA 正式版流程
+## 一、标准化五阶段发版强门禁 Checklist（每次发版逐项打钩）
 
-版本号统一以 [`Cargo.toml`](../Cargo.toml) 中的 `version` 为单一真相源。[`scripts/build-macos-app.sh`](../scripts/build-macos-app.sh) 会自动写入 `CFBundleShortVersionString`，并由版本号派生单调递增的纯数字 `CFBundleVersion`（同步写入 `Mira.app/Contents/Info.plist` 与 `MiraWidgets.appex`）。
+### 阶段 1：代码、版本号与本机实机验证（RC & GA 必做）
+- [ ] **3 处版本号同步一致**（`CFBundleVersion` 由 [`scripts/build-macos-app.sh`](../scripts/build-macos-app.sh) 自动派生单调整数）：
+  - [`Cargo.toml`](../Cargo.toml)（`[package].version`）
+  - [`Cargo.lock`](../Cargo.lock)（`[[package]] name = "mira"`，执行 `cargo check` 同步）
+  - [`scripts/build-macos-app.sh`](../scripts/build-macos-app.sh)（回退 `VERSION="..."` 与 `Cargo.toml` 保持一致）
+- [ ] **全量编译与静态/单元测试门禁全绿**：
+  ```sh
+  cargo fmt --check
+  cargo clippy --locked --all-targets -- -D warnings
+  cargo test --locked
+  python3 -B -m py_compile scripts/*.py workers/*.py
+  python3 -B scripts/check-i18n.py
+  python3 -B scripts/check-sanitized.py
+  swift test --package-path macos/MiraApp --scratch-path target/swift-macos
+  ```
+- [ ] **本机端到端实机验证（不可用 Mock 替代）**：
+  - 使用 `cargo build --release --locked && MIRA_EMBED_DAEMON=1 bash scripts/build-macos-app.sh --install` 本地部署并重启 `local.mira.daemon` 与 `Mira.app`；
+  - 跑通 `mira diagnose --json`、`mira status --json` 与 `scripts/smoke-control-plane.py`；
+  - 涉及 Splash / 语音 / 媒体引擎或 API 改动时，对真实本地 Splash、TTS/ASR 连续请求及新端点完成实机验证，确认无新增崩溃报告（`~/Library/Logs/DiagnosticReports/`）与测试日志泄漏（`~/.local/share/mira/logs/`）。
 
-### 发布 RC 预发布版（例如 `v0.1.0-rc.1`）
-1. 将 [`Cargo.toml`](../Cargo.toml) 的 `version` 更新为 `0.1.0-rc.1`，并执行 `cargo check` 同步 [`Cargo.lock`](../Cargo.lock)。
-2. 提交并推送分支与标签（或在 GitHub Actions 手动运行 `Release` 工作流并填写 `tag`）：
-   ```sh
-   git tag v0.1.0-rc.1
-   git push origin main
-   git push origin v0.1.0-rc.1
-   ```
-3. `Release` 工作流检测到版本号包含 `-`（如 `-rc.1`、`-alpha.2`、`-beta.1`）后会自动：
-   - 执行全套门禁：`cargo fmt/clippy/test`、`py_compile`、`check-i18n.py`、`check-sanitized.py`、`swift test` 以及标签与 `Cargo.toml` 版本一致性校验；
-   - 打包并上传全部产物，将 GitHub Release 标记为 **Prerelease**，并在发布说明顶部加入 RC 验证提示；
-   - **安全跳过** `Surfire/homebrew-tap` 稳定通道同步（避免污染正式版用户）。
+### 阶段 2：Agent Skill、CLI/MCP 契约与双语文档同步（GA 正式版必做）
+- [ ] **[`CHANGELOG.md`](../CHANGELOG.md)**：顶部补齐 `## v<X.Y.Z>` 完整中文更新记录（RC 与 GA 均须更新）。
+- [ ] **[`skills/mira/SKILL.md`](../skills/mira/SKILL.md)**：核对所有 `mira` CLI 子命令、全部 MCP 工具清单与数量（`src/cli/mcp.rs`）、核心路由红线及排障日志路径，保持高信噪比精简；在构建二进制前完成更新以确保 `include_str!` 内嵌最新 Skill。
+- [ ] **[`README.md`](../README.md) & [`README.en.md`](../README.en.md)**：同步版本亮点、Splash / MLX / WSL 实测指标、CLI 速查表与构建验证命令。
+- [ ] **双语 Wiki [`wiki/*.md`](../wiki/Home.md)**：同步更新 `Home.md`、`_Footer.md`、`{zh,en}-Getting-Started.md` 及对应功能指南（确保版本号、默认参数与 CLI 示例全部与当前版本一致，不留旧版本号）。
 
-### 发布 GA 正式版（例如 `v0.1.0`）
-1. RC 验证通过后，将 [`Cargo.toml`](../Cargo.toml) 更新为 `0.1.0`，同步 [`Cargo.lock`](../Cargo.lock)，提交并打标签：
-   ```sh
-   git tag v0.1.0
-   git push origin main
-   git push origin v0.1.0
-   ```
-2. 工作流自动产出正式版 GitHub Release（`prerelease: false`），并被 Mira 内置的更新检查（`/api/update/check`、`mira update` 以及 `Mira.app` 离线直连 GitHub Releases API）识别；若已配置 `HOMEBREW_TAP_DEPLOY_KEY` 或 `HOMEBREW_TAP_TOKEN` 且 `Surfire/homebrew-tap` 中存在 `Casks/mira.rb`，会自动同步最新版本号与 SHA-256。用户可直接通过 Homebrew 升级：
-   ```sh
-   brew upgrade --cask mira
-   ```
+### 阶段 3：发版前自动化预检 + 人工确认放行（不可跳过）
+- [ ] 运行发版前自动校验脚本，**0 报错**：
+  ```sh
+  python3 -B scripts/check-release-readiness.py --version <X.Y.Z>
+  ```
+- [ ] （可选但推荐）本机干跑校验完整打包链与 SHA-256：
+  ```sh
+  printf 'Release notes preview\n' > /tmp/mira-notes.txt
+  MIRA_ALLOW_UNSIGNED=1 sh scripts/package-release.sh /tmp/mira-dist /tmp/mira-notes.txt
+  (cd /tmp/mira-dist && shasum -a 256 -c SHA256SUMS.txt)
+  ```
+- [ ] 汇总发布摘要（改动范围、门禁与实机 E2E 指标、Release Notes 草稿）交由维护者明确确认 **「确认发布」**。
+
+### 阶段 4：合并、打标与流水线监控
+- [ ] 合并至 `main` 并推送 `origin/main`；确保工作区干净。
+- [ ] **避免 `macos-15` 槽位抢占**：若 `origin/main` 刚触发重复的 `CI` push run 且同树已通过 PR/本地验证，可取消重复的 `ci.yml` run（`Release` 工作流会再跑全套门禁）或待其完成后再推 Tag：
+  ```sh
+  gh run list --workflow=ci.yml --branch main --limit 3
+  # 如需释放 macos-15 槽位：
+  gh run cancel <run_id>
+  ```
+- [ ] 在 `origin/main` 对应提交上打附注标签并推送，触发 [`.github/workflows/release.yml`](../.github/workflows/release.yml)：
+  ```sh
+  git tag -a v<X.Y.Z> <main_sha> -m "Mira v<X.Y.Z>: <summary>"
+  git push origin v<X.Y.Z>
+  ```
+  - 预发布标签含 `-`（如 `v0.2.2-rc.1`）自动标记为 **Prerelease** 并安全跳过 `Surfire/homebrew-tap` 稳定通道同步。
+  - GA 正式标签（如 `v0.2.2`）自动发布正式 GitHub Release 并同步 `Surfire/homebrew-tap/Casks/mira.rb`。
+- [ ] 监控 `Release` 工作流直至 `build-macos`、`publish` 与 Homebrew Cask 自动同步全部成功。
+
+### 阶段 5：发版后收尾与线上全链路复核（GA 正式版必做）
+- [ ] 视需要用完整双语 Release Notes 润色 GitHub Release 正文（确保附件清单与实际产物一致）。
+- [ ] **推送同步线上 GitHub Wiki**：
+  ```sh
+  sh scripts/sync-wiki.sh --push -m "docs(wiki): publish bilingual Mira v<X.Y.Z> Wiki"
+  ```
+- [ ] **同步本机各 Agent Skill 目录**（使 Pi / Agents / Claude Code / Codex 立刻使用新版 `SKILL.md`）：
+  ```sh
+  mira skill install --target all
+  ```
+- [ ] **运行发版后全链路线上复核**，确认 **GitHub Release 5 项产物、SHA-256、Homebrew Tap Cask 与线上 GitHub Wiki 全部绿灯**：
+  ```sh
+  python3 -B scripts/check-release-readiness.py --version <X.Y.Z> --post-release
+  ```
 
 ---
 
-## 2. 产物清单（macOS Apple Silicon `arm64`）
+## 二、产物清单（macOS Apple Silicon `arm64`）
 
-每次发布均会自动校验并上传以下附件：
+每次发布均会自动校验并上传以下 5 项附件：
 - `Mira-macos-arm64.dmg` — 拖拽安装镜像（内含 `Mira.app`、`MiraWidgets.appex` 桌面小组件以及内嵌的 `Contents/Helpers/mira` 后台核心；Path A 下自动完成 DMG 签名、公证与 `xcrun stapler staple`）
 - `Mira-macos-arm64.zip` — 确定性打包 ZIP（供 Homebrew Cask 与校验使用）
-- `mira-cli-macos-arm64.tar.gz` — 独立 CLI / 守护进程压缩包（含 `mira` 二进制与 `skills/mira/SKILL.md`）
+- `mira-cli-macos-arm64.tar.gz` — 独立 CLI / 守护进程压缩包（含 `mira` 二进制、`workers/*.py` 与 `skills/mira/SKILL.md`）
 - `mira-update.json` — 版本元数据清单（含 `version`、`build`、`prerelease`、`sha256`、`url`、`notes`）
 - `SHA256SUMS.txt` — 全部产物的 SHA-256 校验文件
 
@@ -49,10 +95,14 @@ Mira 对齐 [Lumen](https://github.com/Surfire/Lumen) 的双轨发布流水线�
 ```sh
 xattr -dr com.apple.quarantine /Applications/Mira.app
 ```
+或通过 Homebrew Cask 一步安装并跳过隔离属性：
+```sh
+brew install --cask --no-quarantine surfire/tap/mira
+```
 
 ---
 
-## 3. 升级到 Path A（Developer ID 签名 + 公证，零流程改动）
+## 三、升级到 Path A（Developer ID 签名 + 公证，零流程改动）
 
 在 GitHub Repository Secrets 配置以下密钥后，`release.yml` 自动切换至 Path A（对 `Mira.app`、`MiraWidgets.appex`、`Contents/Helpers/mira`、CLI 二进制与 `Mira-macos-arm64.dmg` 进行签名与公证装订）：
 
@@ -64,15 +114,3 @@ xattr -dr com.apple.quarantine /Applications/Mira.app
 | `APPLE_NOTARY_KEY_ID` / `APPLE_NOTARY_ISSUER_ID` / `APPLE_NOTARY_KEY_P8` | （可选）启用 `xcrun notarytool` 对 `Mira.app` 与 `Mira-macos-arm64.dmg` 自动公证与 `stapler staple` 装订 |
 | `HOMEBREW_TAP_DEPLOY_KEY` | （推荐 · 永不过期）`Surfire/homebrew-tap` 专属可写 SSH Deploy Key 私钥，GA 发版自动同步 `Casks/mira.rb` |
 | `HOMEBREW_TAP_TOKEN` | （可选回退）具备 `Surfire/homebrew-tap` 写权限的 PAT，未设置 Deploy Key 时使用 |
-
----
-
-## 4. 本机干跑校验
-
-在本地 Apple Silicon Mac 上随时可干跑验证完整打包链：
-
-```sh
-printf 'Release notes preview\n' > /tmp/mira-notes.txt
-MIRA_ALLOW_UNSIGNED=1 sh scripts/package-release.sh /tmp/mira-dist /tmp/mira-notes.txt
-(cd /tmp/mira-dist && shasum -a 256 -c SHA256SUMS.txt)
-```

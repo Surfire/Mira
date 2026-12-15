@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>个人多节点、多模态本地 AI 算力中枢 —— 超轻 Rust 控制面，统一编排本机 Apple Silicon 与按需零常驻 CUDA 显卡。</strong><br>
-  不重造推理引擎，只做零热路径税的薄控制面：把本机 <code>Splash 1.7.8</code> 百 tok/s 对话与 1M 长上下文、<code>Qwen3-TTS/ASR</code> 声音克隆核字、<code>MiniMax-Music3</code> 无损音乐、远程 WSL/Linux 按需零常驻 <code>MiniMax-H3</code> 音画生图生视频与 PEP 723 脚本沙箱，收拢进一个原生 <code>Mira.app</code> + Web 工作台 + 多模态 CLI 里。
+  不重造推理引擎，只做零热路径税的薄控制面：把本机 <code>Splash 1.8.2</code> 百 tok/s 对话与 1M 长上下文（支持 <code>nvfp4</code> KV 与实时 Energy Mode）、<code>Qwen3-TTS/ASR</code> 多风格声音克隆核字、<code>MiniMax-Music3</code> 无损音乐、远程 WSL/Linux 按需零常驻 <code>MiniMax-H3</code> 音画生图生视频与 PEP 723 脚本沙箱，收拢进一个原生 <code>Mira.app</code> + Web 工作台 + 多模态 CLI / MCP 里。
 </p>
 
 <p align="center">
@@ -46,7 +46,7 @@
 
 | **234–285 tok/s** · 1M 上下文直连 | **298 MiB** · WSL 闲置零常驻显存 | **RTF 0.52** · 声音克隆 + ASR 核字 | **100% 本地优先** · MIT 开源零订阅 |
 | :---: | :---: | :---: | :---: |
-| Splash 1.7.8 + DFlash2，p50 TTFT 31–72 ms | Idle-TTL 自动卸载，不抢日常桌面与游戏显存 | Qwen3-TTS + Qwen3-ASR + MiniMax-Music3 FLAC | 默认仅绑 `127.0.0.1`，零遥测上报 |
+| Splash 1.8.2 + Inco DFlash2 + `nvfp4` KV，p50 TTFT 31–72 ms | Idle-TTL 自动卸载，不抢日常桌面与游戏显存 | Qwen3-TTS 多风格克隆 + Qwen3-ASR + MiniMax-Music3 FLAC | 默认仅绑 `127.0.0.1`，零遥测上报 |
 
 ---
 
@@ -97,14 +97,19 @@ mira diagnose && mira serve
 
 ```sh
 mira serve [--host 127.0.0.1] [--port 8003]              # 启动 Rust 控制面与内置 Web Studio
-mira diagnose [--json]                                   # 检查工具链、Splash、配置与节点连通性
+mira diagnose [--fix] [--network] [--json]               # 检查工具链、Splash、配置与节点连通性并自愈
+mira daemon [install | uninstall | status | logs [-f]]   # 管理 macOS LaunchAgent 后台守护进程
+mira mcp                                                 # 原生 stdio MCP JSON-RPC 服务端（14 项多模态工具）
 mira status [--json]                                     # 实时多节点遥测与模型热驻状态
+mira gpu-share [50..100] [--json]                        # 查看或实时调整 Splash Energy Mode GPU 占比（100/75/50）
 mira chat "<prompt>" [--model ...] [--image FILE]        # 本机 Splash 或可选云端 VLM 对话/识图
-mira image "<prompt>" [--ref A.png --ref B.png] [-o OUT] # 文生图与高保真多图参考编辑 (<Picture 1..9>)
+mira char [list | show | save | anchor | delete]         # 管理角色一致性档案与 1024×1024 头部锚点
+mira image "<prompt>" [--char ID] [--pose-ref IMG] [-o]  # 文生图、角色一致与高保真多图参考编辑 (<Picture 1..9>)
 mira video "<prompt>" [--ref IMG] [--from-last-frame MP4]# 音画同步视频生成、I2V 续镜与 Ref2V 角色一致
-mira music "<style>" [--lyrics-file ...] [-o OUT.flac]   # 本机 MLX 音乐生成与 FLAC/MP3/M4A/WAV 导出
-mira tts "<text>" [--voice NAME] [--verify-asr] [-o OUT] # 声音克隆/预设配音 + ASR 逐字校验
+mira music "<style>" [--lyrics-file ...] [-o OUT.flac]   # 本机 MiniMax-Music3 MLX 音乐与 FLAC/MP3/M4A/WAV 导出
+mira tts "<text>" [--voice NAME] [--style ID] [--verify-asr] -o OUT # 多风格声音克隆/预设配音 + ASR 逐字校验
 mira asr <media_file> [--srt] [-o OUT]                   # 本地音视频转写与 SRT 字幕导出
+mira jobs [list | get | wait | cancel | fetch]           # 管理异步生成任务与远程产物恢复拉取
 mira enhance "<prompt>" [--modality image|video]         # 调用热驻本机 LLM 扩写生图/生视频提示词
 mira nodes [list | probe <id>]                           # 管理并探测本机/SSH/弹性云端算力节点
 mira models [list | add | delete]                        # 统一模型目录管理与 ModelScope 优先后台拉取
@@ -122,7 +127,7 @@ mira update [--json]                                     # 检查 GitHub Release
 
 ### 01 · 极薄 Rust 控制面 + Apple Silicon 自适应显存仲裁
 - **零热路径税的单二进制核心**：基于 `Rust 2024 + axum + tokio + rusqlite (bundled)`，与 [Lumen](https://github.com/Surfire/Lumen) 同源的工程纪律——流式 LLM/VLM 代理路径零同步子进程、零逐请求磁盘遍历，遥测与账本全异步落盘。
-- **Splash 1.7.8 原生加速**：自动发现 `~/models` 与 HuggingFace 缓存中的量化权重并匹配 `DFlash2` 投机解码草稿模型，支持原生 **1M 上下文**、M5 自适应 `--activations/--weights auto` 以及跨会话 **SSD 持久化 KV 缓存**（多轮对话缓存复用率实测达 **96.7%**）。
+- **Splash 1.8.2 原生加速与 Energy Mode**：自动发现 `~/models` 与 HuggingFace 缓存中的量化权重（含 `Qwen4-35B-A3B`、`Qwen3.8-Flash-Next` 等家族），优先匹配官方 `incoai/Qwen4-35B-A3B-DFlash2` 草稿（兼容回退 `RadixArk`）；支持原生 **1M 上下文**、Qwen4 专属 **`--kv-format nvfp4`**（1.71× KV 容量）与 `bf16` 默认激活值、跨会话 **SSD 持久化 KV 缓存**，以及通过 `mira gpu-share` / macOS 设置页 / Web 模型中心实时切换 `100% / 75% / 50%` 节能降噪档位。
 - **确定性 `Arbiter` 状态机**：统一管理 `max_hot` LRU 热驻上限、`pinned_models` 常驻锁保护（重启持久化）、在途请求防驱逐（绝不打断正在生成的流）、`POST /v1/memory/release` 秒级释放权重与空闲自动回收。
 
 ### 02 · 远程 WSL / Linux CUDA 零常驻按需算力节点
@@ -131,7 +136,7 @@ mira update [--json]                                     # 检查 GitHub Release
 - **可编程工作流与可选云端弹性网关**：除内置预设外，Agent 与开发者可通过 `mira run --node wsl script.py` 直接提交任意 PEP 723 Python CUDA 管线（受控 LRU 缓存、ModelScope/HF-Mirror 镜像优先、实时 `MIRA_PROGRESS` 进度条）；如需临时大显存，还可选配通用的本地 Colab HTTP Gate（按需唤醒、闲置自动停机、显式指定才触发，绝不静默消耗额度）。
 
 ### 03 · Apple Silicon 本地声音克隆、ASR 核字与无损音乐工坊
-- **声音克隆 + ASR 自动复听**：隔离运行 `Qwen3-TTS`（支持个人参考音色克隆与内置 CustomVoice 预设，RTF **~0.52**）与 `Qwen3-ASR`；开启 `--verify-asr` 后自动回听合成音频并输出字符级 Diff 差异，配合 EBU R128 响度归一化，保证长旁白零吞字错字。
+- **多风格声音克隆 + ASR 自动复听**：隔离单常驻 MLX 线程运行 `Qwen3-TTS`（支持多风格参考音色克隆、韵律参数调节与内置 CustomVoice 预设，RTF **~0.41–0.52**）与 `Qwen3-ASR`；开启 `--verify-asr` 后自动回听合成音频并输出字符级 Diff 差异，配合 EBU R128 响度归一化与独立滚动日志（`voice-{tts,asr}.log`），保证长旁白稳定零吞字错字。
 - **本地音视频转写**：拖入 `wav / mp3 / m4a / mp4 / mov` 一键生成纯文本与精准时间轴 `.srt` 字幕，100% 离线执行。
 - **Apple Silicon 原生音乐创作**：内置 `MiniMax-Music3` MLX 运行时，支持内置本地 LLM 一键「AI 作曲写词」（生成 `[Intro]/[Verse]/[Chorus]/[Bridge]/[Outro]` 结构化歌词与曲风提示），支持纯音乐与多语种人声，并按需懒缓存导出 **无损 FLAC**、`MP3 320k`、`M4A 256k` 或原始 `WAV`。
 
@@ -190,7 +195,7 @@ flowchart LR
     end
 
     subgraph Nodes["多节点隔离执行层"]
-        Mac["Node A: Apple Silicon Mac (Splash 1.7.8 / Qwen3-TTS & ASR / MiniMax-Music3 MLX)"]
+        Mac["Node A: Apple Silicon Mac (Splash 1.8.2 / Qwen3-TTS & ASR / MiniMax-Music3 MLX)"]
         WSL["Node B: WSL / Linux CUDA (SSH + uv PEP 723 + Idle-TTL ComfyUI-GGUF)"]
         Cloud["Node C: 可选弹性云端 GPU (通用 Colab HTTP Gate)"]
     end
@@ -211,7 +216,7 @@ flowchart LR
 
 | 工作负载 | 模型与引擎配置 | 实测指标 | 显存 / 缓存表现 |
 | :--- | :--- | :--- | :--- |
-| **本地 LLM 流式对话** | `Qwen4-35B-A3B-4bit`（`Splash 1.7.8` + `DFlash2`） | 解码均速 **~234–285 tok/s** · 预填充 **~2,238–3,264 tok/s** · p50 TTFT **31–72 ms** | 原生 **1M 上下文** · SSD KV 缓存多轮复用 **96.7%** |
+| **本地 LLM 流式对话** | `Qwen4-35B-A3B-4bit`（`Splash 1.8.2` + `Inco DFlash2` + `nvfp4` KV） | 解码均速 **~204–285 tok/s** · 预填充 **~2,238–3,264 tok/s** · p50 TTFT **31–72 ms** | 原生 **1M 上下文** · `nvfp4` KV 容量 **3.17M tokens** · 支持实时 `gpu-share` 降噪 |
 | **WSL 文生图 / 多图编辑** | `MiniMax-H3-Image`（16 GB `Q4_K_M` + SageAttention + Plato's Key） | `1024×1024` 6 步热态 **~27–30s**（冷启动 **~70–85s**） | 超过 Idle-TTL 后自动释放回 **298 MiB** 空闲显存 |
 | **WSL 音画同步视频** | `MiniMax-H3-Video`（16 GB `Q4_K_M` + 8 步 Turbo LoRA） | `832×480` 24fps 3 秒（含 **32 kHz 立体声**）**~81–100s** | 进程组级清理，任务结束归零不留孤儿显存 |
 | **本地语音合成与克隆** | `Qwen3-TTS` 1.7B 8-bit（Apple M5 Max MLX） | **RTF ~0.52**（约 2× 快于实时语速） | 闲置自动卸载，支持 Qwen3-ASR 同步复听核字 |
@@ -237,9 +242,9 @@ Mira 把本地隐私隔离与算力边界直接落实为代码和 CI 门禁，�
 # 1. 编译 Rust 核心二进制
 cargo build --release --locked
 
-# 2. 打包原生 macOS 菜单栏应用与桌面小组件（生成 target/Mira.app）
-bash scripts/build-macos-app.sh
-open target/Mira.app
+# 2. 打包原生 macOS 菜单栏应用与桌面小组件（生成 dist/Mira.app）
+MIRA_EMBED_DAEMON=1 bash scripts/build-macos-app.sh
+open dist/Mira.app
 ```
 
 ### 本地质量与隐私验证门禁
@@ -250,6 +255,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
+python3 -B scripts/check-release-readiness.py
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```
 

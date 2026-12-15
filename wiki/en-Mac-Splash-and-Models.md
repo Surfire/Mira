@@ -6,7 +6,7 @@ On Apple Silicon, Mira acts as a zero-hot-path-tax control plane orchestrating i
 
 ---
 
-## 1. Adaptive Model Discovery & Splash 1.7.8
+## 1. Adaptive Model Discovery & Splash 1.8.2
 
 Instead of maintaining fragile manual model registries, Mira treats your local disk plus each engine's live `/status` endpoint as the single source of truth:
 
@@ -20,12 +20,17 @@ default_model = "incoai/Qwen4-35B-A3B-Splash"
 max_hot = 2
 idle_release = "10m"
 pinned_models = ["incoai/Qwen4-35B-A3B-Splash"]
+# Optional Splash 1.8+ tuning (100% backward-compatible with Splash 1.7.x):
+# kv_format = "nvfp4"   # Applied strictly to Qwen4-35B-A3B (~1.71x KV capacity)
+# activations = "bf16"  # Override default activations (Qwen4 respects Splash 1.8.2 bf16 default)
+# gpu_share = 100       # Live Energy Mode throttling (50..=100)
 ```
 
-### How Discovery Works
-- Mira automatically scans `models_root`, `~/.cache/huggingface/hub`, and Splash 1.7.8's native `~/Library/Application Support/Splash/models` directory for valid `config.json`, `tokenizer.json`, `tokenizer_config.json`, and non-empty `.safetensors` / `.gguf` weights.
-- When a matching **DFlash2 speculative draft snapshot** is present in `hf_cache` (e.g., `Qwen4-35B-A3B`, `Qwen3.8-27B`, `Qwen3.6-35B-A3B`), Mira attaches it automatically alongside `--activations auto --weights auto` and **persistent SSD KV caching**; models without a local draft still launch cleanly without being skipped.
-- On Apple M5 Max (128 GB unified memory), `Qwen4-35B-A3B-4bit` + `DFlash2` achieves **~234–285 tok/s** average decode, **~2,238–3,264 tok/s** prefill, **31–72 ms** p50 TTFT, **1M native context**, and **96.7%** multi-turn KV cache reuse.
+### Discovery & Splash 1.8.2 Acceleration
+- Mira automatically scans `models_root`, `~/.cache/huggingface/hub`, and Splash's native `~/Library/Application Support/Splash/models` directory for valid `config.json`, `tokenizer.json`, `tokenizer_config.json`, and non-empty `.safetensors` / `.gguf` weights (covering `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, `Flint`, and `Inkling-2-Mini`).
+- **Official Inco DFlash2 Draft Priority**: For `Qwen4-35B-A3B`, Mira prefers `incoai/Qwen4-35B-A3B-DFlash2` across all HF caches before falling back to `RadixArk/Qwen4-35B-A3B-Dflash2`, alongside **persistent SSD KV caching**; models without a local draft still launch cleanly.
+- **Live Energy Mode (`gpu-share`)**: Switch between **100% Full**, **75% Balanced**, and **50% Quiet** via `mira gpu-share`, macOS `Mira.app` Settings, or Web Studio's Model Center—forwarded live to running Splash 1.8+ servers (`POST /v1/gpu-share`) and persisted atomically to `mira.toml`.
+- On Apple M5 Max (128 GB unified memory), `Qwen4-35B-A3B-4bit` + `Splash 1.8.2` + `Inco DFlash2` + `nvfp4` KV supports **1M native context**, **3.17M-token** KV capacity, **204–285 tok/s** decode, and **31–72 ms** p50 TTFT.
 
 ---
 
@@ -51,7 +56,7 @@ python_bin = "~/.local/share/mira/venvs/tts/bin/python"
 clone_model_dir = "~/models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit"
 custom_voice_model_dir = "~/models/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit"
 idle_unload = "10m"
-default_temperature = 0.55
+default_temperature = 0.78
 
 [voice.asr]
 enabled = false                         # Enable after preparing your local Python venv
@@ -60,13 +65,13 @@ model_id = "~/models/mlx-community/Qwen3-ASR-1.7B-4bit"
 idle_unload = "10m"
 ```
 
-### Voice Cloning & Automatic Diff Check
-- Place clean 5–15s reference audio clips (`.wav` + matching transcript `.txt`) in `~/.local/share/mira/voices/` (strictly local, never committed or uploaded).
-- Select the voice in Web Studio or via CLI with `--verify-asr`:
+### Multi-Style Voice Cloning & Automatic Diff Check
+- Record directly in Web Studio (**Voice → Voice Profiles**, local loopback mic capture) or upload clean 5–15s reference clips to create multi-style voices (`natural`, `warm`, `enthusiastic`, etc.) stored strictly locally under `~/.local/share/mira/voices/`.
+- Both TTS and ASR workers pin all MLX calls to a single persistent worker thread with rotating logs under `~/.local/share/mira/logs/voice-{tts,asr}.log`. Synthesize with style selection and `--verify-asr`:
   ```sh
-  mira tts "Welcome to Mira local AI hub" --voice narrator --verify-asr -o ./hello.wav
+  mira tts "Welcome to Mira local AI hub" --voice narrator --style natural --verify-asr -o ./hello.wav
   ```
-- On Apple M5 Max, `Qwen3-TTS` 1.7B 8-bit runs at **RTF ~0.52** (~2× faster than real time). When `--verify-asr` is enabled, `Qwen3-ASR` automatically verifies the output and highlights any character-level discrepancies alongside EBU R128 loudness normalization.
+- On Apple M5 Max, `Qwen3-TTS` 1.7B 8-bit runs at **RTF ~0.41–0.52**. With `--verify-asr`, `Qwen3-ASR` verifies each candidate automatically, highlights character-level diffs, selects the best verified winner, and applies EBU R128 loudness normalization.
 
 ---
 

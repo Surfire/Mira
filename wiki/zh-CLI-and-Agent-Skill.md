@@ -51,19 +51,24 @@ mira video "<Picture 1> 女主角与 <Picture 2> 男主角在河畔散步，自�
 mira music "warm lo-fi acoustic guitar, gentle rain, cozy night" --instrumental --duration 30 -o ./lofi.flac
 mira music "温柔民谣女声，傍晚微风与木吉他" --lyrics-file ./lyrics.txt --duration 60 -o ./song.flac
 
-# 声音克隆配音 + Qwen3-ASR 自动复听核字
+# 声音克隆多风格配音 + Qwen3-ASR 自动复听核字
 mira tts --list-voices
-mira tts "欢迎使用 Mira 多节点本地算力中枢" --voice narrator --verify-asr -o ./hello.wav
+mira tts "欢迎使用 Mira 多节点本地算力中枢" --voice narrator --style natural --verify-asr -o ./hello.wav
 
 # 本地音视频转写与 SRT 字幕导出
 mira asr ./recording.mp3 --language Chinese -o ./transcript.txt
 mira asr ./video.mp4 --srt -o ./video.srt
 ```
 
-### 5. 提示词扩写、异步队列与模型管理
+### 5. 节能模式、角色档案、异步任务与模型管理
 ```sh
+mira gpu-share                                           # 查看当前 Splash GPU 占比（50-100%）
+mira gpu-share 75                                        # 实时切换节能模式（100 满血 / 75 均衡 / 50 静音）
+mira char anchor alice --from ./raw.jpg --crop upper -o ./alice_head.png
+mira char save alice --face ./alice_head.png --constraint "approx 168cm, slim build"
 mira enhance "雨夜东京街头" --modality video --target-model wsl/minimax-h3-video
 mira image "minimalist architectural study" --no-wait --json
+mira jobs list --modality image                          # 查看/等待/取消/补拉异步任务
 mira models list
 mira models add --node mac_local --modality music mlx-community/MiniMax-Music3-4bit --download
 ```
@@ -110,16 +115,18 @@ Mira 会自动注入 `MIRA_OUT_DIR`、`MIRA_MODEL_CACHE`、`HF_HOME`、`MODELSCO
 | `POST /v1/audio/music` | 本地 MLX 音乐生成 |
 | `POST /v1/workflows/run` | 提交 PEP 723 Python CUDA 工作流 |
 | `GET /api/overview` / `/api/overview/charts` | 三节点实时遥测与趋势图表数据 |
+| `GET/POST /api/llm/gpu-share` | 查询或实时调整本机 Splash Energy Mode GPU 占比（`50..=100`）并落盘 |
 | `GET/POST/DELETE /api/catalog` | 统一模型目录查询、添加与安全删除 |
 
 ---
 
-## 四、一键安装 Agent Skill
+## 四、原生 `mira mcp` 服务与一键安装 Agent Skill
 
-执行以下命令即可将内置的 `skills/mira/SKILL.md` 安装到你的 Coding Agent 环境：
+Mira 内置零依赖 stdio **MCP（2024-11-05）** 服务端，直接向 Claude Desktop、Cursor、Codex 与 Antigravity 暴露 **14 项多模态工具**（含 `mira_status`、`mira_models`、`mira_nodes`、`mira_chat`、`mira_enhance`、`mira_image`、`mira_characters`、`mira_video`、`mira_music`、`mira_tts`、`mira_asr`、`mira_colab_control`、`mira_run_workflow`、`mira_jobs`）：
 
 ```sh
-mira skill install --target auto   # 自动探测 Pi / Agents / Claude / Codex
+mira mcp                           # 启动 stdio MCP JSON-RPC 服务端
+mira skill install --target auto   # 自动探测并安装至 Pi / Agents / Claude / Codex
 mira skill show                    # 在终端预览内置 SKILL.md 内容
 ```
 

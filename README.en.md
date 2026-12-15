@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Personal Multi-Node, Multimodal Local AI Hub — a thin Rust control plane unifying Apple Silicon and ephemeral zero-resident CUDA GPUs.</strong><br>
-  Never reimplement inference engines; orchestrate the best ones with zero hot-path tax. Unify local <code>Splash 1.7.8</code> 250+ tok/s 1M-context chat, <code>Qwen3-TTS/ASR</code> voice cloning with auto-verification, <code>MiniMax-Music3</code> lossless FLAC music, ephemeral WSL/Linux <code>MiniMax-H3</code> image/video generation, and PEP 723 CUDA workflows inside one native <code>Mira.app</code>, Web Studio, and multimodal CLI.
+  Never reimplement inference engines; orchestrate the best ones with zero hot-path tax. Unify local <code>Splash 1.8.2</code> 250+ tok/s 1M-context chat (<code>nvfp4</code> KV &amp; live Energy Mode), <code>Qwen3-TTS/ASR</code> multi-style voice cloning with auto-verification, <code>MiniMax-Music3</code> lossless FLAC music, ephemeral WSL/Linux <code>MiniMax-H3</code> image/video generation, and PEP 723 CUDA workflows inside one native <code>Mira.app</code>, Web Studio, and multimodal CLI / MCP server.
 </p>
 
 <p align="center">
@@ -46,7 +46,7 @@
 
 | **234–285 tok/s** · Native 1M Context | **298 MiB** · Zero-Resident WSL VRAM | **RTF 0.52** · Voice Clone + ASR Diff | **100% Local-First** · MIT Open Source |
 | :---: | :---: | :---: | :---: |
-| Splash 1.7.8 + DFlash2, p50 TTFT 31–72 ms | Idle-TTL teardown keeps desktop/gaming GPU free | Qwen3-TTS + Qwen3-ASR + MiniMax-Music3 FLAC | Loopback `127.0.0.1` default, zero telemetry |
+| Splash 1.8.2 + Inco DFlash2 + `nvfp4` KV, p50 TTFT 31–72 ms | Idle-TTL teardown keeps desktop/gaming GPU free | Multi-style Qwen3-TTS + Qwen3-ASR + MiniMax-Music3 FLAC | Loopback `127.0.0.1` default, zero telemetry |
 
 ---
 
@@ -97,14 +97,19 @@ mira diagnose && mira serve
 
 ```sh
 mira serve [--host 127.0.0.1] [--port 8003]              # Start Rust control plane & embedded Web Studio
-mira diagnose [--json]                                   # Check toolchain, Splash, config & node health
+mira diagnose [--fix] [--network] [--json]               # Check toolchain, Splash, config, node health & self-heal
+mira daemon [install | uninstall | status | logs [-f]]   # Manage macOS LaunchAgent background daemon
+mira mcp                                                 # Native stdio MCP JSON-RPC server (14 multimodal tools)
 mira status [--json]                                     # Live multi-node telemetry & model residency
+mira gpu-share [50..100] [--json]                        # Show or set live Splash Energy Mode GPU share (100/75/50)
 mira chat "<prompt>" [--model ...] [--image FILE]        # Local Splash or optional cloud VLM chat/vision
-mira image "<prompt>" [--ref A.png --ref B.png] [-o OUT] # T2I and high-fidelity multi-ref editing (<Picture 1..9>)
+mira char [list | show | save | anchor | delete]         # Manage character consistency profiles & 1024x1024 anchors
+mira image "<prompt>" [--char ID] [--pose-ref IMG] [-o]  # T2I, character lock & multi-ref editing (<Picture 1..9>)
 mira video "<prompt>" [--ref IMG] [--from-last-frame MP4]# Synced stereo A/V video, I2V continuation & Ref2V
-mira music "<style>" [--lyrics-file ...] [-o OUT.flac]   # Local MLX music + FLAC/MP3/M4A/WAV export
-mira tts "<text>" [--voice NAME] [--verify-asr] [-o OUT] # Voice clone / preset TTS + ASR verification
+mira music "<style>" [--lyrics-file ...] [-o OUT.flac]   # Local MiniMax-Music3 MLX music + FLAC/MP3/M4A/WAV export
+mira tts "<text>" [--voice NAME] [--style ID] [--verify-asr] -o OUT # Multi-style voice clone/preset TTS + ASR diff
 mira asr <media_file> [--srt] [-o OUT]                   # Local audio/video transcription & SRT export
+mira jobs [list | get | wait | cancel | fetch]           # Manage async jobs & recover remote artifacts
 mira enhance "<prompt>" [--modality image|video]         # Expand image/video prompts via warm local LLM
 mira nodes [list | probe <id>]                           # Manage and probe local/SSH/cloud compute nodes
 mira models [list | add | delete]                        # Unified model catalog & ModelScope-first pulls
@@ -122,7 +127,7 @@ mira update [--json]                                     # Check GitHub Releases
 
 ### 01 · Thin Rust Control Plane + Adaptive Apple Silicon Arbiter
 - **Zero-Hot-Path-Tax Single Binary**: Built on `Rust 2024 + axum + tokio + rusqlite (bundled)` with the same engineering discipline as [Lumen](https://github.com/Surfire/Lumen). The 95% streaming LLM/VLM proxy hot path never runs per-request disk walks or synchronous subprocesses; telemetry and ledger writes stay strictly asynchronous.
-- **Native Splash 1.7.8 Acceleration**: Automatically discovers quantized weights in `~/models` and HuggingFace caches, pairs matching `DFlash2` speculative draft models, enables native **1M context**, M5 adaptive `--activations/--weights auto`, and **persistent SSD KV cache** (achieving **96.7%** multi-turn cache reuse).
+- **Native Splash 1.8.2 Acceleration & Energy Mode**: Automatically discovers quantized weights in `~/models` and HuggingFace caches (including `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`), prefers official `incoai/Qwen4-35B-A3B-DFlash2` drafts (falling back to `RadixArk`), enables native **1M context**, Qwen4-exclusive **`--kv-format nvfp4`** (1.71× KV capacity) with `bf16` default activations, **persistent SSD KV cache**, and live Energy Mode throttling (`100% / 75% / 50%`) via `mira gpu-share`, macOS Settings, or Web Studio.
 - **Deterministic `Arbiter` State Machine**: Enforces `max_hot` LRU residency limits, persistent `pinned_models` protection, strict in-flight request safety (never evicting an active stream), instant `POST /v1/memory/release` weight unloading, and configurable idle reclamation.
 
 ### 02 · Ephemeral Zero-Resident Remote WSL / Linux CUDA Node
@@ -131,7 +136,7 @@ mira update [--json]                                     # Check GitHub Releases
 - **Programmable Workflows & Optional Elastic Cloud Gate**: Submit any custom PEP 723 Python CUDA pipeline via `mira run --node wsl script.py` with LRU-capped model caching, ModelScope/HF-Mirror resolution, and live `MIRA_PROGRESS` updates. Need temporary high-VRAM capacity? Optionally connect a generic local Colab HTTP Gate (explicit opt-in only, automatic idle shutdown, never triggered implicitly).
 
 ### 03 · Local Apple Silicon Voice Cloning, ASR Verification & Lossless Music
-- **Voice Cloning + Automatic ASR Diff**: Runs isolated `Qwen3-TTS` (custom personal voice cloning + built-in CustomVoice presets at **RTF ~0.52**) paired with `Qwen3-ASR`. Enabling `--verify-asr` transcribes the generated speech automatically, highlights character-level diffs, and applies EBU R128 loudness normalization.
+- **Multi-Style Voice Cloning + Automatic ASR Diff**: Runs isolated single-thread MLX `Qwen3-TTS` (multi-style personal voice cloning, prosody controls, and built-in CustomVoice presets at **RTF ~0.41–0.52**) paired with `Qwen3-ASR`. Enabling `--verify-asr` transcribes generated speech automatically, highlights character-level diffs, applies EBU R128 loudness normalization, and logs diagnostics to rotating `voice-{tts,asr}.log` files.
 - **Offline Audio/Video Transcription**: Drop in `wav / mp3 / m4a / mp4 / mov` files for fast local transcription and timestamped `.srt` subtitle export.
 - **Native MLX Music Studio**: Runs `MiniMax-Music3` natively on Apple Silicon with an integrated local-LLM AI Songwriter (`[Intro]/[Verse]/[Chorus]/[Bridge]/[Outro]` lyrics + style prompts), instrumental or vocal tracks, and lazy-cached **lossless FLAC**, `MP3 320k`, `M4A 256k`, or original `WAV` export.
 
@@ -190,7 +195,7 @@ flowchart LR
     end
 
     subgraph Nodes["Isolated Execution Nodes"]
-        Mac["Node A: Apple Silicon Mac (Splash 1.7.8 / Qwen3-TTS & ASR / MiniMax-Music3 MLX)"]
+        Mac["Node A: Apple Silicon Mac (Splash 1.8.2 / Qwen3-TTS & ASR / MiniMax-Music3 MLX)"]
         WSL["Node B: WSL / Linux CUDA (SSH + uv PEP 723 + Idle-TTL ComfyUI-GGUF)"]
         Cloud["Node C: Optional Elastic Cloud GPU (Generic Colab HTTP Gate)"]
     end
@@ -211,7 +216,7 @@ flowchart LR
 
 | Workload | Model & Runtime | Measured Throughput / Latency | Memory & Cache Behavior |
 | :--- | :--- | :--- | :--- |
-| **Local LLM Streaming** | `Qwen4-35B-A3B-4bit` (`Splash 1.7.8` + `DFlash2`) | **~234–285 tok/s** avg decode · **~2,238–3,264 tok/s** prefill · p50 TTFT **31–72 ms** | Native **1M context** · **96.7%** multi-turn SSD KV cache reuse |
+| **Local LLM Streaming** | `Qwen4-35B-A3B-4bit` (`Splash 1.8.2` + `Inco DFlash2` + `nvfp4` KV) | **~204–285 tok/s** avg decode · **~2,238–3,264 tok/s** prefill · p50 TTFT **31–72 ms** | Native **1M context** · **3.17M token** `nvfp4` KV capacity · live `gpu-share` Energy Mode |
 | **WSL Image Gen & Edit** | `MiniMax-H3-Image` (16 GB `Q4_K_M` + SageAttention + Plato's Key) | `1024×1024` 6-step **~27–30s** warm (**~70–85s** cold) | Auto-releases to **298 MiB** idle VRAM after Idle-TTL |
 | **WSL Synced A/V Video** | `MiniMax-H3-Video` (16 GB `Q4_K_M` + 8-step Turbo LoRA) | `832×480` 24fps 3s w/ **32 kHz stereo audio** in **~81–100s** | Process-group teardown guarantees zero orphan GPU memory |
 | **Local Voice Cloning TTS** | `Qwen3-TTS` 1.7B 8-bit (Apple M5 Max MLX) | **RTF ~0.52** (~2× faster than real time) | Auto-unloads when idle; supports live `Qwen3-ASR` verification |
@@ -237,9 +242,9 @@ Mira enforces privacy and operational safety as real engineering boundaries and 
 # 1. Build the Rust control-plane binary
 cargo build --release --locked
 
-# 2. Bundle the native macOS MenuBar app & WidgetKit widgets (outputs target/Mira.app)
-bash scripts/build-macos-app.sh
-open target/Mira.app
+# 2. Bundle the native macOS MenuBar app & WidgetKit widgets (outputs dist/Mira.app)
+MIRA_EMBED_DAEMON=1 bash scripts/build-macos-app.sh
+open dist/Mira.app
 ```
 
 ### Verification Gates
@@ -250,6 +255,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
+python3 -B scripts/check-release-readiness.py
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```
 

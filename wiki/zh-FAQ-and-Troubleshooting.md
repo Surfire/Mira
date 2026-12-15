@@ -36,10 +36,11 @@ Mira 的自动模型发现（`src/discovery.rs`）要求模型目录具备完整
 3. 若需启用 DFlash2 投机解码加速，对应的草稿模型快照位于 `[llm].hf_cache`（默认 `~/.cache/huggingface/hub`）；无草稿权重也能正常发现与运行。
 4. 运行 `mira diagnose --json` 可直接查看被跳过目录的具体原因（`skipped` 字段）。
 
-### Q5：本机内存占用偏高，如何立刻释放？
-- 在 Web Studio「算力与工作流 → 模型中心」点击对应模型的 **释放** 按钮（底层调用 `POST /v1/memory/release` 秒级释放权重）。
-- 调小 `mira.toml` 中的 `max_hot = 1` 或缩短 `idle_release = "5m"`，仅对每日必用主力模型保留 `pinned_models`。
-- 语音引擎可在「语音」页点击 **释放语音内存** 立即卸载 TTS/ASR 权重。
+### Q5：本机内存占用偏高或风扇声较大，如何调整？
+- **即时降噪/省电（Splash 1.8+）**：执行 `mira gpu-share 75`（均衡）或 `mira gpu-share 50`（静音），或在 `Mira.app` 设置页 / Web Studio 模型中心一键切换，无需重启模型。
+- **秒级释放显存**：在 Web Studio「算力与工作流 → 模型中心」点击对应模型的 **释放** 按钮（底层调用 `POST /v1/memory/release` 秒级释放权重）。
+- 调小 `mira.toml` 中的 `max_hot = 1` 或缩短 `idle_release = "5m"`，仅对每日必用主力模型保留 `pinned_models`；Qwen4 模型可开启 `kv_format = "nvfp4"` 扩大 1.71× KV 容量。
+- 语音引擎可在「语音」页点击 **释放语音内存** 立即卸载 TTS/ASR 权重；若需排查语音 Worker 异常，直接查看 `~/.local/share/mira/logs/voice-tts.log` 与 `voice-asr.log`。
 
 ---
 

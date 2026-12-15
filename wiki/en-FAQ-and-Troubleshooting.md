@@ -36,10 +36,11 @@ Adaptive discovery (`src/discovery.rs`) verifies runnable Splash layouts:
 3. For optional DFlash2 speculative decoding, place the matching draft snapshot under `[llm].hf_cache` (default `~/.cache/huggingface/hub`); models without a local draft are still discovered and runnable.
 4. Run `mira diagnose --json` to inspect exact skip reasons for any ignored directory.
 
-### Q5: Unified memory usage looks high—how do I reclaim RAM immediately?
-- In Web Studio (**Nodes & Workflows → Model Center**), click **Release** on any loaded model (invokes `POST /v1/memory/release` for instant weight eviction).
-- Lower `max_hot = 1` or shorten `idle_release = "5m"` in `mira.toml`, keeping only your daily-driver model in `pinned_models`.
-- In the **Voice** tab, click **Unload Voice** to immediately release TTS/ASR memory.
+### Q5: Unified memory looks high or Mac fans are noisy—how do I tune it?
+- **Live quiet / power-saving mode (Splash 1.8+)**: Run `mira gpu-share 75` (Balanced) or `mira gpu-share 50` (Quiet), or toggle Energy Mode in `Mira.app` Settings / Web Studio Model Center without restarting the model.
+- **Instant weight eviction**: In Web Studio (**Nodes & Workflows → Model Center**), click **Release** on any loaded model (invokes `POST /v1/memory/release` for instant weight eviction).
+- Lower `max_hot = 1` or shorten `idle_release = "5m"` in `mira.toml`, keeping only your daily-driver model in `pinned_models`; for Qwen4, set `kv_format = "nvfp4"` for 1.71× KV capacity.
+- In the **Voice** tab, click **Unload Voice** to immediately release TTS/ASR memory. Inspect `~/.local/share/mira/logs/voice-tts.log` and `voice-asr.log` for worker diagnostics.
 
 ---
 

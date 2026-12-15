@@ -53,19 +53,24 @@ mira video "<Picture 1> woman and <Picture 2> man strolling along a sunlit river
 mira music "warm lo-fi acoustic guitar, gentle rain, cozy evening" --instrumental --duration 30 -o ./lofi.flac
 mira music "soft indie folk female vocal, acoustic guitar" --lyrics-file ./lyrics.txt --duration 60 -o ./song.flac
 
-# Voice cloning / preset TTS with Qwen3-ASR auto-verification
+# Multi-style voice cloning / preset TTS with Qwen3-ASR auto-verification
 mira tts --list-voices
-mira tts "Welcome to Mira local multimodal AI hub" --voice narrator --verify-asr -o ./hello.wav
+mira tts "Welcome to Mira local multimodal AI hub" --voice narrator --style natural --verify-asr -o ./hello.wav
 
 # Offline audio/video transcription & SRT subtitles
 mira asr ./recording.mp3 --language English -o ./transcript.txt
 mira asr ./video.mp4 --srt -o ./video.srt
 ```
 
-### 5. Prompt Enhancement, Async Queue & Model Catalog
+### 5. Energy Mode, Character Profiles, Async Jobs & Model Catalog
 ```sh
+mira gpu-share                                           # Show current Splash GPU share (50-100%)
+mira gpu-share 75                                        # Live Energy Mode (100 Full / 75 Balanced / 50 Quiet)
+mira char anchor alice --from ./raw.jpg --crop upper -o ./alice_head.png
+mira char save alice --face ./alice_head.png --constraint "approx 168cm, slim build"
 mira enhance "rainy Tokyo alley at midnight" --modality video --target-model wsl/minimax-h3-video
 mira image "minimalist architectural study" --no-wait --json
+mira jobs list --modality image                          # List, wait, cancel, or recover async jobs
 mira models list
 mira models add --node mac_local --modality music mlx-community/MiniMax-Music3-4bit --download
 ```
@@ -112,15 +117,17 @@ Default base URL: `http://127.0.0.1:8003`. All `/v1/*` routes require `Authoriza
 | `POST /v1/audio/music` | Local Apple Silicon MLX music synthesis |
 | `POST /v1/workflows/run` | Submit PEP 723 Python CUDA workflows |
 | `GET /api/overview` / `/api/overview/charts` | Live multi-node telemetry and chart series |
+| `GET/POST /api/llm/gpu-share` | Get or live-update Splash Energy Mode GPU share (`50..=100`) with atomic persistence |
 | `GET/POST/DELETE /api/catalog` | Unified model catalog inspection, registration, and safe deletion |
 
 ---
 
-## 4. One-Click Agent Skill Installation
+## 4. Native `mira mcp` Server & One-Click Agent Skill
 
-Install Mira's embedded `SKILL.md` into your coding agent workspace with a single command:
+Mira ships a zero-dependency stdio **MCP (2024-11-05)** server exposing **14 multimodal tools** (`mira_status`, `mira_models`, `mira_nodes`, `mira_chat`, `mira_enhance`, `mira_image`, `mira_characters`, `mira_video`, `mira_music`, `mira_tts`, `mira_asr`, `mira_colab_control`, `mira_run_workflow`, and `mira_jobs`) directly to Claude Desktop, Cursor, Codex, and Antigravity:
 
 ```sh
+mira mcp                           # Start stdio MCP JSON-RPC server
 mira skill install --target auto   # Auto-detects Pi, Agents, Claude Code, and Codex
 mira skill show                    # Print embedded SKILL.md to stdout
 ```

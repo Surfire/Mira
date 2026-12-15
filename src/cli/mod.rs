@@ -134,7 +134,7 @@ pub enum Commands {
     },
     /// Generate a video with native stereo audio (defaults to local WSL CUDA MiniMax-H3; pass --node colab only to wake Colab)
     Video(VideoArgs),
-    /// Generate music locally on Apple Silicon MLX (ACE-Step)
+    /// Generate music locally on Apple Silicon MLX (MiniMax-Music3)
     Music(MusicArgs),
     /// Synthesize speech locally via Qwen3-TTS (supports cloned voices and ASR verification)
     Tts(TtsArgs),
