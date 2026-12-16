@@ -347,6 +347,7 @@
   "tab.voice_profiles": "音色角色库",
   "tab.asr": "音视频转写",
   "voice.timbre": "音色",
+  "voice.model": "模型",
   "voice.language": "语言",
   "voice.tts_placeholder": "输入需要配音的旁白或台词...",
   "voice.verify_asr": "ASR 复听核字",

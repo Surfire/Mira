@@ -1296,6 +1296,25 @@ impl VoiceManager {
         let idle_secs = parse_duration_secs(&cfg.voice.tts.idle_unload, 600);
         let clone_dir = expand_tilde(&cfg.voice.tts.clone_model_dir);
         let custom_dir = expand_tilde(&cfg.voice.tts.custom_voice_model_dir);
+        let moss_dir = if cfg.voice.tts.moss_model_dir.trim().is_empty() {
+            PathBuf::new()
+        } else {
+            expand_tilde(&cfg.voice.tts.moss_model_dir)
+        };
+        let moss_ref = if cfg.voice.tts.moss_default_ref_audio.trim().is_empty() {
+            PathBuf::new()
+        } else {
+            expand_tilde(&cfg.voice.tts.moss_default_ref_audio)
+        };
+        let args = build_tts_worker_args(
+            &script,
+            port,
+            &clone_dir,
+            &custom_dir,
+            &moss_dir,
+            &moss_ref,
+            idle_secs,
+        );
 
         let data_dir = expand_tilde(&cfg.storage.data_dir);
         let (stdout_io, stderr_io, log_path) = open_voice_log_stdio(&data_dir, "tts");
@@ -1307,15 +1326,7 @@ impl VoiceManager {
             "starting isolated TTS worker"
         );
         let mut cmd = Command::new(&py);
-        cmd.arg(&script)
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--clone-model-dir")
-            .arg(&clone_dir)
-            .arg("--custom-voice-model-dir")
-            .arg(&custom_dir)
-            .arg("--idle-unload-secs")
-            .arg(idle_secs.to_string())
+        cmd.args(&args)
             .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::null())
             .stdout(stdout_io)
@@ -1515,6 +1526,15 @@ impl VoiceManager {
             });
 
         let cfg = self.cfg_snapshot();
+        let (effective_model, use_moss) =
+            resolve_tts_model_and_is_moss(req.model.as_deref(), &cfg.voice.tts.default_model);
+        if use_moss && cfg.voice.tts.moss_model_dir.trim().is_empty() {
+            return Err(anyhow!(
+                "MOSS-TTS requested via model '{}' but [voice.tts].moss_model_dir is not configured in mira.toml",
+                effective_model
+            ));
+        }
+
         let mut resolved_style_id: Option<String> = None;
         let mut resolved_ref_audio: Option<String> = None;
         let mut resolved_ref_text: String = profile.ref_text.clone().unwrap_or_default();
@@ -1585,6 +1605,23 @@ impl VoiceManager {
             }
         }
 
+        if use_moss
+            && resolved_ref_audio.is_none()
+            && !cfg.voice.tts.moss_default_ref_audio.trim().is_empty()
+        {
+            resolved_ref_audio = Some(
+                expand_tilde(&cfg.voice.tts.moss_default_ref_audio)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+
+        let worker_mode = if use_moss {
+            "moss".to_string()
+        } else {
+            profile.mode.clone()
+        };
+
         let tts_port = self.ensure_tts_worker().await?;
         let job_id = format!("tts-{}", &Uuid::new_v4().to_string()[..8]);
         let job_dir = expand_tilde(&cfg.storage.outputs_dir).join(&job_id);
@@ -1602,10 +1639,15 @@ impl VoiceManager {
             .temperature
             .or(style_temp)
             .or(profile.default_temperature)
-            .unwrap_or(cfg.voice.tts.default_temperature);
+            .unwrap_or(if use_moss {
+                0.8
+            } else {
+                cfg.voice.tts.default_temperature
+            });
         let top_p = req.top_p.or(style_top_p);
         let top_k = req.top_k.or(style_top_k);
         let repetition_penalty = req.repetition_penalty.or(style_rep_pen);
+        let default_max_tokens = if use_moss { 375 } else { 1400 };
 
         let mut candidates: Vec<SpeechCandidate> = Vec::with_capacity(max_attempts);
         // Skip per-candidate loudnorm during ASR verification retries; normalize only the winner once.
@@ -1615,14 +1657,14 @@ impl VoiceManager {
             let out_path = job_dir.join(format!("attempt_{attempt}.wav"));
             let mut payload = serde_json::json!({
                 "text": text,
-                "mode": profile.mode,
+                "mode": worker_mode,
                 "ref_audio": resolved_ref_audio,
                 "ref_text": resolved_ref_text,
                 "speaker": profile.id,
                 "instruct": req.instruct,
                 "language": req.language,
                 "temperature": temp,
-                "max_tokens": req.max_tokens.unwrap_or(1400),
+                "max_tokens": req.max_tokens.unwrap_or(default_max_tokens),
                 "seed": base_seed + (attempt as i64) * 37,
                 "loudnorm": attempt_loudnorm,
                 "output_path": out_path.to_string_lossy(),
@@ -1771,12 +1813,18 @@ impl VoiceManager {
             None => String::new(),
         };
 
+        let ledger_model = if use_moss {
+            format!("{effective_model}:{}", profile.id)
+        } else {
+            format!("qwen3-tts:{}:{}", profile.mode, profile.id)
+        };
+
         self.ledger
             .record_job(JobRecord {
                 id: job_id.clone(),
                 modality: "tts".to_string(),
                 node: "mac_local".to_string(),
-                model: format!("qwen3-tts:{}:{}", profile.mode, profile.id),
+                model: ledger_model,
                 status: "succeeded".to_string(),
                 created_at,
                 finished_at: Some(Utc::now().to_rfc3339()),
@@ -1808,7 +1856,7 @@ impl VoiceManager {
         Ok(SpeechResult {
             job_id,
             voice: profile.id,
-            mode: profile.mode,
+            mode: worker_mode,
             style: resolved_style_id,
             artifact_url,
             artifact_path: final_path,
@@ -2761,6 +2809,55 @@ async fn apply_ffmpeg_loudnorm(input: &Path, output: &Path, sample_rate: u32) ->
         ));
     }
     Ok(())
+}
+
+fn resolve_tts_model_and_is_moss(
+    req_model: Option<&str>,
+    cfg_default_model: &str,
+) -> (String, bool) {
+    let explicit = req_model.map(str::trim).filter(|m| {
+        !m.is_empty() && !m.eq_ignore_ascii_case("default") && !m.eq_ignore_ascii_case("auto")
+    });
+    let effective = explicit
+        .or_else(|| {
+            let trimmed = cfg_default_model.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .unwrap_or("qwen3-tts");
+    let lower = effective.to_ascii_lowercase();
+    let is_moss = lower.starts_with("moss");
+    (effective.to_string(), is_moss)
+}
+
+fn build_tts_worker_args(
+    script: &Path,
+    port: u16,
+    clone_dir: &Path,
+    custom_dir: &Path,
+    moss_dir: &Path,
+    moss_default_ref_audio: &Path,
+    idle_unload_secs: u64,
+) -> Vec<String> {
+    let mut args = vec![
+        script.to_string_lossy().into_owned(),
+        "--port".to_string(),
+        port.to_string(),
+        "--clone-model-dir".to_string(),
+        clone_dir.to_string_lossy().into_owned(),
+        "--custom-voice-model-dir".to_string(),
+        custom_dir.to_string_lossy().into_owned(),
+        "--idle-unload-secs".to_string(),
+        idle_unload_secs.to_string(),
+    ];
+    if !moss_dir.as_os_str().is_empty() {
+        args.push("--moss-model-dir".to_string());
+        args.push(moss_dir.to_string_lossy().into_owned());
+    }
+    if !moss_default_ref_audio.as_os_str().is_empty() {
+        args.push("--moss-default-ref-audio".to_string());
+        args.push(moss_default_ref_audio.to_string_lossy().into_owned());
+    }
+    args
 }
 
 fn build_asr_worker_args(
@@ -4016,6 +4113,159 @@ mod tests {
         assert!(asr_log.contains("[fake-worker] stdout line"));
         assert!(asr_log.contains("[fake-worker] stderr line"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tts_worker_args_and_moss_model_routing() {
+        let args = build_tts_worker_args(
+            Path::new("/tmp/tts_worker.py"),
+            55889,
+            Path::new("/models/clone"),
+            Path::new("/models/custom"),
+            Path::new("/models/MOSS-TTS-Nano-100M"),
+            Path::new("/voices/vivian_ref.wav"),
+            600,
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--moss-model-dir", "/models/MOSS-TTS-Nano-100M"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--moss-default-ref-audio", "/voices/vivian_ref.wav"])
+        );
+
+        assert_eq!(
+            resolve_tts_model_and_is_moss(None, "qwen3-tts"),
+            ("qwen3-tts".to_string(), false)
+        );
+        assert_eq!(
+            resolve_tts_model_and_is_moss(Some("moss-tts-nano"), "qwen3-tts"),
+            ("moss-tts-nano".to_string(), true)
+        );
+        assert_eq!(
+            resolve_tts_model_and_is_moss(Some("auto"), "moss-tts-nano"),
+            ("moss-tts-nano".to_string(), true)
+        );
+        assert_eq!(
+            resolve_tts_model_and_is_moss(Some("qwen3-tts"), "moss-tts-nano"),
+            ("qwen3-tts".to_string(), false)
+        );
+    }
+
+    #[tokio::test]
+    async fn synthesize_routes_moss_model_and_requires_moss_dir() {
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let captured: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        let tts_app = Router::new().route(
+            "/synthesize",
+            post(move |Json(payload): Json<serde_json::Value>| {
+                let captured = Arc::clone(&captured_clone);
+                async move {
+                    if let Some(out) = payload.get("output_path").and_then(|v| v.as_str()) {
+                        let wav = build_pcm16_wav_bytes(48000, 1, &vec![0_i16; 4800]);
+                        fs::write(out, wav).unwrap();
+                    }
+                    captured.lock().unwrap().push(payload);
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "duration_sec": 0.1,
+                        "rtf": 0.08,
+                        "sample_rate": 48000
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, tts_app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mira-voice-moss-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let ref_wav = dir.join("vivian_ref.wav");
+        fs::write(
+            &ref_wav,
+            build_pcm16_wav_bytes(24000, 1, &vec![0_i16; 2400]),
+        )
+        .unwrap();
+
+        let mut cfg = MiraConfig::default();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.voices_dir = dir.join("voices").to_string_lossy().into_owned();
+        cfg.voice.tts.enabled = true;
+
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let cfg_arc = Arc::new(RwLock::new(cfg));
+        let vm = VoiceManager::new(Arc::clone(&cfg_arc), Arc::clone(&ledger));
+        vm.attach_external_workers_for_test(port, port).await;
+
+        // Missing moss_model_dir -> rejected clearly before hitting worker
+        let missing_err = vm
+            .synthesize(SpeechRequest {
+                input: "测试 MOSS 路由".into(),
+                voice: "Vivian".into(),
+                model: Some("moss-tts-nano".into()),
+                language: "chinese".into(),
+                style: None,
+                temperature: None,
+                top_p: None,
+                top_k: None,
+                repetition_penalty: None,
+                max_tokens: None,
+                seed: Some(7),
+                instruct: None,
+                loudnorm: false,
+                verify_asr: false,
+                max_retries: 0,
+                min_similarity: 0.88,
+            })
+            .await
+            .unwrap_err();
+        assert!(missing_err.to_string().contains("moss_model_dir"));
+
+        // Configure moss_model_dir + moss_default_ref_audio -> routes mode="moss"
+        {
+            let mut guard = cfg_arc.write().unwrap();
+            guard.voice.tts.moss_model_dir = dir.join("moss-model").to_string_lossy().into_owned();
+            guard.voice.tts.moss_default_ref_audio = ref_wav.to_string_lossy().into_owned();
+        }
+        let res = vm
+            .synthesize(SpeechRequest {
+                input: "测试 MOSS 路由成功".into(),
+                voice: "Vivian".into(),
+                model: Some("moss-tts-nano".into()),
+                language: "chinese".into(),
+                style: None,
+                temperature: None,
+                top_p: None,
+                top_k: None,
+                repetition_penalty: None,
+                max_tokens: None,
+                seed: Some(7),
+                instruct: None,
+                loudnorm: false,
+                verify_asr: false,
+                max_retries: 0,
+                min_similarity: 0.88,
+            })
+            .await
+            .unwrap();
+        assert_eq!(res.mode, "moss");
+
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["mode"], "moss");
+        assert_eq!(sent[0]["ref_audio"], ref_wav.to_string_lossy().as_ref());
+        assert_eq!(sent[0]["max_tokens"], 375);
+
+        srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

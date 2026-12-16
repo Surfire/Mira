@@ -100,6 +100,12 @@ pub struct TtsConfig {
     pub clone_model_dir: String,
     #[serde(default)]
     pub custom_voice_model_dir: String,
+    #[serde(default)]
+    pub moss_model_dir: String,
+    #[serde(default)]
+    pub moss_default_ref_audio: String,
+    #[serde(default = "default_tts_model")]
+    pub default_model: String,
     #[serde(default = "default_idle_release")]
     pub idle_unload: String,
     #[serde(default = "default_tts_temperature")]
@@ -113,6 +119,9 @@ impl Default for TtsConfig {
             python_bin: String::new(),
             clone_model_dir: String::new(),
             custom_voice_model_dir: String::new(),
+            moss_model_dir: String::new(),
+            moss_default_ref_audio: String::new(),
+            default_model: default_tts_model(),
             idle_unload: default_idle_release(),
             default_temperature: default_tts_temperature(),
         }
@@ -259,6 +268,10 @@ fn default_scan_ttl_secs() -> u64 {
 
 fn default_tts_temperature() -> f32 {
     0.78
+}
+
+fn default_tts_model() -> String {
+    "qwen3-tts".to_string()
 }
 
 impl Default for ServerConfig {
@@ -612,6 +625,9 @@ mod tests {
         assert_eq!(cfg.llm.engine, "splash");
         assert_eq!(cfg.llm.hf_cache, "~/.cache/huggingface/hub");
         assert!((cfg.voice.tts.default_temperature - 0.78).abs() < 1e-6);
+        assert_eq!(cfg.voice.tts.default_model, "qwen3-tts");
+        assert!(cfg.voice.tts.moss_model_dir.is_empty());
+        assert!(cfg.voice.tts.moss_default_ref_audio.is_empty());
     }
 
     #[test]

@@ -142,6 +142,8 @@ let droppedAsrFile = null;
 let voicePromptCards = FALLBACK_PROMPT_CARDS.slice();
 let ttsDefaultTemp = 0.78;
 let ttsTempTouched = false;
+let ttsModelTouched = false;
+let ttsMossEnabled = false;
 let selectedTtsStyleId = null;
 let selectedProfileId = null;
 let captureMode = "record";
@@ -479,7 +481,8 @@ function syncTtsVoiceControls({ applyParams = false, syncLanguage = false } = {}
 
   if (voice.mode === "custom") {
     styleBar.classList.add("hidden");
-    instructRow.classList.remove("hidden");
+    const isMoss = ttsMossEnabled && String($("tts-model")?.value || "").toLowerCase().startsWith("moss");
+    instructRow.classList.toggle("hidden", isMoss);
     selectedTtsStyleId = null;
     syncInstructChipHighlight();
     return;
@@ -565,6 +568,18 @@ export async function refreshVoices({ selectVoiceId = null, selectProfile = null
         syncExpressivenessHighlight();
       }
     }
+    ttsMossEnabled = Boolean(data.moss_enabled);
+    const modelWrap = $("tts-model-wrap");
+    const modelSel = $("tts-model");
+    if (modelWrap && modelSel) {
+      modelWrap.classList.toggle("hidden", !ttsMossEnabled);
+      if (ttsMossEnabled && !ttsModelTouched && data.default_model) {
+        const defModel = String(data.default_model).toLowerCase().startsWith("moss")
+          ? "moss-tts-nano"
+          : "qwen3-tts";
+        modelSel.value = defModel;
+      }
+    }
     if (selectProfile) selectedProfileId = selectProfile;
 
     renderTtsVoiceOptions(selectVoiceId);
@@ -590,23 +605,28 @@ async function runTts() {
   $("btn-tts-run").disabled = true;
   $("tts-status").textContent = t("voice.synthesizing", "合成中...");
   try {
+    const selectedModel = ttsMossEnabled ? $("tts-model")?.value || "" : "";
+    const isMoss = selectedModel.toLowerCase().startsWith("moss");
     const payload = {
       input,
       voice: $("tts-voice").value,
       language: $("tts-lang").value,
-      temperature: parseFloatOr($("tts-temp").value, 0.78),
+      temperature: parseFloatOr($("tts-temp").value, isMoss ? 0.8 : 0.78),
       top_p: parseFloatOr($("tts-top-p")?.value, 0.95),
-      top_k: parseIntOr($("tts-top-k")?.value, 50),
-      repetition_penalty: parseFloatOr($("tts-rep-penalty")?.value, 1.15),
+      top_k: isMoss ? 25 : parseIntOr($("tts-top-k")?.value, 50),
+      repetition_penalty: parseFloatOr($("tts-rep-penalty")?.value, isMoss ? 1.2 : 1.15),
       seed: parseIntOr($("tts-seed").value, 102515),
       loudnorm: $("tts-loudnorm").checked,
       verify_asr: $("tts-verify-asr").checked,
       max_retries: parseIntOr($("tts-retries").value, 1),
     };
+    if (selectedModel) {
+      payload.model = selectedModel;
+    }
     if (voice?.mode === "clone" && selectedTtsStyleId) {
       payload.style = selectedTtsStyleId;
     }
-    if (voice?.mode === "custom") {
+    if (voice?.mode === "custom" && !isMoss) {
       const instruct = ($("tts-instruct")?.value || "").trim();
       if (instruct) payload.instruct = instruct;
     }
@@ -1840,6 +1860,11 @@ export function bindVoiceEvents() {
   // TTS voice selector & style pills & expressiveness & CustomVoice instruct
   $("tts-voice")?.addEventListener("change", () => {
     syncTtsVoiceControls({ applyParams: true, syncLanguage: true });
+  });
+
+  $("tts-model")?.addEventListener("change", () => {
+    ttsModelTouched = true;
+    syncTtsVoiceControls({ applyParams: false });
   });
 
   $("tts-style-bar")?.addEventListener("click", (e) => {

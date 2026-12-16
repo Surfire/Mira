@@ -347,6 +347,7 @@
   "tab.voice_profiles": "Voice Profiles",
   "tab.asr": "Transcription",
   "voice.timbre": "Voice",
+  "voice.model": "Model",
   "voice.language": "Language",
   "voice.tts_placeholder": "Enter narration or dialogue to synthesize...",
   "voice.verify_asr": "ASR Diff Check",

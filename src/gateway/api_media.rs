@@ -986,6 +986,8 @@ pub(crate) async fn api_list_voices(
         serde_json::json!({
             "tts_enabled": cfg_snap.voice.tts.enabled,
             "asr_enabled": cfg_snap.voice.asr.enabled,
+            "moss_enabled": !cfg_snap.voice.tts.moss_model_dir.trim().is_empty(),
+            "default_model": cfg_snap.voice.tts.default_model,
             "default_temperature": cfg_snap.voice.tts.default_temperature,
             "voices": voices,
             "prompt_cards": voice_prompt_cards(),
