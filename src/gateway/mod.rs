@@ -7,6 +7,7 @@ mod api_system;
 pub(crate) mod artifacts;
 mod auth;
 mod error;
+pub(crate) mod priority_gate;
 mod proxy_llm;
 pub(crate) mod vision_cache;
 
