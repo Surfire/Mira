@@ -313,6 +313,157 @@ pub(crate) fn sse_line_has_content_delta(line: &str) -> bool {
     probe_sse_line_delta(line).has_effective
 }
 
+const MAX_PENDING_DONE_BYTES: usize = 16;
+
+#[derive(Deserialize)]
+struct SseChunkMeta<'a> {
+    #[serde(default, borrow)]
+    id: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    created: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    model: Option<&'a RawValue>,
+}
+
+#[inline]
+fn is_complete_done_line(line_without_nl: &[u8]) -> bool {
+    let trimmed = line_without_nl.trim_ascii();
+    if let Some(rest) = trimmed.strip_prefix(b"data:") {
+        rest.trim_ascii() == b"[DONE]"
+    } else {
+        false
+    }
+}
+
+/// Returns true iff `buf` (containing no `\n`, starting at a line boundary) is non-empty,
+/// `<= MAX_PENDING_DONE_BYTES` (16 bytes), and still a valid prefix of `data: [DONE]`.
+#[inline]
+fn is_valid_done_line_prefix(buf: &[u8]) -> bool {
+    if buf.is_empty() || buf.len() > MAX_PENDING_DONE_BYTES {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < buf.len() && matches!(buf[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i == buf.len() {
+        return true;
+    }
+
+    const DATA: &[u8] = b"data:";
+    let rem = &buf[i..];
+    if rem.len() < DATA.len() {
+        return DATA.starts_with(rem);
+    }
+    if !rem.starts_with(DATA) {
+        return false;
+    }
+    i += DATA.len();
+    if i == buf.len() {
+        return true;
+    }
+
+    while i < buf.len() && matches!(buf[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i == buf.len() {
+        return true;
+    }
+
+    const DONE: &[u8] = b"[DONE]";
+    let rem = &buf[i..];
+    if rem.len() < DONE.len() {
+        return DONE.starts_with(rem);
+    }
+    if !rem.starts_with(DONE) {
+        return false;
+    }
+    i += DONE.len();
+    if i == buf.len() {
+        return true;
+    }
+
+    while i < buf.len() && matches!(buf[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i == buf.len() {
+        return true;
+    }
+    i + 1 == buf.len() && buf[i] == b'\r'
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DoneScanResult {
+    FoundDone { done_offset: usize },
+    HoldPrefix { hold_offset: usize },
+    PassAll,
+}
+
+fn scan_sse_done_or_prefix(work: &[u8], starts_at_line: bool) -> DoneScanResult {
+    if work.is_empty() {
+        return DoneScanResult::PassAll;
+    }
+    if work.last() == Some(&b'\n') {
+        if work.len() < 11 || !work.windows(6).any(|w| w == b"[DONE]") {
+            return DoneScanResult::PassAll;
+        }
+    } else if !work.contains(&b'\n') {
+        if starts_at_line && is_valid_done_line_prefix(work) {
+            return DoneScanResult::HoldPrefix { hold_offset: 0 };
+        }
+        return DoneScanResult::PassAll;
+    }
+
+    let mut pos = 0usize;
+    let mut line_is_boundary = starts_at_line;
+    while pos < work.len() {
+        match work[pos..].iter().position(|&b| b == b'\n') {
+            Some(rel_nl) => {
+                let line_end = pos + rel_nl;
+                if line_is_boundary && is_complete_done_line(&work[pos..line_end]) {
+                    return DoneScanResult::FoundDone { done_offset: pos };
+                }
+                pos = line_end + 1;
+                line_is_boundary = true;
+            }
+            None => {
+                if line_is_boundary && is_valid_done_line_prefix(&work[pos..]) {
+                    return DoneScanResult::HoldPrefix { hold_offset: pos };
+                }
+                break;
+            }
+        }
+    }
+    DoneScanResult::PassAll
+}
+
+#[inline]
+fn update_nl_streak(prev: u8, bytes: &[u8]) -> u8 {
+    let mut trailing_nls = 0u8;
+    for &b in bytes.iter().rev() {
+        if b == b'\n' {
+            trailing_nls = trailing_nls.saturating_add(1);
+            if trailing_nls >= 2 {
+                return 2;
+            }
+        } else if b == b'\r' {
+            continue;
+        } else {
+            return trailing_nls;
+        }
+    }
+    prev.saturating_add(trailing_nls).min(2)
+}
+
+#[inline]
+fn push_sse_event_boundary_sep(buf: &mut Vec<u8>, nl_streak: u8) {
+    match nl_streak {
+        0 => buf.extend_from_slice(b"\n\n"),
+        1 => buf.push(b'\n'),
+        _ => {}
+    }
+}
+
 /// Zero-copy streaming body wrapper that measures TTFT on the first non-empty SSE delta,
 /// emits a trailing `mira_telemetry` SSE event right before `data: [DONE]` (or EOF) with zero token buffering,
 /// and keeps a fixed 8KB rolling byte ring decoded on completion or Drop.
@@ -321,44 +472,18 @@ pub(crate) struct InstrumentedStream<S> {
     pub(crate) guard: InflightGuard,
     tail_bytes: VecDeque<u8>,
     sse_line_buf: Vec<u8>,
+    pending_done_prefix: Vec<u8>,
+    sse_chunk_id: Option<String>,
+    sse_chunk_created: Option<i64>,
+    sse_chunk_model: Option<String>,
     is_sse: bool,
     at_line_start: bool,
+    emitted_nl_streak: u8,
     saw_sse_json: bool,
     emitted_telemetry: bool,
     eof_after_pending: bool,
     completed_eof: bool,
     finalized: bool,
-}
-
-fn find_sse_done_line_offset(chunk: &[u8], at_line_start: bool) -> Option<usize> {
-    if chunk.len() < 6 || !chunk.windows(6).any(|w| w == b"[DONE]") {
-        return None;
-    }
-    let mut pos = 0usize;
-    let mut line_is_boundary = at_line_start;
-    while pos < chunk.len() {
-        let next_nl = chunk[pos..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|i| pos + i);
-        let line_end = next_nl.unwrap_or(chunk.len());
-        if line_is_boundary {
-            let line = chunk[pos..line_end].trim_ascii();
-            if let Some(rest) = line.strip_prefix(b"data:")
-                && rest.trim_ascii() == b"[DONE]"
-            {
-                return Some(pos);
-            }
-        }
-        match next_nl {
-            Some(nl) => {
-                pos = nl + 1;
-                line_is_boundary = true;
-            }
-            None => break,
-        }
-    }
-    None
 }
 
 impl<S> InstrumentedStream<S> {
@@ -368,13 +493,61 @@ impl<S> InstrumentedStream<S> {
             guard,
             tail_bytes: VecDeque::with_capacity(TAIL_RING_CAPACITY.min(4096)),
             sse_line_buf: Vec::new(),
+            pending_done_prefix: Vec::new(),
+            sse_chunk_id: None,
+            sse_chunk_created: None,
+            sse_chunk_model: None,
             is_sse,
             at_line_start: true,
+            emitted_nl_streak: 2,
             saw_sse_json: false,
             emitted_telemetry: false,
             eof_after_pending: false,
             completed_eof: false,
             finalized: false,
+        }
+    }
+
+    fn process_completed_sse_line(&mut self) {
+        let line = std::str::from_utf8(&self.sse_line_buf)
+            .unwrap_or("")
+            .trim_end_matches('\r');
+        if !self.saw_sse_json
+            && let Some(json_str) = line
+                .trim_start()
+                .strip_prefix("data:")
+                .map(str::trim)
+                .filter(|p| p.starts_with('{'))
+        {
+            self.saw_sse_json = true;
+            if let Ok(meta) = serde_json::from_str::<SseChunkMeta<'_>>(json_str) {
+                self.sse_chunk_id = meta
+                    .id
+                    .and_then(|r| serde_json::from_str::<String>(r.get()).ok())
+                    .filter(|s| !s.is_empty());
+                self.sse_chunk_created = meta
+                    .created
+                    .and_then(|r| serde_json::from_str::<i64>(r.get()).ok());
+                self.sse_chunk_model = meta
+                    .model
+                    .and_then(|r| serde_json::from_str::<String>(r.get()).ok())
+                    .filter(|s| !s.is_empty());
+            }
+        }
+        let signal = if self.guard.ttft_ms.is_none() || self.guard.first_visible_ms.is_none() {
+            probe_sse_line_delta(line)
+        } else {
+            SseDeltaSignal::default()
+        };
+        self.sse_line_buf.clear();
+        if signal.has_effective || signal.has_visible {
+            let elapsed_ms = self.guard.upstream_started.elapsed().as_millis() as i64;
+            if signal.has_effective && self.guard.ttft_ms.is_none() {
+                self.guard.ttft_ms = Some(elapsed_ms);
+            }
+            if signal.has_visible && self.guard.first_visible_ms.is_none() {
+                self.guard.first_visible_ms = Some(elapsed_ms);
+            }
         }
     }
 
@@ -388,33 +561,7 @@ impl<S> InstrumentedStream<S> {
         }
         for &b in chunk {
             if b == b'\n' {
-                let line = std::str::from_utf8(&self.sse_line_buf)
-                    .unwrap_or("")
-                    .trim_end_matches('\r');
-                if !self.saw_sse_json
-                    && line
-                        .trim_start()
-                        .strip_prefix("data:")
-                        .is_some_and(|p| p.trim_start().starts_with('{'))
-                {
-                    self.saw_sse_json = true;
-                }
-                let signal =
-                    if self.guard.ttft_ms.is_none() || self.guard.first_visible_ms.is_none() {
-                        probe_sse_line_delta(line)
-                    } else {
-                        SseDeltaSignal::default()
-                    };
-                self.sse_line_buf.clear();
-                if signal.has_effective || signal.has_visible {
-                    let elapsed_ms = self.guard.upstream_started.elapsed().as_millis() as i64;
-                    if signal.has_effective && self.guard.ttft_ms.is_none() {
-                        self.guard.ttft_ms = Some(elapsed_ms);
-                    }
-                    if signal.has_visible && self.guard.first_visible_ms.is_none() {
-                        self.guard.first_visible_ms = Some(elapsed_ms);
-                    }
-                }
+                self.process_completed_sse_line();
                 if self.guard.ttft_ms.is_some()
                     && self.guard.first_visible_ms.is_some()
                     && self.saw_sse_json
@@ -443,7 +590,22 @@ impl<S> InstrumentedStream<S> {
             .guard
             .ttft_ms
             .or_else(|| self.guard.prompt_ms.map(|p| p.round() as i64));
+        let id = self
+            .sse_chunk_id
+            .as_deref()
+            .unwrap_or("chatcmpl-mira-telemetry");
+        let created = self
+            .sse_chunk_created
+            .unwrap_or_else(|| Utc::now().timestamp());
+        let model = self
+            .sse_chunk_model
+            .clone()
+            .unwrap_or_else(|| self.guard.model.clone());
         let payload = serde_json::json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
             "choices": [],
             "mira_telemetry": {
                 "upstream_ms": upstream_ms,
@@ -487,60 +649,139 @@ where
             this.finalize();
             return Poll::Ready(None);
         }
-        match this.inner.as_mut().poll_next(cx) {
-            Poll::Ready(Some(Ok(chunk))) => {
-                if !chunk.is_empty() {
-                    let was_at_line_start = this.at_line_start;
-                    this.at_line_start = chunk.last() == Some(&b'\n');
+        loop {
+            match this.inner.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        if !this.pending_done_prefix.is_empty() {
+                            continue;
+                        }
+                        return Poll::Ready(Some(Ok(chunk)));
+                    }
                     this.inspect_sse_ttft(&chunk);
                     push_tail_bytes(&mut this.tail_bytes, &chunk);
-                    if this.is_sse
+
+                    let intercept_done = this.is_sse
                         && this.guard.status_ok
-                        && this.saw_sse_json
                         && !this.emitted_telemetry
-                        && let Some(done_offset) =
-                            find_sse_done_line_offset(&chunk, was_at_line_start)
-                    {
-                        this.emitted_telemetry = true;
-                        let telem_line = this.build_sse_telemetry_event();
-                        let prefix = &chunk[..done_offset];
-                        let suffix = &chunk[done_offset..];
-                        let needs_blank_sep = done_offset > 0
-                            && !prefix.ends_with(b"\n\n")
-                            && !prefix.ends_with(b"\r\n\r\n");
-                        let mut merged = Vec::with_capacity(chunk.len() + telem_line.len() + 1);
-                        merged.extend_from_slice(prefix);
-                        if needs_blank_sep {
-                            merged.push(b'\n');
+                        && this.saw_sse_json;
+                    if !intercept_done {
+                        this.at_line_start = chunk.last() == Some(&b'\n');
+                        if this.is_sse {
+                            this.emitted_nl_streak =
+                                update_nl_streak(this.emitted_nl_streak, &chunk);
                         }
-                        merged.extend_from_slice(telem_line.as_bytes());
-                        merged.extend_from_slice(suffix);
-                        return Poll::Ready(Some(Ok(Bytes::from(merged))));
+                        return Poll::Ready(Some(Ok(chunk)));
+                    }
+
+                    let starts_at_line = this.at_line_start;
+                    let had_pending = !this.pending_done_prefix.is_empty();
+                    let work: Cow<'_, [u8]> = if had_pending {
+                        let mut combined = std::mem::take(&mut this.pending_done_prefix);
+                        combined.extend_from_slice(&chunk);
+                        Cow::Owned(combined)
+                    } else {
+                        Cow::Borrowed(chunk.as_ref())
+                    };
+
+                    match scan_sse_done_or_prefix(&work, starts_at_line) {
+                        DoneScanResult::FoundDone { done_offset } => {
+                            this.emitted_telemetry = true;
+                            let telem_line = this.build_sse_telemetry_event();
+                            let prefix = &work[..done_offset];
+                            let suffix = &work[done_offset..];
+                            this.emitted_nl_streak =
+                                update_nl_streak(this.emitted_nl_streak, prefix);
+                            let mut merged = Vec::with_capacity(work.len() + telem_line.len() + 2);
+                            merged.extend_from_slice(prefix);
+                            push_sse_event_boundary_sep(&mut merged, this.emitted_nl_streak);
+                            merged.extend_from_slice(telem_line.as_bytes());
+                            merged.extend_from_slice(suffix);
+                            this.at_line_start = merged.last() == Some(&b'\n');
+                            this.emitted_nl_streak = update_nl_streak(2, suffix);
+                            return Poll::Ready(Some(Ok(Bytes::from(merged))));
+                        }
+                        DoneScanResult::HoldPrefix { hold_offset } => {
+                            this.pending_done_prefix
+                                .extend_from_slice(&work[hold_offset..]);
+                            if hold_offset == 0 {
+                                this.at_line_start = true;
+                                continue;
+                            }
+                            this.at_line_start = true;
+                            this.emitted_nl_streak =
+                                update_nl_streak(this.emitted_nl_streak, &work[..hold_offset]);
+                            if had_pending {
+                                let mut vec = work.into_owned();
+                                vec.truncate(hold_offset);
+                                return Poll::Ready(Some(Ok(Bytes::from(vec))));
+                            }
+                            return Poll::Ready(Some(Ok(chunk.slice(..hold_offset))));
+                        }
+                        DoneScanResult::PassAll => {
+                            this.at_line_start = work.last() == Some(&b'\n');
+                            this.emitted_nl_streak =
+                                update_nl_streak(this.emitted_nl_streak, &work);
+                            if had_pending {
+                                return Poll::Ready(Some(Ok(Bytes::from(work.into_owned()))));
+                            }
+                            return Poll::Ready(Some(Ok(chunk)));
+                        }
                     }
                 }
-                Poll::Ready(Some(Ok(chunk)))
-            }
-            Poll::Ready(Some(Err(err))) => {
-                this.guard.status_ok = false;
-                this.finalize();
-                Poll::Ready(Some(Err(std::io::Error::other(err))))
-            }
-            Poll::Ready(None) => {
-                if this.is_sse
-                    && this.guard.status_ok
-                    && this.saw_sse_json
-                    && !this.emitted_telemetry
-                {
-                    this.emitted_telemetry = true;
-                    this.eof_after_pending = true;
-                    let telem_line = this.build_sse_telemetry_event();
-                    return Poll::Ready(Some(Ok(Bytes::from(telem_line))));
+                Poll::Ready(Some(Err(err))) => {
+                    this.pending_done_prefix.clear();
+                    this.guard.status_ok = false;
+                    this.finalize();
+                    return Poll::Ready(Some(Err(std::io::Error::other(err))));
                 }
-                this.completed_eof = true;
-                this.finalize();
-                Poll::Ready(None)
+                Poll::Ready(None) => {
+                    if this.is_sse && !this.sse_line_buf.is_empty() {
+                        this.process_completed_sse_line();
+                    }
+                    let pending = std::mem::take(&mut this.pending_done_prefix);
+                    let should_emit_telem = this.is_sse
+                        && this.guard.status_ok
+                        && this.saw_sse_json
+                        && !this.emitted_telemetry;
+                    if should_emit_telem {
+                        this.emitted_telemetry = true;
+                        this.eof_after_pending = true;
+                        let telem_line = this.build_sse_telemetry_event();
+                        if pending.is_empty() {
+                            if this.emitted_nl_streak >= 2 {
+                                return Poll::Ready(Some(Ok(Bytes::from(telem_line))));
+                            }
+                            let mut out = Vec::with_capacity(telem_line.len() + 2);
+                            push_sse_event_boundary_sep(&mut out, this.emitted_nl_streak);
+                            out.extend_from_slice(telem_line.as_bytes());
+                            return Poll::Ready(Some(Ok(Bytes::from(out))));
+                        }
+                        if is_complete_done_line(&pending) {
+                            let mut out = Vec::with_capacity(telem_line.len() + pending.len() + 2);
+                            push_sse_event_boundary_sep(&mut out, this.emitted_nl_streak);
+                            out.extend_from_slice(telem_line.as_bytes());
+                            out.extend_from_slice(&pending);
+                            return Poll::Ready(Some(Ok(Bytes::from(out))));
+                        }
+                        let streak_after_pending =
+                            update_nl_streak(this.emitted_nl_streak, &pending);
+                        let mut out = Vec::with_capacity(pending.len() + telem_line.len() + 2);
+                        out.extend_from_slice(&pending);
+                        push_sse_event_boundary_sep(&mut out, streak_after_pending);
+                        out.extend_from_slice(telem_line.as_bytes());
+                        return Poll::Ready(Some(Ok(Bytes::from(out))));
+                    }
+                    if !pending.is_empty() {
+                        this.eof_after_pending = true;
+                        return Poll::Ready(Some(Ok(Bytes::from(pending))));
+                    }
+                    this.completed_eof = true;
+                    this.finalize();
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => return Poll::Pending,
             }
-            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -2083,10 +2324,6 @@ pub(crate) async fn v1_chat_prefill(
         .into_response_with_cors(&req_headers);
     }
 
-    if state.priority_gate.interactive_inflight() > 0 {
-        return prefill_skipped_response(&req_headers, PrefillSkipReason::ForegroundBusy);
-    }
-
     if body.is_empty() {
         return json_error(
             &req_headers,
@@ -2095,19 +2332,17 @@ pub(crate) async fn v1_chat_prefill(
         );
     }
 
-    let mut vision_cache_hits: usize = 0;
-    let mut owned_rewritten_messages: Option<Box<RawValue>> = None;
-    let (canonical_model, upstream_body) = match serde_json::from_slice::<RawTopLevel<'_>>(&body) {
-        Ok(RawTopLevel::Object(mut fields)) => {
+    // (a) Validate top-level JSON object & `model` field and resolve `canonical_model`
+    //     without borrowing `body` across `.await` or expanding `cache://` prematurely.
+    let raw_model: Option<String> = match serde_json::from_slice::<RawTopLevel<'_>>(&body) {
+        Ok(RawTopLevel::Object(fields)) => {
             let model_field = fields
                 .get("model")
                 .map(|raw| {
                     serde_json::from_str::<ModelField>(raw.get()).unwrap_or(ModelField::InvalidType)
                 })
                 .unwrap_or(ModelField::MissingOrNull);
-            let has_reasoning_effort = fields.contains_key("reasoning_effort");
-
-            let raw_model: Option<String> = match model_field {
+            match model_field {
                 ModelField::InvalidType => {
                     return json_error(
                         &req_headers,
@@ -2117,125 +2352,7 @@ pub(crate) async fn v1_chat_prefill(
                 }
                 ModelField::MissingOrNull => None,
                 ModelField::Valid(s) => Some(s),
-            };
-
-            let mut orig_messages_span: Option<(usize, usize)> = None;
-            if let Some(&messages_raw) = fields.get("messages") {
-                let raw_str = messages_raw.get();
-                let base_addr = body.as_ptr() as usize;
-                let msg_addr = raw_str.as_ptr() as usize;
-                if msg_addr >= base_addr
-                    && msg_addr.saturating_add(raw_str.len())
-                        <= base_addr.saturating_add(body.len())
-                {
-                    let off = msg_addr - base_addr;
-                    orig_messages_span = Some((off, off + raw_str.len()));
-                }
-                match rewrite_messages_vision_cache(&state.vision_cache, raw_str) {
-                    Err(missing_keys) => {
-                        return vision_cache_miss_response(&req_headers, missing_keys);
-                    }
-                    Ok(outcome) => {
-                        vision_cache_hits = outcome.hits;
-                        if let Some(rewritten_str) = outcome.rewritten {
-                            let raw_box = match RawValue::from_string(rewritten_str) {
-                                Ok(r) => r,
-                                Err(err) => {
-                                    return json_error(
-                                        &req_headers,
-                                        StatusCode::INTERNAL_SERVER_ERROR,
-                                        format!(
-                                            "failed to encode rewritten vision messages: {err}"
-                                        ),
-                                    );
-                                }
-                            };
-                            owned_rewritten_messages = Some(raw_box);
-                            let raw_ref: &RawValue =
-                                owned_rewritten_messages.as_deref().expect("just set");
-                            fields.insert(Cow::Borrowed("messages"), raw_ref);
-                        }
-                    }
-                }
             }
-
-            let rewritten_cap_hint = match (owned_rewritten_messages.as_deref(), orig_messages_span)
-            {
-                (Some(new_raw), Some((s, e))) => {
-                    body.len().saturating_sub(e - s) + new_raw.get().len() + 128
-                }
-                (Some(new_raw), None) => body.len() + new_raw.get().len() + 128,
-                (None, _) => body.len() + 128,
-            };
-
-            let explicit_model = raw_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|trimmed| {
-                    !trimmed.is_empty()
-                        && !trimmed.eq_ignore_ascii_case("default")
-                        && !trimmed.eq_ignore_ascii_case("auto")
-                })
-                .map(ToString::to_string);
-
-            let requested_model = explicit_model.or_else(|| state.arbiter.default_model_cached());
-            if requested_model
-                .as_deref()
-                .is_some_and(|m| m.starts_with("colab/"))
-            {
-                return prefill_skipped_response(
-                    &req_headers,
-                    PrefillSkipReason::RemoteModelUnsupported,
-                );
-            }
-            let Some(resolved_model) = requested_model else {
-                return json_error(
-                    &req_headers,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "no valid Splash models found on disk",
-                );
-            };
-
-            let Some(resolved_spec) = state.arbiter.resolve_spec(&resolved_model) else {
-                if state.colab.matches_unprefixed_vlm_model(&resolved_model) {
-                    return prefill_skipped_response(
-                        &req_headers,
-                        PrefillSkipReason::RemoteModelUnsupported,
-                    );
-                }
-                let (_, available) = state.arbiter.current_specs();
-                return json_error(
-                    &req_headers,
-                    StatusCode::NOT_FOUND,
-                    format!(
-                        "unknown or unavailable model '{resolved_model}'; available models: {}",
-                        available.join(", ")
-                    ),
-                );
-            };
-            let canonical_model = resolved_spec.model_id;
-            if !state.arbiter.is_loaded_cached(&canonical_model) {
-                return prefill_skipped_response(&req_headers, PrefillSkipReason::ModelNotLoaded);
-            }
-
-            let needs_model_rewrite = raw_model.as_deref() != Some(canonical_model.as_str());
-            let encoded = match build_prefill_upstream_body(
-                &mut fields,
-                &canonical_model,
-                needs_model_rewrite,
-                has_reasoning_effort,
-                rewritten_cap_hint,
-            ) {
-                Ok(b) => Bytes::from(b),
-                Err(err) => {
-                    return json_error(
-                        &req_headers,
-                        StatusCode::BAD_REQUEST,
-                        format!("failed to encode prefill request: {err}"),
-                    );
-                }
-            };
-            (canonical_model, encoded)
         }
         Ok(RawTopLevel::NonObject) => {
             return json_error(
@@ -2253,6 +2370,59 @@ pub(crate) async fn v1_chat_prefill(
         }
     };
 
+    let explicit_model = raw_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|trimmed| {
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("default")
+                && !trimmed.eq_ignore_ascii_case("auto")
+        })
+        .map(ToString::to_string);
+
+    let requested_model = explicit_model.or_else(|| state.arbiter.default_model_cached());
+    if requested_model
+        .as_deref()
+        .is_some_and(|m| m.starts_with("colab/"))
+    {
+        return prefill_skipped_response(&req_headers, PrefillSkipReason::RemoteModelUnsupported);
+    }
+    let Some(resolved_model) = requested_model else {
+        return json_error(
+            &req_headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no valid Splash models found on disk",
+        );
+    };
+
+    let Some(resolved_spec) = state.arbiter.resolve_spec(&resolved_model) else {
+        if state.colab.matches_unprefixed_vlm_model(&resolved_model) {
+            return prefill_skipped_response(
+                &req_headers,
+                PrefillSkipReason::RemoteModelUnsupported,
+            );
+        }
+        let (_, available) = state.arbiter.current_specs();
+        return json_error(
+            &req_headers,
+            StatusCode::NOT_FOUND,
+            format!(
+                "unknown or unavailable model '{resolved_model}'; available models: {}",
+                available.join(", ")
+            ),
+        );
+    };
+    let canonical_model = resolved_spec.model_id;
+
+    // (b) Check residency BEFORE expanding `cache://`.
+    if !state.arbiter.is_loaded_cached(&canonical_model) {
+        return prefill_skipped_response(&req_headers, PrefillSkipReason::ModelNotLoaded);
+    }
+
+    // (c) Fast foreground check + acquire prefill slot BEFORE expanding `cache://`.
+    if state.priority_gate.interactive_inflight() > 0 {
+        return prefill_skipped_response(&req_headers, PrefillSkipReason::ForegroundBusy);
+    }
     let session_id = extract_session_id(&req_headers);
     let permit = match state.priority_gate.try_acquire_prefill(session_id).await {
         PrefillAcquireOutcome::Acquired(p) => p,
@@ -2264,10 +2434,85 @@ pub(crate) async fn v1_chat_prefill(
         }
     };
 
-    // Re-check hot residency after acquiring slot so background prefill never cold-loads.
+    // (d) Re-check hot residency after acquiring slot so background prefill never cold-loads.
     if !state.arbiter.is_loaded_cached(&canonical_model) {
         return prefill_skipped_response(&req_headers, PrefillSkipReason::ModelNotLoaded);
     }
+
+    // (e) Expand `cache://` via `rewrite_messages_vision_cache` and build upstream body.
+    let (vision_cache_hits, upstream_body) = {
+        let RawTopLevel::Object(mut fields) = serde_json::from_slice::<RawTopLevel<'_>>(&body)
+            .expect("already validated JSON object")
+        else {
+            unreachable!("prefill body already validated as JSON object");
+        };
+        let has_reasoning_effort = fields.contains_key("reasoning_effort");
+        let mut vision_cache_hits: usize = 0;
+        let mut owned_rewritten_messages: Option<Box<RawValue>> = None;
+        let mut orig_messages_span: Option<(usize, usize)> = None;
+        if let Some(&messages_raw) = fields.get("messages") {
+            let raw_str = messages_raw.get();
+            let base_addr = body.as_ptr() as usize;
+            let msg_addr = raw_str.as_ptr() as usize;
+            if msg_addr >= base_addr
+                && msg_addr.saturating_add(raw_str.len()) <= base_addr.saturating_add(body.len())
+            {
+                let off = msg_addr - base_addr;
+                orig_messages_span = Some((off, off + raw_str.len()));
+            }
+            match rewrite_messages_vision_cache(&state.vision_cache, raw_str) {
+                Err(missing_keys) => {
+                    return vision_cache_miss_response(&req_headers, missing_keys);
+                }
+                Ok(outcome) => {
+                    vision_cache_hits = outcome.hits;
+                    if let Some(rewritten_str) = outcome.rewritten {
+                        let raw_box = match RawValue::from_string(rewritten_str) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                return json_error(
+                                    &req_headers,
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!("failed to encode rewritten vision messages: {err}"),
+                                );
+                            }
+                        };
+                        owned_rewritten_messages = Some(raw_box);
+                        let raw_ref: &RawValue =
+                            owned_rewritten_messages.as_deref().expect("just set");
+                        fields.insert(Cow::Borrowed("messages"), raw_ref);
+                    }
+                }
+            }
+        }
+
+        let rewritten_cap_hint = match (owned_rewritten_messages.as_deref(), orig_messages_span) {
+            (Some(new_raw), Some((s, e))) => {
+                body.len().saturating_sub(e - s) + new_raw.get().len() + 128
+            }
+            (Some(new_raw), None) => body.len() + new_raw.get().len() + 128,
+            (None, _) => body.len() + 128,
+        };
+
+        let needs_model_rewrite = raw_model.as_deref() != Some(canonical_model.as_str());
+        let encoded = match build_prefill_upstream_body(
+            &mut fields,
+            &canonical_model,
+            needs_model_rewrite,
+            has_reasoning_effort,
+            rewritten_cap_hint,
+        ) {
+            Ok(b) => Bytes::from(b),
+            Err(err) => {
+                return json_error(
+                    &req_headers,
+                    StatusCode::BAD_REQUEST,
+                    format!("failed to encode prefill request: {err}"),
+                );
+            }
+        };
+        (vision_cache_hits, encoded)
+    };
 
     let started = Instant::now();
     let spec = tokio::select! {
@@ -3898,6 +4143,11 @@ mod tests {
             }
             if let Some(mt) = val.get("mira_telemetry") {
                 saw_mira_telem = true;
+                assert_eq!(val["id"], "chatcmpl-mira-telemetry");
+                assert_eq!(val["object"], "chat.completion.chunk");
+                assert!(val["created"].is_i64());
+                assert_eq!(val["model"], model_id);
+                assert_eq!(val["choices"], serde_json::json!([]));
                 assert_eq!(mt["vision_cache_hits"], 1);
                 assert_eq!(mt["cached_tokens"], 256);
                 assert!(mt["upstream_ms"].is_i64());
@@ -3984,6 +4234,270 @@ mod tests {
             out2.extend_from_slice(&c.unwrap());
         }
         assert_eq!(out2.as_slice(), raw_non_json);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn instrumented_stream_split_done_boundaries_zero_token_buffering_and_openai_chunk_schema()
+     {
+        let dir = std::env::temp_dir().join(format!("mira-sse-split-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+
+        let make_guard = || InflightGuard {
+            arbiter: None,
+            colab_vlm_lease: None,
+            foreground_guard: None,
+            ledger: Arc::clone(&ledger),
+            node: MAC_LOCAL_ID.to_string(),
+            model: "fallback/model-id".to_string(),
+            modality: "vision".to_string(),
+            started: Instant::now(),
+            upstream_started: Instant::now(),
+            created_at: Utc::now().to_rfc3339(),
+            request_mode: Some("stream".to_string()),
+            queue_load_ms: Some(4),
+            ttft_ms: None,
+            first_visible_ms: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            cached_tokens: None,
+            prompt_ms: None,
+            tok_per_sec: None,
+            vision_cache_hits: 3,
+            status_ok: true,
+            released: false,
+        };
+
+        let full_raw: &[u8] = b"data: {\"id\":\"chatcmpl-upstream-99\",\"object\":\"chat.completion.chunk\",\"created\":1712345678,\"model\":\"Qwen/Qwen3.5-VL-7B\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\ndata: {\"id\":\"chatcmpl-upstream-99\",\"object\":\"chat.completion.chunk\",\"created\":1712345678,\"model\":\"Qwen/Qwen3.5-VL-7B\",\"choices\":[{\"delta\":{\"content\":\"Hello world\"}}]}\n\ndata: {\"id\":\"chatcmpl-upstream-99\",\"object\":\"chat.completion.chunk\",\"created\":1712345678,\"model\":\"Qwen/Qwen3.5-VL-7B\",\"choices\":[],\"usage\":{\"prompt_tokens\":128,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":96}}}\n\ndata: [DONE]\n\n";
+
+        let verify_sse_output = |raw_out: &[u8],
+                                 expected_id: &str,
+                                 expected_model: &str,
+                                 expected_created: Option<i64>| {
+            let text = std::str::from_utf8(raw_out).expect("valid utf-8 SSE");
+            let data_lines: Vec<&str> = text
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix("data:").map(str::trim))
+                .filter(|p| !p.is_empty())
+                .collect();
+            assert!(
+                data_lines.len() >= 3,
+                "expected >= 3 SSE data events, got: {data_lines:?}"
+            );
+            assert_eq!(
+                data_lines.last().copied(),
+                Some("[DONE]"),
+                "data: [DONE] must strictly remain the final SSE event: {text}"
+            );
+            let telem_str = data_lines[data_lines.len() - 2];
+            let telem: serde_json::Value =
+                serde_json::from_str(telem_str).expect("valid telemetry JSON");
+            assert_eq!(telem["id"], expected_id);
+            assert_eq!(telem["object"], "chat.completion.chunk");
+            if let Some(ts) = expected_created {
+                assert_eq!(telem["created"], ts);
+            } else {
+                assert!(telem["created"].as_i64().unwrap_or(0) > 1_700_000_000);
+            }
+            assert_eq!(telem["model"], expected_model);
+            assert_eq!(telem["choices"], serde_json::json!([]));
+            assert_eq!(telem["mira_telemetry"]["vision_cache_hits"], 3);
+            assert_eq!(telem["mira_telemetry"]["cached_tokens"], 96);
+            assert_eq!(telem["mira_telemetry"]["queue_load_ms"], 4);
+            assert!(telem["mira_telemetry"]["upstream_ms"].is_i64());
+            assert!(telem["mira_telemetry"]["ttft_ms"].is_i64());
+            assert!(telem["mira_telemetry"]["first_visible_ms"].is_i64());
+        };
+
+        // 1) 1-byte chunk delivery across the entire stream (including `data: [DONE]\n\n`)
+        let one_byte_chunks: Vec<Result<Bytes, reqwest::Error>> = full_raw
+            .iter()
+            .map(|&b| Ok(Bytes::copy_from_slice(&[b])))
+            .collect();
+        let mut s_1b = InstrumentedStream::new(
+            futures_util::stream::iter(one_byte_chunks),
+            make_guard(),
+            true,
+        );
+        let mut out_1b = Vec::new();
+        while let Some(c) = s_1b.next().await {
+            out_1b.extend_from_slice(&c.unwrap());
+        }
+        verify_sse_output(
+            &out_1b,
+            "chatcmpl-upstream-99",
+            "Qwen/Qwen3.5-VL-7B",
+            Some(1712345678),
+        );
+
+        // 2) Split immediately after `data:` (`...usage...\n\ndata:` + ` [DONE]\n\n`)
+        let done_pos = full_raw
+            .windows(14)
+            .position(|w| w == b"data: [DONE]\n\n")
+            .unwrap();
+        let split_after_colon = done_pos + "data:".len();
+        let chunks_after_colon: Vec<Result<Bytes, reqwest::Error>> = vec![
+            Ok(Bytes::copy_from_slice(&full_raw[..split_after_colon])),
+            Ok(Bytes::copy_from_slice(&full_raw[split_after_colon..])),
+        ];
+        let mut s_colon = InstrumentedStream::new(
+            futures_util::stream::iter(chunks_after_colon),
+            make_guard(),
+            true,
+        );
+        let mut out_colon = Vec::new();
+        while let Some(c) = s_colon.next().await {
+            out_colon.extend_from_slice(&c.unwrap());
+        }
+        verify_sse_output(
+            &out_colon,
+            "chatcmpl-upstream-99",
+            "Qwen/Qwen3.5-VL-7B",
+            Some(1712345678),
+        );
+
+        // 3) Split inside `[DO` / `NE]` (`...usage...\n\ndata: [DO` + `NE]\n\n`)
+        let split_mid_done = done_pos + "data: [DO".len();
+        let chunks_mid_done: Vec<Result<Bytes, reqwest::Error>> = vec![
+            Ok(Bytes::copy_from_slice(&full_raw[..split_mid_done])),
+            Ok(Bytes::copy_from_slice(&full_raw[split_mid_done..])),
+        ];
+        let mut s_mid = InstrumentedStream::new(
+            futures_util::stream::iter(chunks_mid_done),
+            make_guard(),
+            true,
+        );
+        let mut out_mid = Vec::new();
+        while let Some(c) = s_mid.next().await {
+            out_mid.extend_from_slice(&c.unwrap());
+        }
+        verify_sse_output(
+            &out_mid,
+            "chatcmpl-upstream-99",
+            "Qwen/Qwen3.5-VL-7B",
+            Some(1712345678),
+        );
+
+        // 4) Split right after `[DONE]` before `\n` (`...usage...\n\ndata: [DONE]` + `\n\n`)
+        let split_before_nl = done_pos + "data: [DONE]".len();
+        let chunks_before_nl: Vec<Result<Bytes, reqwest::Error>> = vec![
+            Ok(Bytes::copy_from_slice(&full_raw[..split_before_nl])),
+            Ok(Bytes::copy_from_slice(&full_raw[split_before_nl..])),
+        ];
+        let mut s_before_nl = InstrumentedStream::new(
+            futures_util::stream::iter(chunks_before_nl),
+            make_guard(),
+            true,
+        );
+        let mut out_before_nl = Vec::new();
+        while let Some(c) = s_before_nl.next().await {
+            out_before_nl.extend_from_slice(&c.unwrap());
+        }
+        verify_sse_output(
+            &out_before_nl,
+            "chatcmpl-upstream-99",
+            "Qwen/Qwen3.5-VL-7B",
+            Some(1712345678),
+        );
+
+        // 5) EOF when `pending_done_prefix` holds `data: [DONE]` WITHOUT trailing newline
+        let chunks_eof_no_nl: Vec<Result<Bytes, reqwest::Error>> = vec![
+            Ok(Bytes::copy_from_slice(&full_raw[..done_pos])),
+            Ok(Bytes::from_static(b"data: [DO")),
+            Ok(Bytes::from_static(b"NE]")),
+        ];
+        let mut s_eof_no_nl = InstrumentedStream::new(
+            futures_util::stream::iter(chunks_eof_no_nl),
+            make_guard(),
+            true,
+        );
+        let mut out_eof_no_nl = Vec::new();
+        while let Some(c) = s_eof_no_nl.next().await {
+            out_eof_no_nl.extend_from_slice(&c.unwrap());
+        }
+        verify_sse_output(
+            &out_eof_no_nl,
+            "chatcmpl-upstream-99",
+            "Qwen/Qwen3.5-VL-7B",
+            Some(1712345678),
+        );
+
+        // 6) Zero Hot-Path Tax: mid-JSON split of normal content chunk MUST NOT buffer!
+        //    Also exercises fallback `id` / `created` / `model` when upstream omits metadata fields.
+        let (tx, rx) = mpsc::channel::<Result<Bytes, reqwest::Error>>(8);
+        let rx_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+        let mut live_stream = InstrumentedStream::new(rx_stream, make_guard(), true);
+
+        // First chunk establishes JSON SSE stream (omitting id/created/model to test fallbacks).
+        tx.send(Ok(Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+        )))
+        .await
+        .unwrap();
+        let c0 = tokio::time::timeout(Duration::from_millis(200), live_stream.next())
+            .await
+            .expect("first SSE chunk must arrive immediately")
+            .unwrap()
+            .unwrap();
+        assert!(c0.starts_with(b"data: {\"choices\":"));
+
+        // Send ONLY the first half of a mid-JSON content chunk (no `\n`, channel still open!).
+        // If `InstrumentedStream` buffered lines waiting for `\n`, this `.next()` would time out!
+        let mid_json_part1: &[u8] = b"data: {\"choices\":[{\"delta\":{\"content\":\"unbuffered-";
+        tx.send(Ok(Bytes::from_static(mid_json_part1)))
+            .await
+            .unwrap();
+        let c1 = tokio::time::timeout(Duration::from_millis(200), live_stream.next())
+            .await
+            .expect("mid-JSON split content chunk MUST stream immediately with zero buffering")
+            .unwrap()
+            .unwrap();
+        assert_eq!(c1.as_ref(), mid_json_part1);
+
+        // Send the second half of the content chunk + usage + split `[DONE]`.
+        let mid_json_part2: &[u8] = b"token\"}}]}\n\n";
+        tx.send(Ok(Bytes::from_static(mid_json_part2)))
+            .await
+            .unwrap();
+        let c2 = tokio::time::timeout(Duration::from_millis(200), live_stream.next())
+            .await
+            .expect("second half of mid-JSON split must stream immediately")
+            .unwrap()
+            .unwrap();
+        assert_eq!(c2.as_ref(), mid_json_part2);
+
+        tx.send(Ok(Bytes::from_static(
+            b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":128,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":96}}}\n\ndata:",
+        )))
+        .await
+        .unwrap();
+        let c3 = tokio::time::timeout(Duration::from_millis(200), live_stream.next())
+            .await
+            .expect("usage event before trailing `data:` prefix must flush immediately")
+            .unwrap()
+            .unwrap();
+        assert!(c3.ends_with(b"}\n\n"));
+
+        tx.send(Ok(Bytes::from_static(b" [DO"))).await.unwrap();
+        tx.send(Ok(Bytes::from_static(b"NE]\n\n"))).await.unwrap();
+        drop(tx);
+
+        let mut live_full = Vec::new();
+        live_full.extend_from_slice(&c0);
+        live_full.extend_from_slice(&c1);
+        live_full.extend_from_slice(&c2);
+        live_full.extend_from_slice(&c3);
+        while let Some(c) = live_stream.next().await {
+            live_full.extend_from_slice(&c.unwrap());
+        }
+        verify_sse_output(
+            &live_full,
+            "chatcmpl-mira-telemetry",
+            "fallback/model-id",
+            None,
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4315,6 +4829,126 @@ mod tests {
 
         prefill_hold.notify_waiters();
         server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prefill_checks_residency_and_priority_gate_before_expanding_vision_cache() {
+        let dir = std::env::temp_dir().join(format!("mira-prefill-order-{}", Uuid::new_v4()));
+        let state = make_proxy_test_state(&dir);
+
+        let model_id = "test/prefill-order";
+        let missing_cache_body = Bytes::from(
+            serde_json::json!({
+                "model": model_id,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "check prefill gate ordering"},
+                        {"type": "image_url", "image_url": {"url": "cache://deadbeef0000"}}
+                    ]
+                }]
+            })
+            .to_string(),
+        );
+
+        // 1) Cold model + missing `cache://` -> 202 `model_not_loaded` (NOT 409!)
+        seed_model(&state.arbiter, model_id, 9, ResidencyState::Stopped);
+        let cold_resp = v1_chat_prefill(
+            State(Arc::clone(&state)),
+            Method::POST,
+            HeaderMap::new(),
+            missing_cache_body.clone(),
+        )
+        .await;
+        assert_eq!(cold_resp.status(), StatusCode::ACCEPTED);
+        let cold_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(cold_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cold_json["skipped"], true);
+        assert_eq!(cold_json["reason"], "model_not_loaded");
+
+        // Mark model Loaded for gate checks.
+        seed_model(&state.arbiter, model_id, 9, ResidencyState::Loaded);
+
+        // 2) Foreground busy + missing `cache://` -> 202 `foreground_busy` (NOT 409!)
+        {
+            let _fg_guard = state.priority_gate.enter_foreground();
+            let fg_busy_resp = v1_chat_prefill(
+                State(Arc::clone(&state)),
+                Method::POST,
+                HeaderMap::new(),
+                missing_cache_body.clone(),
+            )
+            .await;
+            assert_eq!(fg_busy_resp.status(), StatusCode::ACCEPTED);
+            let fg_busy_json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(fg_busy_resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(fg_busy_json["skipped"], true);
+            assert_eq!(fg_busy_json["reason"], "foreground_busy");
+        }
+
+        // 3) Occupied prefill slot (different session) + missing `cache://` -> 202 `prefill_busy` (NOT 409!)
+        {
+            let active_permit = match state
+                .priority_gate
+                .try_acquire_prefill(Some("session-holder".to_string()))
+                .await
+            {
+                PrefillAcquireOutcome::Acquired(p) => p,
+                other => panic!("expected prefill permit acquisition, got {other:?}"),
+            };
+
+            let mut other_headers = HeaderMap::new();
+            other_headers.insert(
+                "x-mira-session-id",
+                HeaderValue::from_static("session-other"),
+            );
+            let slot_busy_resp = v1_chat_prefill(
+                State(Arc::clone(&state)),
+                Method::POST,
+                other_headers,
+                missing_cache_body.clone(),
+            )
+            .await;
+            assert_eq!(slot_busy_resp.status(), StatusCode::ACCEPTED);
+            let slot_busy_json: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(slot_busy_resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(slot_busy_json["skipped"], true);
+            assert_eq!(slot_busy_json["reason"], "prefill_busy");
+
+            drop(active_permit);
+        }
+
+        // 4) Once model is loaded and neither foreground nor another session holds the slot,
+        //    `cache://` expansion runs and returns 409 `VISION_CACHE_MISS` (releasing permit cleanly).
+        let miss_resp = v1_chat_prefill(
+            State(Arc::clone(&state)),
+            Method::POST,
+            HeaderMap::new(),
+            missing_cache_body,
+        )
+        .await;
+        assert_eq!(miss_resp.status(), StatusCode::CONFLICT);
+        let miss_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(miss_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(miss_json["error"]["code"], "VISION_CACHE_MISS");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

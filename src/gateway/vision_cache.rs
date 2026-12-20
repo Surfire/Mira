@@ -19,10 +19,19 @@ pub const DEFAULT_VISION_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_VISION_CACHE_MAX_ITEM_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_VISION_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
+/// Exact byte length of `data:<canonical_mime>;base64,<rfc4648_padded_b64>`.
+#[inline]
+pub(crate) const fn encoded_data_uri_len(canonical_mime: &str, raw_len: usize) -> usize {
+    5usize
+        .saturating_add(canonical_mime.len())
+        .saturating_add(8)
+        .saturating_add(raw_len.div_ceil(3).saturating_mul(4))
+}
+
 struct VisionCacheEntry {
     data_uri: Arc<str>,
-    raw_bytes: usize,
-    inserted_at: Instant,
+    stored_bytes: usize,
+    last_accessed: Instant,
     last_seq: u64,
 }
 
@@ -30,7 +39,7 @@ struct VisionCacheEntry {
 struct VisionCacheInner {
     entries: HashMap<String, VisionCacheEntry>,
     lru: BTreeMap<(u64, String), ()>,
-    total_raw_bytes: usize,
+    total_stored_bytes: usize,
     next_seq: u64,
 }
 
@@ -40,14 +49,14 @@ impl VisionCacheInner {
         self.next_seq
     }
 
-    fn is_expired(inserted_at: Instant, now: Instant, ttl: Duration) -> bool {
-        now.saturating_duration_since(inserted_at) >= ttl
+    fn is_expired(last_accessed: Instant, now: Instant, ttl: Duration) -> bool {
+        now.saturating_duration_since(last_accessed) >= ttl
     }
 
     fn remove_key(&mut self, sha: &str) {
         if let Some(removed) = self.entries.remove(sha) {
             self.lru.remove(&(removed.last_seq, sha.to_string()));
-            self.total_raw_bytes = self.total_raw_bytes.saturating_sub(removed.raw_bytes);
+            self.total_stored_bytes = self.total_stored_bytes.saturating_sub(removed.stored_bytes);
         }
     }
 
@@ -56,7 +65,7 @@ impl VisionCacheInner {
             .entries
             .iter()
             .filter_map(|(k, entry)| {
-                if Self::is_expired(entry.inserted_at, now, ttl) {
+                if Self::is_expired(entry.last_accessed, now, ttl) {
                     Some(k.clone())
                 } else {
                     None
@@ -133,8 +142,8 @@ impl VisionByteCache {
     }
 
     #[cfg(test)]
-    pub(crate) fn total_raw_bytes(&self) -> usize {
-        self.inner.lock().total_raw_bytes
+    pub(crate) fn total_stored_bytes(&self) -> usize {
+        self.inner.lock().total_stored_bytes
     }
 
     #[cfg(test)]
@@ -151,7 +160,8 @@ impl VisionByteCache {
             return Err(VisionCacheInsertError::Empty);
         }
         let raw_len = raw.len();
-        if raw_len > self.max_item_bytes || raw_len > self.max_bytes {
+        let predicted_stored_bytes = encoded_data_uri_len(canonical_mime, raw_len);
+        if raw_len > self.max_item_bytes || predicted_stored_bytes > self.max_bytes {
             return Err(VisionCacheInsertError::PayloadTooLarge);
         }
 
@@ -163,7 +173,7 @@ impl VisionByteCache {
             let mut inner = self.inner.lock();
             let now = Instant::now();
             if let Some(existing_seq) = inner.entries.get(&sha256).and_then(|e| {
-                if VisionCacheInner::is_expired(e.inserted_at, now, self.ttl) {
+                if VisionCacheInner::is_expired(e.last_accessed, now, self.ttl) {
                     None
                 } else {
                     Some(e.last_seq)
@@ -174,7 +184,7 @@ impl VisionByteCache {
                 inner.lru.insert((new_seq, sha256.clone()), ());
                 if let Some(entry) = inner.entries.get_mut(&sha256) {
                     entry.last_seq = new_seq;
-                    entry.inserted_at = now;
+                    entry.last_accessed = now;
                 }
                 return Ok(VisionCachePutOutcome {
                     key,
@@ -187,12 +197,17 @@ impl VisionByteCache {
 
         // Encode canonical data URI outside the mutex lock.
         let b64 = encode_base64_standard(raw);
-        let mut uri = String::with_capacity(canonical_mime.len() + b64.len() + 13);
+        let mut uri = String::with_capacity(predicted_stored_bytes);
         uri.push_str("data:");
         uri.push_str(canonical_mime);
         uri.push_str(";base64,");
         uri.push_str(&b64);
         let data_uri: Arc<str> = Arc::from(uri);
+        let stored_bytes = data_uri.len();
+        debug_assert_eq!(stored_bytes, predicted_stored_bytes);
+        if stored_bytes > self.max_bytes {
+            return Err(VisionCacheInsertError::PayloadTooLarge);
+        }
 
         let mut inner = self.inner.lock();
         let now = Instant::now();
@@ -200,7 +215,7 @@ impl VisionByteCache {
         if let Some(existing_seq) = inner.entries.get(&sha256).map(|e| {
             (
                 e.last_seq,
-                VisionCacheInner::is_expired(e.inserted_at, now, self.ttl),
+                VisionCacheInner::is_expired(e.last_accessed, now, self.ttl),
             )
         }) {
             if !existing_seq.1 {
@@ -209,7 +224,7 @@ impl VisionByteCache {
                 inner.lru.insert((new_seq, sha256.clone()), ());
                 if let Some(entry) = inner.entries.get_mut(&sha256) {
                     entry.last_seq = new_seq;
-                    entry.inserted_at = now;
+                    entry.last_accessed = now;
                 }
                 return Ok(VisionCachePutOutcome {
                     key,
@@ -221,14 +236,16 @@ impl VisionByteCache {
             inner.remove_key(&sha256);
         }
 
-        if inner.total_raw_bytes.saturating_add(raw_len) > self.max_bytes {
+        if inner.total_stored_bytes.saturating_add(stored_bytes) > self.max_bytes {
             inner.purge_expired(now, self.ttl);
-            while inner.total_raw_bytes.saturating_add(raw_len) > self.max_bytes {
+            while inner.total_stored_bytes.saturating_add(stored_bytes) > self.max_bytes {
                 let Some(((_seq, oldest_sha), ())) = inner.lru.pop_first() else {
                     break;
                 };
                 if let Some(removed) = inner.entries.remove(&oldest_sha) {
-                    inner.total_raw_bytes = inner.total_raw_bytes.saturating_sub(removed.raw_bytes);
+                    inner.total_stored_bytes = inner
+                        .total_stored_bytes
+                        .saturating_sub(removed.stored_bytes);
                 }
             }
         }
@@ -238,13 +255,13 @@ impl VisionByteCache {
             sha256.clone(),
             VisionCacheEntry {
                 data_uri,
-                raw_bytes: raw_len,
-                inserted_at: now,
+                stored_bytes,
+                last_accessed: now,
                 last_seq: seq,
             },
         );
         inner.lru.insert((seq, sha256.clone()), ());
-        inner.total_raw_bytes = inner.total_raw_bytes.saturating_add(raw_len);
+        inner.total_stored_bytes = inner.total_stored_bytes.saturating_add(stored_bytes);
 
         Ok(VisionCachePutOutcome {
             key,
@@ -261,7 +278,7 @@ impl VisionByteCache {
             let entry = inner.entries.get(sha256)?;
             (
                 entry.last_seq,
-                VisionCacheInner::is_expired(entry.inserted_at, now, self.ttl),
+                VisionCacheInner::is_expired(entry.last_accessed, now, self.ttl),
                 Arc::clone(&entry.data_uri),
             )
         };
@@ -275,6 +292,7 @@ impl VisionByteCache {
         inner.lru.insert((new_seq, key_owned), ());
         if let Some(entry) = inner.entries.get_mut(sha256) {
             entry.last_seq = new_seq;
+            entry.last_accessed = now;
         }
         Some(uri)
     }
@@ -541,9 +559,7 @@ pub(crate) async fn v1_vision_cache(
         return MiraError::bad_request("decoded image bytes must not be empty")
             .into_response_with_cors(&headers);
     }
-    if raw_cow.len() > state.vision_cache.max_item_bytes()
-        || raw_cow.len() > state.vision_cache.max_bytes()
-    {
+    if raw_cow.len() > state.vision_cache.max_item_bytes() {
         return MiraError::from_status(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!(
@@ -551,6 +567,13 @@ pub(crate) async fn v1_vision_cache(
                 raw_cow.len(),
                 state.vision_cache.max_item_bytes()
             ),
+        )
+        .into_response_with_cors(&headers);
+    }
+    if raw_cow.len() > state.vision_cache.max_bytes() {
+        return MiraError::from_status(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "image exceeds vision cache size limit",
         )
         .into_response_with_cors(&headers);
     }
@@ -1069,7 +1092,11 @@ mod tests {
 
     #[test]
     fn exact_lru_eviction_and_ttl_expiry_preserve_byte_bounds() {
-        let cache = VisionByteCache::with_limits(300, 150, Duration::from_millis(80));
+        // 120 raw PNG bytes encode to `data:image/png;base64,` (22B) + 160B Base64 = 182 stored bytes.
+        let expected_stored = encoded_data_uri_len("image/png", 120);
+        assert_eq!(expected_stored, 182);
+        // Budget 400B holds 2 entries (364B) and evicts on the 3rd (546B > 400B).
+        let cache = VisionByteCache::with_limits(400, 150, Duration::from_millis(80));
         let img1 = sample_png_bytes(1, 120);
         let img2 = sample_png_bytes(2, 120);
         let img3 = sample_png_bytes(3, 120);
@@ -1077,23 +1104,26 @@ mod tests {
         let r1 = cache.put_validated("image/png", &img1).unwrap();
         assert!(!r1.hit);
         assert_eq!(r1.bytes, 120);
+        assert_eq!(cache.total_stored_bytes(), expected_stored);
 
         // Duplicate upload hits and does not double-count bytes.
         let r1_dup = cache.put_validated("image/png", &img1).unwrap();
         assert!(r1_dup.hit);
-        assert_eq!(cache.total_raw_bytes(), 120);
+        assert_eq!(r1_dup.bytes, 120);
+        assert_eq!(cache.total_stored_bytes(), expected_stored);
 
         let r2 = cache.put_validated("image/png", &img2).unwrap();
         assert!(!r2.hit);
-        assert_eq!(cache.total_raw_bytes(), 240);
+        assert_eq!(cache.total_stored_bytes(), expected_stored * 2);
 
         // Touch img1 so img2 becomes the least-recently-used item.
-        assert!(cache.get_data_uri(&r1.sha256).is_some());
+        let uri1 = cache.get_data_uri(&r1.sha256).expect("img1 resident");
+        assert_eq!(uri1.len(), expected_stored);
 
-        // Inserting img3 (120B) exceeds 300B -> must evict img2 (LRU) and keep img1 + img3 (240B).
+        // Inserting img3 (182B stored) exceeds 400B -> must evict img2 (LRU) and keep img1 + img3 (364B).
         let r3 = cache.put_validated("image/png", &img3).unwrap();
         assert!(!r3.hit);
-        assert_eq!(cache.total_raw_bytes(), 240);
+        assert_eq!(cache.total_stored_bytes(), expected_stored * 2);
         assert_eq!(cache.entry_count(), 2);
         assert!(cache.get_data_uri(&r1.sha256).is_some());
         assert!(cache.get_data_uri(&r2.sha256).is_none());
@@ -1103,39 +1133,107 @@ mod tests {
         std::thread::sleep(Duration::from_millis(95));
         assert!(cache.get_data_uri(&r1.sha256).is_none());
         assert!(cache.get_data_uri(&r3.sha256).is_none());
-        assert_eq!(cache.total_raw_bytes(), 0);
+        assert_eq!(cache.total_stored_bytes(), 0);
 
-        // Oversized item (> 150B) rejected cleanly without mutating cache.
+        // Oversized item (> 150B raw per-item cap) rejected cleanly without mutating cache.
         let oversized = sample_png_bytes(9, 151);
         assert_eq!(
             cache.put_validated("image/png", &oversized),
             Err(VisionCacheInsertError::PayloadTooLarge)
         );
+        assert_eq!(cache.total_stored_bytes(), 0);
     }
 
     #[test]
-    fn lazy_expiry_purges_stale_mru_before_evicting_live_lru() {
-        let cache = VisionByteCache::with_limits(250, 150, Duration::from_millis(60));
+    fn base64_data_uri_expansion_is_strictly_bounded_by_max_bytes() {
+        // 1) Item whose raw size fits both max_item_bytes and max_bytes (160 <= 200),
+        //    but whose Base64 data_uri expands to 238B (> 200B max_bytes), MUST be rejected.
+        let tight_cache = VisionByteCache::with_limits(200, 200, Duration::from_secs(60));
+        let raw_160 = sample_png_bytes(42, 160);
+        assert_eq!(encoded_data_uri_len("image/png", 160), 238);
+        assert_eq!(
+            tight_cache.put_validated("image/png", &raw_160),
+            Err(VisionCacheInsertError::PayloadTooLarge)
+        );
+        assert_eq!(tight_cache.total_stored_bytes(), 0);
+        assert_eq!(tight_cache.entry_count(), 0);
+
+        // 2) Five 200B raw PNGs total 1000B raw (<= 1024B max_bytes), yet each data_uri is 290B
+        //    (5 * 290 = 1450B > 1024B). Stored-byte accounting must cap residency at 3 items (870B).
+        let cache = VisionByteCache::with_limits(1024, 512, Duration::from_secs(60));
+        let per_item_stored = encoded_data_uri_len("image/png", 200);
+        assert_eq!(per_item_stored, 290);
+
+        let mut shas = Vec::new();
+        for tag in 1..=5u8 {
+            let raw = sample_png_bytes(tag, 200);
+            let out = cache.put_validated("image/png", &raw).unwrap();
+            assert_eq!(out.bytes, 200);
+            assert!(
+                cache.total_stored_bytes() <= cache.max_bytes(),
+                "total_stored_bytes ({}) exceeded max_bytes ({})",
+                cache.total_stored_bytes(),
+                cache.max_bytes()
+            );
+            shas.push(out.sha256);
+        }
+
+        assert_eq!(cache.entry_count(), 3);
+        assert_eq!(cache.total_stored_bytes(), 3 * per_item_stored);
+        assert!(cache.get_data_uri(&shas[0]).is_none());
+        assert!(cache.get_data_uri(&shas[1]).is_none());
+        let mut actual_uri_bytes = 0usize;
+        for sha in &shas[2..] {
+            let uri = cache.get_data_uri(sha).expect("recent entry must reside");
+            actual_uri_bytes += uri.len();
+        }
+        assert_eq!(actual_uri_bytes, cache.total_stored_bytes());
+    }
+
+    #[test]
+    fn sliding_ttl_refreshes_on_get_data_uri_hit_and_expires_after_idle() {
+        let cache = VisionByteCache::with_limits(4096, 1024, Duration::from_millis(120));
+        let img = sample_png_bytes(77, 120);
+        let put = cache.put_validated("image/png", &img).unwrap();
+
+        // t ~ 70ms (< 120ms): get_data_uri hits and refreshes last_accessed.
+        std::thread::sleep(Duration::from_millis(70));
+        assert!(cache.get_data_uri(&put.sha256).is_some());
+
+        // t ~ 140ms (> 120ms since initial insert, ~70ms since last access): still alive!
+        std::thread::sleep(Duration::from_millis(70));
+        assert!(cache.get_data_uri(&put.sha256).is_some());
+
+        // Idle 140ms (> 120ms without access): now expired and purged on read.
+        std::thread::sleep(Duration::from_millis(140));
+        assert!(cache.get_data_uri(&put.sha256).is_none());
+        assert_eq!(cache.total_stored_bytes(), 0);
+    }
+
+    #[test]
+    fn lazy_expiry_purges_stale_entries_before_evicting_live_entries() {
+        // Each 120B PNG takes 182 stored bytes; 400B budget fits 2 items (364B), not 3 (546B).
+        let cache = VisionByteCache::with_limits(400, 150, Duration::from_millis(80));
         let img_a = sample_png_bytes(10, 120);
         let img_b = sample_png_bytes(11, 120);
         let img_c = sample_png_bytes(12, 120);
 
         let ra = cache.put_validated("image/png", &img_a).unwrap();
-        std::thread::sleep(Duration::from_millis(35));
         let rb = cache.put_validated("image/png", &img_b).unwrap();
-        // Bump A's sequence number above B while A is still alive (at t~35ms < 60ms).
-        assert!(cache.get_data_uri(&ra.sha256).is_some());
 
-        // Sleep another 30ms (t~65ms): A is now expired (65ms >= 60ms), while B is still live (30ms < 60ms),
-        // even though B has a lower LRU seq than A!
-        std::thread::sleep(Duration::from_millis(30));
+        // At t ~ 50ms (< 80ms), refresh B via get_data_uri while leaving A untouched.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(cache.get_data_uri(&rb.sha256).is_some());
+
+        // At t ~ 90ms: A is expired (90ms >= 80ms), while B is still live (40ms < 80ms).
+        std::thread::sleep(Duration::from_millis(40));
         let rc = cache.put_validated("image/png", &img_c).unwrap();
 
-        // Lazy expiry before LRU eviction must purge expired A and preserve live B + C.
+        // Lazy expiry before LRU eviction purges expired A and preserves live B + C.
         assert!(cache.get_data_uri(&ra.sha256).is_none());
         assert!(cache.get_data_uri(&rb.sha256).is_some());
         assert!(cache.get_data_uri(&rc.sha256).is_some());
-        assert_eq!(cache.total_raw_bytes(), 240);
+        assert_eq!(cache.total_stored_bytes(), 182 * 2);
     }
 
     #[test]
