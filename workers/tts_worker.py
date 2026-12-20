@@ -276,9 +276,9 @@ class TtsRuntime:
                 units += 1.0
             elif ch.isalnum():
                 units += 0.28
-        max_secs = max(4.2, units * 0.55 + 2.2)
+        max_secs = max(2.6, units * 0.45 + 1.4)
         est_frames = int(round(max_secs * 12.5))
-        return max(48, min(int(requested_max_tokens), est_frames))
+        return max(32, min(int(requested_max_tokens), est_frames))
 
     @staticmethod
     def _trim_ref_audio_if_needed(
