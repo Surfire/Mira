@@ -626,6 +626,15 @@ pub(crate) struct PcmTranscribeResult {
     pub text: String,
     pub asr_ms: u64,
     pub audio_ms: u64,
+    pub backend: String,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PcmCancelMeta<'a> {
+    pub session_id: Option<&'a str>,
+    pub generation: Option<u64>,
+    pub req_seq: Option<u64>,
 }
 
 struct ManagedWorker {
@@ -1403,7 +1412,18 @@ impl VoiceManager {
         let port = Self::alloc_loopback_port()?;
         let idle_secs = parse_duration_secs(&cfg.voice.asr.idle_unload, 600);
         let model = expand_tilde(&cfg.voice.asr.model_id);
-        let args = build_asr_worker_args(&script, port, &model, idle_secs);
+        let streaming_backend = cfg.voice.asr.normalized_streaming_backend();
+        let streaming_model_dir = expand_tilde(cfg.voice.asr.streaming_model_dir.trim());
+        let streaming_threads = cfg.voice.asr.clamped_streaming_threads();
+        let args = build_asr_worker_args(
+            &script,
+            port,
+            &model,
+            idle_secs,
+            streaming_backend,
+            &streaming_model_dir,
+            streaming_threads,
+        );
 
         let data_dir = expand_tilde(&cfg.storage.data_dir);
         let (stdout_io, stderr_io, log_path) = open_voice_log_stdio(&data_dir, "asr");
@@ -1991,6 +2011,63 @@ impl VoiceManager {
         })
     }
 
+    /// Fire-and-forget cooperative cancellation fence for an active WS streaming session.
+    /// Never spawns an ASR worker process if one is not already running.
+    pub(crate) fn cancel_asr_session(self: &Arc<Self>, session_id: &str, min_valid_gen: u64) {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        let known_port = match self.asr_worker.try_lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(w) if w.port > 0 => Some(w.port),
+                _ => return,
+            },
+            Err(_) => None,
+        };
+        let Ok(rt_handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let sid_owned = sid.to_string();
+        if let Some(port) = known_port {
+            let http = self.http.clone();
+            rt_handle.spawn(async move {
+                let _ = http
+                    .post(format!("http://127.0.0.1:{port}/cancel"))
+                    .json(&serde_json::json!({
+                        "session_id": sid_owned,
+                        "gen": min_valid_gen,
+                    }))
+                    .timeout(Duration::from_millis(500))
+                    .send()
+                    .await;
+            });
+        } else {
+            let voice = Arc::clone(self);
+            rt_handle.spawn(async move {
+                let port = voice
+                    .asr_worker
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|w| w.port)
+                    .filter(|&p| p > 0);
+                if let Some(port) = port {
+                    let _ = voice
+                        .http
+                        .post(format!("http://127.0.0.1:{port}/cancel"))
+                        .json(&serde_json::json!({
+                            "session_id": sid_owned,
+                            "gen": min_valid_gen,
+                        }))
+                        .timeout(Duration::from_millis(500))
+                        .send()
+                        .await;
+                }
+            });
+        }
+    }
+
     pub(crate) async fn transcribe_pcm(
         &self,
         pcm_s16le: &[u8],
@@ -1998,6 +2075,7 @@ impl VoiceManager {
         language: &str,
         partial: bool,
         model: &str,
+        cancel_meta: PcmCancelMeta<'_>,
     ) -> Result<PcmTranscribeResult> {
         let usable_len = pcm_s16le.len() & !1;
         if usable_len == 0 {
@@ -2005,19 +2083,37 @@ impl VoiceManager {
                 text: String::new(),
                 asr_ms: 0,
                 audio_ms: 0,
+                backend: "qwen3-asr".to_string(),
+                cancelled: false,
             });
         }
         let asr_port = self.ensure_asr_worker_port().await?;
         let sr_str = sample_rate.to_string();
         let partial_str = if partial { "true" } else { "false" };
+        let gen_str = cancel_meta.generation.map(|g| g.to_string());
+        let seq_str = cancel_meta.req_seq.map(|s| s.to_string());
+        let mut params: Vec<(&str, &str)> = vec![
+            ("language", language),
+            ("sample_rate", sr_str.as_str()),
+            ("partial", partial_str),
+            ("model", model),
+        ];
+        if let Some(sid) = cancel_meta
+            .session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            params.push(("session_id", sid));
+        }
+        if let Some(ref g) = gen_str {
+            params.push(("gen", g.as_str()));
+        }
+        if let Some(ref s) = seq_str {
+            params.push(("req_seq", s.as_str()));
+        }
         let url = reqwest::Url::parse_with_params(
             &format!("http://127.0.0.1:{asr_port}/transcribe_pcm"),
-            &[
-                ("language", language),
-                ("sample_rate", sr_str.as_str()),
-                ("partial", partial_str),
-                ("model", model),
-            ],
+            &params,
         )
         .context("failed to build ASR transcribe_pcm URL")?;
         let req_timeout = if partial {
@@ -2039,6 +2135,22 @@ impl VoiceManager {
             .json()
             .await
             .with_context(|| format!("ASR worker returned invalid JSON (HTTP {status})"))?;
+        let backend = data
+            .get("backend")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("qwen3-asr")
+            .to_string();
+        if data.get("cancelled").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(PcmTranscribeResult {
+                text: String::new(),
+                asr_ms: 0,
+                audio_ms: 0,
+                backend,
+                cancelled: true,
+            });
+        }
         if !status.is_success() || data.get("ok").and_then(|v| v.as_bool()) != Some(true) {
             let err = data
                 .get("error")
@@ -2067,6 +2179,8 @@ impl VoiceManager {
             text,
             asr_ms,
             audio_ms,
+            backend,
+            cancelled: false,
         })
     }
 }
@@ -2955,8 +3069,14 @@ fn build_asr_worker_args(
     port: u16,
     model: &Path,
     idle_unload_secs: u64,
+    streaming_backend: &str,
+    streaming_model_dir: &Path,
+    streaming_threads: usize,
 ) -> Vec<String> {
-    vec![
+    let norm_backend =
+        crate::config::normalize_asr_streaming_backend(streaming_backend).unwrap_or("auto");
+    let clamped_threads = streaming_threads.clamp(1, 16);
+    let mut args = vec![
         script.to_string_lossy().into_owned(),
         "--port".to_string(),
         port.to_string(),
@@ -2964,7 +3084,16 @@ fn build_asr_worker_args(
         model.to_string_lossy().into_owned(),
         "--idle-unload-secs".to_string(),
         idle_unload_secs.to_string(),
-    ]
+        "--streaming-backend".to_string(),
+        norm_backend.to_string(),
+        "--streaming-threads".to_string(),
+        clamped_threads.to_string(),
+    ];
+    if !streaming_model_dir.as_os_str().is_empty() {
+        args.push("--streaming-model-dir".to_string());
+        args.push(streaming_model_dir.to_string_lossy().into_owned());
+    }
+    args
 }
 
 fn normalize_chars(s: &str) -> Vec<char> {
@@ -3253,15 +3382,58 @@ mod tests {
     }
 
     #[test]
-    fn asr_worker_args_include_idle_unload_secs() {
-        let args = build_asr_worker_args(
+    fn asr_worker_args_include_idle_unload_secs_and_phase_b_streaming_options() {
+        let args_default = build_asr_worker_args(
             Path::new("/tmp/asr_worker.py"),
             18099,
             Path::new("/models/qwen3-asr"),
             420,
+            "auto",
+            Path::new(""),
+            4,
         );
-        assert!(args.windows(2).any(|w| w == ["--idle-unload-secs", "420"]));
-        assert!(args.windows(2).any(|w| w == ["--port", "18099"]));
+        assert!(
+            args_default
+                .windows(2)
+                .any(|w| w == ["--idle-unload-secs", "420"])
+        );
+        assert!(args_default.windows(2).any(|w| w == ["--port", "18099"]));
+        assert!(
+            args_default
+                .windows(2)
+                .any(|w| w == ["--streaming-backend", "auto"])
+        );
+        assert!(
+            args_default
+                .windows(2)
+                .any(|w| w == ["--streaming-threads", "4"])
+        );
+        assert!(!args_default.iter().any(|a| a == "--streaming-model-dir"));
+
+        let args_sherpa = build_asr_worker_args(
+            Path::new("/tmp/asr_worker.py"),
+            18100,
+            Path::new("/models/qwen3-asr"),
+            600,
+            "sherpa-onnx",
+            Path::new("/models/sherpa-sense-voice"),
+            32,
+        );
+        assert!(
+            args_sherpa
+                .windows(2)
+                .any(|w| w == ["--streaming-backend", "sherpa-onnx"])
+        );
+        assert!(
+            args_sherpa
+                .windows(2)
+                .any(|w| w == ["--streaming-threads", "16"])
+        );
+        assert!(
+            args_sherpa
+                .windows(2)
+                .any(|w| w == ["--streaming-model-dir", "/models/sherpa-sense-voice"])
+        );
     }
 
     #[test]
@@ -4354,6 +4526,152 @@ mod tests {
         assert_eq!(sent[0]["mode"], "moss");
         assert_eq!(sent[0]["ref_audio"], ref_wav.to_string_lossy().as_ref());
         assert_eq!(sent[0]["max_tokens"], 375);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn transcribe_pcm_parses_backend_cancelled_and_cancel_asr_session_never_spawns_idle_worker()
+     {
+        use axum::{Json, Router, extract::Query as AxumQuery, routing::post};
+        use std::collections::HashMap;
+
+        let cancel_hits: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cancel_hits_c = Arc::clone(&cancel_hits);
+
+        let asr_app = Router::new()
+            .route(
+                "/cancel",
+                post(move |Json(payload): Json<serde_json::Value>| {
+                    let cancel_hits_c = Arc::clone(&cancel_hits_c);
+                    async move {
+                        cancel_hits_c.lock().unwrap().push(payload);
+                        Json(serde_json::json!({"ok": true}))
+                    }
+                }),
+            )
+            .route(
+                "/transcribe_pcm",
+                post(
+                    move |AxumQuery(q): AxumQuery<HashMap<String, String>>| async move {
+                        let model = q.get("model").map(String::as_str).unwrap_or("auto");
+                        if q.get("req_seq").map(String::as_str) == Some("99") {
+                            return Json(serde_json::json!({
+                                "ok": false,
+                                "cancelled": true,
+                                "reason": "stale_or_cancelled",
+                                "backend": "sherpa-onnx",
+                            }));
+                        }
+                        if model == "sherpa-onnx" {
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "text": "phase-b-text",
+                                "asr_ms": 12,
+                                "audio_ms": 100,
+                                "backend": "sherpa-onnx",
+                            }))
+                        } else {
+                            // Omit `backend` to verify backward-compatible default "qwen3-asr"
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "text": "phase-a-text",
+                                "asr_ms": 95,
+                                "audio_ms": 100,
+                            }))
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, asr_app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mira-voice-pcm-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.voice.asr.enabled = true;
+        cfg.voice.asr.python_bin = "/nonexistent/python".into();
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let vm = VoiceManager::new(Arc::new(RwLock::new(cfg)), ledger);
+
+        // 1. Before worker is spawned, cancel_asr_session must be a fast no-op and leave slot None.
+        vm.cancel_asr_session("sess-unspawned", 5);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(vm.asr_worker.lock().await.is_none());
+        assert!(cancel_hits.lock().unwrap().is_empty());
+
+        // 2. Attach mock worker and verify backend default, explicit backend, cancelled response, and POST /cancel.
+        vm.attach_external_workers_for_test(0, port).await;
+        let pcm = vec![0u8; 3200];
+
+        let r_default = vm
+            .transcribe_pcm(
+                &pcm,
+                16_000,
+                "zh",
+                true,
+                "qwen3-asr",
+                PcmCancelMeta::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_default.text, "phase-a-text");
+        assert_eq!(r_default.backend, "qwen3-asr");
+        assert!(!r_default.cancelled);
+
+        let r_sherpa = vm
+            .transcribe_pcm(
+                &pcm,
+                16_000,
+                "zh",
+                true,
+                "sherpa-onnx",
+                PcmCancelMeta {
+                    session_id: Some("sess-live"),
+                    generation: Some(2),
+                    req_seq: Some(3),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_sherpa.text, "phase-b-text");
+        assert_eq!(r_sherpa.backend, "sherpa-onnx");
+        assert!(!r_sherpa.cancelled);
+
+        let r_cancelled = vm
+            .transcribe_pcm(
+                &pcm,
+                16_000,
+                "zh",
+                true,
+                "sherpa-onnx",
+                PcmCancelMeta {
+                    session_id: Some("sess-live"),
+                    generation: Some(2),
+                    req_seq: Some(99),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(r_cancelled.cancelled);
+        assert_eq!(r_cancelled.backend, "sherpa-onnx");
+
+        vm.cancel_asr_session("sess-live", 7);
+        for _ in 0..40 {
+            if !cancel_hits.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let hits = cancel_hits.lock().unwrap().clone();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["session_id"], "sess-live");
+        assert_eq!(hits[0]["gen"], 7);
 
         srv.abort();
         let _ = fs::remove_dir_all(&dir);

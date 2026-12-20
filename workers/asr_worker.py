@@ -1,19 +1,32 @@
 #!/usr/bin/env python3
-"""Isolated loopback HTTP worker for local MLX-Audio Qwen3-ASR transcription & verification.
+"""Isolated loopback HTTP worker for local ASR transcription & streaming.
 
-Runs inside the dedicated ASR virtual environment, loads the model lazily, and
-releases Metal memory after idle timeout.
+Supports:
+  - Phase A (MLX-Audio Qwen3-ASR) on a dedicated Metal single-thread executor
+    for batch `/transcribe`, TTS verification, and fallback/explicit streaming.
+  - Phase B (optional Sherpa-ONNX SenseVoice-Small int8) on a completely
+    decoupled CPU single-thread executor for zero-GPU-contention `/transcribe_pcm`
+    streaming alongside live Splash VLM inference.
+  - Strict pre-read Content-Length caps (6 MiB PCM / 1 MiB JSON), bounded 1024-session
+    LRU generation/sequence staleness eviction, `POST /cancel`, client disconnect
+    detection (`MSG_PEEK`), and mid-stream MLX token abort (`stream=True`).
 """
 
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict
+from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+import errno
 import gc
+import inspect
 import json
 import math
+import select
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -38,6 +51,18 @@ except ImportError:  # pragma: no cover
     mx = None  # type: ignore[assignment]
     load_model = None  # type: ignore[assignment]
 
+try:
+    import sherpa_onnx as _default_sherpa_onnx
+except ImportError:  # pragma: no cover
+    _default_sherpa_onnx = None  # type: ignore[assignment]
+
+
+MAX_PCM_BODY_BYTES = 6 * 1024 * 1024  # 6 MiB (60s @ 48 kHz mono PCM16LE = 5.49 MiB)
+MAX_JSON_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB
+MAX_TRACKED_SESSIONS = 1024
+
+_SHERPA_ALIASES = frozenset({"sherpa-onnx", "sherpa", "sensevoice", "sense-voice"})
+_MLX_ALIASES = frozenset({"qwen3-asr", "mlx"})
 
 _LANGUAGE_ALIASES: dict[str, str] = {
     "zh": "Chinese",
@@ -67,6 +92,26 @@ def _normalize_language(raw: str) -> str | None:
     if key == "auto":
         return None
     return _LANGUAGE_ALIASES.get(key, stripped)
+
+
+def _normalize_streaming_backend_choice(raw: str) -> str:
+    key = (raw or "").strip().lower()
+    if not key or key == "auto":
+        return "auto"
+    if key in _SHERPA_ALIASES:
+        return "sherpa-onnx"
+    if key in _MLX_ALIASES:
+        return "qwen3-asr"
+    raise ValueError(
+        f"invalid streaming_backend {raw!r}; expected 'auto', 'sherpa-onnx', or 'qwen3-asr'"
+    )
+
+
+def _normalize_streaming_provider(raw: str) -> str:
+    key = (raw or "").strip().lower() or "cpu"
+    if key in ("cpu", "coreml"):
+        return key
+    raise ValueError(f"invalid streaming_provider {raw!r}; expected 'cpu' or 'coreml'")
 
 
 def _pcm16le_to_float32_16k(
@@ -109,15 +154,322 @@ def _probe_wav_duration(path: Path) -> float:
         return 0.0
 
 
+def _is_socket_disconnected(sock: socket.socket | None) -> bool:
+    """Non-blocking check whether the client TCP socket has closed (FIN/RST)."""
+    if sock is None:
+        return False
+    try:
+        if sock.fileno() < 0:
+            return True
+    except Exception:
+        return True
+
+    if hasattr(socket, "MSG_DONTWAIT") and hasattr(socket, "MSG_PEEK"):
+        try:
+            peeked = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+            return peeked == b""
+        except BlockingIOError:
+            return False
+        except InterruptedError:
+            return False
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                return False
+            return True
+
+    try:
+        readable, _, _ = select.select([sock], [], [], 0.0)
+        if not readable:
+            return False
+        peeked = sock.recv(1, socket.MSG_PEEK)
+        return peeked == b""
+    except (BlockingIOError, InterruptedError, ValueError):
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+            return False
+        return True
+
+
+def _parse_strict_non_negative_int(raw: Any, field_name: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid {field_name}: {raw!r}")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s or "_" in s or s[0] == "+":
+            raise ValueError(f"invalid {field_name}: {raw!r}")
+        val = int(s, 10)
+    else:
+        raise ValueError(f"invalid {field_name}: {raw!r}")
+    if val < 0:
+        raise ValueError(f"{field_name} must be non-negative, got {val}")
+    return val
+
+
+class _CancelledDecode(Exception):
+    """Internal control-flow signal when a queued or in-flight decode is cancelled."""
+
+
+class _SessionCancelState:
+    __slots__ = ("min_valid_gen", "latest_partial_seq")
+
+    def __init__(self) -> None:
+        self.min_valid_gen: int = 0
+        self.latest_partial_seq: dict[int, int] = {}
+
+    def prune_generations(self) -> None:
+        if self.latest_partial_seq:
+            stale = [g for g in self.latest_partial_seq if g < self.min_valid_gen]
+            for g in stale:
+                del self.latest_partial_seq[g]
+            while len(self.latest_partial_seq) > 8:
+                oldest = min(self.latest_partial_seq)
+                del self.latest_partial_seq[oldest]
+
+
+class _RequestCancelCtx:
+    """Shared cancellation handle between an HTTP handler thread and an executor worker."""
+
+    __slots__ = (
+        "session_id",
+        "gen",
+        "req_seq",
+        "partial",
+        "event",
+        "_lock",
+        "_sock",
+        "_active",
+        "_aborted",
+    )
+
+    def __init__(
+        self,
+        session_id: str | None,
+        gen: int | None,
+        req_seq: int | None,
+        partial: bool,
+        sock: socket.socket | None,
+    ) -> None:
+        self.session_id = session_id
+        self.gen = gen
+        self.req_seq = req_seq
+        self.partial = partial
+        self.event = threading.Event()
+        self._lock = threading.Lock()
+        self._sock = sock
+        self._active = True
+        self._aborted = False
+
+    def mark_aborted(self) -> None:
+        self._aborted = True
+        self.event.set()
+
+    def detach_http_handler(self) -> None:
+        with self._lock:
+            self._active = False
+            self._sock = None
+        self.event.set()
+
+    def should_abort(self, runtime: AsrRuntime) -> bool:
+        if self._aborted:
+            return True
+        if runtime.is_cancelled(self.session_id, self.gen, self.req_seq, self.partial):
+            self.mark_aborted()
+            return True
+        with self._lock:
+            sock = self._sock if self._active else None
+        if sock is not None and _is_socket_disconnected(sock):
+            self.mark_aborted()
+            return True
+        return False
+
+
+def _detect_sense_voice_files(model_dir: Path) -> tuple[Path, Path] | None:
+    if not model_dir.is_dir():
+        return None
+    tokens_path = model_dir / "tokens.txt"
+    if not tokens_path.is_file() or tokens_path.stat().st_size <= 0:
+        return None
+    for candidate_name in ("model.int8.onnx", "model.onnx"):
+        candidate = model_dir / candidate_name
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate, tokens_path
+    return None
+
+
+class SherpaSenseVoiceBackend:
+    """Lazy-loaded Sherpa-ONNX SenseVoice-Small CPU/CoreML streaming backend.
+
+    Runs strictly on a dedicated single-thread CPU executor (`_cpu_executor`) so
+    streaming ASR never contends with Metal GPU / MLX / Splash VLM inference.
+    """
+
+    def __init__(
+        self,
+        model_dir: Path,
+        onnx_path: Path,
+        tokens_path: Path,
+        num_threads: int = 4,
+        provider: str = "cpu",
+        idle_unload_secs: int = 600,
+        sherpa_module: Any = None,
+    ) -> None:
+        self.model_dir = model_dir
+        self.onnx_path = onnx_path
+        self.tokens_path = tokens_path
+        self.num_threads = max(1, min(16, int(num_threads)))
+        self.provider = _normalize_streaming_provider(provider)
+        self.idle_unload_secs = max(0, int(idle_unload_secs))
+        self._sherpa_mod = (
+            sherpa_module if sherpa_module is not None else _default_sherpa_onnx
+        )
+        self._lock = threading.Lock()
+        self._recognizer: Any = None
+        self._loaded = False
+        self._in_flight = 0
+        self._last_used = time.monotonic()
+
+    @property
+    def is_loaded(self) -> bool:
+        with self._lock:
+            return self._loaded
+
+    @property
+    def last_used(self) -> float:
+        with self._lock:
+            return self._last_used
+
+    def should_check_idle_unload(self) -> bool:
+        with self._lock:
+            return (
+                self._loaded
+                and self._in_flight == 0
+                and self.idle_unload_secs > 0
+                and (time.monotonic() - self._last_used) >= self.idle_unload_secs
+            )
+
+    def _get_recognizer_locked(self) -> Any:
+        if self._recognizer is None:
+            if self._sherpa_mod is None:
+                raise RuntimeError("sherpa_onnx is not installed")
+            t0 = time.monotonic()
+            print(
+                f"[asr-worker] loading Phase B sherpa-onnx SenseVoice {self.onnx_path} "
+                f"(provider={self.provider}, threads={self.num_threads})",
+                flush=True,
+            )
+            self._recognizer = self._sherpa_mod.OfflineRecognizer.from_sense_voice(
+                model=str(self.onnx_path),
+                tokens=str(self.tokens_path),
+                num_threads=self.num_threads,
+                sample_rate=16000,
+                feature_dim=80,
+                decoding_method="greedy_search",
+                debug=False,
+                provider=self.provider,
+                language="",
+                use_itn=True,
+            )
+            with self._lock:
+                self._loaded = True
+            print(
+                f"[asr-worker] loaded Phase B sherpa-onnx in {time.monotonic() - t0:.2f}s",
+                flush=True,
+            )
+        return self._recognizer
+
+    def unload_on_executor(self) -> None:
+        if self._recognizer is None:
+            return
+        self._recognizer = None
+        with self._lock:
+            self._loaded = False
+        gc.collect()
+        print("[asr-worker] unloaded Phase B sherpa-onnx SenseVoice model", flush=True)
+
+    def idle_unload_if_expired_on_executor(self) -> None:
+        if self._recognizer is None or self.idle_unload_secs <= 0:
+            return
+        with self._lock:
+            expired = (
+                self._in_flight == 0
+                and (time.monotonic() - self._last_used) >= self.idle_unload_secs
+            )
+        if expired:
+            self.unload_on_executor()
+
+    def transcribe_on_executor(
+        self,
+        audio_np: np.ndarray,
+        _norm_lang: str | None,
+        _partial: bool,
+        cancel_ctx: _RequestCancelCtx | None = None,
+        runtime: AsrRuntime | None = None,
+    ) -> tuple[str, float]:
+        if cancel_ctx is not None and runtime is not None and cancel_ctx.should_abort(runtime):
+            raise _CancelledDecode()
+        with self._lock:
+            self._in_flight += 1
+            self._last_used = time.monotonic()
+        try:
+            rec = self._get_recognizer_locked()
+            if (
+                cancel_ctx is not None
+                and runtime is not None
+                and cancel_ctx.should_abort(runtime)
+            ):
+                raise _CancelledDecode()
+            t0 = time.monotonic()
+            stream = rec.create_stream()
+            stream.accept_waveform(16000, audio_np)
+            rec.decode_stream(stream)
+            elapsed_sec = time.monotonic() - t0
+            result = getattr(stream, "result", None)
+            text = str(getattr(result, "text", "") or "").strip()
+            return text, elapsed_sec
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+                self._last_used = time.monotonic()
+
+
+def _model_supports_stream_kwarg(generate_fn: Any) -> bool:
+    try:
+        sig = inspect.signature(generate_fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.name == "stream":
+            return True
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
 class AsrRuntime:
     def __init__(
         self,
         model_path: str,
         idle_unload_secs: int,
         idle_check_interval: float | None = None,
+        streaming_backend: str = "auto",
+        streaming_model_dir: str = "",
+        streaming_threads: int = 4,
+        streaming_provider: str = "cpu",
+        sherpa_module: Any = None,
+        max_tracked_sessions: int = MAX_TRACKED_SESSIONS,
     ) -> None:
         self.model_path = model_path
         self.idle_unload_secs = max(0, idle_unload_secs)
+        self.requested_streaming_backend = _normalize_streaming_backend_choice(
+            streaming_backend
+        )
+        self.streaming_threads = max(1, min(16, int(streaming_threads)))
+        self.streaming_provider = _normalize_streaming_provider(streaming_provider)
+        self._max_tracked_sessions = max(1, int(max_tracked_sessions))
+
         self._state_lock = threading.Lock()
         # Route all MLX operations through a single persistent OS thread so MLX
         # streams and thread-local Metal/compiler state remain pinned to one thread.
@@ -125,13 +477,32 @@ class AsrRuntime:
             max_workers=1,
             thread_name_prefix="mlx-worker",
         )
+        # Completely decoupled CPU single-thread executor for Phase B Sherpa-ONNX
+        # so streaming ASR never waits on or contends with MLX / Metal GPU work.
+        self._cpu_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="cpu-asr-worker",
+        )
+
         self._model: Any = None
         self._loaded = False
         self._last_used = time.monotonic()
         self._in_flight = 0
+
+        self._cancel_lock = threading.Lock()
+        self._sessions: OrderedDict[str, _SessionCancelState] = OrderedDict()
+        self._active_contexts: set[_RequestCancelCtx] = set()
+
         self._streaming_backends: dict[
             str, Callable[[np.ndarray, str | None, bool], tuple[str, float]]
         ] = {}
+        self._sherpa_backend: SherpaSenseVoiceBackend | None = None
+        self._active_streaming_backend = "qwen3-asr"
+        self._configure_phase_b_backend(
+            streaming_model_dir=streaming_model_dir,
+            sherpa_module=sherpa_module,
+        )
+
         self._stop_event = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
         self._idle_check_interval = (
@@ -152,22 +523,206 @@ class AsrRuntime:
             )
             self._watchdog_thread.start()
 
+    def _configure_phase_b_backend(
+        self,
+        streaming_model_dir: str,
+        sherpa_module: Any = None,
+    ) -> None:
+        if self.requested_streaming_backend == "qwen3-asr":
+            self._active_streaming_backend = "qwen3-asr"
+            return
+
+        mod = sherpa_module if sherpa_module is not None else _default_sherpa_onnx
+        raw_dir = (streaming_model_dir or "").strip()
+        if mod is None:
+            print(
+                "[asr-worker] warning: Phase B sherpa_onnx is not installed; "
+                "falling back to Phase A qwen3-asr for streaming",
+                flush=True,
+            )
+            self._active_streaming_backend = "qwen3-asr"
+            return
+
+        if not raw_dir:
+            print(
+                "[asr-worker] warning: Phase B --streaming-model-dir is unset; "
+                "falling back to Phase A qwen3-asr for streaming",
+                flush=True,
+            )
+            self._active_streaming_backend = "qwen3-asr"
+            return
+
+        expanded_dir = Path(raw_dir).expanduser()
+        detected = _detect_sense_voice_files(expanded_dir)
+        if detected is None:
+            print(
+                f"[asr-worker] warning: Phase B SenseVoice model files (model.int8.onnx/model.onnx + tokens.txt) "
+                f"not found in {expanded_dir}; falling back to Phase A qwen3-asr",
+                flush=True,
+            )
+            self._active_streaming_backend = "qwen3-asr"
+            return
+
+        onnx_path, tokens_path = detected
+        self._sherpa_backend = SherpaSenseVoiceBackend(
+            model_dir=expanded_dir,
+            onnx_path=onnx_path,
+            tokens_path=tokens_path,
+            num_threads=self.streaming_threads,
+            provider=self.streaming_provider,
+            idle_unload_secs=self.idle_unload_secs,
+            sherpa_module=mod,
+        )
+        self._active_streaming_backend = "sherpa-onnx"
+        for alias in _SHERPA_ALIASES:
+            self._streaming_backends[alias] = self._invoke_sherpa_registered
+
+    def _disable_phase_b_on_load_error(self, exc: BaseException) -> None:
+        with self._state_lock:
+            if self._sherpa_backend is None and self._active_streaming_backend == "qwen3-asr":
+                return
+            self._sherpa_backend = None
+            self._active_streaming_backend = "qwen3-asr"
+            for alias in _SHERPA_ALIASES:
+                if self._streaming_backends.get(alias) == self._invoke_sherpa_registered:
+                    self._streaming_backends.pop(alias, None)
+        print(
+            f"[asr-worker] warning: Phase B sherpa-onnx failed to load ({exc}); "
+            "falling back to Phase A qwen3-asr",
+            flush=True,
+        )
+
+    def _invoke_sherpa_registered(
+        self, audio_np: np.ndarray, norm_lang: str | None, partial: bool
+    ) -> tuple[str, float]:
+        backend = self._sherpa_backend
+        if backend is None:
+            return self._mlx_executor.submit(
+                self._transcribe_pcm_mlx, audio_np, norm_lang, None
+            ).result()
+        return self._cpu_executor.submit(
+            backend.transcribe_on_executor, audio_np, norm_lang, partial, None, None
+        ).result()
+
+    def _touch_session_locked(self, session_id: str) -> _SessionCancelState:
+        state = self._sessions.get(session_id)
+        if state is not None:
+            self._sessions.move_to_end(session_id)
+            return state
+        state = _SessionCancelState()
+        self._sessions[session_id] = state
+        while len(self._sessions) > self._max_tracked_sessions:
+            self._sessions.popitem(last=False)
+        return state
+
+    def cancel_session(
+        self, session_id: str, min_valid_gen: int | None = None
+    ) -> int:
+        sid = (session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id is required")
+        with self._cancel_lock:
+            state = self._touch_session_locked(sid)
+            if min_valid_gen is None:
+                target_gen = state.min_valid_gen + 1
+            else:
+                target_gen = max(state.min_valid_gen, int(min_valid_gen))
+            state.min_valid_gen = target_gen
+            state.prune_generations()
+            for ctx in list(self._active_contexts):
+                if ctx.session_id == sid and (
+                    ctx.gen is None or ctx.gen < target_gen
+                ):
+                    ctx.mark_aborted()
+            return target_gen
+
+    def _record_and_check_stale(
+        self,
+        session_id: str | None,
+        gen: int | None,
+        req_seq: int | None,
+        partial: bool,
+    ) -> bool:
+        if not session_id:
+            return False
+        with self._cancel_lock:
+            state = self._touch_session_locked(session_id)
+            if gen is not None:
+                if gen < state.min_valid_gen:
+                    return True
+                if gen > state.min_valid_gen:
+                    state.min_valid_gen = gen
+                    state.prune_generations()
+                    for ctx in list(self._active_contexts):
+                        if ctx.session_id == session_id and (
+                            ctx.gen is not None and ctx.gen < gen
+                        ):
+                            ctx.mark_aborted()
+                if partial and req_seq is not None:
+                    prev_seq = state.latest_partial_seq.get(gen)
+                    if prev_seq is not None and req_seq < prev_seq:
+                        return True
+                    if prev_seq is None or req_seq > prev_seq:
+                        state.latest_partial_seq[gen] = req_seq
+                        state.prune_generations()
+                        for ctx in list(self._active_contexts):
+                            if (
+                                ctx.session_id == session_id
+                                and ctx.partial
+                                and ctx.gen == gen
+                                and ctx.req_seq is not None
+                                and ctx.req_seq < req_seq
+                            ):
+                                ctx.mark_aborted()
+            return False
+
+    def is_cancelled(
+        self,
+        session_id: str | None,
+        gen: int | None,
+        req_seq: int | None,
+        partial: bool,
+    ) -> bool:
+        if not session_id:
+            return False
+        with self._cancel_lock:
+            state = self._sessions.get(session_id)
+            if state is None:
+                return False
+            if gen is not None and gen < state.min_valid_gen:
+                return True
+            if partial and gen is not None and req_seq is not None:
+                latest = state.latest_partial_seq.get(gen)
+                if latest is not None and req_seq < latest:
+                    return True
+            return False
+
     def _idle_watchdog(self) -> None:
         while not self._stop_event.wait(self._idle_check_interval):
             with self._state_lock:
-                should_check = (
+                should_check_mlx = (
                     self._loaded
                     and self._in_flight == 0
                     and self.idle_unload_secs > 0
                     and (time.monotonic() - self._last_used) >= self.idle_unload_secs
                 )
-            if should_check:
+                sherpa = self._sherpa_backend
+            if should_check_mlx:
                 try:
                     self._mlx_executor.submit(self._idle_unload_if_expired_mlx).result()
                 except RuntimeError:
                     return
                 except Exception as exc:
                     print(f"[asr-worker] idle unload error: {exc}", flush=True)
+            if sherpa is not None and sherpa.should_check_idle_unload():
+                try:
+                    self._cpu_executor.submit(
+                        sherpa.idle_unload_if_expired_on_executor
+                    ).result()
+                except RuntimeError:
+                    return
+                except Exception as exc:
+                    print(f"[asr-worker] Phase B idle unload error: {exc}", flush=True)
 
     def _idle_unload_if_expired_mlx(self) -> None:
         if self._model is None or self.idle_unload_secs <= 0:
@@ -196,24 +751,49 @@ class AsrRuntime:
 
     def unload(self) -> None:
         self._mlx_executor.submit(self._unload_locked).result()
+        sherpa = self._sherpa_backend
+        if sherpa is not None:
+            self._cpu_executor.submit(sherpa.unload_on_executor).result()
 
     def shutdown(self) -> None:
         self._stop_event.set()
         if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
             self._watchdog_thread.join(timeout=2.0)
+        with self._cancel_lock:
+            for ctx in list(self._active_contexts):
+                ctx.mark_aborted()
         try:
             self._mlx_executor.submit(self._unload_locked).result(timeout=10.0)
         except Exception:
             pass
+        sherpa = self._sherpa_backend
+        if sherpa is not None:
+            try:
+                self._cpu_executor.submit(sherpa.unload_on_executor).result(timeout=5.0)
+            except Exception:
+                pass
+        self._cpu_executor.shutdown(wait=True, cancel_futures=True)
         self._mlx_executor.shutdown(wait=True, cancel_futures=True)
 
     def status(self) -> dict[str, Any]:
         with self._state_lock:
-            return {
-                "status": "ok",
-                "loaded": self._loaded,
-                "idle_secs": round(time.monotonic() - self._last_used, 1),
-            }
+            mlx_loaded = self._loaded
+            mlx_last = self._last_used
+            streaming_backend = self._active_streaming_backend
+            sherpa = self._sherpa_backend
+        if streaming_backend == "sherpa-onnx" and sherpa is not None:
+            streaming_loaded = sherpa.is_loaded
+            last_used = max(mlx_last, sherpa.last_used)
+        else:
+            streaming_loaded = mlx_loaded
+            last_used = mlx_last
+        return {
+            "status": "ok",
+            "loaded": mlx_loaded,
+            "idle_secs": round(max(0.0, time.monotonic() - last_used), 1),
+            "streaming_backend": streaming_backend,
+            "streaming_loaded": streaming_loaded,
+        }
 
     def _get_model_locked(self) -> Any:
         if self._model is None:
@@ -330,25 +910,106 @@ class AsrRuntime:
                 converted_tmp.unlink(missing_ok=True)
 
     def _transcribe_pcm_mlx(
-        self, audio_np: np.ndarray, norm_lang: str | None
+        self,
+        audio_np: np.ndarray,
+        norm_lang: str | None,
+        cancel_ctx: _RequestCancelCtx | None = None,
     ) -> tuple[str, float]:
+        if cancel_ctx is not None and cancel_ctx.should_abort(self):
+            raise _CancelledDecode()
         with self._state_lock:
             self._in_flight += 1
             self._last_used = time.monotonic()
         try:
             model = self._get_model_locked()
+            if cancel_ctx is not None and cancel_ctx.should_abort(self):
+                raise _CancelledDecode()
             t0 = time.monotonic()
-            if norm_lang is None:
-                res = model.generate(audio_np)
+            gen_fn = model.generate
+            if _model_supports_stream_kwarg(gen_fn):
+                res_or_iter = (
+                    gen_fn(audio_np, stream=True)
+                    if norm_lang is None
+                    else gen_fn(audio_np, language=norm_lang, stream=True)
+                )
             else:
-                res = model.generate(audio_np, language=norm_lang)
-            elapsed_sec = time.monotonic() - t0
-            text = str(getattr(res, "text", "") or "").strip()
+                res_or_iter = (
+                    gen_fn(audio_np)
+                    if norm_lang is None
+                    else gen_fn(audio_np, language=norm_lang)
+                )
+
+            if isinstance(res_or_iter, Iterator):
+                pieces: list[str] = []
+                try:
+                    for item in res_or_iter:
+                        if cancel_ctx is not None and cancel_ctx.should_abort(self):
+                            raise _CancelledDecode()
+                        seg_text = getattr(item, "text", None)
+                        if seg_text:
+                            pieces.append(str(seg_text))
+                finally:
+                    close_fn = getattr(res_or_iter, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                elapsed_sec = time.monotonic() - t0
+                text = "".join(pieces).strip()
+            else:
+                elapsed_sec = time.monotonic() - t0
+                if cancel_ctx is not None and cancel_ctx.should_abort(self):
+                    raise _CancelledDecode()
+                text = str(getattr(res_or_iter, "text", "") or "").strip()
             return text, elapsed_sec
         finally:
             with self._state_lock:
                 self._in_flight -= 1
                 self._last_used = time.monotonic()
+
+    def _resolve_pcm_route(
+        self, model_key: str
+    ) -> tuple[
+        str,
+        SherpaSenseVoiceBackend | None,
+        Callable[[np.ndarray, str | None, bool], tuple[str, float]] | None,
+    ]:
+        with self._state_lock:
+            sherpa = self._sherpa_backend
+            active_default = self._active_streaming_backend
+            custom_map = dict(self._streaming_backends)
+
+        if not model_key or model_key == "auto":
+            if active_default == "sherpa-onnx" and sherpa is not None:
+                return "sherpa-onnx", sherpa, None
+            return "qwen3-asr", None, None
+
+        if model_key in _MLX_ALIASES:
+            return "qwen3-asr", None, None
+
+        custom_fn = custom_map.get(model_key)
+        if custom_fn is not None and custom_fn != self._invoke_sherpa_registered:
+            label = "sherpa-onnx" if model_key in _SHERPA_ALIASES else model_key
+            return label, None, custom_fn
+
+        if model_key in _SHERPA_ALIASES and sherpa is not None:
+            return "sherpa-onnx", sherpa, None
+
+        return "qwen3-asr", None, None
+
+    def _await_future_with_cancel(
+        self,
+        future: Future[tuple[str, float]],
+        cancel_ctx: _RequestCancelCtx,
+    ) -> tuple[str, float]:
+        future.add_done_callback(lambda _f: cancel_ctx.event.set())
+        while not future.done():
+            cancel_ctx.event.wait(timeout=0.05)
+            cancel_ctx.event.clear()
+            if future.done():
+                break
+            if cancel_ctx.should_abort(self):
+                future.cancel()
+                raise _CancelledDecode()
+        return future.result()
 
     def transcribe_pcm(
         self,
@@ -357,7 +1018,29 @@ class AsrRuntime:
         language: str = "auto",
         partial: bool = False,
         model: str = "auto",
+        session_id: str | None = None,
+        gen: int | None = None,
+        req_seq: int | None = None,
+        client_sock: socket.socket | None = None,
     ) -> dict[str, Any]:
+        model_key = (model or "").strip().lower()
+        backend_label, sherpa, custom_fn = self._resolve_pcm_route(model_key)
+
+        if self._record_and_check_stale(session_id, gen, req_seq, partial):
+            return {
+                "ok": False,
+                "cancelled": True,
+                "reason": "stale_or_cancelled",
+                "backend": backend_label,
+            }
+        if _is_socket_disconnected(client_sock):
+            return {
+                "ok": False,
+                "cancelled": True,
+                "reason": "stale_or_cancelled",
+                "backend": backend_label,
+            }
+
         audio_np, audio_sec = _pcm16le_to_float32_16k(pcm_bytes, sample_rate)
         if audio_np.size == 0:
             return {
@@ -365,37 +1048,102 @@ class AsrRuntime:
                 "text": "",
                 "asr_ms": 0,
                 "audio_ms": 0,
+                "backend": backend_label,
             }
         norm_lang = _normalize_language(language)
-        model_key = (model or "").strip().lower()
-        backend_fn = (
-            self._streaming_backends.get(model_key)
-            if model_key and model_key != "auto"
-            else None
+
+        cancel_ctx = _RequestCancelCtx(
+            session_id=session_id,
+            gen=gen,
+            req_seq=req_seq,
+            partial=partial,
+            sock=client_sock,
         )
-        if backend_fn is not None:
-            text, elapsed_sec = backend_fn(audio_np, norm_lang, partial)
-        else:
-            text, elapsed_sec = self._mlx_executor.submit(
-                self._transcribe_pcm_mlx, audio_np, norm_lang
-            ).result()
-        return {
-            "ok": True,
-            "text": text,
-            "asr_ms": int(elapsed_sec * 1000),
-            "audio_ms": int(audio_sec * 1000),
-        }
+        with self._cancel_lock:
+            self._active_contexts.add(cancel_ctx)
+
+        try:
+            if cancel_ctx.should_abort(self):
+                raise _CancelledDecode()
+
+            if custom_fn is not None:
+                def _run_custom() -> tuple[str, float]:
+                    if cancel_ctx.should_abort(self):
+                        raise _CancelledDecode()
+                    return custom_fn(audio_np, norm_lang, partial)
+
+                fut = self._cpu_executor.submit(_run_custom)
+                text, elapsed_sec = self._await_future_with_cancel(fut, cancel_ctx)
+            elif sherpa is not None:
+                fut = self._cpu_executor.submit(
+                    sherpa.transcribe_on_executor,
+                    audio_np,
+                    norm_lang,
+                    partial,
+                    cancel_ctx,
+                    self,
+                )
+                try:
+                    text, elapsed_sec = self._await_future_with_cancel(fut, cancel_ctx)
+                except _CancelledDecode:
+                    raise
+                except Exception as exc:
+                    if sherpa.is_loaded:
+                        raise
+                    # Graceful runtime fallback if Phase B fails to load on first call
+                    self._disable_phase_b_on_load_error(exc)
+                    backend_label = "qwen3-asr"
+                    cancel_ctx.event.clear()
+                    fut_mlx = self._mlx_executor.submit(
+                        self._transcribe_pcm_mlx, audio_np, norm_lang, cancel_ctx
+                    )
+                    text, elapsed_sec = self._await_future_with_cancel(
+                        fut_mlx, cancel_ctx
+                    )
+            else:
+                fut_mlx = self._mlx_executor.submit(
+                    self._transcribe_pcm_mlx, audio_np, norm_lang, cancel_ctx
+                )
+                text, elapsed_sec = self._await_future_with_cancel(fut_mlx, cancel_ctx)
+
+            return {
+                "ok": True,
+                "text": text,
+                "asr_ms": int(elapsed_sec * 1000),
+                "audio_ms": int(audio_sec * 1000),
+                "backend": backend_label,
+            }
+        except _CancelledDecode:
+            return {
+                "ok": False,
+                "cancelled": True,
+                "reason": "stale_or_cancelled",
+                "backend": backend_label,
+            }
+        finally:
+            cancel_ctx.detach_http_handler()
+            with self._cancel_lock:
+                self._active_contexts.discard(cancel_ctx)
 
 
 def make_handler(runtime: AsrRuntime) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
-        def _send(self, code: int, payload: dict[str, Any]) -> None:
+        def _send(
+            self, code: int, payload: dict[str, Any], close_conn: bool = False
+        ) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            if close_conn:
+                self.close_connection = True
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                if close_conn:
+                    self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
 
         def do_GET(self) -> None:
             route = urlsplit(self.path).path
@@ -407,12 +1155,112 @@ def make_handler(runtime: AsrRuntime) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:
             parsed = urlsplit(self.path)
             route = parsed.path
-            length = int(self.headers.get("Content-Length", "0"))
+
+            if self.headers.get("Transfer-Encoding") is not None:
+                self._send(
+                    400,
+                    {
+                        "ok": False,
+                        "error": "Transfer-Encoding is not supported; Content-Length required",
+                    },
+                    close_conn=True,
+                )
+                return
+
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is None:
+                length = 0
+            else:
+                try:
+                    length = _parse_strict_non_negative_int(raw_cl, "Content-Length")
+                except ValueError as exc:
+                    self._send(
+                        400,
+                        {"ok": False, "error": str(exc)},
+                        close_conn=True,
+                    )
+                    return
+
+            max_body = (
+                MAX_PCM_BODY_BYTES
+                if route == "/transcribe_pcm"
+                else MAX_JSON_BODY_BYTES
+            )
+            if length > max_body:
+                self._send(
+                    413,
+                    {
+                        "ok": False,
+                        "error": f"payload too large: {length} bytes exceeds limit of {max_body} bytes",
+                    },
+                    close_conn=True,
+                )
+                return
+
             raw_body = self.rfile.read(length) if length > 0 else b""
             try:
                 if route == "/unload":
                     runtime.unload()
                     self._send(200, {"ok": True})
+                elif route == "/cancel":
+                    qs = parse_qs(parsed.query, keep_blank_values=True)
+                    body_obj: dict[str, Any] = {}
+                    if raw_body.strip():
+                        try:
+                            decoded = json.loads(raw_body.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                            self._send(
+                                400,
+                                {"ok": False, "error": f"invalid JSON body: {exc}"},
+                            )
+                            return
+                        if not isinstance(decoded, dict):
+                            self._send(
+                                400,
+                                {
+                                    "ok": False,
+                                    "error": "JSON body must be an object",
+                                },
+                            )
+                            return
+                        body_obj = decoded
+
+                    qs_sid = (qs.get("session_id", [""])[0] or "").strip()
+                    body_sid = str(body_obj.get("session_id") or "").strip()
+                    session_id = qs_sid or body_sid
+                    if not session_id:
+                        self._send(
+                            400,
+                            {"ok": False, "error": "missing session_id"},
+                        )
+                        return
+
+                    gen_val: int | None = None
+                    qs_gen_raw = qs.get("gen", [""])[0].strip() if "gen" in qs else ""
+                    if qs_gen_raw:
+                        try:
+                            gen_val = _parse_strict_non_negative_int(qs_gen_raw, "gen")
+                        except ValueError as exc:
+                            self._send(400, {"ok": False, "error": str(exc)})
+                            return
+                    elif "gen" in body_obj and body_obj["gen"] is not None:
+                        try:
+                            gen_val = _parse_strict_non_negative_int(
+                                body_obj["gen"], "gen"
+                            )
+                        except ValueError as exc:
+                            self._send(400, {"ok": False, "error": str(exc)})
+                            return
+
+                    min_valid_gen = runtime.cancel_session(session_id, gen_val)
+                    self._send(
+                        200,
+                        {
+                            "ok": True,
+                            "session_id": session_id,
+                            "min_valid_gen": min_valid_gen,
+                        },
+                    )
                 elif route == "/transcribe":
                     req = json.loads((raw_body or b"{}").decode("utf-8"))
                     res = runtime.transcribe(req)
@@ -444,12 +1292,38 @@ def make_handler(runtime: AsrRuntime) -> type[BaseHTTPRequestHandler]:
                     partial_raw = qs.get("partial", ["false"])[0].strip().lower()
                     partial = partial_raw in ("1", "true", "yes")
                     model_name = (qs.get("model", ["auto"])[0] or "").strip() or "auto"
+
+                    session_id_opt = (qs.get("session_id", [""])[0] or "").strip() or None
+                    gen_opt: int | None = None
+                    if "gen" in qs and qs["gen"][0].strip():
+                        try:
+                            gen_opt = _parse_strict_non_negative_int(
+                                qs["gen"][0], "gen"
+                            )
+                        except ValueError as exc:
+                            self._send(400, {"ok": False, "error": str(exc)})
+                            return
+
+                    req_seq_opt: int | None = None
+                    if "req_seq" in qs and qs["req_seq"][0].strip():
+                        try:
+                            req_seq_opt = _parse_strict_non_negative_int(
+                                qs["req_seq"][0], "req_seq"
+                            )
+                        except ValueError as exc:
+                            self._send(400, {"ok": False, "error": str(exc)})
+                            return
+
                     res = runtime.transcribe_pcm(
                         raw_body,
                         sample_rate=sample_rate,
                         language=language,
                         partial=partial,
                         model=model_name,
+                        session_id=session_id_opt,
+                        gen=gen_opt,
+                        req_seq=req_seq_opt,
+                        client_sock=self.connection,
                     )
                     self._send(200, res)
                 else:
@@ -469,11 +1343,19 @@ def main() -> None:
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--idle-unload-secs", type=int, default=600)
+    parser.add_argument("--streaming-backend", default="auto")
+    parser.add_argument("--streaming-model-dir", default="")
+    parser.add_argument("--streaming-threads", type=int, default=4)
+    parser.add_argument("--streaming-provider", default="cpu")
     args = parser.parse_args()
 
     runtime = AsrRuntime(
         model_path=args.model,
         idle_unload_secs=args.idle_unload_secs,
+        streaming_backend=args.streaming_backend,
+        streaming_model_dir=args.streaming_model_dir,
+        streaming_threads=args.streaming_threads,
+        streaming_provider=args.streaming_provider,
     )
     server = ThreadingHTTPServer((args.host, args.port), make_handler(runtime))
     server.daemon_threads = True

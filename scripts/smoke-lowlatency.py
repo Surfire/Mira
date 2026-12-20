@@ -862,11 +862,21 @@ def run_track_m2(client: HttpClient, model: str) -> dict[str, Any]:
     warmed_cached = int(
         ((warmed.get("usage") or {}).get("prompt_tokens_details") or {}).get("cached_tokens") or 0
     )
+    warmed_prompt_tokens = int(
+        (warmed.get("usage") or {}).get("prompt_tokens")
+        or pf_json.get("prompt_tokens")
+        or 0
+    )
+    kv_hit_rate_pct = round(
+        (warmed_cached / max(warmed_prompt_tokens, 1)) * 100.0, 1
+    )
+    ttft_speedup_ratio = round(unwarmed_ttft / max(warmed_ttft, 0.1), 2)
     ttft_reduction_pct = (1.0 - warmed_ttft / max(unwarmed_ttft, 1.0)) * 100.0
     print(
-        f"  Warmed Pair B:   client_ttft={warmed_ttft:.1f}ms "
+        f"  Warmed Pair B:   client_ttft={warmed_ttft:.1f}ms (cold={unwarmed_ttft:.1f}ms, "
+        f"speedup={ttft_speedup_ratio:.2f}x, reduction={ttft_reduction_pct:.1f}%) "
         f"server_ttft={(warmed.get('mira_telemetry') or {}).get('ttft_ms')}ms "
-        f"cached_tokens={warmed_cached} | TTFT reduction={ttft_reduction_pct:.1f}%"
+        f"kv_hit={warmed_cached}/{warmed_prompt_tokens} ({kv_hit_rate_pct:.1f}%)"
     )
     assert warmed_cached > 0, f"expected cached_tokens > 0 after prefill, got {warmed}"
     assert ttft_reduction_pct >= 40.0, (
@@ -874,7 +884,21 @@ def run_track_m2(client: HttpClient, model: str) -> dict[str, Any]:
         f"(unwarmed={unwarmed_ttft:.1f}ms, warmed={warmed_ttft:.1f}ms)"
     )
 
-    # 3. Live Foreground Preemption test (fresh heavy uncached image + long context)
+    # 3. Idle Baseline Foreground TTFT vs Live Foreground Preemption TTFT
+    idle_nonce = uuid.uuid4().hex[:6]
+    idle_fg = client.stream_chat(
+        {
+            "model": model,
+            "stream": True,
+            "max_tokens": 12,
+            "temperature": 0.0,
+            "reasoning_effort": "none",
+            "messages": [{"role": "user", "content": f"Nonce {idle_nonce}: reply 'PONG'."}],
+        }
+    )
+    assert idle_fg["status"] == 200, f"idle baseline foreground failed: {idle_fg}"
+    idle_fg_ttft_ms = float(idle_fg["ttft_ms"])
+
     preempt_result: dict[str, Any] = {}
     fg_result: dict[str, Any] = {}
     preempt_passed = False
@@ -944,10 +968,13 @@ def run_track_m2(client: HttpClient, model: str) -> dict[str, Any]:
             preempt_passed = True
             break
 
+    concurrent_fg_ttft_ms = float(fg_result.get("ttft_ms") or 0.0)
+    fg_ttft_delta_ms = round(concurrent_fg_ttft_ms - idle_fg_ttft_ms, 1)
     print(
         f"  Live preemption check: prefill_status={preempt_result.get('status')} "
         f"prefill_body={preempt_result.get('json')} ({preempt_result.get('elapsed_ms')}ms) | "
-        f"fg={fg_result}"
+        f"idle_fg_ttft={idle_fg_ttft_ms:.1f}ms vs concurrent_fg_ttft={concurrent_fg_ttft_ms:.1f}ms "
+        f"(delta={fg_ttft_delta_ms:+.1f}ms) | fg={fg_result}"
     )
     assert preempt_passed, f"expected prefill preemption/skip (202), got {preempt_result}"
 
@@ -1009,11 +1036,17 @@ def run_track_m2(client: HttpClient, model: str) -> dict[str, Any]:
         "unwarmed_ttft_ms": unwarmed_ttft,
         "warmed_ttft_ms": warmed_ttft,
         "ttft_reduction_pct": round(ttft_reduction_pct, 1),
+        "ttft_speedup_ratio": ttft_speedup_ratio,
         "prefill_ms": pf_json.get("prefill_ms"),
         "prefill_prompt_tokens": pf_json.get("prompt_tokens"),
+        "warmed_prompt_tokens": warmed_prompt_tokens,
         "warmed_cached_tokens": warmed_cached,
+        "kv_hit_rate_pct": kv_hit_rate_pct,
         "preemption_status": preempt_result.get("status"),
         "preemption_reason": (preempt_result.get("json") or {}).get("reason"),
+        "idle_fg_ttft_ms": idle_fg_ttft_ms,
+        "concurrent_fg_ttft_ms": concurrent_fg_ttft_ms,
+        "fg_ttft_delta_ms": fg_ttft_delta_ms,
         "fg_ttft_ms": fg_result.get("ttft_ms"),
         "supersede_ok": ok_count,
         "supersede_cancelled": superseded_count,
@@ -1088,11 +1121,15 @@ def run_track_m3(client: HttpClient, base_url: str, api_key: str) -> dict[str, A
         if sleep_s > 0:
             time.sleep(sleep_s)
 
+    t_send_finished = time.monotonic()
+    t_eos_sent: float | None = None
+
     # Wait briefly for auto_eos final; if silence_end didn't trigger yet, send explicit eos
     deadline = time.monotonic() + 3.0
     while not finals and time.monotonic() < deadline:
         time.sleep(0.05)
     if not finals:
+        t_eos_sent = time.monotonic()
         ws.send_text(json.dumps({"type": "eos"}))
         deadline = time.monotonic() + 10.0
         while not finals and time.monotonic() < deadline:
@@ -1104,20 +1141,57 @@ def run_track_m3(client: HttpClient, base_url: str, api_key: str) -> dict[str, A
     assert not errors, f"WS ASR emitted errors: {errors}"
 
     vad_starts = [(ts, m) for ts, m in events if m.get("type") == "vad" and m.get("state") == "speech_start"]
+    vad_ends = [(ts, m) for ts, m in events if m.get("type") == "vad" and m.get("state") == "speech_end"]
     partials = [(ts, m) for ts, m in events if m.get("type") == "partial"]
+    final_events = [(ts, m) for ts, m in events if m.get("type") == "final"]
     assert vad_starts, f"expected vad speech_start event; got {[m for _, m in events]}"
     assert partials, f"expected >=1 partial event; got {[m for _, m in events]}"
-    assert finals, f"expected >=1 final event; got {[m for _, m in events]}"
+    assert finals and final_events, f"expected >=1 final event; got {[m for _, m in events]}"
 
     first_speech_ts = vad_starts[0][0]
     first_partial_ts = partials[0][0]
     first_partial_latency_ms = round((first_partial_ts - first_speech_ts) * 1000.0, 1)
 
     non_empty_partials = [(ts, m) for ts, m in partials if (m.get("text") or "").strip()]
-    first_non_empty_partial_ms = (
-        round((non_empty_partials[0][0] - first_speech_ts) * 1000.0, 1)
-        if non_empty_partials
-        else None
+    assert non_empty_partials, (
+        f"expected >=1 non-empty partial transcript; got partials={[m for _, m in partials]}"
+    )
+    first_non_empty_partial_ms = round(
+        (non_empty_partials[0][0] - first_speech_ts) * 1000.0, 1
+    )
+
+    partial_asr_samples = sorted(
+        int(m["asr_ms"]) for _, m in partials if m.get("asr_ms") is not None
+    )
+    if partial_asr_samples:
+        mid = len(partial_asr_samples) // 2
+        median_partial_asr_ms = (
+            float(partial_asr_samples[mid])
+            if len(partial_asr_samples) % 2 == 1
+            else round((partial_asr_samples[mid - 1] + partial_asr_samples[mid]) / 2.0, 1)
+        )
+        partial_asr_ms_stats: dict[str, Any] = {
+            "median": median_partial_asr_ms,
+            "min": partial_asr_samples[0],
+            "max": partial_asr_samples[-1],
+        }
+    else:
+        partial_asr_ms_stats = {"median": None, "min": None, "max": None}
+
+    last_final_ts, last_final_msg = final_events[-1]
+    prior_vad_ends = [ts for ts, _ in vad_ends if ts <= last_final_ts]
+    if prior_vad_ends:
+        final_trigger_ts = prior_vad_ends[-1]
+    elif t_eos_sent is not None and t_eos_sent <= last_final_ts:
+        final_trigger_ts = t_eos_sent
+    else:
+        final_trigger_ts = t_send_finished
+    final_wall_ms = round(max(0.0, (last_final_ts - final_trigger_ts) * 1000.0), 1)
+    final_asr_ms = int(last_final_msg.get("asr_ms") or 0)
+    stream_backend = str(
+        last_final_msg.get("backend")
+        or (partials[-1][1].get("backend") if partials else "")
+        or "unknown"
     )
 
     # Verify strict monotonicity of stable_prefix within each utterance (between finals/resets)
@@ -1136,14 +1210,18 @@ def run_track_m3(client: HttpClient, base_url: str, api_key: str) -> dict[str, A
 
     final_text = " ".join((f.get("text") or "").strip() for f in finals if (f.get("text") or "").strip())
     print(
-        f"  WS stream OK: vad_starts={len(vad_starts)}, partials={len(partials)}, finals={len(finals)}, "
-        f"first_partial_latency={first_partial_latency_ms}ms "
-        f"(first_non_empty={first_non_empty_partial_ms}ms)"
+        f"  WS stream OK [{stream_backend}]: vad_starts={len(vad_starts)}, partials={len(partials)} "
+        f"(non_empty={len(non_empty_partials)}), finals={len(finals)}, "
+        f"first_non_empty_partial={first_non_empty_partial_ms}ms (first_any={first_partial_latency_ms}ms), "
+        f"partial_asr_ms={partial_asr_ms_stats}, final_asr_ms={final_asr_ms}ms, final_wall_ms={final_wall_ms}ms"
     )
     print(f"  Stream final text: {final_text!r}")
 
     assert first_partial_latency_ms < 500.0, (
         f"first partial latency {first_partial_latency_ms}ms >= 500ms"
+    )
+    assert first_non_empty_partial_ms < 500.0, (
+        f"first non-empty partial latency {first_non_empty_partial_ms}ms >= 500ms"
     )
     assert len(final_text) >= 10, f"unexpectedly short streaming final text: {finals}"
     # Verify both Chinese and English content were recognized in live speech
@@ -1192,14 +1270,19 @@ def run_track_m3(client: HttpClient, base_url: str, api_key: str) -> dict[str, A
     print(f"  Abrupt disconnect recovery OK: final={rec_final.get('text')!r}")
 
     return {
+        "backend": stream_backend,
         "clip_duration_s": round(duration_s, 2),
         "batch_ms": batch_ms,
         "batch_text": batch_text,
         "vad_starts": len(vad_starts),
         "partials_count": len(partials),
+        "non_empty_partials_count": len(non_empty_partials),
         "finals_count": len(finals),
         "first_partial_latency_ms": first_partial_latency_ms,
         "first_non_empty_partial_ms": first_non_empty_partial_ms,
+        "partial_asr_ms": partial_asr_ms_stats,
+        "final_asr_ms": final_asr_ms,
+        "final_wall_ms": final_wall_ms,
         "monotonic_partials_checked": monotonic_pairs,
         "final_text": final_text,
         "recovery_text": rec_final.get("text"),

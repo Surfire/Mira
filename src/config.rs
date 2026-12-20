@@ -138,6 +138,18 @@ pub struct AsrConfig {
     pub model_id: String,
     #[serde(default = "default_idle_release")]
     pub idle_unload: String,
+    #[serde(
+        default = "default_asr_streaming_backend",
+        deserialize_with = "deserialize_asr_streaming_backend"
+    )]
+    pub streaming_backend: String,
+    #[serde(default)]
+    pub streaming_model_dir: String,
+    #[serde(
+        default = "default_asr_streaming_threads",
+        deserialize_with = "deserialize_asr_streaming_threads"
+    )]
+    pub streaming_threads: usize,
 }
 
 impl Default for AsrConfig {
@@ -147,7 +159,20 @@ impl Default for AsrConfig {
             python_bin: String::new(),
             model_id: String::new(),
             idle_unload: default_idle_release(),
+            streaming_backend: default_asr_streaming_backend(),
+            streaming_model_dir: String::new(),
+            streaming_threads: default_asr_streaming_threads(),
         }
+    }
+}
+
+impl AsrConfig {
+    pub fn normalized_streaming_backend(&self) -> &'static str {
+        normalize_asr_streaming_backend(&self.streaming_backend).unwrap_or("auto")
+    }
+
+    pub fn clamped_streaming_threads(&self) -> usize {
+        self.streaming_threads.clamp(1, 16)
     }
 }
 
@@ -272,6 +297,48 @@ fn default_tts_temperature() -> f32 {
 
 fn default_tts_model() -> String {
     "qwen3-tts".to_string()
+}
+
+fn default_asr_streaming_backend() -> String {
+    "auto".to_string()
+}
+
+fn default_asr_streaming_threads() -> usize {
+    4
+}
+
+pub fn normalize_asr_streaming_backend(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Some("auto"),
+        "sherpa-onnx" | "sherpa" | "sensevoice" | "sense-voice" => Some("sherpa-onnx"),
+        "qwen3-asr" | "mlx" => Some("qwen3-asr"),
+        _ => None,
+    }
+}
+
+fn deserialize_asr_streaming_backend<'de, D>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    match normalize_asr_streaming_backend(&raw) {
+        Some(norm) => Ok(norm.to_string()),
+        None => Err(serde::de::Error::custom(format!(
+            "invalid [voice.asr].streaming_backend '{raw}'; expected 'auto', 'sherpa-onnx', or 'qwen3-asr'"
+        ))),
+    }
+}
+
+fn deserialize_asr_streaming_threads<'de, D>(
+    deserializer: D,
+) -> std::result::Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = usize::deserialize(deserializer)?;
+    Ok(raw.clamp(1, 16))
 }
 
 impl Default for ServerConfig {
@@ -797,5 +864,57 @@ ssh_host = "my-gpu"
         assert!(reloaded.nodes.contains_key("wsl_cuda"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_optional_asr_streaming_fields_with_defaults_clamping_and_validation() {
+        let default_cfg = MiraConfig::from_toml_str(
+            r#"
+[voice.asr]
+enabled = true
+python_bin = "/usr/bin/python3"
+model_id = "~/models/Qwen3-ASR-1.7B-4bit"
+"#,
+        )
+        .expect("existing [voice.asr] without streaming fields must parse cleanly");
+        assert_eq!(default_cfg.voice.asr.streaming_backend, "auto");
+        assert_eq!(default_cfg.voice.asr.streaming_model_dir, "");
+        assert_eq!(default_cfg.voice.asr.streaming_threads, 4);
+
+        let sherpa_low = MiraConfig::from_toml_str(
+            r#"
+[voice.asr]
+enabled = true
+streaming_backend = "sherpa-onnx"
+streaming_model_dir = "~/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+streaming_threads = 0
+"#,
+        )
+        .expect("sherpa-onnx streaming config must parse");
+        assert_eq!(sherpa_low.voice.asr.streaming_backend, "sherpa-onnx");
+        assert_eq!(
+            sherpa_low.voice.asr.streaming_model_dir,
+            "~/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+        );
+        assert_eq!(sherpa_low.voice.asr.streaming_threads, 1);
+
+        let qwen_high = MiraConfig::from_toml_str(
+            r#"
+[voice.asr]
+streaming_backend = "qwen3-asr"
+streaming_threads = 64
+"#,
+        )
+        .expect("qwen3-asr streaming config must parse");
+        assert_eq!(qwen_high.voice.asr.streaming_backend, "qwen3-asr");
+        assert_eq!(qwen_high.voice.asr.streaming_threads, 16);
+
+        let bad = MiraConfig::from_toml_str(
+            r#"
+[voice.asr]
+streaming_backend = "unsupported-cloud"
+"#,
+        );
+        assert!(bad.is_err(), "unknown streaming_backend must be rejected");
     }
 }

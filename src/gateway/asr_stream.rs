@@ -12,10 +12,11 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use serde::Deserialize;
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 use super::AppState;
 use super::error::MiraError;
-use crate::voice::PcmTranscribeResult;
+use crate::voice::{PcmCancelMeta, PcmTranscribeResult, VoiceManager};
 
 const MIN_SAMPLE_RATE: u32 = 8_000;
 const MAX_SAMPLE_RATE: u32 = 48_000;
@@ -573,12 +574,26 @@ pub(crate) async fn v1_audio_transcriptions_stream(
     ws.on_upgrade(move |socket| handle_asr_ws(socket, state, session_cfg))
 }
 
+struct SessionCancelGuard {
+    voice: Arc<VoiceManager>,
+    session_id: String,
+}
+
+impl Drop for SessionCancelGuard {
+    fn drop(&mut self) {
+        self.voice
+            .cancel_asr_session(&self.session_id, i64::MAX as u64);
+    }
+}
+
 struct SessionRuntime {
+    session_id: String,
     vad: EnergyVad,
     utterance: UtteranceBuffer,
     prefix_tracker: StablePrefixTracker,
     inflight_partial: Option<InflightPartial>,
     utterance_epoch: u64,
+    partial_req_seq: u64,
     partial_seq: u64,
     last_partial_samples: u64,
     last_partial_at: Option<Instant>,
@@ -587,11 +602,13 @@ struct SessionRuntime {
 impl SessionRuntime {
     fn new(cfg: &StreamSessionConfig) -> Self {
         Self {
+            session_id: Uuid::new_v4().simple().to_string(),
             vad: EnergyVad::new(cfg.sample_rate, cfg.silence_end_ms),
             utterance: UtteranceBuffer::new(cfg.sample_rate),
             prefix_tracker: StablePrefixTracker::new(),
             inflight_partial: None,
             utterance_epoch: 0,
+            partial_req_seq: 0,
             partial_seq: 0,
             last_partial_samples: 0,
             last_partial_at: None,
@@ -601,6 +618,7 @@ impl SessionRuntime {
     fn reset_utterance_only(&mut self) {
         self.inflight_partial = None;
         self.utterance_epoch = self.utterance_epoch.wrapping_add(1);
+        self.partial_req_seq = 0;
         self.utterance.clear();
         self.prefix_tracker.reset();
         self.partial_seq = 0;
@@ -629,15 +647,20 @@ impl SessionRuntime {
         if self.last_partial_at.is_some_and(|t| t.elapsed() < min_gap) {
             return;
         }
-        let first_speech_ready = self.last_partial_at.is_none()
-            && self.utterance.active_speech_ms() >= cfg.partial_interval_ms;
-        if !from_timer_tick && !first_speech_ready {
+        let min_first_active_ms = cfg.partial_interval_ms.min(200);
+        if self.last_partial_at.is_none() {
+            if self.utterance.active_speech_ms() < min_first_active_ms {
+                return;
+            }
+        } else if !from_timer_tick {
             return;
         }
 
         let pcm_snapshot = self.utterance.snapshot_bytes();
         let speech_ms = self.utterance.speech_ms();
         let epoch = self.utterance_epoch;
+        self.partial_req_seq = self.partial_req_seq.saturating_add(1);
+        let req_seq = self.partial_req_seq;
         self.last_partial_samples = self.utterance.total_samples();
         self.last_partial_at = Some(Instant::now());
 
@@ -645,10 +668,22 @@ impl SessionRuntime {
         let sample_rate = cfg.sample_rate;
         let language = cfg.language.clone();
         let model = cfg.model.clone();
+        let session_id = self.session_id.clone();
 
         let handle = tokio::spawn(async move {
             voice
-                .transcribe_pcm(&pcm_snapshot, sample_rate, &language, true, &model)
+                .transcribe_pcm(
+                    &pcm_snapshot,
+                    sample_rate,
+                    &language,
+                    true,
+                    &model,
+                    PcmCancelMeta {
+                        session_id: Some(&session_id),
+                        generation: Some(epoch),
+                        req_seq: Some(req_seq),
+                    },
+                )
                 .await
         });
         self.inflight_partial = Some(InflightPartial {
@@ -668,6 +703,8 @@ async fn finalize_utterance(
 ) -> ControlFlow<()> {
     let pcm = rt.utterance.snapshot_bytes();
     rt.reset_utterance_only();
+    let final_epoch = rt.utterance_epoch;
+    state.voice.cancel_asr_session(&rt.session_id, final_epoch);
 
     if pcm.is_empty() {
         if send_json_frame(
@@ -691,9 +728,21 @@ async fn finalize_utterance(
     let sample_rate = cfg.sample_rate;
     let language = cfg.language.clone();
     let model = cfg.model.clone();
+    let session_id = rt.session_id.clone();
     let mut final_handle = tokio::spawn(async move {
         voice
-            .transcribe_pcm(&pcm, sample_rate, &language, false, &model)
+            .transcribe_pcm(
+                &pcm,
+                sample_rate,
+                &language,
+                false,
+                &model,
+                PcmCancelMeta {
+                    session_id: Some(&session_id),
+                    generation: Some(final_epoch),
+                    req_seq: None,
+                },
+            )
             .await
     });
 
@@ -714,6 +763,9 @@ async fn finalize_utterance(
                         if matches!(parse_control_frame(txt.as_str()), Ok(ControlCommand::Reset)) {
                             final_handle.abort();
                             rt.reset_all();
+                            state
+                                .voice
+                                .cancel_asr_session(&rt.session_id, rt.utterance_epoch);
                             queued_msgs.clear();
                             break None;
                         } else if queued_msgs.len() < MAX_QUEUED_MSGS_DURING_FINAL {
@@ -733,9 +785,13 @@ async fn finalize_utterance(
     let Some(join_res) = outcome else {
         return ControlFlow::Continue(());
     };
+    rt.utterance_epoch = rt.utterance_epoch.wrapping_add(1);
 
     match join_res {
         Ok(Ok(res)) => {
+            if res.cancelled {
+                return ControlFlow::Continue(());
+            }
             if send_json_frame(
                 socket,
                 serde_json::json!({
@@ -743,6 +799,7 @@ async fn finalize_utterance(
                     "text": res.text,
                     "asr_ms": res.asr_ms,
                     "audio_ms": res.audio_ms,
+                    "backend": res.backend,
                 }),
             )
             .await
@@ -859,6 +916,9 @@ async fn process_inbound_message(
             }
             Ok(ControlCommand::Reset) => {
                 rt.reset_all();
+                state
+                    .voice
+                    .cancel_asr_session(&rt.session_id, rt.utterance_epoch);
                 queued_msgs.clear();
                 ControlFlow::Continue(())
             }
@@ -894,6 +954,10 @@ async fn handle_asr_ws(socket: WebSocket, state: Arc<AppState>, cfg: StreamSessi
 
     let mut socket = socket;
     let mut rt = SessionRuntime::new(&cfg);
+    let _session_cancel_guard = SessionCancelGuard {
+        voice: Arc::clone(&state.voice),
+        session_id: rt.session_id.clone(),
+    };
     let mut queued_msgs: VecDeque<Message> = VecDeque::new();
     let mut partial_ticker = tokio::time::interval(Duration::from_millis(cfg.partial_interval_ms));
     partial_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -932,6 +996,9 @@ async fn handle_asr_ws(socket: WebSocket, state: Arc<AppState>, cfg: StreamSessi
                 }
                 match partial_done {
                     Ok(Ok(res)) => {
+                        if res.cancelled {
+                            continue;
+                        }
                         let stable = rt.prefix_tracker.update(&res.text).to_string();
                         rt.partial_seq = rt.partial_seq.saturating_add(1);
                         if send_json_frame(
@@ -942,6 +1009,8 @@ async fn handle_asr_ws(socket: WebSocket, state: Arc<AppState>, cfg: StreamSessi
                                 "text": res.text,
                                 "stable_prefix": stable,
                                 "speech_ms": finished.speech_ms,
+                                "asr_ms": res.asr_ms,
+                                "backend": res.backend,
                             }),
                         )
                         .await
@@ -2001,6 +2070,183 @@ mod tests {
             };
             assert_eq!(final_ev["text"], format!("final-utt-{expected_idx}"));
         }
+
+        gw_srv.abort();
+        asr_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ws_stream_skips_premature_onset_tick_propagates_session_epoch_and_fires_cancel_fences()
+    {
+        let dir = std::env::temp_dir().join(format!("mira-asr-ws-cancel-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        #[derive(Debug, Clone, Deserialize)]
+        struct CancelMetaQuery {
+            partial: String,
+            #[serde(default)]
+            session_id: String,
+            #[serde(rename = "gen", default)]
+            generation: Option<u64>,
+            #[serde(default)]
+            req_seq: Option<u64>,
+        }
+
+        let seen_pcm: Arc<parking_lot::Mutex<Vec<(CancelMetaQuery, usize)>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_cancels: Arc<parking_lot::Mutex<Vec<(String, u64)>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let disconnect_cancel_notify = Arc::new(Notify::new());
+
+        let seen_pcm_c = Arc::clone(&seen_pcm);
+        let seen_cancels_c = Arc::clone(&seen_cancels);
+        let disc_notify_c = Arc::clone(&disconnect_cancel_notify);
+
+        let mock_asr = Router::new()
+            .route(
+                "/health",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "status": "ok",
+                        "loaded": false,
+                        "streaming_backend": "sherpa-onnx",
+                        "streaming_loaded": true,
+                    }))
+                }),
+            )
+            .route(
+                "/cancel",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let seen_cancels_c = Arc::clone(&seen_cancels_c);
+                    let disc_notify_c = Arc::clone(&disc_notify_c);
+                    async move {
+                        let sid = body["session_id"].as_str().unwrap_or("").to_string();
+                        let g = body["gen"].as_u64().unwrap_or(0);
+                        seen_cancels_c.lock().push((sid, g));
+                        if g >= (i64::MAX as u64) {
+                            disc_notify_c.notify_waiters();
+                        }
+                        axum::Json(serde_json::json!({"ok": true}))
+                    }
+                }),
+            )
+            .route(
+                "/transcribe_pcm",
+                post(
+                    move |AxumQuery(q): AxumQuery<CancelMetaQuery>, body: Bytes| {
+                        let seen_pcm_c = Arc::clone(&seen_pcm_c);
+                        async move {
+                            seen_pcm_c.lock().push((q.clone(), body.len()));
+                            let audio_ms = ((body.len() / 2) as u64) * 1000 / 16_000;
+                            let text = if q.partial == "true" {
+                                "实时片段"
+                            } else {
+                                "实时片段完整结果"
+                            };
+                            axum::Json(serde_json::json!({
+                                "ok": true,
+                                "text": text,
+                                "asr_ms": 14,
+                                "audio_ms": audio_ms,
+                                "backend": "sherpa-onnx",
+                            }))
+                        }
+                    },
+                ),
+            );
+
+        let (gw_port, _state, gw_srv, asr_srv) = spawn_gateway_with_mock_asr(&dir, mock_asr).await;
+
+        let (code, _, ws_opt) = TestWsClient::connect_raw(
+            gw_port,
+            "/v1/audio/transcriptions/stream?language=zh&sample_rate=16000&auto_eos=false&partial_interval_ms=250",
+            Some("test-m3-secret"),
+        )
+        .await;
+        assert_eq!(code, 101);
+        let mut ws = ws_opt.unwrap();
+
+        // 1. Send only 80ms of active speech (< min(250, 200) = 200ms) and wait across a 300ms timer tick:
+        //    MUST emit speech_start, MUST NOT spawn a premature onset partial!
+        ws.send_binary(&make_sine_pcm16le(16_000, 80, 10_000, 440.0))
+            .await
+            .unwrap();
+        let start_ev = tokio::time::timeout(Duration::from_secs(2), ws.recv_json())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(start_ev["type"], "vad");
+        assert_eq!(start_ev["state"], "speech_start");
+
+        tokio::time::sleep(Duration::from_millis(310)).await;
+        assert!(
+            seen_pcm.lock().is_empty(),
+            "80ms active speech must NOT trigger premature timer-tick partial"
+        );
+
+        // 2. Extend active speech by another 160ms (total 240ms >= 200ms) -> immediately spawns partial (gen=0, req_seq=1)
+        ws.send_binary(&make_sine_pcm16le(16_000, 160, 10_000, 440.0))
+            .await
+            .unwrap();
+        let partial_ev = tokio::time::timeout(Duration::from_secs(2), ws.recv_json())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(partial_ev["type"], "partial");
+        assert_eq!(partial_ev["text"], "实时片段");
+        assert_eq!(partial_ev["backend"], "sherpa-onnx");
+        assert_eq!(partial_ev["asr_ms"], 14);
+
+        // 3. Explicit eos -> bumps epoch to 1, fires POST /cancel(gen=1), runs final at gen=1
+        ws.send_text(r#"{"type":"eos"}"#).await.unwrap();
+        let final_ev = tokio::time::timeout(Duration::from_secs(2), ws.recv_json())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_ev["type"], "final");
+        assert_eq!(final_ev["text"], "实时片段完整结果");
+        assert_eq!(final_ev["backend"], "sherpa-onnx");
+
+        // 4. Explicit reset -> bumps epoch to 3 (was bumped 1->2 after final, then 2->3 on reset) and fires POST /cancel
+        ws.send_text(r#"{"type":"reset"}"#).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 5. Disconnect WS -> fires terminal POST /cancel(gen = i64::MAX)
+        let disc_fut = disconnect_cancel_notify.notified();
+        drop(ws);
+        tokio::time::timeout(Duration::from_secs(1), disc_fut)
+            .await
+            .expect("WS disconnect must fire POST /cancel");
+
+        let pcm_calls = seen_pcm.lock().clone();
+        assert_eq!(pcm_calls.len(), 2);
+        let sid = pcm_calls[0].0.session_id.clone();
+        assert_eq!(sid.len(), 32, "expected 32-char simple UUID session_id");
+        assert_eq!(pcm_calls[0].0.partial, "true");
+        assert_eq!(pcm_calls[0].0.generation, Some(0));
+        assert_eq!(pcm_calls[0].0.req_seq, Some(1));
+
+        assert_eq!(pcm_calls[1].0.session_id, sid);
+        assert_eq!(pcm_calls[1].0.partial, "false");
+        assert_eq!(pcm_calls[1].0.generation, Some(1));
+        assert_eq!(pcm_calls[1].0.req_seq, None);
+
+        let cancels = seen_cancels.lock().clone();
+        assert!(
+            cancels.iter().any(|(s, g)| s == &sid && *g == 1),
+            "expected pre-final POST /cancel with gen=1, got {cancels:?}"
+        );
+        assert!(
+            cancels.iter().any(|(s, g)| s == &sid && *g == 3),
+            "expected reset POST /cancel with gen=3, got {cancels:?}"
+        );
+        assert!(
+            cancels
+                .iter()
+                .any(|(s, g)| s == &sid && *g == (i64::MAX as u64)),
+            "expected disconnect POST /cancel with terminal gen, got {cancels:?}"
+        );
 
         gw_srv.abort();
         asr_srv.abort();

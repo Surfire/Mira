@@ -45,13 +45,16 @@ custom_voice_model_dir = ""
 idle_unload = "10m"
 default_temperature = 0.78
 
-# Optional: local MLX Qwen3-ASR speech transcription.
+# Optional: local MLX Qwen3-ASR speech transcription (+ optional zero-GPU-contention Sherpa-ONNX streaming).
 # To enable, set enabled = true and configure python_bin and model_id (local path or HF repo ID).
 [voice.asr]
 enabled = false
 python_bin = ""
 model_id = ""
 idle_unload = "10m"
+# streaming_backend = "auto"      # WS streaming engine: "auto" (uses sherpa-onnx if available, else qwen3-asr) | "sherpa-onnx" | "qwen3-asr"
+# streaming_model_dir = ""        # Optional Sherpa-ONNX SenseVoice-Small int8 directory (e.g. "~/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17")
+# streaming_threads = 4           # CPU threads for Sherpa-ONNX streaming decode (1..=16)
 
 # Optional: ephemeral remote CUDA workstation over SSH (configured in ~/.ssh/config).
 [nodes.wsl_cuda]
