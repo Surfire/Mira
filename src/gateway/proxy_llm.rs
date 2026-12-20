@@ -820,7 +820,7 @@ impl<'de> Deserialize<'de> for VisionTypeProbe {
                 f.write_str("content part type")
             }
             fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                if matches!(v, "image_url" | "input_image" | "image") {
+                if matches!(v, "image_url" | "input_image" | "image" | "video_url") {
                     Err(E::custom(VISION_FOUND_SENTINEL))
                 } else {
                     Ok(VisionTypeProbe)
@@ -1084,7 +1084,8 @@ impl<'de> Deserialize<'de> for VisionMessagesProbe {
     }
 }
 
-/// Zero-allocation, immediate short-circuit scan for `"type": "image_url" | "input_image" | "image"`
+/// Zero-allocation, immediate short-circuit scan for
+/// `"type": "image_url" | "input_image" | "image" | "video_url"`
 /// inside a JSON `messages` slice. Stops scanning on the very first match.
 pub(crate) fn probe_messages_str_has_vision(raw: &str) -> bool {
     match serde_json::from_str::<VisionMessagesProbe>(raw) {
@@ -4315,5 +4316,18 @@ mod tests {
         prefill_hold.notify_waiters();
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_messages_str_has_vision_detects_inline_video_url_and_short_circuits() {
+        let video_msg = r#"[{"role":"user","content":[{"type":"text","text":"describe clip"},{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}}]}]"#;
+        assert!(probe_messages_str_has_vision(video_msg));
+
+        let truncated =
+            r#"[{"role":"user","content":[{"type":"video_url","video_url":{"url":"BROKEN"#;
+        assert!(probe_messages_str_has_vision(truncated));
+
+        let text_only = r#"[{"role":"user","content":[{"type":"text","text":"video_url mentioned in text only"}]}]"#;
+        assert!(!probe_messages_str_has_vision(text_only));
     }
 }

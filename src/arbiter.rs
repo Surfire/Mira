@@ -14,6 +14,8 @@ const SPLASH_POLL_MAX_MS: u64 = 400;
 const ADAPTIVE_ACTIVATIONS_MIN_APPLE_SILICON_GEN: u8 = 5;
 const ADAPTIVE_HIGH_CONCURRENCY_MIN_MEM_GIB: u64 = 96;
 const ADAPTIVE_HIGH_CONCURRENCY_LANES: u8 = 8;
+const MAX_CONCURRENT_REQUESTS_LEGACY_18X: u8 = 8;
+const MAX_CONCURRENT_REQUESTS_19PLUS: u8 = 64;
 
 use anyhow::{Context, Result, anyhow};
 use futures_util::future::join_all;
@@ -1622,6 +1624,7 @@ pub(crate) struct SplashCapabilities {
     pub supports_kv_format: bool,
     pub supports_kv_nvfp4: bool,
     pub supports_max_concurrent_requests: bool,
+    pub supports_decode_gap: bool,
     pub supports_gpu_share: bool,
 }
 
@@ -1633,6 +1636,7 @@ impl SplashCapabilities {
             supports_kv_format: false,
             supports_kv_nvfp4: false,
             supports_max_concurrent_requests: false,
+            supports_decode_gap: false,
             supports_gpu_share: false,
         }
     }
@@ -1645,7 +1649,16 @@ impl SplashCapabilities {
             supports_kv_format,
             supports_kv_nvfp4: supports_kv_format && help.contains("nvfp4"),
             supports_max_concurrent_requests: help.contains("--max-concurrent-requests"),
+            supports_decode_gap: help.contains("--decode-gap"),
             supports_gpu_share: help.contains("--gpu-share"),
+        }
+    }
+
+    pub(crate) const fn max_concurrent_requests_upper_bound(self) -> u8 {
+        if self.probed && !self.supports_decode_gap {
+            MAX_CONCURRENT_REQUESTS_LEGACY_18X
+        } else {
+            MAX_CONCURRENT_REQUESTS_19PLUS
         }
     }
 }
@@ -1830,17 +1843,19 @@ fn resolve_max_concurrent_requests(
     caps: SplashCapabilities,
 ) -> Option<u8> {
     if let Some(value) = cfg.max_concurrent_requests {
-        if !(1..=8).contains(&value) {
-            warn!(
-                max_concurrent_requests = value,
-                "ignoring out-of-range [llm].max_concurrent_requests (expected 1..=8)"
-            );
-            return None;
-        }
         if caps.probed && !caps.supports_max_concurrent_requests {
             warn!(
                 max_concurrent_requests = value,
                 "installed Splash does not support --max-concurrent-requests; ignoring"
+            );
+            return None;
+        }
+        let max_allowed = caps.max_concurrent_requests_upper_bound();
+        if !(1..=max_allowed).contains(&value) {
+            warn!(
+                max_concurrent_requests = value,
+                max_allowed,
+                "ignoring out-of-range [llm].max_concurrent_requests (expected 1..={max_allowed})"
             );
             return None;
         }
@@ -2202,10 +2217,10 @@ mod tests {
         assert!(q38_bf16.windows(2).any(|w| w == ["--kv-format", "bf16"]));
         assert!(!q38_bf16.iter().any(|a| a == "--gpu-share"));
 
-        // 3) kv_format = "auto" omits --kv-format; max_concurrent_requests validates 1..=8 and deduplicates extra_args.
+        // 3) kv_format = "auto" omits --kv-format; unprobed fallback accepts max_concurrent_requests 1..=64 and deduplicates extra_args.
         let cfg_auto_kv = LlmConfig {
             kv_format: Some("auto".into()),
-            max_concurrent_requests: Some(8),
+            max_concurrent_requests: Some(64),
             ..Default::default()
         };
         let mut qwen4_with_conc = qwen4.clone();
@@ -2218,7 +2233,7 @@ mod tests {
         assert!(
             q4_auto
                 .windows(2)
-                .any(|w| w == ["--max-concurrent-requests", "8"])
+                .any(|w| w == ["--max-concurrent-requests", "64"])
         );
         assert_eq!(
             q4_auto
@@ -2228,8 +2243,8 @@ mod tests {
             1
         );
 
-        // 4) Out-of-range max_concurrent_requests (0 or 9) is safely ignored.
-        for bad in [0u8, 9u8] {
+        // 4) Out-of-range unprobed max_concurrent_requests (0 or 65) is safely ignored (probed 1.8.x vs 1.9.0+ bounds are verified below).
+        for bad in [0u8, 65u8] {
             let cfg_bad = LlmConfig {
                 max_concurrent_requests: Some(bad),
                 ..Default::default()
@@ -2238,6 +2253,106 @@ mod tests {
             assert!(
                 !args_bad.iter().any(|a| a == "--max-concurrent-requests"),
                 "out-of-range max_concurrent_requests={bad} must be omitted"
+            );
+        }
+    }
+
+    #[test]
+    fn splash_190_decode_gap_capability_unlocks_64_concurrency_while_182_stays_at_8() {
+        let qwen4 = ModelSpec {
+            model_id: "incoai/Qwen4-35B-A3B-Splash".into(),
+            port: 8007,
+            service: "qwen4".into(),
+            family: "Qwen4-35B-A3B".into(),
+            model_dir: "/models/qwen4".into(),
+            draft_dir: None,
+            max_memory: "52G".into(),
+            extra_args: vec![],
+            weight_key: "/models/qwen4/w.safetensors".into(),
+        };
+        let hw_m5_128 = HostHardwareProfile {
+            apple_silicon_gen: Some(5),
+            total_memory_gib: 128,
+        };
+
+        let caps_190 = SplashCapabilities::parse_help(
+            "--kv-format {int8,bf16,nvfp4}\n  --max-concurrent-requests REQUESTS\n                        requests the engine runs at once, 1 to 64\n  --decode-share SHARE\n  --decode-gap MS       the longest a prompt's prefill runs at once while other requests decode\n  --gpu-share PERCENT\n  --activations {auto,bf16}",
+        );
+        assert!(caps_190.probed);
+        assert!(caps_190.supports_decode_gap);
+        assert!(caps_190.supports_max_concurrent_requests);
+        assert_eq!(caps_190.max_concurrent_requests_upper_bound(), 64);
+
+        for valid in [1u8, 8, 16, 64] {
+            let cfg = LlmConfig {
+                max_concurrent_requests: Some(valid),
+                ..Default::default()
+            };
+            let args = build_splash_serve_args_for_host(&qwen4, &cfg, 100, &hw_m5_128, caps_190);
+            let expected = valid.to_string();
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0] == "--max-concurrent-requests" && w[1] == expected),
+                "Splash 1.9.0 must accept max_concurrent_requests={valid}"
+            );
+        }
+        for invalid in [0u8, 65, 255] {
+            let cfg = LlmConfig {
+                max_concurrent_requests: Some(invalid),
+                ..Default::default()
+            };
+            let args = build_splash_serve_args_for_host(&qwen4, &cfg, 100, &hw_m5_128, caps_190);
+            assert!(
+                !args.iter().any(|a| a == "--max-concurrent-requests"),
+                "Splash 1.9.0 must reject out-of-range max_concurrent_requests={invalid}"
+            );
+        }
+
+        // Adaptive default on 128 GiB M5 Max stays 8 when [llm].max_concurrent_requests is unset
+        let adaptive_190 = build_splash_serve_args_for_host(
+            &qwen4,
+            &LlmConfig::default(),
+            100,
+            &hw_m5_128,
+            caps_190,
+        );
+        assert!(
+            adaptive_190
+                .windows(2)
+                .any(|w| w == ["--max-concurrent-requests", "8"])
+        );
+
+        // Splash 1.8.2 help text (no --decode-gap) accepts 1..=8 and rejects 9..=64
+        let caps_182 = SplashCapabilities::parse_help(
+            "--kv-format {int8,bf16,nvfp4}\n  --max-concurrent-requests REQUESTS\n                        requests the engine runs at once, 1 to 8\n  --decode-share SHARE\n  --gpu-share PERCENT\n  --activations {auto,bf16}",
+        );
+        assert!(caps_182.probed);
+        assert!(!caps_182.supports_decode_gap);
+        assert!(caps_182.supports_max_concurrent_requests);
+        assert_eq!(caps_182.max_concurrent_requests_upper_bound(), 8);
+
+        for valid in [1u8, 8] {
+            let cfg = LlmConfig {
+                max_concurrent_requests: Some(valid),
+                ..Default::default()
+            };
+            let args = build_splash_serve_args_for_host(&qwen4, &cfg, 100, &hw_m5_128, caps_182);
+            let expected = valid.to_string();
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0] == "--max-concurrent-requests" && w[1] == expected),
+                "Splash 1.8.2 must accept max_concurrent_requests={valid}"
+            );
+        }
+        for invalid in [0u8, 9, 16, 64, 65] {
+            let cfg = LlmConfig {
+                max_concurrent_requests: Some(invalid),
+                ..Default::default()
+            };
+            let args = build_splash_serve_args_for_host(&qwen4, &cfg, 100, &hw_m5_128, caps_182);
+            assert!(
+                !args.iter().any(|a| a == "--max-concurrent-requests"),
+                "Splash 1.8.2 must reject max_concurrent_requests={invalid}"
             );
         }
     }
