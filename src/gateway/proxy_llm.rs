@@ -24,6 +24,11 @@ use crate::nodes::MAC_LOCAL_ID;
 use super::AppState;
 use super::auth::{cors_headers, json_error};
 use super::error::MiraError;
+use super::priority_gate::{
+    ForegroundGuard, PrefillAcquireOutcome, PrefillCancelReason, PrefillSkipReason,
+    build_prefill_upstream_body, extract_prefill_usage_metrics, extract_session_id,
+    prefill_cancelled_response, prefill_ok_response, prefill_skipped_response,
+};
 use super::vision_cache::{rewrite_messages_vision_cache, vision_cache_miss_response};
 
 pub(crate) async fn v1_chat_alias(
@@ -59,6 +64,7 @@ pub(crate) async fn v1_proxy_handler(
 pub(crate) struct InflightGuard {
     pub(crate) arbiter: Option<Arc<Arbiter>>,
     pub(crate) colab_vlm_lease: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    pub(crate) foreground_guard: Option<ForegroundGuard>,
     pub(crate) ledger: Arc<Ledger>,
     pub(crate) node: String,
     pub(crate) model: String,
@@ -90,6 +96,7 @@ impl InflightGuard {
             return;
         }
         self.released = true;
+        self.foreground_guard.take();
         self.colab_vlm_lease.take();
         if let Some(ref arbiter) = self.arbiter {
             arbiter.release_inflight(&self.model);
@@ -1263,6 +1270,8 @@ pub(crate) fn is_hop_by_hop_req_header(name: &HeaderName, strip_content_type: bo
         || s.eq_ignore_ascii_case("keep-alive")
         || s.eq_ignore_ascii_case("transfer-encoding")
         || s.eq_ignore_ascii_case("upgrade")
+        || s.eq_ignore_ascii_case("x-mira-session-id")
+        || s.eq_ignore_ascii_case("x-mira-priority")
         || (strip_content_type && s.eq_ignore_ascii_case("content-type"))
 }
 
@@ -1683,6 +1692,11 @@ pub(crate) async fn proxy_to_splash(
         );
     };
 
+    // Claim interactive foreground priority immediately before touching Splash so any
+    // in-flight background `POST /v1/chat/prefill` is preempted within < 1ms and stays
+    // locked out for the entire duration of prompt prefill and SSE token decoding.
+    let foreground_guard = state.priority_gate.enter_foreground();
+
     let req_started = Instant::now();
     let created_at = Utc::now().to_rfc3339();
     let mut spec = match state.arbiter.acquire(&model_id, false).await {
@@ -1764,6 +1778,7 @@ pub(crate) async fn proxy_to_splash(
     let guard = InflightGuard {
         arbiter: Some(Arc::clone(&state.arbiter)),
         colab_vlm_lease: None,
+        foreground_guard: Some(foreground_guard),
         ledger: Arc::clone(&state.ledger),
         node: MAC_LOCAL_ID.to_string(),
         model: model_id,
@@ -2021,6 +2036,7 @@ async fn proxy_to_colab_vlm(
     let guard = InflightGuard {
         arbiter: None,
         colab_vlm_lease: Some(vlm_lease),
+        foreground_guard: None,
         ledger: Arc::clone(&state.ledger),
         node: colab_node_id,
         model: format!("colab/{upstream_model}"),
@@ -2043,6 +2059,311 @@ async fn proxy_to_colab_vlm(
     };
 
     build_instrumented_llm_response(resp, guard, &req_headers, is_sse).await
+}
+
+/// Opportunistic, foreground-preemptible background Prefix KV-Cache warmup (`POST /v1/chat/prefill`).
+///
+/// Reuses `/v1/chat/completions` payloads (including `cache://<sha256>` vision expansion), forces
+/// `max_tokens=1, stream=false, temperature=0.0` while keeping prompt-template prefixes (`messages`,
+/// `tools`, `reasoning_effort`) byte-aligned with foreground calls, strictly caps background
+/// concurrency to 1, skips unloaded/remote models without cold-starting or evicting, and drops the
+/// upstream Splash connection immediately (`< 5ms`) whenever interactive traffic arrives or a
+/// newer prefill supersedes the same `X-Mira-Session-Id`.
+pub(crate) async fn v1_chat_prefill(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    req_headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if method != Method::POST {
+        return MiraError::method_not_allowed(format!(
+            "method {method} not allowed for '/v1/chat/prefill'; use POST"
+        ))
+        .into_response_with_cors(&req_headers);
+    }
+
+    if state.priority_gate.interactive_inflight() > 0 {
+        return prefill_skipped_response(&req_headers, PrefillSkipReason::ForegroundBusy);
+    }
+
+    if body.is_empty() {
+        return json_error(
+            &req_headers,
+            StatusCode::BAD_REQUEST,
+            "prefill request body must be a JSON object",
+        );
+    }
+
+    let mut vision_cache_hits: usize = 0;
+    let mut owned_rewritten_messages: Option<Box<RawValue>> = None;
+    let (canonical_model, upstream_body) = match serde_json::from_slice::<RawTopLevel<'_>>(&body) {
+        Ok(RawTopLevel::Object(mut fields)) => {
+            let model_field = fields
+                .get("model")
+                .map(|raw| {
+                    serde_json::from_str::<ModelField>(raw.get()).unwrap_or(ModelField::InvalidType)
+                })
+                .unwrap_or(ModelField::MissingOrNull);
+            let has_reasoning_effort = fields.contains_key("reasoning_effort");
+
+            let raw_model: Option<String> = match model_field {
+                ModelField::InvalidType => {
+                    return json_error(
+                        &req_headers,
+                        StatusCode::BAD_REQUEST,
+                        "model must be a string",
+                    );
+                }
+                ModelField::MissingOrNull => None,
+                ModelField::Valid(s) => Some(s),
+            };
+
+            let mut orig_messages_span: Option<(usize, usize)> = None;
+            if let Some(&messages_raw) = fields.get("messages") {
+                let raw_str = messages_raw.get();
+                let base_addr = body.as_ptr() as usize;
+                let msg_addr = raw_str.as_ptr() as usize;
+                if msg_addr >= base_addr
+                    && msg_addr.saturating_add(raw_str.len())
+                        <= base_addr.saturating_add(body.len())
+                {
+                    let off = msg_addr - base_addr;
+                    orig_messages_span = Some((off, off + raw_str.len()));
+                }
+                match rewrite_messages_vision_cache(&state.vision_cache, raw_str) {
+                    Err(missing_keys) => {
+                        return vision_cache_miss_response(&req_headers, missing_keys);
+                    }
+                    Ok(outcome) => {
+                        vision_cache_hits = outcome.hits;
+                        if let Some(rewritten_str) = outcome.rewritten {
+                            let raw_box = match RawValue::from_string(rewritten_str) {
+                                Ok(r) => r,
+                                Err(err) => {
+                                    return json_error(
+                                        &req_headers,
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        format!(
+                                            "failed to encode rewritten vision messages: {err}"
+                                        ),
+                                    );
+                                }
+                            };
+                            owned_rewritten_messages = Some(raw_box);
+                            let raw_ref: &RawValue =
+                                owned_rewritten_messages.as_deref().expect("just set");
+                            fields.insert(Cow::Borrowed("messages"), raw_ref);
+                        }
+                    }
+                }
+            }
+
+            let rewritten_cap_hint = match (owned_rewritten_messages.as_deref(), orig_messages_span)
+            {
+                (Some(new_raw), Some((s, e))) => {
+                    body.len().saturating_sub(e - s) + new_raw.get().len() + 128
+                }
+                (Some(new_raw), None) => body.len() + new_raw.get().len() + 128,
+                (None, _) => body.len() + 128,
+            };
+
+            let explicit_model = raw_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|trimmed| {
+                    !trimmed.is_empty()
+                        && !trimmed.eq_ignore_ascii_case("default")
+                        && !trimmed.eq_ignore_ascii_case("auto")
+                })
+                .map(ToString::to_string);
+
+            let requested_model = explicit_model.or_else(|| state.arbiter.default_model_cached());
+            if requested_model
+                .as_deref()
+                .is_some_and(|m| m.starts_with("colab/"))
+            {
+                return prefill_skipped_response(
+                    &req_headers,
+                    PrefillSkipReason::RemoteModelUnsupported,
+                );
+            }
+            let Some(resolved_model) = requested_model else {
+                return json_error(
+                    &req_headers,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "no valid Splash models found on disk",
+                );
+            };
+
+            let Some(resolved_spec) = state.arbiter.resolve_spec(&resolved_model) else {
+                if state.colab.matches_unprefixed_vlm_model(&resolved_model) {
+                    return prefill_skipped_response(
+                        &req_headers,
+                        PrefillSkipReason::RemoteModelUnsupported,
+                    );
+                }
+                let (_, available) = state.arbiter.current_specs();
+                return json_error(
+                    &req_headers,
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "unknown or unavailable model '{resolved_model}'; available models: {}",
+                        available.join(", ")
+                    ),
+                );
+            };
+            let canonical_model = resolved_spec.model_id;
+            if !state.arbiter.is_loaded_cached(&canonical_model) {
+                return prefill_skipped_response(&req_headers, PrefillSkipReason::ModelNotLoaded);
+            }
+
+            let needs_model_rewrite = raw_model.as_deref() != Some(canonical_model.as_str());
+            let encoded = match build_prefill_upstream_body(
+                &mut fields,
+                &canonical_model,
+                needs_model_rewrite,
+                has_reasoning_effort,
+                rewritten_cap_hint,
+            ) {
+                Ok(b) => Bytes::from(b),
+                Err(err) => {
+                    return json_error(
+                        &req_headers,
+                        StatusCode::BAD_REQUEST,
+                        format!("failed to encode prefill request: {err}"),
+                    );
+                }
+            };
+            (canonical_model, encoded)
+        }
+        Ok(RawTopLevel::NonObject) => {
+            return json_error(
+                &req_headers,
+                StatusCode::BAD_REQUEST,
+                "prefill request body must be a JSON object",
+            );
+        }
+        Err(_) => {
+            return json_error(
+                &req_headers,
+                StatusCode::BAD_REQUEST,
+                "invalid JSON request body",
+            );
+        }
+    };
+
+    let session_id = extract_session_id(&req_headers);
+    let permit = match state.priority_gate.try_acquire_prefill(session_id).await {
+        PrefillAcquireOutcome::Acquired(p) => p,
+        PrefillAcquireOutcome::Skipped(reason) => {
+            return prefill_skipped_response(&req_headers, reason);
+        }
+        PrefillAcquireOutcome::Cancelled(reason) => {
+            return prefill_cancelled_response(&req_headers, reason, 0);
+        }
+    };
+
+    // Re-check hot residency after acquiring slot so background prefill never cold-loads.
+    if !state.arbiter.is_loaded_cached(&canonical_model) {
+        return prefill_skipped_response(&req_headers, PrefillSkipReason::ModelNotLoaded);
+    }
+
+    let started = Instant::now();
+    let spec = tokio::select! {
+        biased;
+        () = permit.cancel_signal().cancelled() => {
+            let reason = permit
+                .cancel_reason()
+                .unwrap_or(PrefillCancelReason::PreemptedByForeground);
+            return prefill_cancelled_response(
+                &req_headers,
+                reason,
+                started.elapsed().as_millis() as u64,
+            );
+        }
+        res = state.arbiter.acquire(&canonical_model, false) => match res {
+            Ok(s) => s,
+            Err(err) => {
+                return json_error(
+                    &req_headers,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("Splash lifecycle error for '{canonical_model}': {err}"),
+                );
+            }
+        }
+    };
+    let _inflight_lease =
+        SplashInflightLease::new(Arc::clone(&state.arbiter), canonical_model.clone());
+
+    let url = format!("http://127.0.0.1:{}/v1/chat/completions", spec.port);
+    let mut req_builder = state
+        .arbiter
+        .http_client()
+        .post(&url)
+        .timeout(Duration::from_secs(60));
+    for (name, val) in &req_headers {
+        if is_hop_by_hop_req_header(name, true) {
+            continue;
+        }
+        req_builder = req_builder.header(name, val);
+    }
+    req_builder = req_builder
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(upstream_body);
+
+    let upstream_fut = async {
+        let resp = req_builder.send().await?;
+        let status = resp.status();
+        let bytes = resp.bytes().await?;
+        Ok::<(StatusCode, Bytes), reqwest::Error>((status, bytes))
+    };
+
+    let upstream_res = tokio::select! {
+        biased;
+        () = permit.cancel_signal().cancelled() => {
+            let reason = permit
+                .cancel_reason()
+                .unwrap_or(PrefillCancelReason::PreemptedByForeground);
+            return prefill_cancelled_response(
+                &req_headers,
+                reason,
+                started.elapsed().as_millis() as u64,
+            );
+        }
+        res = upstream_fut => res,
+    };
+
+    let prefill_ms = started.elapsed().as_millis() as u64;
+    match upstream_res {
+        Ok((status, bytes)) if status.is_success() => {
+            let (prompt_tokens, cached_tokens) = extract_prefill_usage_metrics(&bytes);
+            prefill_ok_response(
+                &req_headers,
+                prefill_ms,
+                prompt_tokens,
+                cached_tokens,
+                vision_cache_hits,
+            )
+        }
+        Ok((status, bytes)) => {
+            let snippet = String::from_utf8_lossy(&bytes);
+            let msg = snippet.trim();
+            json_error(
+                &req_headers,
+                status,
+                if msg.is_empty() {
+                    format!("Splash prefill failed with HTTP {}", status.as_u16())
+                } else {
+                    format!("Splash prefill failed: {msg}")
+                },
+            )
+        }
+        Err(err) => json_error(
+            &req_headers,
+            StatusCode::BAD_GATEWAY,
+            format!("Splash prefill upstream error: {err}"),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -2127,6 +2448,7 @@ mod tests {
             transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             fetch_inflight: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             vision_cache: Arc::new(crate::gateway::VisionByteCache::default()),
+            priority_gate: Arc::new(crate::gateway::InteractivePriorityGate::new()),
         })
     }
 
@@ -3601,6 +3923,7 @@ mod tests {
         let make_guard = |status_ok: bool| InflightGuard {
             arbiter: None,
             colab_vlm_lease: None,
+            foreground_guard: None,
             ledger: Arc::clone(&ledger),
             node: MAC_LOCAL_ID.to_string(),
             model: "test/edge".to_string(),
@@ -3661,6 +3984,336 @@ mod tests {
         }
         assert_eq!(out2.as_slice(), raw_non_json);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prefill_end_to_end_vision_cache_cold_skip_and_foreground_preemption() {
+        let dir = std::env::temp_dir().join(format!("mira-prefill-e2e-{}", Uuid::new_v4()));
+        let state = make_proxy_test_state(&dir);
+
+        let prefill_entered = Arc::new(Notify::new());
+        let prefill_hold = Arc::new(Notify::new());
+        let fg_stream_started = Arc::new(Notify::new());
+        let fg_stream_release = Arc::new(Notify::new());
+        let seen_bodies: Arc<parking_lot::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+        let prefill_entered_srv = Arc::clone(&prefill_entered);
+        let prefill_hold_srv = Arc::clone(&prefill_hold);
+        let fg_stream_started_srv = Arc::clone(&fg_stream_started);
+        let fg_stream_release_srv = Arc::clone(&fg_stream_release);
+        let seen_bodies_srv = Arc::clone(&seen_bodies);
+
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: Bytes| {
+                let prefill_entered = Arc::clone(&prefill_entered_srv);
+                let prefill_hold = Arc::clone(&prefill_hold_srv);
+                let fg_started = Arc::clone(&fg_stream_started_srv);
+                let fg_release = Arc::clone(&fg_stream_release_srv);
+                let seen = Arc::clone(&seen_bodies_srv);
+                async move {
+                    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    seen.lock().push(json.clone());
+                    let prompt_text = json["messages"][0]["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    if prompt_text == "slow-prefill" {
+                        prefill_entered.notify_one();
+                        prefill_hold.notified().await;
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "choices": [{"message": {"content": "ok"}}],
+                                    "usage": {
+                                        "prompt_tokens": 512,
+                                        "completion_tokens": 1,
+                                        "prompt_tokens_details": {"cached_tokens": 256}
+                                    }
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap();
+                    }
+                    if json["stream"].as_bool() == Some(true) {
+                        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                        tokio::spawn(async move {
+                            let _ = tx
+                                .send(Ok(Bytes::from_static(
+                                    b"data: {\"choices\":[{\"delta\":{\"content\":\"live\"}}]}\n\n",
+                                )))
+                                .await;
+                            fg_started.notify_one();
+                            fg_release.notified().await;
+                            let _ = tx
+                                .send(Ok(Bytes::from_static(
+                                    b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":32}}}\n\n",
+                                )))
+                                .await;
+                            let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                        });
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from_stream(
+                                tokio_stream::wrappers::ReceiverStream::new(rx),
+                            ))
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "choices": [{"message": {"content": "x"}}],
+                                "usage": {
+                                    "prompt_tokens": 320,
+                                    "completion_tokens": 1,
+                                    "prompt_tokens_details": {"cached_tokens": 192}
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let model_id = "test/prefill-e2e";
+        // 1) Cold model MUST be skipped without cold-loading
+        seed_model(&state.arbiter, model_id, port, ResidencyState::Stopped);
+        let cold_resp = v1_chat_prefill(
+            State(Arc::clone(&state)),
+            Method::POST,
+            HeaderMap::new(),
+            Bytes::from(
+                serde_json::json!({
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "cold"}]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(cold_resp.status(), StatusCode::ACCEPTED);
+        let cold_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(cold_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cold_json["skipped"], true);
+        assert_eq!(cold_json["reason"], "model_not_loaded");
+
+        // 2) Loaded model: missing cache:// key returns 409 VISION_CACHE_MISS
+        seed_model(&state.arbiter, model_id, port, ResidencyState::Loaded);
+        let miss_resp = v1_chat_prefill(
+            State(Arc::clone(&state)),
+            Method::POST,
+            HeaderMap::new(),
+            Bytes::from(
+                serde_json::json!({
+                    "model": model_id,
+                    "messages": [{
+                        "role": "user",
+                        "content": [{"type": "image_url", "image_url": {"url": "cache://deadbeef"}}]
+                    }]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(miss_resp.status(), StatusCode::CONFLICT);
+        let miss_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(miss_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(miss_json["error"]["code"], "VISION_CACHE_MISS");
+
+        // 3) Upload tiny PNG to vision cache, run prefill with explicit reasoning_effort="low"
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let put = state
+            .vision_cache
+            .put_validated("image/png", PNG_1X1)
+            .unwrap();
+        let ok_resp = v1_chat_prefill(
+            State(Arc::clone(&state)),
+            Method::POST,
+            HeaderMap::new(),
+            Bytes::from(
+                serde_json::json!({
+                    "model": model_id,
+                    "messages": [{
+                        "role": "user",
+                        "content": [{"type": "image_url", "image_url": {"url": put.key}}]
+                    }],
+                    "stream": true,
+                    "max_tokens": 256,
+                    "max_completion_tokens": 512,
+                    "stream_options": {"include_usage": true},
+                    "temperature": 0.9,
+                    "reasoning_effort": "low"
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ok_json["ok"], true);
+        assert_eq!(ok_json["cancelled"], false);
+        assert_eq!(ok_json["prompt_tokens"], 320);
+        assert_eq!(ok_json["cached_tokens"], 192);
+        assert_eq!(ok_json["vision_cache_hits"], 1);
+        {
+            let recorded = seen_bodies.lock();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0]["max_tokens"], 1);
+            assert_eq!(recorded[0]["stream"], false);
+            assert_eq!(recorded[0]["temperature"], 0.0);
+            assert_eq!(recorded[0]["reasoning_effort"], "low");
+            assert!(recorded[0].get("max_completion_tokens").is_none());
+            assert!(recorded[0].get("stream_options").is_none());
+            assert!(
+                recorded[0]["messages"][0]["content"][0]["image_url"]["url"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("data:image/png;base64,")
+            );
+        }
+        // Background prefill MUST NOT write rows into SQLite ledger.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            state.ledger.list_jobs_async(10, None).await.unwrap().len(),
+            0
+        );
+
+        // 4) Start a slow in-flight prefill, then fire foreground SSE request -> prefill cancelled immediately!
+        let state_bg = Arc::clone(&state);
+        let mut bg_headers = HeaderMap::new();
+        bg_headers.insert("x-mira-session-id", HeaderValue::from_static("sess-live"));
+        let bg_handle = tokio::spawn(async move {
+            v1_chat_prefill(
+                State(state_bg),
+                Method::POST,
+                bg_headers,
+                Bytes::from(
+                    serde_json::json!({
+                        "model": model_id,
+                        "messages": [{"role": "user", "content": "slow-prefill"}]
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), prefill_entered.notified())
+            .await
+            .expect("prefill should reach upstream");
+        assert_eq!(state.arbiter.test_inflight_count(model_id), 1);
+
+        let preempt_t0 = Instant::now();
+        let fg_resp = proxy_to_splash(
+            Arc::clone(&state),
+            Method::POST,
+            "/v1/chat/completions".to_string(),
+            HeaderMap::new(),
+            Bytes::from(
+                serde_json::json!({
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "fg-now"}],
+                    "stream": true
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(fg_resp.status(), StatusCode::OK);
+
+        let bg_resp = tokio::time::timeout(Duration::from_secs(2), bg_handle)
+            .await
+            .expect("preempted prefill must return promptly")
+            .unwrap();
+        let preempt_elapsed = preempt_t0.elapsed();
+        assert_eq!(bg_resp.status(), StatusCode::ACCEPTED);
+        let bg_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(bg_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bg_json["cancelled"], true);
+        assert_eq!(bg_json["reason"], "preempted_by_foreground");
+        assert!(
+            preempt_elapsed < Duration::from_millis(250),
+            "foreground preemption took too long: {preempt_elapsed:?}"
+        );
+
+        // Read first SSE chunk while stream is still open -> foreground is active, new prefill skips!
+        let mut fg_stream = fg_resp.into_body().into_data_stream();
+        let _ = fg_stream.next().await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), fg_stream_started.notified())
+            .await
+            .unwrap();
+        assert_eq!(state.priority_gate.interactive_inflight(), 1);
+
+        let busy_resp = v1_chat_prefill(
+            State(Arc::clone(&state)),
+            Method::POST,
+            HeaderMap::new(),
+            Bytes::from(
+                serde_json::json!({
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "while-fg-streaming"}]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(busy_resp.status(), StatusCode::ACCEPTED);
+        let busy_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(busy_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(busy_json["skipped"], true);
+        assert_eq!(busy_json["reason"], "foreground_busy");
+
+        // Finish foreground stream -> interactive_inflight and Splash inflight both return to 0!
+        fg_stream_release.notify_waiters();
+        while let Some(chunk) = fg_stream.next().await {
+            assert!(chunk.is_ok());
+        }
+        drop(fg_stream);
+        assert_eq!(state.priority_gate.interactive_inflight(), 0);
+        assert_eq!(state.arbiter.test_inflight_count(model_id), 0);
+
+        prefill_hold.notify_waiters();
+        server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

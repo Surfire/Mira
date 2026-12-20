@@ -43,6 +43,7 @@ pub use api_system::{
 };
 pub use auth::{SESSION_COOKIE_NAME, is_loopback_host, is_valid_loopback_origin};
 pub use error::MiraError;
+pub use priority_gate::InteractivePriorityGate;
 pub use vision_cache::VisionByteCache;
 
 const DEFAULT_CONTROL_BODY_LIMIT: usize = 16 * 1024 * 1024;
@@ -72,6 +73,7 @@ pub struct AppState {
     pub transcode_locks: TranscodeLockMap,
     pub fetch_inflight: Arc<parking_lot::Mutex<HashSet<String>>>,
     pub vision_cache: Arc<vision_cache::VisionByteCache>,
+    pub priority_gate: Arc<priority_gate::InteractivePriorityGate>,
 }
 
 impl AppState {
@@ -242,6 +244,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
         )
         .route(
+            "/chat/prefill",
+            post(proxy_llm::v1_chat_prefill)
+                .get(proxy_llm::v1_chat_prefill)
+                .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
+        )
+        .route(
             "/vision/cache",
             post(vision_cache::v1_vision_cache)
                 .layer(DefaultBodyLimit::max(DEFAULT_CONTROL_BODY_LIMIT)),
@@ -409,6 +417,7 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         vision_cache: Arc::new(vision_cache::VisionByteCache::default()),
+        priority_gate: Arc::new(priority_gate::InteractivePriorityGate::new()),
     });
 
     let app = build_router(state);
@@ -561,6 +570,7 @@ mod tests {
             transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             vision_cache: Arc::new(vision_cache::VisionByteCache::default()),
+            priority_gate: Arc::new(priority_gate::InteractivePriorityGate::new()),
         })
     }
 
@@ -2184,6 +2194,7 @@ mod tests {
         let guard = InflightGuard {
             arbiter: None,
             colab_vlm_lease: None,
+            foreground_guard: None,
             ledger: Arc::clone(&ledger),
             node: MAC_LOCAL_ID.to_string(),
             model: "test/model".to_string(),

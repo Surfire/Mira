@@ -7,7 +7,7 @@ use mira::arbiter::Arbiter;
 use mira::catalog::CatalogStore;
 use mira::colab::ColabClient;
 use mira::config::{MiraConfig, expand_tilde};
-use mira::gateway::{AppState, VisionByteCache, build_router};
+use mira::gateway::{AppState, InteractivePriorityGate, VisionByteCache, build_router};
 use mira::jobs::JobRegistry;
 use mira::ledger::{JobRecord, Ledger, RemoteFetchHandle};
 use mira::mac_mlx::MacMlxRunner;
@@ -223,6 +223,7 @@ fn make_contract_state(dir: &Path, cfg: MiraConfig, cfg_path: PathBuf) -> Arc<Ap
         transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         vision_cache: Arc::new(VisionByteCache::default()),
+        priority_gate: Arc::new(InteractivePriorityGate::new()),
     })
 }
 
