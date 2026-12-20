@@ -1,0 +1,2009 @@
+use std::collections::VecDeque;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::extract::Query;
+use axum::extract::State;
+use axum::extract::rejection::QueryRejection;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use serde::Deserialize;
+use tokio::task::JoinHandle;
+
+use super::AppState;
+use super::error::MiraError;
+use crate::voice::PcmTranscribeResult;
+
+const MIN_SAMPLE_RATE: u32 = 8_000;
+const MAX_SAMPLE_RATE: u32 = 48_000;
+const DEFAULT_SAMPLE_RATE: u32 = 16_000;
+
+const MIN_PARTIAL_INTERVAL_MS: u64 = 150;
+const MAX_PARTIAL_INTERVAL_MS: u64 = 1_000;
+const DEFAULT_PARTIAL_INTERVAL_MS: u64 = 250;
+
+const MIN_SILENCE_END_MS: u64 = 200;
+const MAX_SILENCE_END_MS: u64 = 3_000;
+const DEFAULT_SILENCE_END_MS: u64 = 650;
+
+const MAX_UTTERANCE_SECS: usize = 60;
+const VAD_FRAME_MS: u64 = 20;
+const VAD_PREROLL_SILENCE_FRAMES: usize = 10; // 200ms pre-roll before onset
+const VAD_ONSET_REQUIRED_FRAMES: usize = 2; // >= 40ms active speech triggers speech_start
+const VAD_MIN_ENERGY_THRESHOLD: f64 = 0.012;
+const VAD_NOISE_MULTIPLIER: f64 = 3.0;
+const MAX_QUEUED_MSGS_DURING_FINAL: usize = 512;
+
+fn default_model() -> String {
+    "auto".to_string()
+}
+
+fn default_language() -> String {
+    "zh".to_string()
+}
+
+fn default_sample_rate() -> u32 {
+    DEFAULT_SAMPLE_RATE
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn deserialize_bool_flexible<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawBool {
+        Bool(bool),
+        Str(String),
+    }
+
+    match RawBool::deserialize(deserializer)? {
+        RawBool::Bool(b) => Ok(b),
+        RawBool::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(true),
+            "false" | "0" | "no" => Ok(false),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid boolean value '{other}'"
+            ))),
+        },
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct AsrStreamQuery {
+    #[serde(default = "default_model")]
+    pub model: String,
+    #[serde(default = "default_language")]
+    pub language: String,
+    #[serde(default = "default_sample_rate")]
+    pub sample_rate: u32,
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_bool_flexible"
+    )]
+    pub auto_eos: bool,
+    #[serde(default)]
+    pub partial_interval_ms: Option<u64>,
+    #[serde(default)]
+    pub silence_end_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+struct StreamSessionConfig {
+    model: String,
+    language: String,
+    sample_rate: u32,
+    auto_eos: bool,
+    partial_interval_ms: u64,
+    silence_end_ms: u64,
+}
+
+impl StreamSessionConfig {
+    fn from_query(q: AsrStreamQuery) -> Result<Self, MiraError> {
+        if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&q.sample_rate) {
+            return Err(MiraError::bad_request(format!(
+                "sample_rate {} out of supported range {}..={}",
+                q.sample_rate, MIN_SAMPLE_RATE, MAX_SAMPLE_RATE
+            ))
+            .with_code("invalid_sample_rate"));
+        }
+        let model = {
+            let trimmed = q.model.trim();
+            if trimmed.is_empty() {
+                "auto".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let language = {
+            let trimmed = q.language.trim();
+            if trimmed.is_empty() {
+                "zh".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let partial_interval_ms = q
+            .partial_interval_ms
+            .unwrap_or(DEFAULT_PARTIAL_INTERVAL_MS)
+            .clamp(MIN_PARTIAL_INTERVAL_MS, MAX_PARTIAL_INTERVAL_MS);
+        let silence_end_ms = q
+            .silence_end_ms
+            .unwrap_or(DEFAULT_SILENCE_END_MS)
+            .clamp(MIN_SILENCE_END_MS, MAX_SILENCE_END_MS);
+
+        Ok(Self {
+            model,
+            language,
+            sample_rate: q.sample_rate,
+            auto_eos: q.auto_eos,
+            partial_interval_ms,
+            silence_end_ms,
+        })
+    }
+}
+
+/// Bounded PCM16LE mono rolling utterance buffer (hard cap 60s of audio).
+#[derive(Debug)]
+pub(crate) struct UtteranceBuffer {
+    sample_rate: u32,
+    max_bytes: usize,
+    buf: VecDeque<u8>,
+    total_samples: u64,
+    active_speech_samples: u64,
+}
+
+impl UtteranceBuffer {
+    pub(crate) fn new(sample_rate: u32) -> Self {
+        let max_bytes = (sample_rate as usize)
+            .saturating_mul(2)
+            .saturating_mul(MAX_UTTERANCE_SECS);
+        Self {
+            sample_rate,
+            max_bytes,
+            buf: VecDeque::new(),
+            total_samples: 0,
+            active_speech_samples: 0,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len_bytes(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub(crate) fn total_samples(&self) -> u64 {
+        self.total_samples
+    }
+
+    pub(crate) fn speech_ms(&self) -> u64 {
+        if self.sample_rate == 0 {
+            0
+        } else {
+            self.total_samples.saturating_mul(1000) / u64::from(self.sample_rate)
+        }
+    }
+
+    pub(crate) fn active_speech_ms(&self) -> u64 {
+        if self.sample_rate == 0 {
+            0
+        } else {
+            self.active_speech_samples.saturating_mul(1000) / u64::from(self.sample_rate)
+        }
+    }
+
+    pub(crate) fn push_pcm(&mut self, pcm: &[u8], active_samples: u64) {
+        let even_len = pcm.len() & !1;
+        if even_len == 0 || self.max_bytes == 0 {
+            return;
+        }
+        let slice = &pcm[..even_len];
+        self.total_samples = self.total_samples.saturating_add((even_len / 2) as u64);
+        self.active_speech_samples = self.active_speech_samples.saturating_add(active_samples);
+
+        if even_len >= self.max_bytes {
+            self.buf.clear();
+            self.buf.extend(&slice[even_len - self.max_bytes..]);
+            return;
+        }
+
+        let overflow = (self.buf.len() + even_len).saturating_sub(self.max_bytes);
+        if overflow > 0 {
+            let drop_even = ((overflow + 1) & !1).min(self.buf.len());
+            self.buf.drain(..drop_even);
+        }
+        self.buf.extend(slice);
+    }
+
+    pub(crate) fn snapshot_bytes(&self) -> Vec<u8> {
+        let (front, back) = self.buf.as_slices();
+        let mut out = Vec::with_capacity(self.buf.len());
+        out.extend_from_slice(front);
+        out.extend_from_slice(back);
+        out
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.buf.clear();
+        self.total_samples = 0;
+        self.active_speech_samples = 0;
+    }
+}
+
+/// Strictly monotonic character-level LCP tracker with ASCII word-boundary protection.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct StablePrefixTracker {
+    committed: String,
+    prev_text: Option<String>,
+}
+
+impl StablePrefixTracker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn committed(&self) -> &str {
+        &self.committed
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.committed.clear();
+        self.prev_text = None;
+    }
+
+    pub(crate) fn update(&mut self, curr_text: &str) -> &str {
+        if let Some(prev) = self.prev_text.as_deref() {
+            let mut lcp_bytes = 0usize;
+            for (ca, cb) in prev.chars().zip(curr_text.chars()) {
+                if ca == cb {
+                    lcp_bytes += ca.len_utf8();
+                } else {
+                    break;
+                }
+            }
+
+            let curr_continues_alnum = curr_text[lcp_bytes..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            let prev_continues_alnum = prev[lcp_bytes..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+
+            let mut candidate = &curr_text[..lcp_bytes];
+            if curr_continues_alnum || prev_continues_alnum {
+                let trimmed_len = candidate
+                    .trim_end_matches(|c: char| c.is_ascii_alphanumeric())
+                    .len();
+                candidate = &candidate[..trimmed_len];
+            }
+
+            if candidate.starts_with(&self.committed) && candidate.len() > self.committed.len() {
+                self.committed.clear();
+                self.committed.push_str(candidate);
+            }
+        }
+        self.prev_text = Some(curr_text.to_string());
+        &self.committed
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VadTransition {
+    SpeechStart { ms: u64 },
+    SpeechEnd { ms: u64 },
+}
+
+/// Pure-Rust adaptive energy Voice Activity Detector operating on 20ms PCM16LE subframes
+/// with a 200ms leading pre-roll ring buffer.
+#[derive(Debug)]
+pub(crate) struct EnergyVad {
+    sample_rate: u32,
+    frame_samples: usize,
+    frame_bytes: usize,
+    preroll_max_frames: usize,
+    silence_end_ms: u64,
+    noise_floor: f64,
+    in_speech: bool,
+    onset_frames: usize,
+    silence_ms: u64,
+    processed_samples: u64,
+    pending_pcm: Vec<u8>,
+    preroll: VecDeque<Vec<u8>>,
+}
+
+impl EnergyVad {
+    pub(crate) fn new(sample_rate: u32, silence_end_ms: u64) -> Self {
+        let frame_samples = ((sample_rate as usize) * (VAD_FRAME_MS as usize) / 1000).max(1);
+        let frame_bytes = frame_samples * 2;
+        let preroll_max_frames = VAD_PREROLL_SILENCE_FRAMES + VAD_ONSET_REQUIRED_FRAMES;
+        Self {
+            sample_rate,
+            frame_samples,
+            frame_bytes,
+            preroll_max_frames,
+            silence_end_ms: silence_end_ms.clamp(MIN_SILENCE_END_MS, MAX_SILENCE_END_MS),
+            noise_floor: 0.002,
+            in_speech: false,
+            onset_frames: 0,
+            silence_ms: 0,
+            processed_samples: 0,
+            pending_pcm: Vec::with_capacity(frame_bytes * 2),
+            preroll: VecDeque::with_capacity(preroll_max_frames + 1),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_speech(&self) -> bool {
+        self.in_speech
+    }
+
+    #[cfg(test)]
+    pub(crate) fn noise_floor(&self) -> f64 {
+        self.noise_floor
+    }
+
+    pub(crate) fn stream_ms(&self) -> u64 {
+        if self.sample_rate == 0 {
+            0
+        } else {
+            self.processed_samples.saturating_mul(1000) / u64::from(self.sample_rate)
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.in_speech = false;
+        self.onset_frames = 0;
+        self.silence_ms = 0;
+        self.pending_pcm.clear();
+        self.preroll.clear();
+    }
+
+    /// Flush any sub-20ms trailing samples (or micro-utterance onset frames) on explicit `eos`.
+    pub(crate) fn flush_for_eos(&mut self, utterance: &mut UtteranceBuffer) {
+        if self.in_speech {
+            if !self.pending_pcm.is_empty() {
+                let even = self.pending_pcm.len() & !1;
+                utterance.push_pcm(&self.pending_pcm[..even], (even / 2) as u64);
+            }
+        } else if utterance.is_empty() && self.onset_frames > 0 {
+            while let Some(frame) = self.preroll.pop_front() {
+                utterance.push_pcm(&frame, 0);
+            }
+            if !self.pending_pcm.is_empty() {
+                let even = self.pending_pcm.len() & !1;
+                utterance.push_pcm(&self.pending_pcm[..even], 0);
+            }
+        }
+        self.reset();
+    }
+
+    fn frame_rms(frame_pcm: &[u8], frame_samples: usize) -> f64 {
+        if frame_samples == 0 {
+            return 0.0;
+        }
+        let mut sum_sq = 0.0f64;
+        for chunk in frame_pcm.chunks_exact(2) {
+            let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+            let norm = f64::from(sample) / 32768.0;
+            sum_sq += norm * norm;
+        }
+        (sum_sq / (frame_samples as f64)).sqrt()
+    }
+
+    /// Feed an arbitrary PCM16LE byte chunk (safely truncating any trailing odd byte) and invoke
+    /// `on_transition` synchronously at the exact 20ms subframe boundary where `speech_start`
+    /// or `speech_end` occurs.
+    pub(crate) fn process_chunk<F>(
+        &mut self,
+        raw_pcm: &[u8],
+        utterance: &mut UtteranceBuffer,
+        mut on_transition: F,
+    ) where
+        F: FnMut(VadTransition, &mut UtteranceBuffer),
+    {
+        let even_len = raw_pcm.len() & !1;
+        if even_len == 0 {
+            return;
+        }
+        self.pending_pcm.extend_from_slice(&raw_pcm[..even_len]);
+
+        let mut offset = 0usize;
+        while offset + self.frame_bytes <= self.pending_pcm.len() {
+            let frame = self.pending_pcm[offset..offset + self.frame_bytes].to_vec();
+            offset += self.frame_bytes;
+            self.process_subframe(frame, utterance, &mut on_transition);
+        }
+        if offset > 0 {
+            self.pending_pcm.drain(..offset);
+        }
+    }
+
+    fn process_subframe<F>(
+        &mut self,
+        frame: Vec<u8>,
+        utterance: &mut UtteranceBuffer,
+        on_transition: &mut F,
+    ) where
+        F: FnMut(VadTransition, &mut UtteranceBuffer),
+    {
+        self.processed_samples = self
+            .processed_samples
+            .saturating_add(self.frame_samples as u64);
+        let rms = Self::frame_rms(&frame, self.frame_samples);
+        let threshold = (self.noise_floor * VAD_NOISE_MULTIPLIER).max(VAD_MIN_ENERGY_THRESHOLD);
+        let is_active = rms > threshold;
+
+        if !self.in_speech {
+            if self.preroll.len() >= self.preroll_max_frames {
+                self.preroll.pop_front();
+            }
+            self.preroll.push_back(frame);
+
+            if is_active {
+                self.onset_frames += 1;
+                if self.onset_frames >= VAD_ONSET_REQUIRED_FRAMES {
+                    self.in_speech = true;
+                    self.onset_frames = 0;
+                    self.silence_ms = 0;
+
+                    let total_preroll = self.preroll.len();
+                    let active_start_idx = total_preroll.saturating_sub(VAD_ONSET_REQUIRED_FRAMES);
+                    let mut idx = 0usize;
+                    while let Some(pre_frame) = self.preroll.pop_front() {
+                        let active = if idx >= active_start_idx {
+                            self.frame_samples as u64
+                        } else {
+                            0
+                        };
+                        utterance.push_pcm(&pre_frame, active);
+                        idx += 1;
+                    }
+                    on_transition(
+                        VadTransition::SpeechStart {
+                            ms: self.stream_ms(),
+                        },
+                        utterance,
+                    );
+                }
+            } else {
+                self.onset_frames = 0;
+                self.noise_floor = (0.95 * self.noise_floor + 0.05 * rms).clamp(0.0005, 0.08);
+            }
+        } else if is_active {
+            self.silence_ms = 0;
+            utterance.push_pcm(&frame, self.frame_samples as u64);
+        } else {
+            self.silence_ms = self.silence_ms.saturating_add(VAD_FRAME_MS);
+            utterance.push_pcm(&frame, 0);
+            if self.silence_ms >= self.silence_end_ms {
+                self.in_speech = false;
+                self.silence_ms = 0;
+                self.onset_frames = 0;
+                self.preroll.clear();
+                on_transition(
+                    VadTransition::SpeechEnd {
+                        ms: self.stream_ms(),
+                    },
+                    utterance,
+                );
+            }
+        }
+    }
+}
+
+struct InflightPartial {
+    epoch: u64,
+    speech_ms: u64,
+    handle: JoinHandle<anyhow::Result<PcmTranscribeResult>>,
+}
+
+impl Drop for InflightPartial {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+enum ControlCommand {
+    Eos,
+    Reset,
+}
+
+fn parse_control_frame(raw: &str) -> Result<ControlCommand, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid JSON control frame: {e}"))?;
+    let Some(obj) = val.as_object() else {
+        return Err("control frame must be a JSON object".to_string());
+    };
+    match obj.get("type").and_then(|v| v.as_str()) {
+        Some("eos") => Ok(ControlCommand::Eos),
+        Some("reset") => Ok(ControlCommand::Reset),
+        Some(other) => Err(format!(
+            "unknown control frame type '{other}'; expected 'eos' or 'reset'"
+        )),
+        None => Err("control frame missing string field 'type'".to_string()),
+    }
+}
+
+async fn send_json_frame(socket: &mut WebSocket, payload: serde_json::Value) -> Result<(), ()> {
+    socket
+        .send(Message::Text(payload.to_string().into()))
+        .await
+        .map_err(|_| ())
+}
+
+pub(crate) async fn v1_audio_transcriptions_stream(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    query_res: Result<Query<AsrStreamQuery>, QueryRejection>,
+    ws_res: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    let Query(query) = match query_res {
+        Ok(q) => q,
+        Err(rej) => {
+            return MiraError::bad_request(format!("invalid query parameters: {rej}"))
+                .into_response_with_cors(&headers);
+        }
+    };
+    let session_cfg = match StreamSessionConfig::from_query(query) {
+        Ok(cfg) => cfg,
+        Err(err) => return err.into_response_with_cors(&headers),
+    };
+    let ws = match ws_res {
+        Ok(ws) => ws,
+        Err(rej) => {
+            return MiraError::bad_request(format!("websocket upgrade required: {rej}"))
+                .into_response_with_cors(&headers);
+        }
+    };
+
+    ws.on_upgrade(move |socket| handle_asr_ws(socket, state, session_cfg))
+}
+
+struct SessionRuntime {
+    vad: EnergyVad,
+    utterance: UtteranceBuffer,
+    prefix_tracker: StablePrefixTracker,
+    inflight_partial: Option<InflightPartial>,
+    utterance_epoch: u64,
+    partial_seq: u64,
+    last_partial_samples: u64,
+    last_partial_at: Option<Instant>,
+}
+
+impl SessionRuntime {
+    fn new(cfg: &StreamSessionConfig) -> Self {
+        Self {
+            vad: EnergyVad::new(cfg.sample_rate, cfg.silence_end_ms),
+            utterance: UtteranceBuffer::new(cfg.sample_rate),
+            prefix_tracker: StablePrefixTracker::new(),
+            inflight_partial: None,
+            utterance_epoch: 0,
+            partial_seq: 0,
+            last_partial_samples: 0,
+            last_partial_at: None,
+        }
+    }
+
+    fn reset_utterance_only(&mut self) {
+        self.inflight_partial = None;
+        self.utterance_epoch = self.utterance_epoch.wrapping_add(1);
+        self.utterance.clear();
+        self.prefix_tracker.reset();
+        self.partial_seq = 0;
+        self.last_partial_samples = 0;
+        self.last_partial_at = None;
+    }
+
+    fn reset_all(&mut self) {
+        self.reset_utterance_only();
+        self.vad.reset();
+    }
+
+    fn maybe_spawn_partial(
+        &mut self,
+        state: &Arc<AppState>,
+        cfg: &StreamSessionConfig,
+        from_timer_tick: bool,
+    ) {
+        if self.inflight_partial.is_some() || self.utterance.is_empty() {
+            return;
+        }
+        if self.utterance.total_samples() <= self.last_partial_samples {
+            return;
+        }
+        let min_gap = Duration::from_millis(cfg.partial_interval_ms);
+        if self.last_partial_at.is_some_and(|t| t.elapsed() < min_gap) {
+            return;
+        }
+        let first_speech_ready = self.last_partial_at.is_none()
+            && self.utterance.active_speech_ms() >= cfg.partial_interval_ms;
+        if !from_timer_tick && !first_speech_ready {
+            return;
+        }
+
+        let pcm_snapshot = self.utterance.snapshot_bytes();
+        let speech_ms = self.utterance.speech_ms();
+        let epoch = self.utterance_epoch;
+        self.last_partial_samples = self.utterance.total_samples();
+        self.last_partial_at = Some(Instant::now());
+
+        let voice = Arc::clone(&state.voice);
+        let sample_rate = cfg.sample_rate;
+        let language = cfg.language.clone();
+        let model = cfg.model.clone();
+
+        let handle = tokio::spawn(async move {
+            voice
+                .transcribe_pcm(&pcm_snapshot, sample_rate, &language, true, &model)
+                .await
+        });
+        self.inflight_partial = Some(InflightPartial {
+            epoch,
+            speech_ms,
+            handle,
+        });
+    }
+}
+
+async fn finalize_utterance(
+    socket: &mut WebSocket,
+    state: &Arc<AppState>,
+    cfg: &StreamSessionConfig,
+    rt: &mut SessionRuntime,
+    queued_msgs: &mut VecDeque<Message>,
+) -> ControlFlow<()> {
+    let pcm = rt.utterance.snapshot_bytes();
+    rt.reset_utterance_only();
+
+    if pcm.is_empty() {
+        if send_json_frame(
+            socket,
+            serde_json::json!({
+                "type": "final",
+                "text": "",
+                "asr_ms": 0,
+                "audio_ms": 0,
+            }),
+        )
+        .await
+        .is_err()
+        {
+            return ControlFlow::Break(());
+        }
+        return ControlFlow::Continue(());
+    }
+
+    let voice = Arc::clone(&state.voice);
+    let sample_rate = cfg.sample_rate;
+    let language = cfg.language.clone();
+    let model = cfg.model.clone();
+    let mut final_handle = tokio::spawn(async move {
+        voice
+            .transcribe_pcm(&pcm, sample_rate, &language, false, &model)
+            .await
+    });
+
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            res = &mut final_handle => {
+                break Some(res);
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    None | Some(Ok(Message::Close(_))) | Some(Err(_)) => {
+                        final_handle.abort();
+                        return ControlFlow::Break(());
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    Some(Ok(Message::Text(txt))) => {
+                        if matches!(parse_control_frame(txt.as_str()), Ok(ControlCommand::Reset)) {
+                            final_handle.abort();
+                            rt.reset_all();
+                            queued_msgs.clear();
+                            break None;
+                        } else if queued_msgs.len() < MAX_QUEUED_MSGS_DURING_FINAL {
+                            queued_msgs.push_back(Message::Text(txt));
+                        }
+                    }
+                    Some(Ok(other)) => {
+                        if queued_msgs.len() < MAX_QUEUED_MSGS_DURING_FINAL {
+                            queued_msgs.push_back(other);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let Some(join_res) = outcome else {
+        return ControlFlow::Continue(());
+    };
+
+    match join_res {
+        Ok(Ok(res)) => {
+            if send_json_frame(
+                socket,
+                serde_json::json!({
+                    "type": "final",
+                    "text": res.text,
+                    "asr_ms": res.asr_ms,
+                    "audio_ms": res.audio_ms,
+                }),
+            )
+            .await
+            .is_err()
+            {
+                return ControlFlow::Break(());
+            }
+        }
+        Ok(Err(err)) => {
+            if send_json_frame(
+                socket,
+                serde_json::json!({
+                    "type": "error",
+                    "code": "asr_failed",
+                    "message": err.to_string(),
+                }),
+            )
+            .await
+            .is_err()
+            {
+                return ControlFlow::Break(());
+            }
+        }
+        Err(_) => {}
+    }
+
+    ControlFlow::Continue(())
+}
+
+enum StepAction {
+    EmitVad { state: &'static str, ms: u64 },
+    FinalizeAutoEos { pcm: Vec<u8> },
+}
+
+async fn process_inbound_message(
+    msg: Message,
+    socket: &mut WebSocket,
+    state: &Arc<AppState>,
+    cfg: &StreamSessionConfig,
+    rt: &mut SessionRuntime,
+    queued_msgs: &mut VecDeque<Message>,
+) -> ControlFlow<()> {
+    match msg {
+        Message::Binary(data) => {
+            let mut actions: Vec<StepAction> = Vec::new();
+            let auto_eos = cfg.auto_eos;
+            let SessionRuntime { vad, utterance, .. } = rt;
+            vad.process_chunk(&data, utterance, |transition, utt| match transition {
+                VadTransition::SpeechStart { ms } => {
+                    actions.push(StepAction::EmitVad {
+                        state: "speech_start",
+                        ms,
+                    });
+                }
+                VadTransition::SpeechEnd { ms } => {
+                    actions.push(StepAction::EmitVad {
+                        state: "speech_end",
+                        ms,
+                    });
+                    if auto_eos {
+                        let pcm = utt.snapshot_bytes();
+                        utt.clear();
+                        actions.push(StepAction::FinalizeAutoEos { pcm });
+                    }
+                }
+            });
+
+            for action in actions {
+                match action {
+                    StepAction::EmitVad {
+                        state: vad_state,
+                        ms,
+                    } => {
+                        if send_json_frame(
+                            socket,
+                            serde_json::json!({
+                                "type": "vad",
+                                "state": vad_state,
+                                "ms": ms,
+                            }),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    StepAction::FinalizeAutoEos { pcm } => {
+                        // Restore snapshot briefly into a clean utterance reset + finalize flow
+                        // while preserving any trailing subframes that arrived after speech_end!
+                        let trailing_after_end = rt.utterance.snapshot_bytes();
+                        let trailing_active_ms = rt.utterance.active_speech_ms();
+                        rt.utterance.clear();
+                        rt.utterance.push_pcm(&pcm, 0);
+                        finalize_utterance(socket, state, cfg, rt, queued_msgs).await?;
+                        if !trailing_after_end.is_empty() {
+                            let trailing_active_samples = trailing_active_ms
+                                .saturating_mul(u64::from(cfg.sample_rate))
+                                / 1000;
+                            rt.utterance
+                                .push_pcm(&trailing_after_end, trailing_active_samples);
+                        }
+                    }
+                }
+            }
+
+            rt.maybe_spawn_partial(state, cfg, false);
+            ControlFlow::Continue(())
+        }
+        Message::Text(txt) => match parse_control_frame(txt.as_str()) {
+            Ok(ControlCommand::Eos) => {
+                rt.vad.flush_for_eos(&mut rt.utterance);
+                finalize_utterance(socket, state, cfg, rt, queued_msgs).await
+            }
+            Ok(ControlCommand::Reset) => {
+                rt.reset_all();
+                queued_msgs.clear();
+                ControlFlow::Continue(())
+            }
+            Err(err_msg) => {
+                if send_json_frame(
+                    socket,
+                    serde_json::json!({
+                        "type": "error",
+                        "code": "invalid_control_frame",
+                        "message": err_msg,
+                    }),
+                )
+                .await
+                .is_err()
+                {
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            }
+        },
+        Message::Close(_) => ControlFlow::Break(()),
+        Message::Ping(_) | Message::Pong(_) => ControlFlow::Continue(()),
+    }
+}
+
+async fn handle_asr_ws(socket: WebSocket, state: Arc<AppState>, cfg: StreamSessionConfig) {
+    if state.cfg_snapshot().voice.asr.enabled {
+        let voice_warm = Arc::clone(&state.voice);
+        tokio::spawn(async move {
+            let _ = voice_warm.ensure_asr_worker_port().await;
+        });
+    }
+
+    let mut socket = socket;
+    let mut rt = SessionRuntime::new(&cfg);
+    let mut queued_msgs: VecDeque<Message> = VecDeque::new();
+    let mut partial_ticker = tokio::time::interval(Duration::from_millis(cfg.partial_interval_ms));
+    partial_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        while let Some(queued) = queued_msgs.pop_front() {
+            if process_inbound_message(queued, &mut socket, &state, &cfg, &mut rt, &mut queued_msgs)
+                .await
+                .is_break()
+            {
+                return;
+            }
+        }
+
+        let has_inflight = rt.inflight_partial.is_some();
+        tokio::select! {
+            biased;
+            incoming = socket.recv() => {
+                let Some(Ok(msg)) = incoming else {
+                    break;
+                };
+                if process_inbound_message(msg, &mut socket, &state, &cfg, &mut rt, &mut queued_msgs)
+                    .await
+                    .is_break()
+                {
+                    break;
+                }
+            }
+            partial_done = async {
+                let p = rt.inflight_partial.as_mut().expect("checked has_inflight");
+                (&mut p.handle).await
+            }, if has_inflight => {
+                let finished = rt.inflight_partial.take().expect("inflight existed");
+                if finished.epoch != rt.utterance_epoch {
+                    continue;
+                }
+                match partial_done {
+                    Ok(Ok(res)) => {
+                        let stable = rt.prefix_tracker.update(&res.text).to_string();
+                        rt.partial_seq = rt.partial_seq.saturating_add(1);
+                        if send_json_frame(
+                            &mut socket,
+                            serde_json::json!({
+                                "type": "partial",
+                                "seq": rt.partial_seq,
+                                "text": res.text,
+                                "stable_prefix": stable,
+                                "speech_ms": finished.speech_ms,
+                            }),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        if send_json_frame(
+                            &mut socket,
+                            serde_json::json!({
+                                "type": "error",
+                                "code": "asr_failed",
+                                "message": err.to_string(),
+                            }),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            _ = partial_ticker.tick() => {
+                rt.maybe_spawn_partial(&state, &cfg, true);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::extract::Query as AxumQuery;
+    use axum::routing::{get, post};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Notify;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::config::MiraConfig;
+    use crate::gateway::build_router;
+
+    fn assert_strictly_monotonic_prefixes(prefixes: &[String]) {
+        for pair in prefixes.windows(2) {
+            assert!(
+                pair[1].starts_with(&pair[0]),
+                "stable_prefix violated strict monotonicity: {:?} -> {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    fn make_sine_pcm16le(
+        sample_rate: u32,
+        duration_ms: u64,
+        amplitude: i16,
+        freq_hz: f64,
+    ) -> Vec<u8> {
+        let num_samples = ((u64::from(sample_rate) * duration_ms) / 1000) as usize;
+        let mut out = Vec::with_capacity(num_samples * 2);
+        for i in 0..num_samples {
+            let t = (i as f64) / f64::from(sample_rate);
+            let sample = ((2.0 * std::f64::consts::PI * freq_hz * t).sin() * f64::from(amplitude))
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    fn make_silence_pcm16le(sample_rate: u32, duration_ms: u64) -> Vec<u8> {
+        let num_samples = ((u64::from(sample_rate) * duration_ms) / 1000) as usize;
+        vec![0u8; num_samples * 2]
+    }
+
+    #[test]
+    fn stable_prefix_tracker_enforces_strict_monotonicity_across_noisy_revisions() {
+        let mut tracker = StablePrefixTracker::new();
+        let mut history = Vec::new();
+
+        // First partial never commits immediately (needs 2-step agreement).
+        history.push(tracker.update("今天天气").to_string());
+        assert_eq!(tracker.committed(), "");
+
+        // Second partial agrees on "今天天气"
+        history.push(tracker.update("今天天气真不错").to_string());
+        assert_eq!(tracker.committed(), "今天天气");
+
+        // Third partial revises tail ("不错" -> "好"), agrees on "今天天气真"
+        history.push(tracker.update("今天天气真好").to_string());
+        assert_eq!(tracker.committed(), "今天天气真");
+
+        // Fourth partial has noisy homophone revision inside already-committed prefix ("气" -> "汽")!
+        // Must NEVER shrink or mutate "今天天气真".
+        history.push(tracker.update("今天天汽真好啊").to_string());
+        assert_eq!(tracker.committed(), "今天天气真");
+
+        // Fifth partial flickers to short string — must NEVER shrink!
+        history.push(tracker.update("今天").to_string());
+        assert_eq!(tracker.committed(), "今天天气真");
+
+        // Sixth & seventh partials stabilize back on the valid prefix and extend it.
+        history.push(tracker.update("今天天气真好啊朋友").to_string());
+        assert_eq!(tracker.committed(), "今天天气真");
+        history.push(tracker.update("今天天气真好啊朋友们").to_string());
+        assert_eq!(tracker.committed(), "今天天气真好啊朋友");
+
+        assert_strictly_monotonic_prefixes(&history);
+    }
+
+    #[test]
+    fn stable_prefix_tracker_protects_english_word_boundaries_and_cjk_mixed_text() {
+        let mut tracker = StablePrefixTracker::new();
+        let mut history = Vec::new();
+
+        // English half-word ("cal" -> "calc" -> "calculate" -> "calculate the")
+        history.push(tracker.update("I want to cal").to_string());
+        assert_eq!(tracker.committed(), "");
+
+        // "cal" is followed by 'c' in curr_text, so "cal" must NOT freeze! Only "I want to " commits.
+        history.push(tracker.update("I want to calc").to_string());
+        assert_eq!(tracker.committed(), "I want to ");
+
+        // Even if next partial revises "calc" -> "call", "I want to " stayed completely safe!
+        history.push(tracker.update("I want to call").to_string());
+        assert_eq!(tracker.committed(), "I want to ");
+
+        // Once word completes followed by space in curr_text, "I want to call" commits cleanly.
+        history.push(tracker.update("I want to call Mom").to_string());
+        assert_eq!(tracker.committed(), "I want to call");
+
+        history.push(tracker.update("I want to call Mom.").to_string());
+        assert_eq!(tracker.committed(), "I want to call Mom");
+
+        assert_strictly_monotonic_prefixes(&history);
+
+        // Reset and test CJK + English mixed boundary ("使用Qwen3模型" -> "使用Qwen4模型")
+        tracker.reset();
+        assert_eq!(tracker.committed(), "");
+        let mut mixed_history = Vec::new();
+        mixed_history.push(tracker.update("正在使用Qwen3模型").to_string());
+        assert_eq!(tracker.committed(), "");
+        // LCP is "正在使用Qwen", followed by '4' (ASCII alnum): must trim "Qwen" but commit "正在使用"!
+        mixed_history.push(tracker.update("正在使用Qwen4模型").to_string());
+        assert_eq!(tracker.committed(), "正在使用");
+        // Next partial agrees on "正在使用Qwen4模型" followed by CJK "推理" (not ASCII alnum) -> commits full prefix!
+        mixed_history.push(tracker.update("正在使用Qwen4模型推理").to_string());
+        assert_eq!(tracker.committed(), "正在使用Qwen4模型");
+        assert_strictly_monotonic_prefixes(&mixed_history);
+    }
+
+    #[test]
+    fn energy_vad_detects_speech_transitions_preserves_200ms_preroll_and_rejects_silence() {
+        let sr = 16_000u32;
+        let mut vad = EnergyVad::new(sr, 400);
+        let mut utt = UtteranceBuffer::new(sr);
+        let mut transitions = Vec::new();
+
+        // 1. 500ms pure silence + low ambient noise (~0.003 RMS) -> zero transitions, empty utterance
+        let low_hum = make_sine_pcm16le(sr, 500, 100, 120.0);
+        vad.process_chunk(&low_hum, &mut utt, |ev, _| transitions.push(ev));
+        assert!(transitions.is_empty());
+        assert!(utt.is_empty());
+        assert!(!vad.in_speech());
+        assert!(vad.noise_floor() < 0.01);
+
+        // 2. Single 20ms transient click (< 40ms onset requirement) followed by 100ms silence -> rejected!
+        let click_20ms = make_sine_pcm16le(sr, 20, 8_000, 440.0);
+        vad.process_chunk(&click_20ms, &mut utt, |ev, _| transitions.push(ev));
+        let gap_200ms = make_sine_pcm16le(sr, 200, 50, 200.0); // distinct quiet pre-roll marker
+        vad.process_chunk(&gap_200ms, &mut utt, |ev, _| transitions.push(ev));
+        assert!(
+            transitions.is_empty(),
+            "single 20ms click must not trigger speech_start"
+        );
+        assert!(utt.is_empty());
+
+        // 3. 300ms active speech (>= 40ms) -> triggers SpeechStart at +40ms AND preserves 200ms pre-roll!
+        let speech_300ms = make_sine_pcm16le(sr, 300, 9_000, 440.0);
+        // Feed with an extra trailing odd byte to verify odd-byte truncation safety too
+        let mut speech_with_odd = speech_300ms.clone();
+        speech_with_odd.push(0x7F);
+        vad.process_chunk(&speech_with_odd, &mut utt, |ev, _| transitions.push(ev));
+
+        assert_eq!(transitions.len(), 1);
+        assert!(matches!(
+            transitions[0],
+            VadTransition::SpeechStart { ms: 760 }
+        ));
+        assert!(vad.in_speech());
+
+        // Utterance buffer must contain 200ms pre-roll (`gap_200ms`) + 300ms speech = 500ms = 16,000 bytes!
+        assert_eq!(utt.len_bytes(), (sr as usize) * 2 * 500 / 1000);
+        let snap = utt.snapshot_bytes();
+        assert_eq!(
+            &snap[..gap_200ms.len()],
+            &gap_200ms[..],
+            "200ms pre-roll leading samples must be preserved byte-for-byte"
+        );
+
+        // 4. 400ms continuous silence -> triggers SpeechEnd
+        let trailing_silence = make_silence_pcm16le(sr, 420);
+        vad.process_chunk(&trailing_silence, &mut utt, |ev, _| transitions.push(ev));
+        assert_eq!(transitions.len(), 2);
+        assert!(matches!(
+            transitions[1],
+            VadTransition::SpeechEnd { ms: 1420 }
+        ));
+        assert!(!vad.in_speech());
+    }
+
+    #[test]
+    fn utterance_buffer_enforces_60s_rolling_window_cap() {
+        let sr = 16_000u32;
+        let mut utt = UtteranceBuffer::new(sr);
+        let cap_bytes = (sr as usize) * 2 * 60; // 1,920,000 bytes
+
+        // Push 40s marked with 0x11, then 35s marked with 0x22 (total 75s > 60s cap)
+        let chunk_40s = vec![0x11u8; (sr as usize) * 2 * 40];
+        let chunk_35s = vec![0x22u8; (sr as usize) * 2 * 35];
+        utt.push_pcm(&chunk_40s, (sr as u64) * 40);
+        utt.push_pcm(&chunk_35s, (sr as u64) * 35);
+
+        assert_eq!(utt.len_bytes(), cap_bytes);
+        let snap = utt.snapshot_bytes();
+        let expected_old_bytes = (sr as usize) * 2 * 25; // last 25s of chunk_40s + 35s of chunk_35s
+        assert!(snap[..expected_old_bytes].iter().all(|&b| b == 0x11));
+        assert!(snap[expected_old_bytes..].iter().all(|&b| b == 0x22));
+    }
+
+    /// Minimal RFC 6455 client over loopback `TcpStream` so integration tests verify real HTTP
+    /// upgrade headers (`401` / `400` / `101`), masked client frames, unmasked server frames, and
+    /// abrupt TCP socket drops without adding extra dev-dependencies to `Cargo.toml`.
+    struct TestWsClient {
+        stream: TcpStream,
+        read_buf: Vec<u8>,
+    }
+
+    impl TestWsClient {
+        async fn connect_raw(
+            port: u16,
+            path_and_query: &str,
+            bearer: Option<&str>,
+        ) -> (u16, String, Option<Self>) {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            stream.set_nodelay(true).unwrap();
+
+            let mut req = format!(
+                "GET {path_and_query} HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n"
+            );
+            if let Some(tok) = bearer {
+                req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+            }
+            req.push_str("\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+
+            let mut buf = Vec::with_capacity(1024);
+            let mut tmp = [0u8; 1024];
+            let header_end = loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                assert!(
+                    n > 0,
+                    "server closed connection before HTTP response headers"
+                );
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+
+            let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let status_code = header_str
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse::<u16>().ok())
+                .expect("valid HTTP status line");
+
+            if status_code == 101 {
+                let leftover = buf[header_end..].to_vec();
+                (
+                    status_code,
+                    header_str,
+                    Some(Self {
+                        stream,
+                        read_buf: leftover,
+                    }),
+                )
+            } else {
+                (status_code, header_str, None)
+            }
+        }
+
+        async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+            let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+            let mut frame = Vec::with_capacity(14 + payload.len());
+            frame.push(0x80 | (opcode & 0x0f));
+            if payload.len() <= 125 {
+                frame.push(0x80 | (payload.len() as u8));
+            } else if payload.len() <= 65_535 {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            } else {
+                frame.push(0x80 | 127);
+                frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+            }
+            frame.extend_from_slice(&mask);
+            for (i, &b) in payload.iter().enumerate() {
+                frame.push(b ^ mask[i & 3]);
+            }
+            self.stream.write_all(&frame).await
+        }
+
+        async fn send_binary(&mut self, pcm: &[u8]) -> std::io::Result<()> {
+            self.send_frame(0x02, pcm).await
+        }
+
+        async fn send_text(&mut self, text: &str) -> std::io::Result<()> {
+            self.send_frame(0x01, text.as_bytes()).await
+        }
+
+        async fn ensure_bytes(&mut self, needed: usize) -> std::io::Result<bool> {
+            let mut tmp = [0u8; 4096];
+            while self.read_buf.len() < needed {
+                let n = self.stream.read(&mut tmp).await?;
+                if n == 0 {
+                    return Ok(false);
+                }
+                self.read_buf.extend_from_slice(&tmp[..n]);
+            }
+            Ok(true)
+        }
+
+        async fn recv_json(&mut self) -> Option<serde_json::Value> {
+            loop {
+                if !self.ensure_bytes(2).await.ok()? {
+                    return None;
+                }
+                let b0 = self.read_buf[0];
+                let b1 = self.read_buf[1];
+                let opcode = b0 & 0x0f;
+                let masked = (b1 & 0x80) != 0;
+                let len7 = (b1 & 0x7f) as usize;
+                let mut idx = 2usize;
+
+                let payload_len = if len7 == 126 {
+                    if !self.ensure_bytes(idx + 2).await.ok()? {
+                        return None;
+                    }
+                    let l =
+                        u16::from_be_bytes([self.read_buf[idx], self.read_buf[idx + 1]]) as usize;
+                    idx += 2;
+                    l
+                } else if len7 == 127 {
+                    if !self.ensure_bytes(idx + 8).await.ok()? {
+                        return None;
+                    }
+                    let mut arr = [0u8; 8];
+                    arr.copy_from_slice(&self.read_buf[idx..idx + 8]);
+                    idx += 8;
+                    u64::from_be_bytes(arr) as usize
+                } else {
+                    len7
+                };
+
+                let mask_key = if masked {
+                    if !self.ensure_bytes(idx + 4).await.ok()? {
+                        return None;
+                    }
+                    let mut m = [0u8; 4];
+                    m.copy_from_slice(&self.read_buf[idx..idx + 4]);
+                    idx += 4;
+                    Some(m)
+                } else {
+                    None
+                };
+
+                if !self.ensure_bytes(idx + payload_len).await.ok()? {
+                    return None;
+                }
+                let mut payload = self.read_buf[idx..idx + payload_len].to_vec();
+                self.read_buf.drain(..idx + payload_len);
+
+                if let Some(m) = mask_key {
+                    for (i, b) in payload.iter_mut().enumerate() {
+                        *b ^= m[i & 3];
+                    }
+                }
+
+                match opcode {
+                    0x01 => {
+                        let s = String::from_utf8(payload).ok()?;
+                        return serde_json::from_str(&s).ok();
+                    }
+                    0x08 => return None,
+                    0x09 => {
+                        let _ = self.send_frame(0x0A, &payload).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    async fn spawn_gateway_with_mock_asr(
+        dir: &std::path::Path,
+        mock_asr_router: Router,
+    ) -> (u16, Arc<AppState>, JoinHandle<()>, JoinHandle<()>) {
+        let asr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let asr_port = asr_listener.local_addr().unwrap().port();
+        let asr_srv = tokio::spawn(async move {
+            let _ = axum::serve(asr_listener, mock_asr_router).await;
+        });
+
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "test-m3-secret".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.voices_dir = dir.join("voices").to_string_lossy().into_owned();
+        cfg.voice.asr.enabled = true;
+
+        let state = super::super::tests::make_test_state(dir, cfg, dir.join("mira.toml"), None);
+        state
+            .voice
+            .attach_external_workers_for_test(0, asr_port)
+            .await;
+
+        let app = build_router(Arc::clone(&state));
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_port = gw_listener.local_addr().unwrap().port();
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, app).await;
+        });
+
+        (gw_port, state, gw_srv, asr_srv)
+    }
+
+    #[derive(Deserialize)]
+    struct MockPcmQuery {
+        #[serde(default)]
+        language: String,
+        #[serde(default)]
+        sample_rate: u32,
+        #[serde(default)]
+        partial: String,
+    }
+
+    #[tokio::test]
+    async fn ws_stream_enforces_bearer_auth_query_validation_and_streams_10s_speech_auto_eos() {
+        let dir = std::env::temp_dir().join(format!("mira-asr-ws-10s-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let inflight_now = Arc::new(AtomicUsize::new(0));
+        let max_inflight = Arc::new(AtomicUsize::new(0));
+        let partial_calls = Arc::new(AtomicUsize::new(0));
+
+        let inflight_c = Arc::clone(&inflight_now);
+        let max_c = Arc::clone(&max_inflight);
+        let pcalls_c = Arc::clone(&partial_calls);
+
+        let mock_asr = Router::new()
+            .route(
+                "/health",
+                get(|| async { axum::Json(serde_json::json!({"status": "ok", "loaded": true})) }),
+            )
+            .route(
+                "/transcribe_pcm",
+                post(move |AxumQuery(q): AxumQuery<MockPcmQuery>, body: Bytes| {
+                    let inflight_c = Arc::clone(&inflight_c);
+                    let max_c = Arc::clone(&max_c);
+                    let pcalls_c = Arc::clone(&pcalls_c);
+                    async move {
+                        assert_eq!(q.language, "zh");
+                        assert_eq!(q.sample_rate, 16_000);
+                        let cur = inflight_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_c.fetch_max(cur, Ordering::SeqCst);
+
+                        let samples = body.len() / 2;
+                        let audio_ms = (samples as u64) * 1000 / 16_000;
+                        let is_partial = q.partial == "true";
+
+                        let text = if is_partial {
+                            let n = pcalls_c.fetch_add(1, Ordering::SeqCst) + 1;
+                            // Delay 45ms so single-flight coalescing is exercised realistically
+                            tokio::time::sleep(Duration::from_millis(45)).await;
+                            match n {
+                                1 => "今天天气".to_string(),
+                                2 => "今天天气真不错".to_string(),
+                                // Inject noisy mid-prefix homophone revision on partial #3!
+                                3 => "今天天汽真好啊".to_string(),
+                                4 => "今天天气真好啊朋友".to_string(),
+                                _ => "今天天气真好啊朋友们一起来测试流式语音识别".to_string(),
+                            }
+                        } else {
+                            "今天天气真好啊朋友们一起来测试流式语音识别。".to_string()
+                        };
+
+                        inflight_c.fetch_sub(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "text": text,
+                            "asr_ms": 18,
+                            "audio_ms": audio_ms,
+                        }))
+                    }
+                }),
+            );
+
+        let (gw_port, _state, gw_srv, asr_srv) = spawn_gateway_with_mock_asr(&dir, mock_asr).await;
+
+        // 1. Missing Bearer token -> 401 Unauthorized
+        let (code_no_auth, _, ws_none) =
+            TestWsClient::connect_raw(gw_port, "/v1/audio/transcriptions/stream", None).await;
+        assert_eq!(code_no_auth, 401);
+        assert!(ws_none.is_none());
+
+        // 2. Wrong Bearer token -> 401 Unauthorized
+        let (code_bad_auth, _, _) = TestWsClient::connect_raw(
+            gw_port,
+            "/v1/audio/transcriptions/stream",
+            Some("wrong-token"),
+        )
+        .await;
+        assert_eq!(code_bad_auth, 401);
+
+        // 3. Invalid sample_rate -> 400 Bad Request BEFORE WS upgrade
+        let (code_bad_sr, _, _) = TestWsClient::connect_raw(
+            gw_port,
+            "/v1/audio/transcriptions/stream?sample_rate=4000",
+            Some("test-m3-secret"),
+        )
+        .await;
+        assert_eq!(code_bad_sr, 400);
+
+        // 4. Valid Bearer token -> 101 Switching Protocols
+        let (code_ok, _, ws_opt) = TestWsClient::connect_raw(
+            gw_port,
+            "/v1/audio/transcriptions/stream?language=zh&sample_rate=16000&auto_eos=true&partial_interval_ms=150&silence_end_ms=400",
+            Some("test-m3-secret"),
+        )
+        .await;
+        assert_eq!(code_ok, 101);
+        let ws = ws_opt.expect("upgraded websocket client");
+
+        // Stream 10.0s of simulated 16kHz PCM16 speech:
+        // 0.2s pre-silence + 8.8s active speech + 1.0s trailing silence = 10.0s (320,000 bytes).
+        let pre_silence = make_silence_pcm16le(16_000, 200);
+        let speech_8_8s = make_sine_pcm16le(16_000, 8_800, 10_000, 440.0);
+        let post_silence = make_silence_pcm16le(16_000, 1_000);
+        let mut full_10s =
+            Vec::with_capacity(pre_silence.len() + speech_8_8s.len() + post_silence.len());
+        full_10s.extend_from_slice(&pre_silence);
+        full_10s.extend_from_slice(&speech_8_8s);
+        full_10s.extend_from_slice(&post_silence);
+        assert_eq!(full_10s.len(), 16_000 * 2 * 10);
+
+        let stream_started = Instant::now();
+        let mut first_partial_latency: Option<Duration> = None;
+        let mut events: Vec<serde_json::Value> = Vec::new();
+
+        // Pace 100ms audio chunks (3,200 bytes) every 10ms (~10x speed -> ~1.0s wall-clock)
+        // while draining inbound WS frames concurrently so we measure exact first-partial latency.
+        let (mut rd_half, mut wr_half) = ws.stream.into_split();
+        let sender = tokio::spawn(async move {
+            let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+            for chunk in full_10s.chunks(3_200) {
+                let mut frame = Vec::with_capacity(10 + chunk.len());
+                frame.push(0x82); // FIN + Binary
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+                frame.extend_from_slice(&mask);
+                for (i, &b) in chunk.iter().enumerate() {
+                    frame.push(b ^ mask[i & 3]);
+                }
+                wr_half.write_all(&frame).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            wr_half
+        });
+
+        // Reassemble reader helper until `final` event arrives
+        let mut read_buf = ws.read_buf;
+        let mut tmp = [0u8; 4096];
+        while !events.iter().any(|e| e["type"] == "final") {
+            let n = tokio::time::timeout(Duration::from_secs(5), rd_half.read(&mut tmp))
+                .await
+                .expect("timed out waiting for WS events")
+                .unwrap();
+            assert!(n > 0, "unexpected EOF before final event");
+            read_buf.extend_from_slice(&tmp[..n]);
+
+            while read_buf.len() >= 2 {
+                let opcode = read_buf[0] & 0x0f;
+                let len7 = (read_buf[1] & 0x7f) as usize;
+                let (hdr_len, payload_len) = if len7 == 126 {
+                    if read_buf.len() < 4 {
+                        break;
+                    }
+                    (4, u16::from_be_bytes([read_buf[2], read_buf[3]]) as usize)
+                } else {
+                    (2, len7)
+                };
+                if read_buf.len() < hdr_len + payload_len {
+                    break;
+                }
+                let payload = read_buf[hdr_len..hdr_len + payload_len].to_vec();
+                read_buf.drain(..hdr_len + payload_len);
+                if opcode == 0x01 {
+                    let ev: serde_json::Value =
+                        serde_json::from_slice(&payload).expect("valid JSON event");
+                    if ev["type"] == "partial" && first_partial_latency.is_none() {
+                        first_partial_latency = Some(stream_started.elapsed());
+                    }
+                    events.push(ev);
+                }
+            }
+        }
+        let _wr_half = sender.await.unwrap();
+
+        let first_lat = first_partial_latency.expect("must emit partial events during 10s speech");
+        assert!(
+            first_lat < Duration::from_millis(500),
+            "first partial must arrive in < 500ms, got {first_lat:?}"
+        );
+
+        // Single-flight guarantee: mock worker concurrency never exceeded 1!
+        assert_eq!(max_inflight.load(Ordering::SeqCst), 1);
+
+        // Check exact event ordering & monotonic stable_prefix invariant
+        assert_eq!(events[0]["type"], "vad");
+        assert_eq!(events[0]["state"], "speech_start");
+
+        let partials: Vec<&serde_json::Value> =
+            events.iter().filter(|e| e["type"] == "partial").collect();
+        assert!(
+            partials.len() >= 3,
+            "expected >= 3 partial events across 10s stream, got {}",
+            partials.len()
+        );
+        for (idx, p) in partials.iter().enumerate() {
+            assert_eq!(p["seq"].as_u64(), Some((idx + 1) as u64));
+        }
+        let prefixes: Vec<String> = partials
+            .iter()
+            .map(|p| p["stable_prefix"].as_str().unwrap().to_string())
+            .collect();
+        assert_strictly_monotonic_prefixes(&prefixes);
+        assert!(
+            prefixes.last().unwrap().starts_with("今天天气"),
+            "expected non-empty committed Chinese prefix, got {prefixes:?}"
+        );
+
+        let vad_ends: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|e| e["type"] == "vad" && e["state"] == "speech_end")
+            .collect();
+        assert_eq!(vad_ends.len(), 1);
+
+        let final_ev = events.last().unwrap();
+        assert_eq!(final_ev["type"], "final");
+        assert_eq!(
+            final_ev["text"],
+            "今天天气真好啊朋友们一起来测试流式语音识别。"
+        );
+        assert!(final_ev["audio_ms"].as_u64().unwrap() >= 8_800);
+
+        gw_srv.abort();
+        asr_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ws_stream_supports_manual_eos_reset_invalid_control_and_backward_compat_multipart() {
+        let dir = std::env::temp_dir().join(format!("mira-asr-ws-ctrl-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mock_asr = Router::new()
+            .route(
+                "/health",
+                get(|| async { axum::Json(serde_json::json!({"status": "ok", "loaded": true})) }),
+            )
+            .route(
+                "/transcribe",
+                post(|axum::Json(req): axum::Json<serde_json::Value>| async move {
+                    let lang = req["language"].as_str().unwrap_or("Chinese");
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "text": format!("batch-ok:{lang}"),
+                        "segments": [{"start": 0.0, "end": 0.5, "text": format!("batch-ok:{lang}")}],
+                        "duration_sec": 0.5,
+                        "elapsed_sec": 0.02,
+                        "rtf": 0.04,
+                    }))
+                }),
+            )
+            .route(
+                "/transcribe_pcm",
+                post(|AxumQuery(q): AxumQuery<MockPcmQuery>, body: Bytes| async move {
+                    let audio_ms = ((body.len() / 2) as u64) * 1000 / 16_000;
+                    let label = if q.partial == "true" {
+                        "Hello world"
+                    } else {
+                        "Hello world final"
+                    };
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "text": label,
+                        "asr_ms": 9,
+                        "audio_ms": audio_ms,
+                    }))
+                }),
+            );
+
+        let (gw_port, _state, gw_srv, asr_srv) = spawn_gateway_with_mock_asr(&dir, mock_asr).await;
+
+        // Connect with auto_eos=false
+        let (code, _, ws_opt) = TestWsClient::connect_raw(
+            gw_port,
+            "/v1/audio/transcriptions/stream?language=en&auto_eos=false&partial_interval_ms=150&silence_end_ms=240",
+            Some("test-m3-secret"),
+        )
+        .await;
+        assert_eq!(code, 101);
+        let mut ws = ws_opt.unwrap();
+
+        // 1. Invalid JSON and unknown control type emit structured error without dropping WS
+        ws.send_text("{not-json").await.unwrap();
+        let err1 = tokio::time::timeout(Duration::from_secs(2), ws.recv_json())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(err1["type"], "error");
+        assert_eq!(err1["code"], "invalid_control_frame");
+
+        ws.send_text(r#"{"type":"unknown_cmd"}"#).await.unwrap();
+        let err2 = tokio::time::timeout(Duration::from_secs(2), ws.recv_json())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(err2["type"], "error");
+        assert_eq!(err2["code"], "invalid_control_frame");
+
+        // 2. Send speech + >240ms silence with auto_eos=false:
+        //    Expect vad(speech_start), partial, vad(speech_end), and NO final until explicit eos!
+        ws.send_binary(&make_sine_pcm16le(16_000, 320, 9_500, 440.0))
+            .await
+            .unwrap();
+        ws.send_binary(&make_silence_pcm16le(16_000, 300))
+            .await
+            .unwrap();
+
+        let mut saw_start = false;
+        let mut saw_end = false;
+        while !(saw_start && saw_end) {
+            let ev = tokio::time::timeout(Duration::from_secs(2), ws.recv_json())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(
+                ev["type"], "final",
+                "auto_eos=false must NOT auto-emit final on speech_end"
+            );
+            if ev["type"] == "vad" && ev["state"] == "speech_start" {
+                saw_start = true;
+            }
+            if ev["type"] == "vad" && ev["state"] == "speech_end" {
+                saw_end = true;
+            }
+        }
+
+        // Send explicit {"type":"eos"} -> emits final!
+        ws.send_text(r#"{"type":"eos"}"#).await.unwrap();
+        let final_ev = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), ws.recv_json())
+                .await
+                .unwrap()
+                .unwrap();
+            if ev["type"] == "final" {
+                break ev;
+            }
+        };
+        assert_eq!(final_ev["text"], "Hello world final");
+
+        // 3. Test {"type":"reset"} clears utterance & LCP state cleanly on the SAME open connection
+        ws.send_binary(&make_sine_pcm16le(16_000, 300, 9_500, 440.0))
+            .await
+            .unwrap();
+        let ev_after = tokio::time::timeout(Duration::from_secs(2), ws.recv_json())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev_after["type"], "vad");
+        assert_eq!(ev_after["state"], "speech_start");
+
+        ws.send_text(r#"{"type":"reset"}"#).await.unwrap();
+        // Immediately sending {"type":"eos"} after reset must yield empty final (0 audio_ms)
+        ws.send_text(r#"{"type":"eos"}"#).await.unwrap();
+        let empty_final = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), ws.recv_json())
+                .await
+                .unwrap()
+                .unwrap();
+            if ev["type"] == "final" {
+                break ev;
+            }
+        };
+        assert_eq!(empty_final["text"], "");
+        assert_eq!(empty_final["audio_ms"], 0);
+        assert_eq!(empty_final["asr_ms"], 0);
+
+        // 4. Verify existing POST /v1/audio/transcriptions remains 100% untouched & passing!
+        let boundary = "----MiraTestBoundaryM3";
+        let mut mp_body = Vec::new();
+        mp_body.extend_from_slice(
+            format!(
+                "--{boundary}\r\n\
+                 Content-Disposition: form-data; name=\"language\"\r\n\r\n\
+                 English\r\n\
+                 --{boundary}\r\n\
+                 Content-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\n\
+                 Content-Type: audio/wav\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        mp_body.extend_from_slice(&[0u8; 64]);
+        mp_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!(
+                "http://127.0.0.1:{gw_port}/v1/audio/transcriptions"
+            ))
+            .header("Authorization", "Bearer test-m3-secret")
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(mp_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let json_resp: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(json_resp["text"], "batch-ok:English");
+
+        gw_srv.abort();
+        asr_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn abrupt_ws_disconnect_cancels_inflight_partial_and_releases_session_under_1s() {
+        let dir = std::env::temp_dir().join(format!("mira-asr-ws-drop-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let partial_entered = Arc::new(Notify::new());
+        let upstream_cancelled = Arc::new(AtomicBool::new(false));
+        let upstream_cancel_notify = Arc::new(Notify::new());
+
+        let entered_c = Arc::clone(&partial_entered);
+        let cancelled_c = Arc::clone(&upstream_cancelled);
+        let cancel_notify_c = Arc::clone(&upstream_cancel_notify);
+
+        struct UpstreamDropDetector {
+            flag: Arc<AtomicBool>,
+            notify: Arc<Notify>,
+        }
+        impl Drop for UpstreamDropDetector {
+            fn drop(&mut self) {
+                self.flag.store(true, Ordering::SeqCst);
+                self.notify.notify_waiters();
+            }
+        }
+
+        let mock_asr = Router::new()
+            .route(
+                "/health",
+                get(|| async { axum::Json(serde_json::json!({"status": "ok", "loaded": true})) }),
+            )
+            .route(
+                "/transcribe_pcm",
+                post(move |_body: Bytes| {
+                    let entered_c = Arc::clone(&entered_c);
+                    let cancelled_c = Arc::clone(&cancelled_c);
+                    let cancel_notify_c = Arc::clone(&cancel_notify_c);
+                    async move {
+                        let _drop_guard = UpstreamDropDetector {
+                            flag: cancelled_c,
+                            notify: cancel_notify_c,
+                        };
+                        entered_c.notify_waiters();
+                        // Simulate long 10s inference that must be cancelled on WS disconnect
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "text": "late",
+                            "asr_ms": 10_000,
+                            "audio_ms": 300,
+                        }))
+                    }
+                }),
+            );
+
+        let (gw_port, state, gw_srv, asr_srv) = spawn_gateway_with_mock_asr(&dir, mock_asr).await;
+        let baseline_state_refs = Arc::strong_count(&state);
+        let baseline_voice_refs = Arc::strong_count(&state.voice);
+
+        let (code, _, ws_opt) = TestWsClient::connect_raw(
+            gw_port,
+            "/v1/audio/transcriptions/stream?partial_interval_ms=150",
+            Some("test-m3-secret"),
+        )
+        .await;
+        assert_eq!(code, 101);
+        let mut ws = ws_opt.unwrap();
+
+        let entered_fut = partial_entered.notified();
+        ws.send_binary(&make_sine_pcm16le(16_000, 320, 10_000, 440.0))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered_fut)
+            .await
+            .expect("partial request should reach mock ASR worker");
+
+        assert!(Arc::strong_count(&state) > baseline_state_refs);
+
+        // Abruptly drop the client TCP socket while `/transcribe_pcm` is mid-inference!
+        let drop_t0 = Instant::now();
+        let cancel_fut = upstream_cancel_notify.notified();
+        drop(ws);
+
+        tokio::time::timeout(Duration::from_millis(800), cancel_fut)
+            .await
+            .expect("upstream /transcribe_pcm request must be cancelled within < 1s");
+
+        while Arc::strong_count(&state) > baseline_state_refs
+            || Arc::strong_count(&state.voice) > baseline_voice_refs
+        {
+            assert!(
+                drop_t0.elapsed() < Duration::from_millis(800),
+                "WS session buffers and partial task failed to release within < 1s"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let release_elapsed = drop_t0.elapsed();
+        assert!(
+            release_elapsed < Duration::from_secs(1),
+            "expected < 1s session release, got {release_elapsed:?}"
+        );
+        assert!(upstream_cancelled.load(Ordering::SeqCst));
+
+        gw_srv.abort();
+        asr_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_utterance_auto_eos_keeps_ws_open_and_url_encodes_worker_params() {
+        let dir = std::env::temp_dir().join(format!("mira-asr-ws-multi-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        #[derive(Deserialize)]
+        struct FullQuery {
+            language: String,
+            sample_rate: u32,
+            partial: String,
+            model: String,
+        }
+
+        let final_count = Arc::new(AtomicUsize::new(0));
+        let fc = Arc::clone(&final_count);
+
+        let mock_asr = Router::new()
+            .route(
+                "/health",
+                get(|| async { axum::Json(serde_json::json!({"status": "ok", "loaded": true})) }),
+            )
+            .route(
+                "/transcribe_pcm",
+                post(move |AxumQuery(q): AxumQuery<FullQuery>, body: Bytes| {
+                    let fc = Arc::clone(&fc);
+                    async move {
+                        assert_eq!(q.language, "zh-CN");
+                        assert_eq!(q.sample_rate, 24_000);
+                        assert_eq!(q.model, "qwen3-asr/1.7b+stream");
+                        let audio_ms = ((body.len() / 2) as u64) * 1000 / 24_000;
+                        let text = if q.partial == "true" {
+                            "partial-utt".to_string()
+                        } else {
+                            let idx = fc.fetch_add(1, Ordering::SeqCst) + 1;
+                            format!("final-utt-{idx}")
+                        };
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "text": text,
+                            "asr_ms": 7,
+                            "audio_ms": audio_ms,
+                        }))
+                    }
+                }),
+            );
+
+        let (gw_port, _state, gw_srv, asr_srv) = spawn_gateway_with_mock_asr(&dir, mock_asr).await;
+
+        let (code, _, ws_opt) = TestWsClient::connect_raw(
+            gw_port,
+            "/v1/audio/transcriptions/stream?language=zh-CN&sample_rate=24000&model=qwen3-asr%2F1.7b%2Bstream&partial_interval_ms=150&silence_end_ms=220",
+            Some("test-m3-secret"),
+        )
+        .await;
+        assert_eq!(code, 101);
+        let mut ws = ws_opt.unwrap();
+
+        for expected_idx in 1..=2 {
+            ws.send_binary(&make_sine_pcm16le(24_000, 260, 10_000, 440.0))
+                .await
+                .unwrap();
+
+            // Wait for partial seq=1 to emit before sending trailing silence
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(2), ws.recv_json())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if ev["type"] == "partial" {
+                    assert_eq!(ev["seq"], 1, "partial seq must reset to 1 per utterance");
+                    break;
+                }
+            }
+
+            ws.send_binary(&make_silence_pcm16le(24_000, 280))
+                .await
+                .unwrap();
+
+            let final_ev = loop {
+                let ev = tokio::time::timeout(Duration::from_secs(2), ws.recv_json())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if ev["type"] == "final" {
+                    break ev;
+                }
+            };
+            assert_eq!(final_ev["text"], format!("final-utt-{expected_idx}"));
+        }
+
+        gw_srv.abort();
+        asr_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

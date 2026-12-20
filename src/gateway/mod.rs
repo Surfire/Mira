@@ -5,6 +5,7 @@ mod api_nodes;
 mod api_prompts;
 mod api_system;
 pub(crate) mod artifacts;
+pub(crate) mod asr_stream;
 mod auth;
 mod error;
 pub(crate) mod priority_gate;
@@ -253,6 +254,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(api_media::v1_audio_transcriptions)
                 .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
         )
+        .route(
+            "/audio/transcriptions/stream",
+            get(asr_stream::v1_audio_transcriptions_stream),
+        )
         .route("/audio/music", post(api_media::v1_audio_music))
         .route(
             "/images/generations",
@@ -485,7 +490,7 @@ mod tests {
     use crate::config::NodeConfig;
     use crate::nodes::{KIND_COLAB_GATE, MAC_LOCAL_ID};
 
-    fn make_test_state(
+    pub(super) fn make_test_state(
         dir: &StdPath,
         cfg: MiraConfig,
         cfg_path: PathBuf,

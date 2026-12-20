@@ -11,19 +11,92 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
+import math
 import shutil
 import signal
 import subprocess
 import tempfile
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-import mlx.core as mx
-from mlx_audio.stt.utils import load_model
+import numpy as np
+
+try:
+    from scipy.signal import resample_poly as _resample_poly
+except ImportError:  # pragma: no cover
+    _resample_poly = None
+
+try:
+    import mlx.core as mx
+    from mlx_audio.stt.utils import load_model
+except ImportError:  # pragma: no cover
+    mx = None  # type: ignore[assignment]
+    load_model = None  # type: ignore[assignment]
+
+
+_LANGUAGE_ALIASES: dict[str, str] = {
+    "zh": "Chinese",
+    "zh-cn": "Chinese",
+    "zh-hans": "Chinese",
+    "zh-tw": "Chinese",
+    "zh-hant": "Chinese",
+    "chinese": "Chinese",
+    "en": "English",
+    "en-us": "English",
+    "en-gb": "English",
+    "english": "English",
+    "ja": "Japanese",
+    "ja-jp": "Japanese",
+    "japanese": "Japanese",
+    "ko": "Korean",
+    "ko-kr": "Korean",
+    "korean": "Korean",
+}
+
+
+def _normalize_language(raw: str) -> str | None:
+    stripped = (raw or "").strip()
+    if not stripped:
+        return None
+    key = stripped.lower().replace("_", "-")
+    if key == "auto":
+        return None
+    return _LANGUAGE_ALIASES.get(key, stripped)
+
+
+def _pcm16le_to_float32_16k(
+    pcm_bytes: bytes, sample_rate: int = 16000
+) -> tuple[np.ndarray, float]:
+    if sample_rate <= 0:
+        raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+    usable_len = len(pcm_bytes) & ~1
+    if usable_len <= 0:
+        return np.empty(0, dtype=np.float32), 0.0
+    num_samples = usable_len // 2
+    audio_sec = float(num_samples) / float(sample_rate)
+    audio_np = (
+        np.frombuffer(memoryview(pcm_bytes)[:usable_len], dtype=np.dtype("<i2")).astype(
+            np.float32
+        )
+        / 32768.0
+    )
+    if sample_rate != 16000:
+        g = math.gcd(16000, sample_rate)
+        up = 16000 // g
+        down = sample_rate // g
+        if _resample_poly is not None and max(up, down) <= 1024:
+            audio_np = _resample_poly(audio_np, up, down).astype(np.float32, copy=False)
+        else:
+            target_len = max(1, int(round(num_samples * 16000.0 / float(sample_rate))))
+            x_old = np.linspace(0.0, 1.0, num=num_samples, endpoint=False, dtype=np.float64)
+            x_new = np.linspace(0.0, 1.0, num=target_len, endpoint=False, dtype=np.float64)
+            audio_np = np.interp(x_new, x_old, audio_np).astype(np.float32)
+    return audio_np, audio_sec
 
 
 def _probe_wav_duration(path: Path) -> float:
@@ -56,6 +129,9 @@ class AsrRuntime:
         self._loaded = False
         self._last_used = time.monotonic()
         self._in_flight = 0
+        self._streaming_backends: dict[
+            str, Callable[[np.ndarray, str | None, bool], tuple[str, float]]
+        ] = {}
         self._stop_event = threading.Event()
         self._watchdog_thread: threading.Thread | None = None
         self._idle_check_interval = (
@@ -111,10 +187,11 @@ class AsrRuntime:
         with self._state_lock:
             self._loaded = False
         gc.collect()
-        if hasattr(mx, "clear_cache"):
-            mx.clear_cache()
-        elif hasattr(mx.metal, "clear_cache"):
-            mx.metal.clear_cache()
+        if mx is not None:
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+            elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
+                mx.metal.clear_cache()
         print("[asr-worker] unloaded ASR model and cleared Metal cache", flush=True)
 
     def unload(self) -> None:
@@ -140,6 +217,8 @@ class AsrRuntime:
 
     def _get_model_locked(self) -> Any:
         if self._model is None:
+            if load_model is None:
+                raise RuntimeError("mlx_audio is required to load ASR models")
             t0 = time.monotonic()
             print(f"[asr-worker] loading {self.model_path}", flush=True)
             self._model = load_model(self.model_path)
@@ -151,6 +230,16 @@ class AsrRuntime:
             )
         return self._model
 
+    def register_streaming_backend(
+        self,
+        model_name: str,
+        backend_fn: Callable[[np.ndarray, str | None, bool], tuple[str, float]],
+    ) -> None:
+        """Phase B extension hook for dedicated streaming backends (e.g. Sherpa/Paraformer)."""
+        key = model_name.strip().lower()
+        if key:
+            self._streaming_backends[key] = backend_fn
+
     def _transcribe_mlx(
         self, input_path: str, language: str
     ) -> tuple[str, list[dict[str, Any]], float]:
@@ -159,11 +248,12 @@ class AsrRuntime:
             self._last_used = time.monotonic()
         try:
             model = self._get_model_locked()
+            norm_lang = _normalize_language(language)
             t0 = time.monotonic()
-            if language.lower() in ("auto", ""):
+            if norm_lang is None:
                 res = model.generate(input_path)
             else:
-                res = model.generate(input_path, language=language)
+                res = model.generate(input_path, language=norm_lang)
             elapsed_sec = time.monotonic() - t0
             text = str(getattr(res, "text", "") or "").strip()
             raw_segments = getattr(res, "segments", None) or []
@@ -239,6 +329,63 @@ class AsrRuntime:
             if converted_tmp is not None:
                 converted_tmp.unlink(missing_ok=True)
 
+    def _transcribe_pcm_mlx(
+        self, audio_np: np.ndarray, norm_lang: str | None
+    ) -> tuple[str, float]:
+        with self._state_lock:
+            self._in_flight += 1
+            self._last_used = time.monotonic()
+        try:
+            model = self._get_model_locked()
+            t0 = time.monotonic()
+            if norm_lang is None:
+                res = model.generate(audio_np)
+            else:
+                res = model.generate(audio_np, language=norm_lang)
+            elapsed_sec = time.monotonic() - t0
+            text = str(getattr(res, "text", "") or "").strip()
+            return text, elapsed_sec
+        finally:
+            with self._state_lock:
+                self._in_flight -= 1
+                self._last_used = time.monotonic()
+
+    def transcribe_pcm(
+        self,
+        pcm_bytes: bytes,
+        sample_rate: int = 16000,
+        language: str = "auto",
+        partial: bool = False,
+        model: str = "auto",
+    ) -> dict[str, Any]:
+        audio_np, audio_sec = _pcm16le_to_float32_16k(pcm_bytes, sample_rate)
+        if audio_np.size == 0:
+            return {
+                "ok": True,
+                "text": "",
+                "asr_ms": 0,
+                "audio_ms": 0,
+            }
+        norm_lang = _normalize_language(language)
+        model_key = (model or "").strip().lower()
+        backend_fn = (
+            self._streaming_backends.get(model_key)
+            if model_key and model_key != "auto"
+            else None
+        )
+        if backend_fn is not None:
+            text, elapsed_sec = backend_fn(audio_np, norm_lang, partial)
+        else:
+            text, elapsed_sec = self._mlx_executor.submit(
+                self._transcribe_pcm_mlx, audio_np, norm_lang
+            ).result()
+        return {
+            "ok": True,
+            "text": text,
+            "asr_ms": int(elapsed_sec * 1000),
+            "audio_ms": int(audio_sec * 1000),
+        }
+
 
 def make_handler(runtime: AsrRuntime) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
@@ -251,21 +398,59 @@ def make_handler(runtime: AsrRuntime) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
-            if self.path == "/health":
+            route = urlsplit(self.path).path
+            if route == "/health":
                 self._send(200, runtime.status())
             else:
                 self._send(404, {"error": "not found"})
 
         def do_POST(self) -> None:
+            parsed = urlsplit(self.path)
+            route = parsed.path
             length = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(length) if length > 0 else b"{}"
+            raw_body = self.rfile.read(length) if length > 0 else b""
             try:
-                if self.path == "/unload":
+                if route == "/unload":
                     runtime.unload()
                     self._send(200, {"ok": True})
-                elif self.path == "/transcribe":
-                    req = json.loads(body.decode("utf-8"))
+                elif route == "/transcribe":
+                    req = json.loads((raw_body or b"{}").decode("utf-8"))
                     res = runtime.transcribe(req)
+                    self._send(200, res)
+                elif route == "/transcribe_pcm":
+                    qs = parse_qs(parsed.query, keep_blank_values=True)
+                    language = qs.get("language", ["auto"])[0]
+                    sr_raw = qs.get("sample_rate", ["16000"])[0]
+                    try:
+                        sample_rate = int(sr_raw)
+                    except ValueError:
+                        self._send(
+                            400,
+                            {
+                                "ok": False,
+                                "error": f"invalid sample_rate: {sr_raw!r}",
+                            },
+                        )
+                        return
+                    if not (8000 <= sample_rate <= 48000):
+                        self._send(
+                            400,
+                            {
+                                "ok": False,
+                                "error": f"sample_rate {sample_rate} out of range 8000..=48000",
+                            },
+                        )
+                        return
+                    partial_raw = qs.get("partial", ["false"])[0].strip().lower()
+                    partial = partial_raw in ("1", "true", "yes")
+                    model_name = (qs.get("model", ["auto"])[0] or "").strip() or "auto"
+                    res = runtime.transcribe_pcm(
+                        raw_body,
+                        sample_rate=sample_rate,
+                        language=language,
+                        partial=partial,
+                        model=model_name,
+                    )
                     self._send(200, res)
                 else:
                     self._send(404, {"error": "not found"})

@@ -621,6 +621,13 @@ pub struct TranscriptionResult {
     pub rtf: f64,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PcmTranscribeResult {
+    pub text: String,
+    pub asr_ms: u64,
+    pub audio_ms: u64,
+}
+
 struct ManagedWorker {
     port: u16,
     child: Option<Child>,
@@ -1364,6 +1371,10 @@ impl VoiceManager {
         Ok(port)
     }
 
+    pub(crate) async fn ensure_asr_worker_port(&self) -> Result<u16> {
+        self.ensure_asr_worker().await
+    }
+
     async fn ensure_asr_worker(&self) -> Result<u16> {
         let cfg = self.cfg_snapshot();
         if !cfg.voice.asr.enabled {
@@ -1977,6 +1988,85 @@ impl VoiceManager {
             duration_sec,
             elapsed_sec: (elapsed_sec * 1000.0).round() / 1000.0,
             rtf,
+        })
+    }
+
+    pub(crate) async fn transcribe_pcm(
+        &self,
+        pcm_s16le: &[u8],
+        sample_rate: u32,
+        language: &str,
+        partial: bool,
+        model: &str,
+    ) -> Result<PcmTranscribeResult> {
+        let usable_len = pcm_s16le.len() & !1;
+        if usable_len == 0 {
+            return Ok(PcmTranscribeResult {
+                text: String::new(),
+                asr_ms: 0,
+                audio_ms: 0,
+            });
+        }
+        let asr_port = self.ensure_asr_worker_port().await?;
+        let sr_str = sample_rate.to_string();
+        let partial_str = if partial { "true" } else { "false" };
+        let url = reqwest::Url::parse_with_params(
+            &format!("http://127.0.0.1:{asr_port}/transcribe_pcm"),
+            &[
+                ("language", language),
+                ("sample_rate", sr_str.as_str()),
+                ("partial", partial_str),
+                ("model", model),
+            ],
+        )
+        .context("failed to build ASR transcribe_pcm URL")?;
+        let req_timeout = if partial {
+            self.asr_timeout.min(Duration::from_secs(15))
+        } else {
+            self.asr_timeout
+        };
+        let resp = self
+            .http
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(pcm_s16le[..usable_len].to_vec())
+            .timeout(req_timeout)
+            .send()
+            .await
+            .context("ASR PCM worker request failed")?;
+        let status = resp.status();
+        let data: serde_json::Value = resp
+            .json()
+            .await
+            .with_context(|| format!("ASR worker returned invalid JSON (HTTP {status})"))?;
+        if !status.is_success() || data.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            let err = data
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ASR PCM transcription failed");
+            return Err(anyhow!("{err}"));
+        }
+        let text = data
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let asr_ms = data.get("asr_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+        let audio_ms = data
+            .get("audio_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| {
+                let samples = (usable_len / 2) as u64;
+                if sample_rate > 0 {
+                    samples.saturating_mul(1000) / u64::from(sample_rate)
+                } else {
+                    0
+                }
+            });
+        Ok(PcmTranscribeResult {
+            text,
+            asr_ms,
+            audio_ms,
         })
     }
 }
