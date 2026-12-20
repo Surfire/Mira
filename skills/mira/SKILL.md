@@ -1,14 +1,14 @@
 ---
 name: mira
 description: >-
-  Orchestrate local Apple Silicon LLM/VLM/TTS/ASR/Music models (Splash 1.8.2 & MLX), ephemeral
+  Orchestrate local Apple Silicon LLM/VLM/TTS/ASR/Music models (Splash 1.8.2+ / 1.9.0 & MLX), ephemeral
   remote SSH/WSL CUDA workflows, and elastic Colab GPU/VLM gateways through the Mira personal AI
   hub (http://127.0.0.1:8003).
 ---
 
 # Mira Agent Skill
 
-Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Music inference (`Splash 1.8.2` + `MLX`), ephemeral remote SSH/WSL CUDA image/video/Python workflows, and explicit-only Colab GPU & VLM routing.
+Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Music inference (`Splash 1.8.2+ / 1.9.0` + `MLX`), ephemeral remote SSH/WSL CUDA image/video/Python workflows, and explicit-only Colab GPU & VLM routing.
 
 **Always prefer the `mira` CLI or native `mira mcp` stdio server first** (progress and structured errors print to `stderr`; final artifact path or global `--json` prints to `stdout`). Global flags `--json`, `--host`, `--port`, and `--config` work before or after any subcommand, with semantic exit codes (`1` general/API, `2` usage/validation, `3` daemon unreachable, `4` auth failed). Fall back to direct HTTP calls on `http://127.0.0.1:8003` only for custom raw endpoints.
 
@@ -43,8 +43,8 @@ Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Musi
   - Character-consistent multi-ref video: **`wsl/minimax-h3-ref2v`** (4-step Turbo, `<Picture 1..9>` + optional `--ref-audio <wav>`, **native 32 kHz stereo audio**, ~60–75s).
   - Custom community HuggingFace / ModelScope checkpoints and acceleration LoRAs are supported via `--model` and `--lora`.
 - **NEVER wake or route to Colab (`--node colab`, `--model colab/...`, or `mira colab wake`) unless the user explicitly asks for Colab.** Colab GPU capacity is often contended; always use WSL by default.
-- **LLM/VLM chat, Music (`MiniMax-Music3`), Voice Cloning TTS (`Qwen3-TTS`), and ASR (`Qwen3-ASR`) default to local Apple Silicon Mac** (`Splash 1.8.2` + `MLX`):
-  - Splash 1.8.2 automatically pairs official `incoai/Qwen4-35B-A3B-DFlash2` (falling back to `RadixArk`), adapts `--kv-format nvfp4` (Qwen4-only), M5+ `--activations auto`, and high-RAM (`>=96 GB`) `--max-concurrent-requests 8` via hardware + `splash serve --help` probing (while keeping M1–M4, `<96 GB` Macs, and Splash 1.7.x on safe defaults, all overridable in `[llm]`), and supports live Energy Mode throttling (`mira gpu-share 100|75|50`).
+- **LLM/VLM chat, Music (`MiniMax-Music3`), Voice Cloning TTS (`Qwen3-TTS`), and ASR (`Qwen3-ASR`) default to local Apple Silicon Mac** (`Splash 1.8.2+ / 1.9.0` + `MLX`):
+  - Splash 1.8.2+ / 1.9.0 automatically pairs official `incoai/Qwen4-35B-A3B-DFlash2` (falling back to `RadixArk`), adapts `--kv-format nvfp4` (Qwen4-only), M5+ `--activations auto`, and high-RAM (`>=96 GB`) `--max-concurrent-requests 8` via hardware + `splash serve --help` probing (while keeping M1–M4, `<96 GB` Macs, and Splash 1.7.x on safe defaults, all overridable in `[llm]`), and supports live Energy Mode throttling (`mira gpu-share 100|75|50`). **Splash 1.9.0** additionally supports up to **64 concurrent requests** (`--max-concurrent-requests 1..=64`), `--decode-gap`, and inline `video_url` multimodal input.
 
 ## One-Line Multimodal CLI (Preferred for Agents)
 

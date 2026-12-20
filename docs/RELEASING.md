@@ -9,6 +9,10 @@ Mira 对齐 [Lumen](https://github.com/Surfire/Lumen) 的双轨标准化发布�
 ## 一、标准化五阶段发版强门禁 Checklist（每次发版逐项打钩）
 
 ### 阶段 1：代码、版本号与本机实机验证（RC & GA 必做）
+- [ ] **上游核心组件新鲜度巡检**（发版前先核对运行态依赖是否滞后或引入新参数）：
+  - 运行 `python3 -B scripts/check-upstream.py`（可加 `--json` 或 `--strict`），检查 `splash`、`mlx` / `mlx-audio`、`uv` 以及 `Cargo.lock` 直接依赖的新鲜度；
+  - 执行 `cargo update --dry-run` 确认补丁/次版本更新范围，避免无意引入破坏性大版本升级；
+  - 若 `splash` 有新版本，核对 `splash serve --help` 新增或变更的 CLI 参数与 [`src/arbiter.rs`](../src/arbiter.rs) 中的探测/上限逻辑是否对齐。
 - [ ] **3 处版本号同步一致**（`CFBundleVersion` 由 [`scripts/build-macos-app.sh`](../scripts/build-macos-app.sh) 自动派生单调整数）：
   - [`Cargo.toml`](../Cargo.toml)（`[package].version`）
   - [`Cargo.lock`](../Cargo.lock)（`[[package]] name = "mira"`，执行 `cargo check` 同步）
