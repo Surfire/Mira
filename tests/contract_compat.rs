@@ -7,7 +7,7 @@ use mira::arbiter::Arbiter;
 use mira::catalog::CatalogStore;
 use mira::colab::ColabClient;
 use mira::config::{MiraConfig, expand_tilde};
-use mira::gateway::{AppState, build_router};
+use mira::gateway::{AppState, VisionByteCache, build_router};
 use mira::jobs::JobRegistry;
 use mira::ledger::{JobRecord, Ledger, RemoteFetchHandle};
 use mira::mac_mlx::MacMlxRunner;
@@ -222,6 +222,7 @@ fn make_contract_state(dir: &Path, cfg: MiraConfig, cfg_path: PathBuf) -> Arc<Ap
         update_cache: Arc::new(tokio::sync::RwLock::new(None)),
         transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
+        vision_cache: Arc::new(VisionByteCache::default()),
     })
 }
 

@@ -8,6 +8,7 @@ pub(crate) mod artifacts;
 mod auth;
 mod error;
 mod proxy_llm;
+pub(crate) mod vision_cache;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -40,6 +41,7 @@ pub use api_system::{
 };
 pub use auth::{SESSION_COOKIE_NAME, is_loopback_host, is_valid_loopback_origin};
 pub use error::MiraError;
+pub use vision_cache::VisionByteCache;
 
 const DEFAULT_CONTROL_BODY_LIMIT: usize = 16 * 1024 * 1024;
 const LARGE_MEDIA_BODY_LIMIT: usize = 160 * 1024 * 1024;
@@ -67,6 +69,7 @@ pub struct AppState {
     pub update_cache: Arc<tokio::sync::RwLock<Option<(Instant, UpdateCheckResult)>>>,
     pub transcode_locks: TranscodeLockMap,
     pub fetch_inflight: Arc<parking_lot::Mutex<HashSet<String>>>,
+    pub vision_cache: Arc<vision_cache::VisionByteCache>,
 }
 
 impl AppState {
@@ -236,6 +239,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .get(proxy_llm::v1_proxy_handler)
                 .layer(DefaultBodyLimit::max(LARGE_MEDIA_BODY_LIMIT)),
         )
+        .route(
+            "/vision/cache",
+            post(vision_cache::v1_vision_cache)
+                .layer(DefaultBodyLimit::max(DEFAULT_CONTROL_BODY_LIMIT)),
+        )
         .route("/models", get(api_models::v1_models))
         .route("/models/{*id}", get(api_models::v1_get_model))
         .route("/audio/speech", post(api_media::v1_audio_speech))
@@ -394,6 +402,7 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         update_cache: Arc::new(tokio::sync::RwLock::new(None)),
         transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
+        vision_cache: Arc::new(vision_cache::VisionByteCache::default()),
     });
 
     let app = build_router(state);
@@ -545,6 +554,7 @@ mod tests {
             update_cache: Arc::new(tokio::sync::RwLock::new(None)),
             transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
+            vision_cache: Arc::new(vision_cache::VisionByteCache::default()),
         })
     }
 
@@ -2181,7 +2191,10 @@ mod tests {
             first_visible_ms: None,
             prompt_tokens: None,
             completion_tokens: None,
+            cached_tokens: None,
+            prompt_ms: None,
             tok_per_sec: None,
+            vision_cache_hits: 0,
             status_ok: true,
             released: false,
         };

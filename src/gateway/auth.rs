@@ -127,7 +127,15 @@ pub(crate) fn cors_headers(req_headers: &HeaderMap, resp_headers: &mut HeaderMap
         );
         resp_headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            HeaderValue::from_static("authorization, x-api-key, content-type"),
+            HeaderValue::from_static(
+                "authorization, x-api-key, content-type, x-mira-session-id, x-mira-priority",
+            ),
+        );
+        resp_headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static(
+                "X-Mira-Upstream-Ms, X-Mira-TTFT-Ms, X-Mira-Vision-Cache-Hits, X-Mira-Cached-Tokens, X-Mira-Queue-Load-Ms",
+            ),
         );
         resp_headers.insert(
             header::ACCESS_CONTROL_MAX_AGE,

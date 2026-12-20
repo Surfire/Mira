@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{OriginalUri, State};
-use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use chrono::Utc;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tracing::warn;
@@ -24,6 +24,7 @@ use crate::nodes::MAC_LOCAL_ID;
 use super::AppState;
 use super::auth::{cors_headers, json_error};
 use super::error::MiraError;
+use super::vision_cache::{rewrite_messages_vision_cache, vision_cache_miss_response};
 
 pub(crate) async fn v1_chat_alias(
     State(state): State<Arc<AppState>>,
@@ -71,7 +72,10 @@ pub(crate) struct InflightGuard {
     pub(crate) first_visible_ms: Option<i64>,
     pub(crate) prompt_tokens: Option<i64>,
     pub(crate) completion_tokens: Option<i64>,
+    pub(crate) cached_tokens: Option<i64>,
+    pub(crate) prompt_ms: Option<f64>,
     pub(crate) tok_per_sec: Option<f64>,
+    pub(crate) vision_cache_hits: usize,
     pub(crate) status_ok: bool,
     pub(crate) released: bool,
 }
@@ -302,16 +306,52 @@ pub(crate) fn sse_line_has_content_delta(line: &str) -> bool {
     probe_sse_line_delta(line).has_effective
 }
 
-/// Zero-copy streaming body wrapper that measures TTFT on the first non-empty SSE delta
-/// and keeps a fixed 8KB rolling byte ring decoded only once on completion or Drop.
+/// Zero-copy streaming body wrapper that measures TTFT on the first non-empty SSE delta,
+/// emits a trailing `mira_telemetry` SSE event right before `data: [DONE]` (or EOF) with zero token buffering,
+/// and keeps a fixed 8KB rolling byte ring decoded on completion or Drop.
 pub(crate) struct InstrumentedStream<S> {
     inner: Pin<Box<S>>,
     pub(crate) guard: InflightGuard,
     tail_bytes: VecDeque<u8>,
     sse_line_buf: Vec<u8>,
     is_sse: bool,
+    at_line_start: bool,
+    saw_sse_json: bool,
+    emitted_telemetry: bool,
+    eof_after_pending: bool,
     completed_eof: bool,
     finalized: bool,
+}
+
+fn find_sse_done_line_offset(chunk: &[u8], at_line_start: bool) -> Option<usize> {
+    if chunk.len() < 6 || !chunk.windows(6).any(|w| w == b"[DONE]") {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut line_is_boundary = at_line_start;
+    while pos < chunk.len() {
+        let next_nl = chunk[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| pos + i);
+        let line_end = next_nl.unwrap_or(chunk.len());
+        if line_is_boundary {
+            let line = chunk[pos..line_end].trim_ascii();
+            if let Some(rest) = line.strip_prefix(b"data:")
+                && rest.trim_ascii() == b"[DONE]"
+            {
+                return Some(pos);
+            }
+        }
+        match next_nl {
+            Some(nl) => {
+                pos = nl + 1;
+                line_is_boundary = true;
+            }
+            None => break,
+        }
+    }
+    None
 }
 
 impl<S> InstrumentedStream<S> {
@@ -322,13 +362,21 @@ impl<S> InstrumentedStream<S> {
             tail_bytes: VecDeque::with_capacity(TAIL_RING_CAPACITY.min(4096)),
             sse_line_buf: Vec::new(),
             is_sse,
+            at_line_start: true,
+            saw_sse_json: false,
+            emitted_telemetry: false,
+            eof_after_pending: false,
             completed_eof: false,
             finalized: false,
         }
     }
 
     fn inspect_sse_ttft(&mut self, chunk: &[u8]) {
-        if !self.is_sse || (self.guard.ttft_ms.is_some() && self.guard.first_visible_ms.is_some()) {
+        if !self.is_sse
+            || (self.guard.ttft_ms.is_some()
+                && self.guard.first_visible_ms.is_some()
+                && self.saw_sse_json)
+        {
             return;
         }
         for &b in chunk {
@@ -336,7 +384,20 @@ impl<S> InstrumentedStream<S> {
                 let line = std::str::from_utf8(&self.sse_line_buf)
                     .unwrap_or("")
                     .trim_end_matches('\r');
-                let signal = probe_sse_line_delta(line);
+                if !self.saw_sse_json
+                    && line
+                        .trim_start()
+                        .strip_prefix("data:")
+                        .is_some_and(|p| p.trim_start().starts_with('{'))
+                {
+                    self.saw_sse_json = true;
+                }
+                let signal =
+                    if self.guard.ttft_ms.is_none() || self.guard.first_visible_ms.is_none() {
+                        probe_sse_line_delta(line)
+                    } else {
+                        SseDeltaSignal::default()
+                    };
                 self.sse_line_buf.clear();
                 if signal.has_effective || signal.has_visible {
                     let elapsed_ms = self.guard.upstream_started.elapsed().as_millis() as i64;
@@ -346,10 +407,13 @@ impl<S> InstrumentedStream<S> {
                     if signal.has_visible && self.guard.first_visible_ms.is_none() {
                         self.guard.first_visible_ms = Some(elapsed_ms);
                     }
-                    if self.guard.ttft_ms.is_some() && self.guard.first_visible_ms.is_some() {
-                        self.sse_line_buf.shrink_to_fit();
-                        return;
-                    }
+                }
+                if self.guard.ttft_ms.is_some()
+                    && self.guard.first_visible_ms.is_some()
+                    && self.saw_sse_json
+                {
+                    self.sse_line_buf.shrink_to_fit();
+                    return;
                 }
             } else if self.sse_line_buf.len() < MAX_SSE_LINE_PROBE_BYTES {
                 self.sse_line_buf.push(b);
@@ -357,16 +421,41 @@ impl<S> InstrumentedStream<S> {
         }
     }
 
-    fn finalize(&mut self) {
-        if self.finalized {
-            return;
-        }
-        self.finalized = true;
+    fn extract_tail_metrics(&mut self) {
         if !self.tail_bytes.is_empty() {
             let slice = self.tail_bytes.make_contiguous();
             let tail = String::from_utf8_lossy(slice);
             extract_usage_from_tail(&tail, &mut self.guard);
         }
+    }
+
+    fn build_sse_telemetry_event(&mut self) -> String {
+        self.extract_tail_metrics();
+        let upstream_ms = self.guard.upstream_started.elapsed().as_millis() as i64;
+        let ttft_ms = self
+            .guard
+            .ttft_ms
+            .or_else(|| self.guard.prompt_ms.map(|p| p.round() as i64));
+        let payload = serde_json::json!({
+            "choices": [],
+            "mira_telemetry": {
+                "upstream_ms": upstream_ms,
+                "ttft_ms": ttft_ms,
+                "first_visible_ms": self.guard.first_visible_ms,
+                "queue_load_ms": self.guard.queue_load_ms.unwrap_or(0),
+                "vision_cache_hits": self.guard.vision_cache_hits,
+                "cached_tokens": self.guard.cached_tokens,
+            }
+        });
+        format!("data: {payload}\n\n")
+    }
+
+    fn finalize(&mut self) {
+        if self.finalized {
+            return;
+        }
+        self.finalized = true;
+        self.extract_tail_metrics();
         let cancelled = self.guard.status_ok && !self.completed_eof;
         self.guard.finish_with_cancelled(cancelled);
     }
@@ -386,11 +475,41 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        if this.eof_after_pending {
+            this.completed_eof = true;
+            this.finalize();
+            return Poll::Ready(None);
+        }
         match this.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
                 if !chunk.is_empty() {
+                    let was_at_line_start = this.at_line_start;
+                    this.at_line_start = chunk.last() == Some(&b'\n');
                     this.inspect_sse_ttft(&chunk);
                     push_tail_bytes(&mut this.tail_bytes, &chunk);
+                    if this.is_sse
+                        && this.guard.status_ok
+                        && this.saw_sse_json
+                        && !this.emitted_telemetry
+                        && let Some(done_offset) =
+                            find_sse_done_line_offset(&chunk, was_at_line_start)
+                    {
+                        this.emitted_telemetry = true;
+                        let telem_line = this.build_sse_telemetry_event();
+                        let prefix = &chunk[..done_offset];
+                        let suffix = &chunk[done_offset..];
+                        let needs_blank_sep = done_offset > 0
+                            && !prefix.ends_with(b"\n\n")
+                            && !prefix.ends_with(b"\r\n\r\n");
+                        let mut merged = Vec::with_capacity(chunk.len() + telem_line.len() + 1);
+                        merged.extend_from_slice(prefix);
+                        if needs_blank_sep {
+                            merged.push(b'\n');
+                        }
+                        merged.extend_from_slice(telem_line.as_bytes());
+                        merged.extend_from_slice(suffix);
+                        return Poll::Ready(Some(Ok(Bytes::from(merged))));
+                    }
                 }
                 Poll::Ready(Some(Ok(chunk)))
             }
@@ -400,6 +519,16 @@ where
                 Poll::Ready(Some(Err(std::io::Error::other(err))))
             }
             Poll::Ready(None) => {
+                if this.is_sse
+                    && this.guard.status_ok
+                    && this.saw_sse_json
+                    && !this.emitted_telemetry
+                {
+                    this.emitted_telemetry = true;
+                    this.eof_after_pending = true;
+                    let telem_line = this.build_sse_telemetry_event();
+                    return Poll::Ready(Some(Ok(Bytes::from(telem_line))));
+                }
                 this.completed_eof = true;
                 this.finalize();
                 Poll::Ready(None)
@@ -409,7 +538,56 @@ where
     }
 }
 
+fn apply_usage_and_timings_json(val: &serde_json::Value, guard: &mut InflightGuard) {
+    if let Some(usage) = val.get("usage")
+        && usage.is_object()
+    {
+        if guard.prompt_tokens.is_none() {
+            guard.prompt_tokens = usage.get("prompt_tokens").and_then(|v| v.as_i64());
+            guard.completion_tokens = usage.get("completion_tokens").and_then(|v| v.as_i64());
+        }
+        if guard.cached_tokens.is_none() {
+            guard.cached_tokens = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|v| v.as_i64());
+        }
+    }
+    if let Some(timings) = val.get("timings")
+        && timings.is_object()
+    {
+        if guard.tok_per_sec.is_none()
+            && let Some(tps) = timings
+                .get("predicted_per_second")
+                .or_else(|| timings.get("tokens_per_second"))
+                .and_then(|v| v.as_f64())
+            && tps.is_finite()
+            && tps > 0.0
+        {
+            guard.tok_per_sec = Some((tps * 10.0).round() / 10.0);
+        }
+        if guard.prompt_ms.is_none()
+            && let Some(pms) = timings.get("prompt_ms").and_then(|v| v.as_f64())
+            && pms.is_finite()
+            && pms >= 0.0
+        {
+            guard.prompt_ms = Some(pms);
+        }
+        if guard.cached_tokens.is_none() {
+            guard.cached_tokens = timings.get("cache_n").and_then(|v| v.as_i64());
+        }
+    }
+}
+
 fn extract_usage_from_tail(tail: &str, guard: &mut InflightGuard) {
+    let trimmed_whole = tail.trim();
+    if trimmed_whole.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed_whole)
+    {
+        apply_usage_and_timings_json(&val, guard);
+        return;
+    }
+
     for line in tail.lines().rev() {
         let trimmed = line.trim();
         let candidate = trimmed
@@ -420,46 +598,54 @@ fn extract_usage_from_tail(tail: &str, guard: &mut InflightGuard) {
             continue;
         }
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate) {
-            if guard.prompt_tokens.is_none()
-                && let Some(usage) = val.get("usage")
-                && usage.is_object()
+            apply_usage_and_timings_json(&val, guard);
+            if guard.prompt_tokens.is_some()
+                && guard.tok_per_sec.is_some()
+                && guard.cached_tokens.is_some()
+                && guard.prompt_ms.is_some()
             {
-                guard.prompt_tokens = usage.get("prompt_tokens").and_then(|v| v.as_i64());
-                guard.completion_tokens = usage.get("completion_tokens").and_then(|v| v.as_i64());
-            }
-            if guard.tok_per_sec.is_none()
-                && let Some(timings) = val.get("timings")
-                && let Some(tps) = timings
-                    .get("predicted_per_second")
-                    .or_else(|| timings.get("tokens_per_second"))
-                    .and_then(|v| v.as_f64())
-                && tps.is_finite()
-                && tps > 0.0
-            {
-                guard.tok_per_sec = Some((tps * 10.0).round() / 10.0);
-            }
-            if guard.prompt_tokens.is_some() && guard.tok_per_sec.is_some() {
                 return;
             }
         }
     }
 
-    if guard.prompt_tokens.is_none()
+    if (guard.prompt_tokens.is_none() || guard.cached_tokens.is_none())
         && let Some(usage) = extract_trailing_json_object(tail, "\"usage\"")
     {
-        guard.prompt_tokens = usage.get("prompt_tokens").and_then(|v| v.as_i64());
-        guard.completion_tokens = usage.get("completion_tokens").and_then(|v| v.as_i64());
+        if guard.prompt_tokens.is_none() {
+            guard.prompt_tokens = usage.get("prompt_tokens").and_then(|v| v.as_i64());
+            guard.completion_tokens = usage.get("completion_tokens").and_then(|v| v.as_i64());
+        }
+        if guard.cached_tokens.is_none() {
+            guard.cached_tokens = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|v| v.as_i64());
+        }
     }
-    if guard.tok_per_sec.is_none()
+    if (guard.tok_per_sec.is_none() || guard.prompt_ms.is_none() || guard.cached_tokens.is_none())
         && let Some(timings) = extract_trailing_json_object(tail, "\"timings\"")
-        && let Some(tps) = timings
-            .get("predicted_per_second")
-            .or_else(|| timings.get("tokens_per_second"))
-            .and_then(|v| v.as_f64())
-        && tps.is_finite()
-        && tps > 0.0
     {
-        guard.tok_per_sec = Some((tps * 10.0).round() / 10.0);
+        if guard.tok_per_sec.is_none()
+            && let Some(tps) = timings
+                .get("predicted_per_second")
+                .or_else(|| timings.get("tokens_per_second"))
+                .and_then(|v| v.as_f64())
+            && tps.is_finite()
+            && tps > 0.0
+        {
+            guard.tok_per_sec = Some((tps * 10.0).round() / 10.0);
+        }
+        if guard.prompt_ms.is_none()
+            && let Some(pms) = timings.get("prompt_ms").and_then(|v| v.as_f64())
+            && pms.is_finite()
+            && pms >= 0.0
+        {
+            guard.prompt_ms = Some(pms);
+        }
+        if guard.cached_tokens.is_none() {
+            guard.cached_tokens = timings.get("cache_n").and_then(|v| v.as_i64());
+        }
     }
 }
 
@@ -1129,6 +1315,7 @@ pub(crate) async fn proxy_to_splash(
     let model: Option<String>;
     let mut modality = "chat".to_string();
     let mut req_is_stream = false;
+    let mut vision_cache_hits: usize = 0;
     let path_only = upstream_path.split('?').next().unwrap_or(&upstream_path);
 
     if method != Method::POST {
@@ -1165,6 +1352,7 @@ pub(crate) async fn proxy_to_splash(
     } else if !body.is_empty() {
         let mut rewritten_body: Option<Bytes> = None;
         let mut colab_dispatch: Option<(String, String)> = None;
+        let mut owned_rewritten_messages: Option<Box<RawValue>> = None;
         match serde_json::from_slice::<RawTopLevel<'_>>(&body) {
             Ok(RawTopLevel::Object(mut fields)) => {
                 let model_field = fields
@@ -1194,6 +1382,58 @@ pub(crate) async fn proxy_to_splash(
                     ModelField::Valid(s) => Some(s),
                 };
 
+                let mut orig_messages_span: Option<(usize, usize)> = None;
+                if let Some(&messages_raw) = fields.get("messages") {
+                    let raw_str = messages_raw.get();
+                    let base_addr = body.as_ptr() as usize;
+                    let msg_addr = raw_str.as_ptr() as usize;
+                    if msg_addr >= base_addr
+                        && msg_addr.saturating_add(raw_str.len())
+                            <= base_addr.saturating_add(body.len())
+                    {
+                        let off = msg_addr - base_addr;
+                        orig_messages_span = Some((off, off + raw_str.len()));
+                    }
+                    match rewrite_messages_vision_cache(&state.vision_cache, raw_str) {
+                        Err(missing_keys) => {
+                            return vision_cache_miss_response(&req_headers, missing_keys);
+                        }
+                        Ok(outcome) => {
+                            vision_cache_hits = outcome.hits;
+                            if let Some(rewritten_str) = outcome.rewritten {
+                                if outcome.hits > 0 {
+                                    modality = "vision".to_string();
+                                }
+                                let raw_box = match RawValue::from_string(rewritten_str) {
+                                    Ok(r) => r,
+                                    Err(err) => {
+                                        return json_error(
+                                            &req_headers,
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            format!(
+                                                "failed to encode rewritten vision messages: {err}"
+                                            ),
+                                        );
+                                    }
+                                };
+                                owned_rewritten_messages = Some(raw_box);
+                                let raw_ref: &RawValue =
+                                    owned_rewritten_messages.as_deref().expect("just set");
+                                fields.insert(Cow::Borrowed("messages"), raw_ref);
+                            }
+                        }
+                    }
+                }
+
+                let rewritten_cap_hint =
+                    match (owned_rewritten_messages.as_deref(), orig_messages_span) {
+                        (Some(new_raw), Some((s, e))) => {
+                            body.len().saturating_sub(e - s) + new_raw.get().len() + 96
+                        }
+                        (Some(new_raw), None) => body.len() + new_raw.get().len() + 96,
+                        (None, _) => body.len() + 96,
+                    };
+
                 let explicit_model = raw_model
                     .as_deref()
                     .map(str::trim)
@@ -1219,9 +1459,10 @@ pub(crate) async fn proxy_to_splash(
                             "missing model name after 'colab/' prefix",
                         );
                     }
-                    if fields
-                        .get("messages")
-                        .is_some_and(|raw| probe_messages_has_vision(raw))
+                    if modality != "vision"
+                        && fields
+                            .get("messages")
+                            .is_some_and(|raw| probe_messages_has_vision(raw))
                     {
                         modality = "vision".to_string();
                     }
@@ -1240,7 +1481,7 @@ pub(crate) async fn proxy_to_splash(
                     };
                     match serialize_rewritten_fields(
                         &mut fields,
-                        body.len() + 96,
+                        rewritten_cap_hint,
                         Some(model_raw.as_ref()),
                         false,
                         needs_stream_usage,
@@ -1268,7 +1509,8 @@ pub(crate) async fn proxy_to_splash(
                         let canonical_model = resolved_spec.model_id.clone();
                         // Only scan `messages` for vision parts on the cold/non-Loaded slow path;
                         // warm `Loaded` hot-path requests skip scanning entirely.
-                        if !state.arbiter.is_loaded_cached(&canonical_model)
+                        if modality != "vision"
+                            && !state.arbiter.is_loaded_cached(&canonical_model)
                             && fields
                                 .get("messages")
                                 .is_some_and(|raw| probe_messages_has_vision(raw))
@@ -1295,18 +1537,38 @@ pub(crate) async fn proxy_to_splash(
                             };
                             if let Ok(encoded) = serialize_rewritten_fields(
                                 &mut fields,
-                                body.len() + 96,
+                                rewritten_cap_hint,
                                 owned_model.as_deref(),
                                 needs_reasoning_default,
                                 needs_stream_usage,
                             ) {
                                 rewritten_body = Some(Bytes::from(encoded));
                             }
+                        } else if let Some(new_msgs) = owned_rewritten_messages.as_deref() {
+                            if let Some((s, e)) = orig_messages_span {
+                                let new_msg_bytes = new_msgs.get().as_bytes();
+                                let mut spliced = Vec::with_capacity(
+                                    body.len().saturating_sub(e - s) + new_msg_bytes.len(),
+                                );
+                                spliced.extend_from_slice(&body[..s]);
+                                spliced.extend_from_slice(new_msg_bytes);
+                                spliced.extend_from_slice(&body[e..]);
+                                rewritten_body = Some(Bytes::from(spliced));
+                            } else if let Ok(encoded) = serialize_rewritten_fields(
+                                &mut fields,
+                                rewritten_cap_hint,
+                                None,
+                                false,
+                                false,
+                            ) {
+                                rewritten_body = Some(Bytes::from(encoded));
+                            }
                         }
                     } else if state.colab.matches_unprefixed_vlm_model(&resolved_model) {
-                        if fields
-                            .get("messages")
-                            .is_some_and(|raw| probe_messages_has_vision(raw))
+                        if modality != "vision"
+                            && fields
+                                .get("messages")
+                                .is_some_and(|raw| probe_messages_has_vision(raw))
                         {
                             modality = "vision".to_string();
                         }
@@ -1332,7 +1594,7 @@ pub(crate) async fn proxy_to_splash(
                             };
                             match serialize_rewritten_fields(
                                 &mut fields,
-                                body.len() + 96,
+                                rewritten_cap_hint,
                                 owned_model.as_deref(),
                                 false,
                                 needs_stream_usage,
@@ -1345,6 +1607,25 @@ pub(crate) async fn proxy_to_splash(
                                         format!("failed to encode Colab VLM request: {err}"),
                                     );
                                 }
+                            }
+                        } else if let Some(new_msgs) = owned_rewritten_messages.as_deref() {
+                            if let Some((s, e)) = orig_messages_span {
+                                let new_msg_bytes = new_msgs.get().as_bytes();
+                                let mut spliced = Vec::with_capacity(
+                                    body.len().saturating_sub(e - s) + new_msg_bytes.len(),
+                                );
+                                spliced.extend_from_slice(&body[..s]);
+                                spliced.extend_from_slice(new_msg_bytes);
+                                spliced.extend_from_slice(&body[e..]);
+                                rewritten_body = Some(Bytes::from(spliced));
+                            } else if let Ok(encoded) = serialize_rewritten_fields(
+                                &mut fields,
+                                rewritten_cap_hint,
+                                None,
+                                false,
+                                false,
+                            ) {
+                                rewritten_body = Some(Bytes::from(encoded));
                             }
                         }
                         colab_dispatch = Some((resolved_model, modality.clone()));
@@ -1386,6 +1667,7 @@ pub(crate) async fn proxy_to_splash(
                 upstream_model,
                 colab_modality,
                 req_is_stream,
+                vision_cache_hits,
             )
             .await;
         }
@@ -1471,9 +1753,7 @@ pub(crate) async fn proxy_to_splash(
     }
 
     let resp = upstream_resp.expect("loop either broke with Some or returned");
-    let status = resp.status();
-    let resp_headers = resp.headers().clone();
-    let is_sse = is_event_stream_content_type(&resp_headers);
+    let is_sse = is_event_stream_content_type(resp.headers());
     let is_stream = req_is_stream || is_sse;
     let queue_load_ms = Some(
         upstream_started
@@ -1497,13 +1777,151 @@ pub(crate) async fn proxy_to_splash(
         first_visible_ms: None,
         prompt_tokens: None,
         completion_tokens: None,
+        cached_tokens: None,
+        prompt_ms: None,
         tok_per_sec: None,
-        status_ok: status.is_success(),
+        vision_cache_hits,
+        status_ok: resp.status().is_success(),
         released: false,
     };
     inflight_lease.disarm();
 
-    let stream = InstrumentedStream::new(resp.bytes_stream(), guard, is_sse);
+    build_instrumented_llm_response(resp, guard, &req_headers, is_sse).await
+}
+
+const MAX_BUFFERED_NON_SSE_BYTES: usize = 16 * 1024 * 1024;
+
+#[inline]
+fn insert_i64_header(
+    builder: axum::http::response::Builder,
+    name: &'static str,
+    val: i64,
+) -> axum::http::response::Builder {
+    match HeaderValue::from_str(&val.to_string()) {
+        Ok(hv) => builder.header(name, hv),
+        Err(_) => builder,
+    }
+}
+
+async fn build_instrumented_llm_response(
+    resp: reqwest::Response,
+    mut guard: InflightGuard,
+    req_headers: &HeaderMap,
+    is_sse: bool,
+) -> Response {
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+
+    if is_sse {
+        let upstream_hdr_ms = guard.upstream_started.elapsed().as_millis() as i64;
+        let queue_ms = guard.queue_load_ms.unwrap_or(0);
+        let vision_hits = guard.vision_cache_hits;
+        let stream = InstrumentedStream::new(resp.bytes_stream(), guard, true);
+
+        let mut builder = Response::builder().status(status);
+        for (name, val) in &resp_headers {
+            if is_hop_by_hop_resp_header(name) {
+                continue;
+            }
+            builder = builder.header(name, val);
+        }
+        builder = insert_i64_header(builder, "X-Mira-Upstream-Ms", upstream_hdr_ms);
+        builder = insert_i64_header(builder, "X-Mira-Queue-Load-Ms", queue_ms);
+        builder = insert_i64_header(builder, "X-Mira-Vision-Cache-Hits", vision_hits as i64);
+
+        let mut final_resp = builder
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        cors_headers(req_headers, final_resp.headers_mut());
+        return final_resp;
+    }
+
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_BUFFERED_NON_SSE_BYTES as u64)
+    {
+        let queue_ms = guard.queue_load_ms.unwrap_or(0);
+        let vision_hits = guard.vision_cache_hits;
+        let stream = InstrumentedStream::new(resp.bytes_stream(), guard, false);
+        let mut builder = Response::builder().status(status);
+        for (name, val) in &resp_headers {
+            if is_hop_by_hop_resp_header(name) {
+                continue;
+            }
+            builder = builder.header(name, val);
+        }
+        builder = insert_i64_header(builder, "X-Mira-Queue-Load-Ms", queue_ms);
+        builder = insert_i64_header(builder, "X-Mira-Vision-Cache-Hits", vision_hits as i64);
+        let mut final_resp = builder
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        cors_headers(req_headers, final_resp.headers_mut());
+        return final_resp;
+    }
+
+    let init_cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(MAX_BUFFERED_NON_SSE_BYTES))
+        .unwrap_or(4096);
+    let mut buf = Vec::with_capacity(init_cap);
+    let mut byte_stream = resp.bytes_stream();
+    let mut overflow_chunk: Option<Bytes> = None;
+
+    while let Some(item) = byte_stream.next().await {
+        match item {
+            Ok(chunk) => {
+                if buf.len().saturating_add(chunk.len()) > MAX_BUFFERED_NON_SSE_BYTES {
+                    overflow_chunk = Some(chunk);
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Err(err) => {
+                guard.status_ok = false;
+                guard.finish();
+                return json_error(
+                    req_headers,
+                    StatusCode::BAD_GATEWAY,
+                    format!("upstream body read error: {err}"),
+                );
+            }
+        }
+    }
+
+    if let Some(extra) = overflow_chunk {
+        let prefix = Bytes::from(buf);
+        let chained = futures_util::stream::iter([Ok(prefix), Ok(extra)]).chain(byte_stream);
+        let queue_ms = guard.queue_load_ms.unwrap_or(0);
+        let vision_hits = guard.vision_cache_hits;
+        let stream = InstrumentedStream::new(chained, guard, false);
+        let mut builder = Response::builder().status(status);
+        for (name, val) in &resp_headers {
+            if is_hop_by_hop_resp_header(name) {
+                continue;
+            }
+            builder = builder.header(name, val);
+        }
+        builder = insert_i64_header(builder, "X-Mira-Queue-Load-Ms", queue_ms);
+        builder = insert_i64_header(builder, "X-Mira-Vision-Cache-Hits", vision_hits as i64);
+        let mut final_resp = builder
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        cors_headers(req_headers, final_resp.headers_mut());
+        return final_resp;
+    }
+
+    let total_upstream_ms = guard.upstream_started.elapsed().as_millis() as i64;
+    if let Ok(text) = std::str::from_utf8(&buf) {
+        extract_usage_from_tail(text, &mut guard);
+    }
+    let header_ttft_ms = guard
+        .prompt_ms
+        .map(|p| p.round() as i64)
+        .unwrap_or(total_upstream_ms);
+    let queue_ms = guard.queue_load_ms.unwrap_or(0);
+    let vision_hits = guard.vision_cache_hits;
+    let cached_tokens = guard.cached_tokens;
+    guard.finish();
 
     let mut builder = Response::builder().status(status);
     for (name, val) in &resp_headers {
@@ -1512,11 +1930,18 @@ pub(crate) async fn proxy_to_splash(
         }
         builder = builder.header(name, val);
     }
+    builder = insert_i64_header(builder, "X-Mira-Upstream-Ms", total_upstream_ms);
+    builder = insert_i64_header(builder, "X-Mira-TTFT-Ms", header_ttft_ms);
+    builder = insert_i64_header(builder, "X-Mira-Vision-Cache-Hits", vision_hits as i64);
+    builder = insert_i64_header(builder, "X-Mira-Queue-Load-Ms", queue_ms);
+    if let Some(ct) = cached_tokens {
+        builder = insert_i64_header(builder, "X-Mira-Cached-Tokens", ct);
+    }
 
     let mut final_resp = builder
-        .body(Body::from_stream(stream))
+        .body(Body::from(buf))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    cors_headers(&req_headers, final_resp.headers_mut());
+    cors_headers(req_headers, final_resp.headers_mut());
     final_resp
 }
 
@@ -1530,6 +1955,7 @@ async fn proxy_to_colab_vlm(
     upstream_model: String,
     modality: String,
     req_is_stream: bool,
+    vision_cache_hits: usize,
 ) -> Response {
     let base = match state.colab.base_url() {
         Ok(b) => b,
@@ -1584,9 +2010,7 @@ async fn proxy_to_colab_vlm(
         }
     };
 
-    let status = resp.status();
-    let resp_headers = resp.headers().clone();
-    let is_sse = is_event_stream_content_type(&resp_headers);
+    let is_sse = is_event_stream_content_type(resp.headers());
     let is_stream = req_is_stream || is_sse;
     let queue_load_ms = Some(
         upstream_started
@@ -1610,26 +2034,15 @@ async fn proxy_to_colab_vlm(
         first_visible_ms: None,
         prompt_tokens: None,
         completion_tokens: None,
+        cached_tokens: None,
+        prompt_ms: None,
         tok_per_sec: None,
-        status_ok: status.is_success(),
+        vision_cache_hits,
+        status_ok: resp.status().is_success(),
         released: false,
     };
 
-    let stream = InstrumentedStream::new(resp.bytes_stream(), guard, is_sse);
-
-    let mut builder = Response::builder().status(status);
-    for (name, val) in &resp_headers {
-        if is_hop_by_hop_resp_header(name) {
-            continue;
-        }
-        builder = builder.header(name, val);
-    }
-
-    let mut final_resp = builder
-        .body(Body::from_stream(stream))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    cors_headers(&req_headers, final_resp.headers_mut());
-    final_resp
+    build_instrumented_llm_response(resp, guard, &req_headers, is_sse).await
 }
 
 #[cfg(test)]
@@ -1713,6 +2126,7 @@ mod tests {
             update_cache: Arc::new(tokio::sync::RwLock::new(None)),
             transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             fetch_inflight: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
+            vision_cache: Arc::new(crate::gateway::VisionByteCache::default()),
         })
     }
 
@@ -2444,6 +2858,809 @@ mod tests {
 
         mac_srv.abort();
         colab_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_synthetic_png(seed: u8, size: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(size.max(16));
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut s = (seed as u32).wrapping_mul(2654435761) | 1;
+        while out.len() < size {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            out.push((s & 0xFF) as u8);
+        }
+        out
+    }
+
+    fn make_synthetic_jpeg(seed: u8, size: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(size.max(16));
+        out.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0]);
+        let mut s = (seed as u32).wrapping_mul(2246822519) | 3;
+        while out.len() + 2 < size {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            out.push((s & 0xFF) as u8);
+        }
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    #[tokio::test]
+    async fn vision_cache_http_upload_rewrite_byte_identity_and_10_turn_bandwidth_reduction() {
+        let dir = std::env::temp_dir().join(format!("mira-vcache-e2e-{}", Uuid::new_v4()));
+        let state = make_proxy_test_state(&dir);
+        let api_key = state.api_key();
+
+        let captured_bodies: Arc<parking_lot::Mutex<Vec<Bytes>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured_bodies);
+
+        let splash_app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: Bytes| {
+                let cap = Arc::clone(&captured_srv);
+                async move {
+                    cap.lock().push(body);
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                                "usage": {
+                                    "prompt_tokens": 512,
+                                    "completion_tokens": 8,
+                                    "prompt_tokens_details": {"cached_tokens": 480}
+                                },
+                                "timings": {"cache_n": 480, "prompt_ms": 19.4}
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+        let splash_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let splash_port = splash_listener.local_addr().unwrap().port();
+        let splash_srv = tokio::spawn(async move {
+            let _ = axum::serve(splash_listener, splash_app).await;
+        });
+
+        let model_id = "test/qwen4-vlm";
+        seed_model(
+            &state.arbiter,
+            model_id,
+            splash_port,
+            ResidencyState::Loaded,
+        );
+
+        let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, crate::gateway::build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{gw_addr}");
+
+        // 1. Auth & validation errors on POST /v1/vision/cache
+        let unauth = client
+            .post(format!("{base}/v1/vision/cache"))
+            .header(header::CONTENT_TYPE, "image/png")
+            .body(make_synthetic_png(1, 64))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let bad_mime = client
+            .post(format!("{base}/v1/vision/cache"))
+            .bearer_auth(&api_key)
+            .header(header::CONTENT_TYPE, "image/svg+xml")
+            .body("<svg/>")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_mime.status(), StatusCode::BAD_REQUEST);
+
+        let bad_magic = client
+            .post(format!("{base}/v1/vision/cache"))
+            .bearer_auth(&api_key)
+            .header(header::CONTENT_TYPE, "image/png")
+            .body(make_synthetic_jpeg(2, 64))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_magic.status(), StatusCode::BAD_REQUEST);
+
+        let empty_body = client
+            .post(format!("{base}/v1/vision/cache"))
+            .bearer_auth(&api_key)
+            .header(header::CONTENT_TYPE, "image/png")
+            .body(Vec::<u8>::new())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(empty_body.status(), StatusCode::BAD_REQUEST);
+
+        let oversized = client
+            .post(format!("{base}/v1/vision/cache"))
+            .bearer_auth(&api_key)
+            .header(header::CONTENT_TYPE, "image/png")
+            .body(make_synthetic_png(3, 8 * 1024 * 1024 + 1))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 2. Valid binary & JSON uploads + duplicate hit=true
+        let img1 = make_synthetic_png(11, 64 * 1024);
+        let img2 = make_synthetic_jpeg(22, 64 * 1024);
+
+        let up1 = client
+            .post(format!("{base}/v1/vision/cache"))
+            .bearer_auth(&api_key)
+            .header(header::CONTENT_TYPE, "image/png")
+            .body(img1.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up1.status(), StatusCode::OK);
+        let up1_json: serde_json::Value = up1.json().await.unwrap();
+        assert_eq!(up1_json["hit"], false);
+        assert_eq!(up1_json["bytes"], img1.len());
+        let key1 = up1_json["key"].as_str().unwrap().to_string();
+        assert!(key1.starts_with("cache://"));
+
+        // Re-upload img1 via JSON with data:...;base64, prefix -> hit=true
+        let img1_b64 = crate::gateway::api_media::encode_base64_standard(&img1);
+        let img1_data_uri = format!("data:image/png;base64,{img1_b64}");
+        let up1_dup = client
+            .post(format!("{base}/v1/vision/cache"))
+            .bearer_auth(&api_key)
+            .json(&serde_json::json!({ "data_b64": img1_data_uri }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up1_dup.status(), StatusCode::OK);
+        let up1_dup_json: serde_json::Value = up1_dup.json().await.unwrap();
+        assert_eq!(up1_dup_json["hit"], true);
+        assert_eq!(up1_dup_json["key"], key1);
+
+        // Upload img2 via JSON normalizing image/jpg -> canonical image/jpeg
+        let img2_b64 = crate::gateway::api_media::encode_base64_standard(&img2);
+        let img2_data_uri = format!("data:image/jpeg;base64,{img2_b64}");
+        let up2 = client
+            .post(format!("{base}/v1/vision/cache"))
+            .bearer_auth(&api_key)
+            .json(&serde_json::json!({ "data_b64": img2_b64, "mime": "image/jpg" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up2.status(), StatusCode::OK);
+        let up2_json: serde_json::Value = up2.json().await.unwrap();
+        assert_eq!(up2_json["hit"], false);
+        let key2 = up2_json["key"].as_str().unwrap().to_string();
+
+        // 3. Missing key returns 409 VISION_CACHE_MISS with deduplicated missing_keys before touching Splash
+        let miss_resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(&api_key)
+            .header(header::ORIGIN, "http://127.0.0.1:5173")
+            .json(&serde_json::json!({
+                "model": model_id,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "cache://missing_first"}},
+                        {"type": "image_url", "image_url": {"url": key1}},
+                        {"type": "input_image", "image_url": "cache://missing_second"},
+                        {"type": "image_url", "image_url": {"url": "cache://missing_first"}}
+                    ]
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(miss_resp.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            miss_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://127.0.0.1:5173")
+        );
+        let miss_json: serde_json::Value = miss_resp.json().await.unwrap();
+        assert_eq!(miss_json["error"]["code"], "VISION_CACHE_MISS");
+        assert_eq!(miss_json["error"]["type"], "conflict_error");
+        assert_eq!(miss_json["error"]["retryable"], true);
+        assert_eq!(
+            miss_json["error"]["missing_keys"],
+            serde_json::json!(["cache://missing_first", "cache://missing_second"])
+        );
+        assert_eq!(
+            captured_bodies.lock().len(),
+            0,
+            "cache miss must never forward to upstream Splash"
+        );
+
+        // 4. Byte-for-byte upstream JSON identity (including untouched cache:// inside text parts
+        //    and preserved custom top-level key ordering & whitespace!)
+        let hand_cached = format!(
+            "{{\n  \"model\": \"{model_id}\",\n  \"reasoning_effort\": \"low\",\n  \"messages\": [\n    {{\"role\": \"user\", \"content\": [\n      {{\"type\": \"text\", \"text\": \"Do not touch cache://literal_in_text!\"}},\n      {{\"type\": \"image_url\", \"image_url\": {{\"detail\": \"high\", \"url\": \"{key1}\"}}}},\n      {{\"type\": \"input_image\", \"image_url\": \"{key2}\"}}\n    ]}}\n  ]\n}}"
+        );
+        let hand_direct = format!(
+            "{{\n  \"model\": \"{model_id}\",\n  \"reasoning_effort\": \"low\",\n  \"messages\": [\n    {{\"role\": \"user\", \"content\": [\n      {{\"type\": \"text\", \"text\": \"Do not touch cache://literal_in_text!\"}},\n      {{\"type\": \"image_url\", \"image_url\": {{\"detail\": \"high\", \"url\": \"{img1_data_uri}\"}}}},\n      {{\"type\": \"input_image\", \"image_url\": \"{img2_data_uri}\"}}\n    ]}}\n  ]\n}}"
+        );
+
+        let r_cached = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(&api_key)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(hand_cached)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_cached.status(), StatusCode::OK);
+        assert_eq!(
+            r_cached
+                .headers()
+                .get("X-Mira-Vision-Cache-Hits")
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+
+        let r_direct = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(&api_key)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(hand_direct)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_direct.status(), StatusCode::OK);
+        assert_eq!(
+            r_direct
+                .headers()
+                .get("X-Mira-Vision-Cache-Hits")
+                .and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+
+        {
+            let cap = captured_bodies.lock();
+            assert_eq!(cap.len(), 2);
+            assert_eq!(
+                cap[0], cap[1],
+                "rewritten upstream JSON body must be 100% byte-for-byte identical to direct base64 submission"
+            );
+        }
+        captured_bodies.lock().clear();
+
+        // Also verify byte-for-byte identity when `reasoning_effort` is omitted (triggering serialize_rewritten_fields)
+        let auto_cached = serde_json::json!({
+            "model": model_id,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "inspect cache://untouched"},
+                    {"type": "image_url", "image_url": {"url": key1}}
+                ]
+            }]
+        })
+        .to_string();
+        let auto_direct = serde_json::json!({
+            "model": model_id,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "inspect cache://untouched"},
+                    {"type": "image_url", "image_url": {"url": img1_data_uri}}
+                ]
+            }]
+        })
+        .to_string();
+
+        for payload in [auto_cached, auto_direct] {
+            let resp = client
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth(&api_key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        {
+            let cap = captured_bodies.lock();
+            assert_eq!(cap.len(), 2);
+            assert_eq!(cap[0], cap[1]);
+        }
+        captured_bodies.lock().clear();
+
+        // 5. 10-turn 2-image multi-turn session bandwidth benchmark (must reduce client->Mira bytes by >= 85%)
+        let mut direct_messages = vec![serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Compare these two diagrams."},
+                {"type": "image_url", "image_url": {"url": img1_data_uri}},
+                {"type": "image_url", "image_url": {"url": img2_data_uri}}
+            ]
+        })];
+        let mut cached_messages = vec![serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Compare these two diagrams."},
+                {"type": "image_url", "image_url": {"url": key1}},
+                {"type": "image_url", "image_url": {"url": key2}}
+            ]
+        })];
+
+        let mut direct_chat_bytes = 0usize;
+        let mut cached_chat_bytes = 0usize;
+
+        for turn in 1..=10 {
+            let direct_req = serde_json::json!({
+                "model": model_id,
+                "messages": direct_messages,
+                "stream": false
+            })
+            .to_string();
+            let cached_req = serde_json::json!({
+                "model": model_id,
+                "messages": cached_messages,
+                "stream": false
+            })
+            .to_string();
+
+            direct_chat_bytes += direct_req.len();
+            cached_chat_bytes += cached_req.len();
+
+            let resp = client
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth(&api_key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(cached_req)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+
+            direct_messages.push(
+                serde_json::json!({"role": "assistant", "content": format!("Answer {turn}")}),
+            );
+            direct_messages.push(serde_json::json!({"role": "user", "content": format!("Follow-up question {turn}")}));
+            cached_messages.push(
+                serde_json::json!({"role": "assistant", "content": format!("Answer {turn}")}),
+            );
+            cached_messages.push(serde_json::json!({"role": "user", "content": format!("Follow-up question {turn}")}));
+        }
+
+        let total_cached_with_uploads = cached_chat_bytes + img1.len() + img2.len();
+        let reduction_with_uploads =
+            1.0 - (total_cached_with_uploads as f64 / direct_chat_bytes as f64);
+        assert!(
+            reduction_with_uploads >= 0.85,
+            "expected >= 85% client->Mira byte reduction across 10-turn 2-image session (got {:.1}%, direct={}B, cached+uploads={}B)",
+            reduction_with_uploads * 100.0,
+            direct_chat_bytes,
+            total_cached_with_uploads
+        );
+
+        gw_srv.abort();
+        splash_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reasoning_effort_passthrough_cors_and_kv_ttft_telemetry_headers_and_sse() {
+        let dir = std::env::temp_dir().join(format!("mira-m4-telem-{}", Uuid::new_v4()));
+        let state = make_proxy_test_state(&dir);
+        let api_key = state.api_key();
+
+        let png = make_synthetic_png(42, 256);
+        let cached_entry = state
+            .vision_cache
+            .put_validated("image/png", &png)
+            .expect("seed vision cache");
+
+        let seen_efforts: Arc<parking_lot::Mutex<Vec<Option<String>>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_efforts_srv = Arc::clone(&seen_efforts);
+
+        let sse_chunk1_sent = Arc::new(Notify::new());
+        let sse_release_rest = Arc::new(Notify::new());
+        let sse_chunk1_sent_srv = Arc::clone(&sse_chunk1_sent);
+        let sse_release_rest_srv = Arc::clone(&sse_release_rest);
+
+        let splash_app = axum::Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: Bytes| {
+                let efforts = Arc::clone(&seen_efforts_srv);
+                let c1_sent = Arc::clone(&sse_chunk1_sent_srv);
+                let gate = Arc::clone(&sse_release_rest_srv);
+                async move {
+                    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let effort = parsed
+                        .get("reasoning_effort")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string);
+                    efforts.lock().push(effort.clone());
+                    let is_stream = parsed
+                        .get("stream")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+
+                    if is_stream {
+                        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+                        tokio::spawn(async move {
+                            let _ = tx
+                                .send(Ok(Bytes::from_static(
+                                    b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking step\"}}]}\n\n",
+                                )))
+                                .await;
+                            c1_sent.notify_one();
+                            gate.notified().await;
+                            let _ = tx
+                                .send(Ok(Bytes::from_static(
+                                    b"data: {\"choices\":[{\"delta\":{\"content\":\"final answer\"}}]}\n\n",
+                                )))
+                                .await;
+                            let _ = tx
+                                .send(Ok(Bytes::from_static(
+                                    b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":256}},\"timings\":{\"cache_n\":256,\"prompt_ms\":14.2}}\n\n",
+                                )))
+                                .await;
+                            let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                        });
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from_stream(
+                                tokio_stream::wrappers::ReceiverStream::new(rx),
+                            ))
+                            .unwrap()
+                    } else if effort.as_deref() == Some("high") {
+                        // Exercise fallback to timings.cache_n when prompt_tokens_details is omitted
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "choices": [{"message": {"role": "assistant", "content": "deep"}}],
+                                    "usage": {"prompt_tokens": 200, "completion_tokens": 10},
+                                    "timings": {"cache_n": 144}
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap()
+                    } else {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "choices": [{"message": {"role": "assistant", "content": "fast"}}],
+                                    "usage": {
+                                        "prompt_tokens": 400,
+                                        "completion_tokens": 6,
+                                        "prompt_tokens_details": {"cached_tokens": 384}
+                                    },
+                                    "timings": {"cache_n": 384, "prompt_ms": 27.6}
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let splash_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let splash_port = splash_listener.local_addr().unwrap().port();
+        let splash_srv = tokio::spawn(async move {
+            let _ = axum::serve(splash_listener, splash_app).await;
+        });
+
+        let model_id = "test/qwen4-m4";
+        seed_model(
+            &state.arbiter,
+            model_id,
+            splash_port,
+            ResidencyState::Loaded,
+        );
+
+        let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, crate::gateway::build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{gw_addr}");
+
+        // 1. CORS preflight exposes X-Mira-* headers and allows x-mira-session-id / x-mira-priority
+        let preflight = client
+            .request(Method::OPTIONS, format!("{base}/v1/chat/completions"))
+            .header(header::ORIGIN, "http://localhost:3000")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        let allow_hdrs = preflight
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(allow_hdrs.contains("x-mira-session-id"));
+        assert!(allow_hdrs.contains("x-mira-priority"));
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "X-Mira-Upstream-Ms, X-Mira-TTFT-Ms, X-Mira-Vision-Cache-Hits, X-Mira-Cached-Tokens, X-Mira-Queue-Load-Ms"
+        );
+
+        // 2. reasoning_effort omitted -> defaults to "none"; explicit "none", "low", "medium", "high" -> verbatim
+        let cases: Vec<(Option<&str>, &str)> = vec![
+            (None, "none"),
+            (Some("none"), "none"),
+            (Some("low"), "low"),
+            (Some("medium"), "medium"),
+            (Some("high"), "high"),
+        ];
+        for (req_effort, _expected) in &cases {
+            let mut payload = serde_json::json!({
+                "model": model_id,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "hello"},
+                        {"type": "image_url", "image_url": {"url": cached_entry.key}}
+                    ]
+                }],
+                "stream": false
+            });
+            if let Some(eff) = req_effort {
+                payload["reasoning_effort"] = serde_json::Value::String((*eff).to_string());
+            }
+            let resp = client
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth(&api_key)
+                .header(header::ORIGIN, "http://127.0.0.1:8003")
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(
+                resp.headers()
+                    .get("X-Mira-Upstream-Ms")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .is_some()
+            );
+            assert!(
+                resp.headers()
+                    .get("X-Mira-Queue-Load-Ms")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .is_some()
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("X-Mira-Vision-Cache-Hits")
+                    .and_then(|v| v.to_str().ok()),
+                Some("1")
+            );
+            if *req_effort == Some("high") {
+                assert_eq!(
+                    resp.headers()
+                        .get("X-Mira-Cached-Tokens")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("144")
+                );
+            } else {
+                assert_eq!(
+                    resp.headers()
+                        .get("X-Mira-TTFT-Ms")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("28")
+                );
+                assert_eq!(
+                    resp.headers()
+                        .get("X-Mira-Cached-Tokens")
+                        .and_then(|v| v.to_str().ok()),
+                    Some("384")
+                );
+            }
+        }
+        let expected_efforts: Vec<Option<String>> = cases
+            .iter()
+            .map(|(_, exp)| Some((*exp).to_string()))
+            .collect();
+        assert_eq!(*seen_efforts.lock(), expected_efforts);
+
+        // 3. Streaming SSE: zero-buffering immediate headers + verbatim reasoning_content/content
+        //    + untouched usage.prompt_tokens_details.cached_tokens + trailing mira_telemetry before [DONE]
+        let mut sse_resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(&api_key)
+            .json(&serde_json::json!({
+                "model": model_id,
+                "reasoning_effort": "low",
+                "stream": true,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "stream with cache"},
+                        {"type": "image_url", "image_url": {"url": cached_entry.key}}
+                    ]
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        assert_eq!(
+            sse_resp
+                .headers()
+                .get("X-Mira-Vision-Cache-Hits")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert!(sse_resp.headers().contains_key("X-Mira-Upstream-Ms"));
+        assert!(sse_resp.headers().contains_key("X-Mira-Queue-Load-Ms"));
+
+        // Prove zero token buffering: first reasoning_content chunk arrives BEFORE upstream releases gate!
+        tokio::time::timeout(Duration::from_secs(5), sse_chunk1_sent.notified())
+            .await
+            .unwrap();
+        let first_chunk = tokio::time::timeout(Duration::from_secs(5), sse_resp.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("first SSE chunk must stream immediately without buffering");
+        let first_str = String::from_utf8(first_chunk.to_vec()).unwrap();
+        assert!(first_str.contains("\"reasoning_content\":\"thinking step\""));
+
+        // Release remaining chunks
+        sse_release_rest.notify_waiters();
+        let mut full_sse = first_str;
+        while let Some(chunk) = sse_resp.chunk().await.unwrap() {
+            full_sse.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+
+        let data_lines: Vec<&str> = full_sse
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("data:").map(str::trim))
+            .filter(|p| !p.is_empty())
+            .collect();
+        assert_eq!(data_lines.last().copied(), Some("[DONE]"));
+
+        let mut saw_reasoning = false;
+        let mut saw_visible = false;
+        let mut saw_splash_usage = false;
+        let mut saw_mira_telem = false;
+
+        for (idx, payload) in data_lines.iter().enumerate() {
+            if *payload == "[DONE]" {
+                assert_eq!(idx + 1, data_lines.len());
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(payload).unwrap();
+            if val["choices"]
+                .get(0)
+                .and_then(|c| c["delta"]["reasoning_content"].as_str())
+                == Some("thinking step")
+            {
+                saw_reasoning = true;
+            }
+            if val["choices"]
+                .get(0)
+                .and_then(|c| c["delta"]["content"].as_str())
+                == Some("final answer")
+            {
+                saw_visible = true;
+            }
+            if val["usage"]["prompt_tokens_details"]["cached_tokens"] == 256 {
+                saw_splash_usage = true;
+            }
+            if let Some(mt) = val.get("mira_telemetry") {
+                saw_mira_telem = true;
+                assert_eq!(mt["vision_cache_hits"], 1);
+                assert_eq!(mt["cached_tokens"], 256);
+                assert!(mt["upstream_ms"].is_i64());
+                assert!(mt["ttft_ms"].is_i64());
+                assert!(mt["first_visible_ms"].is_i64());
+                assert!(mt["queue_load_ms"].is_i64());
+                // Must be the trailing event right before [DONE]
+                assert_eq!(idx + 2, data_lines.len());
+            }
+        }
+        assert!(saw_reasoning && saw_visible && saw_splash_usage && saw_mira_telem);
+
+        gw_srv.abort();
+        splash_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn instrumented_stream_handles_combined_done_chunk_and_preserves_non_json_streams() {
+        let dir = std::env::temp_dir().join(format!("mira-sse-edge-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+
+        let make_guard = |status_ok: bool| InflightGuard {
+            arbiter: None,
+            colab_vlm_lease: None,
+            ledger: Arc::clone(&ledger),
+            node: MAC_LOCAL_ID.to_string(),
+            model: "test/edge".to_string(),
+            modality: "vision".to_string(),
+            started: Instant::now(),
+            upstream_started: Instant::now(),
+            created_at: Utc::now().to_rfc3339(),
+            request_mode: Some("stream".to_string()),
+            queue_load_ms: Some(3),
+            ttft_ms: None,
+            first_visible_ms: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            cached_tokens: None,
+            prompt_ms: None,
+            tok_per_sec: None,
+            vision_cache_hits: 2,
+            status_ok,
+            released: false,
+        };
+
+        // 1) Combined usage + [DONE] in one single chunk
+        let combined_chunks: Vec<Result<Bytes, reqwest::Error>> = vec![Ok(Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"Use data: [DONE] marker\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":5},\"timings\":{\"cache_n\":48,\"prompt_ms\":11.7}}\n\ndata: [DONE]\n\n",
+        ))];
+        let mut s1 = InstrumentedStream::new(
+            futures_util::stream::iter(combined_chunks),
+            make_guard(true),
+            true,
+        );
+        let mut out1 = Vec::new();
+        while let Some(c) = s1.next().await {
+            out1.extend_from_slice(&c.unwrap());
+        }
+        let s1_str = String::from_utf8(out1).unwrap();
+        let s1_lines: Vec<&str> = s1_str
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("data:").map(str::trim))
+            .collect();
+        assert_eq!(s1_lines.len(), 4);
+        assert_eq!(s1_lines[3], "[DONE]");
+        let telem_json: serde_json::Value = serde_json::from_str(s1_lines[2]).unwrap();
+        assert_eq!(telem_json["mira_telemetry"]["vision_cache_hits"], 2);
+        assert_eq!(telem_json["mira_telemetry"]["cached_tokens"], 48);
+
+        // 2) Non-JSON SSE stream MUST remain 100% untouched
+        let raw_non_json = b"data: plain text line\n\ndata: [DONE]\n\n";
+        let non_json_chunks: Vec<Result<Bytes, reqwest::Error>> =
+            vec![Ok(Bytes::from_static(raw_non_json))];
+        let mut s2 = InstrumentedStream::new(
+            futures_util::stream::iter(non_json_chunks),
+            make_guard(true),
+            true,
+        );
+        let mut out2 = Vec::new();
+        while let Some(c) = s2.next().await {
+            out2.extend_from_slice(&c.unwrap());
+        }
+        assert_eq!(out2.as_slice(), raw_non_json);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
