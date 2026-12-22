@@ -1,6 +1,6 @@
 import { state, $, escapeHtml, escapeAttr, hooks } from "./state.js";
 import { t, onLocaleChange } from "./i18n.js";
-import { apiJson, safeUrl } from "./api.js";
+import { apiJson, safeUrl, normalizeApiError, formatApiErrorInline } from "./api.js";
 import { showToast, confirmDialog } from "./modal.js";
 
 const EXPRESSIVENESS_PRESETS = {
@@ -644,8 +644,14 @@ async function runTts() {
     $("tts-status").textContent = "";
     hooks.markOverviewDirty();
   } catch (err) {
-    $("tts-status").textContent = err.message;
-    showToast({ message: err.message, type: "error" });
+    const apiErr = normalizeApiError(err);
+    $("tts-status").textContent = formatApiErrorInline(apiErr);
+    showToast({
+      message: apiErr.message,
+      hint: apiErr.hint,
+      type: "error",
+      onRetry: apiErr.retryable ? () => runTts() : null,
+    });
   } finally {
     $("btn-tts-run").disabled = false;
   }

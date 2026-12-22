@@ -1,6 +1,6 @@
 import { state, $, escapeHtml, escapeAttr, hooks } from "./state.js";
 import { t, normalizeStatusKey } from "./i18n.js";
-import { apiJson, safeUrl, buildAudioDownloadUrl, watchJobEvents } from "./api.js";
+import { apiJson, safeUrl, buildAudioDownloadUrl, watchJobEvents, normalizeApiError, formatApiErrorInline } from "./api.js";
 import { showToast } from "./modal.js";
 
 const WAVE_BAR_COUNT = 32;
@@ -543,9 +543,16 @@ async function generateMusicWithAi() {
     metaEl.textContent = [shortChat, sec].filter(Boolean).join(" · ");
     metaEl.classList.toggle("hidden", !metaEl.textContent);
   } catch (err) {
-    metaEl.textContent = err.message;
+    const apiErr = normalizeApiError(err);
+    metaEl.textContent = formatApiErrorInline(apiErr);
     metaEl.classList.remove("hidden");
     metaEl.classList.add("is-error");
+    showToast({
+      message: apiErr.message,
+      hint: apiErr.hint,
+      type: "error",
+      onRetry: apiErr.retryable ? () => generateMusicWithAi() : null,
+    });
   } finally {
     btn.disabled = false;
     btn.textContent = t("music.ai_compose", "✨ AI 作曲写词");
@@ -629,7 +636,13 @@ async function runMusicGen() {
     });
   } catch (err) {
     $("btn-music-gen").disabled = false;
-    showToast({ message: err.message, type: "error" });
+    const apiErr = normalizeApiError(err);
+    showToast({
+      message: apiErr.message,
+      hint: apiErr.hint,
+      type: "error",
+      onRetry: apiErr.retryable ? () => runMusicGen() : null,
+    });
   }
 }
 

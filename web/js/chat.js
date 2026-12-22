@@ -1,6 +1,6 @@
 import { state, $, escapeHtml, escapeAttr, hooks } from "./state.js";
 import { t } from "./i18n.js";
-import { authHeaders } from "./api.js";
+import { authHeaders, normalizeApiError } from "./api.js";
 import { renderMarkdown, createMarkdownStreamRenderer } from "./markdown.js";
 import { showToast } from "./modal.js";
 
@@ -197,6 +197,8 @@ function compactComparePayload(compare, maxText, maxReasoning) {
     if (val?.error) {
       side.error = true;
       side.errorMessage = val.errorMessage ? String(val.errorMessage).slice(0, 500) : "";
+      if (val.errorHint) side.errorHint = String(val.errorHint).slice(0, 500);
+      if (typeof val.errorRetryable === "boolean") side.errorRetryable = val.errorRetryable;
     }
     return side;
   };
@@ -223,6 +225,8 @@ function compactTurnForStorage(turn, { maxText, maxReasoning, keepThumb }) {
   if (turn.error) {
     out.error = true;
     out.errorMessage = turn.errorMessage ? String(turn.errorMessage).slice(0, 500) : "";
+    if (turn.errorHint) out.errorHint = String(turn.errorHint).slice(0, 500);
+    if (typeof turn.errorRetryable === "boolean") out.errorRetryable = turn.errorRetryable;
   }
   if (turn.compare) {
     out.compare = compactComparePayload(turn.compare, maxText, maxReasoning);
@@ -478,15 +482,33 @@ function clearCardErrorBanner(card) {
   card.box.querySelector(".msg-error-banner")?.remove();
 }
 
-function renderCardErrorBanner(card, errorMessage, { retryAction = "regen", compareSide = null } = {}) {
+function renderCardErrorBanner(card, errorInfo, { retryAction = "regen", compareSide = null } = {}) {
   card.box.classList.add("is-streaming");
   clearCardErrorBanner(card);
   card.box.classList.add("is-error");
+  const normalized =
+    errorInfo && typeof errorInfo === "object"
+      ? {
+          message: String(errorInfo.message || "").trim(),
+          hint: String(errorInfo.hint || "").trim(),
+          retryable: Boolean(errorInfo.retryable),
+        }
+      : {
+          message: String(errorInfo || "").trim(),
+          hint: "",
+          retryable: false,
+        };
   const banner = document.createElement("div");
   banner.className = "msg-error-banner";
   banner.setAttribute("role", "alert");
   const sideAttr = compareSide ? ` data-compare-side="${escapeAttr(compareSide)}"` : "";
-  banner.innerHTML = `<span class="msg-error-text">${escapeHtml(errorMessage || t("status.failed", "失败"))}</span><button type="button" class="msg-action-btn is-retry" data-chat-retry="${escapeAttr(retryAction)}"${sideAttr}>${escapeHtml(t("chat.retry", "重试"))}</button>`;
+  const hintHtml = normalized.hint
+    ? `<span class="msg-error-hint">${escapeHtml(normalized.hint)}</span>`
+    : "";
+  const retryHtml = normalized.retryable
+    ? `<button type="button" class="msg-action-btn is-retry" data-chat-retry="${escapeAttr(retryAction)}"${sideAttr}>${escapeHtml(t("chat.retry", "重试"))}</button>`
+    : "";
+  banner.innerHTML = `<div class="msg-error-copy"><span class="msg-error-text">${escapeHtml(normalized.message || t("status.failed", "失败"))}</span>${hintHtml}</div>${retryHtml}`;
   if (card.actionsEl && card.actionsEl.parentNode === card.box) {
     card.box.insertBefore(banner, card.actionsEl);
   } else {
@@ -507,13 +529,21 @@ function populateAssistantCard(card, val, { retryAction = "regen", compareSide =
   card.bodyEl.innerHTML = text ? renderMarkdown(text) : "";
   card.box.dataset.rawText = text;
   if (val?.error) {
-    renderCardErrorBanner(card, val.errorMessage || t("status.failed", "失败"), {
-      retryAction,
-      compareSide,
-    });
+    renderCardErrorBanner(
+      card,
+      {
+        message: val.errorMessage || t("status.failed", "失败"),
+        hint: val.errorHint || "",
+        retryable: typeof val.errorRetryable === "boolean" ? val.errorRetryable : false,
+      },
+      {
+        retryAction,
+        compareSide,
+      }
+    );
   } else {
     card.box.classList.add("is-streaming");
-  clearCardErrorBanner(card);
+    clearCardErrorBanner(card);
   }
 }
 
@@ -805,16 +835,22 @@ export async function streamCompletion(
     });
     if (!resp.ok) {
       failed = true;
-      const errTxt = await resp.text();
-      const errorMessage = `Error (${resp.status}): ${errTxt || resp.statusText || "Request failed"}`;
+      const errTxt = await resp.text().catch(() => "");
+      const parsed = normalizeApiError(errTxt, {
+        status: resp.status,
+        statusText: resp.statusText,
+        fallbackMessage: "Request failed",
+      });
       card.metricsEl.textContent = `HTTP ${resp.status}`;
-      renderCardErrorBanner(card, errorMessage, { retryAction, compareSide });
+      renderCardErrorBanner(card, parsed, { retryAction, compareSide });
       return {
         content: "",
         reasoning: "",
         metrics: `HTTP ${resp.status}`,
         error: true,
-        errorMessage,
+        errorMessage: parsed.message,
+        errorHint: parsed.hint || "",
+        errorRetryable: Boolean(parsed.retryable),
         partial: false,
       };
     }
@@ -836,11 +872,15 @@ export async function streamCompletion(
         return;
       }
       if (chunk?.error) {
-        const errMsg =
-          typeof chunk.error === "string"
-            ? chunk.error
-            : chunk.error.message || JSON.stringify(chunk.error);
-        throw new Error(errMsg);
+        const parsed = normalizeApiError(chunk, { fallbackMessage: "Stream error" });
+        const streamErr = new Error(parsed.message);
+        streamErr.hint = parsed.hint;
+        streamErr.retryable =
+          typeof chunk.error === "object" && typeof chunk.error.retryable === "boolean"
+            ? chunk.error.retryable
+            : true;
+        streamErr.apiError = { ...parsed, retryable: streamErr.retryable };
+        throw streamErr;
       }
       if (chunk.usage?.completion_tokens) {
         usageTokens = chunk.usage.completion_tokens;
@@ -890,7 +930,9 @@ export async function streamCompletion(
       aborted = true;
     } else {
       failed = true;
-      const errorMessage = err?.message || "Stream error";
+      const parsed = normalizeApiError(err, { fallbackMessage: "Stream error" });
+      const retryable = typeof err?.retryable === "boolean" ? err.retryable : true;
+      const normalizedErr = { ...parsed, retryable };
       const hasPartial = content.length > 0;
       if (hasPartial || reasoning.length > 0) {
         if (reasoning) {
@@ -905,13 +947,15 @@ export async function streamCompletion(
       } else {
         card.metricsEl.textContent = t("status.failed", "失败");
       }
-      renderCardErrorBanner(card, errorMessage, { retryAction, compareSide });
+      renderCardErrorBanner(card, normalizedErr, { retryAction, compareSide });
       return {
         content,
         reasoning,
         metrics: card.metricsEl.textContent,
         error: true,
-        errorMessage,
+        errorMessage: normalizedErr.message,
+        errorHint: normalizedErr.hint || "",
+        errorRetryable: normalizedErr.retryable,
         partial: hasPartial,
       };
     }
@@ -1038,19 +1082,27 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
       const valA =
         resA.status === "fulfilled"
           ? resA.value
-          : { content: "", reasoning: "", metrics: t("status.failed", "失败"), error: true, errorMessage: "Stream error" };
+          : { content: "", reasoning: "", metrics: t("status.failed", "失败"), error: true, errorMessage: "Stream error", errorHint: "", errorRetryable: true };
       const valB =
         resB.status === "fulfilled"
           ? resB.value
-          : { content: "", reasoning: "", metrics: t("status.failed", "失败"), error: true, errorMessage: "Stream error" };
+          : { content: "", reasoning: "", metrics: t("status.failed", "失败"), error: true, errorMessage: "Stream error", errorHint: "", errorRetryable: true };
 
       const bothEmptyFailed = Boolean(valA.error && !valA.content && valB.error && !valB.content);
       if (bothEmptyFailed) {
         // Do not store broken empty assistant turn; switch both error banners to full-turn retry
         cardA.box.dataset.turnIndex = "-1";
         cardB.box.dataset.turnIndex = "-1";
-        renderCardErrorBanner(cardA, valA.errorMessage || t("status.failed", "失败"), { retryAction: "regen" });
-        renderCardErrorBanner(cardB, valB.errorMessage || t("status.failed", "失败"), { retryAction: "regen" });
+        renderCardErrorBanner(
+          cardA,
+          { message: valA.errorMessage || t("status.failed", "失败"), hint: valA.errorHint || "", retryable: Boolean(valA.errorRetryable) },
+          { retryAction: "regen" }
+        );
+        renderCardErrorBanner(
+          cardB,
+          { message: valB.errorMessage || t("status.failed", "失败"), hint: valB.errorHint || "", retryable: Boolean(valB.errorRetryable) },
+          { retryAction: "regen" }
+        );
       } else {
         const compare = {
           modelA,
@@ -1058,14 +1110,28 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
             content: valA.content || "",
             reasoning: valA.reasoning || "",
             metrics: valA.metrics || "",
-            ...(valA.error ? { error: true, errorMessage: valA.errorMessage || "" } : {}),
+            ...(valA.error
+              ? {
+                  error: true,
+                  errorMessage: valA.errorMessage || "",
+                  ...(valA.errorHint ? { errorHint: valA.errorHint } : {}),
+                  errorRetryable: Boolean(valA.errorRetryable),
+                }
+              : {}),
           },
           modelB,
           valB: {
             content: valB.content || "",
             reasoning: valB.reasoning || "",
             metrics: valB.metrics || "",
-            ...(valB.error ? { error: true, errorMessage: valB.errorMessage || "" } : {}),
+            ...(valB.error
+              ? {
+                  error: true,
+                  errorMessage: valB.errorMessage || "",
+                  ...(valB.errorHint ? { errorHint: valB.errorHint } : {}),
+                  errorRetryable: Boolean(valB.errorRetryable),
+                }
+              : {}),
           },
           picked: null,
         };
@@ -1077,7 +1143,14 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
           reasoning: primaryVal.reasoning || "",
           model: primaryModel,
           metrics: primaryVal.metrics || "",
-          ...(valA.error && valB.error ? { error: true, errorMessage: valA.errorMessage || valB.errorMessage || "" } : {}),
+          ...(valA.error && valB.error
+            ? {
+                error: true,
+                errorMessage: valA.errorMessage || valB.errorMessage || "",
+                ...(valA.errorHint || valB.errorHint ? { errorHint: valA.errorHint || valB.errorHint } : {}),
+                errorRetryable: Boolean(valA.errorRetryable || valB.errorRetryable),
+              }
+            : {}),
           compare,
         };
         session.turns.push(assistantTurn);
@@ -1102,7 +1175,14 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
           reasoning: res.reasoning || "",
           model: modelA,
           metrics: res.metrics || "",
-          ...(res.error ? { error: true, errorMessage: res.errorMessage || "" } : {}),
+          ...(res.error
+            ? {
+                error: true,
+                errorMessage: res.errorMessage || "",
+                ...(res.errorHint ? { errorHint: res.errorHint } : {}),
+                errorRetryable: Boolean(res.errorRetryable),
+              }
+            : {}),
         });
       }
     }
@@ -1183,7 +1263,14 @@ async function retryCompareSide(turnIndex, side, cardBox) {
       content: res.content || "",
       reasoning: res.reasoning || "",
       metrics: res.metrics || "",
-      ...(res.error ? { error: true, errorMessage: res.errorMessage || "" } : {}),
+      ...(res.error
+        ? {
+            error: true,
+            errorMessage: res.errorMessage || "",
+            ...(res.errorHint ? { errorHint: res.errorHint } : {}),
+            errorRetryable: Boolean(res.errorRetryable),
+          }
+        : {}),
     };
     if (side === "B") turn.compare.valB = nextVal;
     else turn.compare.valA = nextVal;

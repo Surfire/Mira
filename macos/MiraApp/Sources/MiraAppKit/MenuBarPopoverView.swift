@@ -287,16 +287,35 @@ public struct MenuBarPopoverView: View {
         case .info: "sparkles"
         }
 
-        return HStack(spacing: 6) {
+        return HStack(alignment: banner.hint == nil ? .center : .top, spacing: 6) {
             Image(systemName: icon)
                 .font(.system(size: 11))
                 .foregroundStyle(fg)
+                .padding(.top, banner.hint == nil ? 0 : 1)
 
-            Text(banner.message)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(palette.inkPrimary)
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(banner.message)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.inkPrimary)
+                    .lineLimit(2)
+
+                if let hint = banner.hint, !hint.isEmpty {
+                    Text(hint)
+                        .font(.system(size: 10))
+                        .foregroundStyle(palette.inkSecondary)
+                        .lineLimit(2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if banner.isRetryable {
+                Button(strings.text(.bannerRetry)) {
+                    Task { await store.retryBannerAction() }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(fg)
+            }
 
             if let url = banner.linkURL, let label = banner.linkLabel {
                 Button(label) {

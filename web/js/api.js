@@ -9,20 +9,135 @@ export function authHeaders(extra = {}) {
   return h;
 }
 
+function extractInnerError(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  if (payload.error && typeof payload.error === "object") return payload.error;
+  return payload;
+}
+
+function cleanOptionalString(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+export function normalizeApiError(
+  input,
+  { status = null, statusText = "", fallbackMessage = "" } = {}
+) {
+  let resolvedStatus = Number.isFinite(Number(status)) ? Number(status) : null;
+  let inner = null;
+  let plainText = "";
+  let explicitRetryable = null;
+  let explicitHint = null;
+  let explicitCode = null;
+  let explicitType = null;
+
+  if (input instanceof Error) {
+    if (resolvedStatus == null && Number.isFinite(Number(input.status))) {
+      resolvedStatus = Number(input.status);
+    }
+    if (typeof input.retryable === "boolean") explicitRetryable = input.retryable;
+    explicitHint = cleanOptionalString(input.hint);
+    explicitCode = cleanOptionalString(input.code);
+    explicitType = cleanOptionalString(input.type);
+
+    if (input.apiError && typeof input.apiError === "object") {
+      inner = input.apiError;
+    } else if (input.data && typeof input.data === "object") {
+      inner = extractInnerError(input.data);
+    }
+
+    const msgText = String(input.message ?? "").trim();
+    if (!inner && msgText) {
+      const parsedFromMsg = safeParseJson(msgText);
+      if (parsedFromMsg && typeof parsedFromMsg === "object") {
+        inner = extractInnerError(parsedFromMsg);
+      } else {
+        plainText = msgText;
+      }
+    } else if (msgText) {
+      plainText = msgText;
+    }
+  } else if (typeof input === "string") {
+    const trimmed = input.trim();
+    if (trimmed) {
+      const parsed = safeParseJson(trimmed);
+      if (parsed && typeof parsed === "object") {
+        inner = extractInnerError(parsed);
+        if (!inner?.message && typeof parsed.error === "string") {
+          plainText = parsed.error.trim();
+        }
+      } else {
+        plainText = trimmed;
+      }
+    }
+  } else if (input && typeof input === "object") {
+    if (resolvedStatus == null && Number.isFinite(Number(input.status))) {
+      resolvedStatus = Number(input.status);
+    }
+    inner = extractInnerError(input);
+    if (!inner?.message && typeof input.error === "string") {
+      plainText = input.error.trim();
+    }
+  }
+
+  const message =
+    cleanOptionalString(inner?.message) ||
+    cleanOptionalString(plainText) ||
+    cleanOptionalString(fallbackMessage) ||
+    cleanOptionalString(statusText) ||
+    (resolvedStatus != null ? `HTTP ${resolvedStatus}` : "Request failed");
+
+  const type = cleanOptionalString(inner?.type) || explicitType;
+  const code = cleanOptionalString(inner?.code) || explicitCode;
+  const hint = cleanOptionalString(inner?.hint) || explicitHint;
+  const retryable =
+    typeof inner?.retryable === "boolean"
+      ? inner.retryable
+      : typeof explicitRetryable === "boolean"
+      ? explicitRetryable
+      : false;
+
+  return {
+    message,
+    type,
+    code,
+    retryable,
+    hint,
+    status: resolvedStatus,
+  };
+}
+
+export function formatApiErrorInline(input, opts = {}) {
+  const err = normalizeApiError(input, opts);
+  return err.hint ? `${err.message} — ${err.hint}` : err.message;
+}
+
 export async function apiJson(url, opts = {}) {
   const resp = await fetch(url, {
     credentials: "same-origin",
     ...opts,
     headers: authHeaders(opts.headers || {}),
   });
-  const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    const err = new Error(data?.error?.message || data?.message || `HTTP ${resp.status}`);
+    const rawText = await resp.text().catch(() => "");
+    const data = safeParseJson(rawText) ?? {};
+    const normalized = normalizeApiError(rawText || data, {
+      status: resp.status,
+      statusText: resp.statusText,
+    });
+    const err = new Error(normalized.message);
     err.status = resp.status;
     err.data = data;
+    err.type = normalized.type;
+    err.code = normalized.code;
+    err.retryable = normalized.retryable;
+    err.hint = normalized.hint;
+    err.apiError = normalized;
     throw err;
   }
-  return data;
+  return await resp.json().catch(() => ({}));
 }
 
 export function safeUrl(raw, { allowExternal = false } = {}) {

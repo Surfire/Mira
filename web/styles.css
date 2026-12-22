@@ -1643,16 +1643,32 @@ input[type="file"]::file-selector-button {
   justify-content: space-between;
   gap: 12px;
   margin-top: 8px;
-  padding: 8px 12px;
+  padding: 10px 12px;
   border-radius: 8px;
   background: var(--red-soft);
   border: 1px solid var(--red-border);
   color: var(--red);
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.45;
+}
+.msg-error-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 .msg-error-text {
   min-width: 0;
+  font-weight: 600;
+  color: var(--red);
+  word-break: break-word;
+}
+.msg-error-hint {
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
   word-break: break-word;
 }
 .msg-action-btn.is-retry {
@@ -2051,9 +2067,51 @@ th { font-size: 11px; color: var(--text-tertiary); font-weight: 600; }
   font-size: 12.5px;
   color: var(--text-primary);
 }
+.toast-item.has-hint {
+  align-items: flex-start;
+}
+.toast-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.toast-message {
+  line-height: 1.4;
+  word-break: break-word;
+}
+.toast-item.is-error .toast-message {
+  color: var(--red);
+  font-weight: 600;
+}
+.toast-hint {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
 .toast-item.is-error { border-color: var(--red-border); }
 .toast-item.is-ok { border-color: var(--green-border); }
 .toast-item.is-undo { border-color: var(--amber-border); }
+.toast-retry-btn {
+  flex-shrink: 0;
+  border: 1px solid var(--red-border);
+  background: var(--surface-bg);
+  color: var(--red);
+  border-radius: 7px;
+  padding: 3px 10px;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.toast-retry-btn:hover {
+  background: var(--red);
+  border-color: var(--red);
+  color: #fff;
+}
 .toast-undo-btn {
   border: 1px solid var(--amber-border);
   background: var(--amber-soft);

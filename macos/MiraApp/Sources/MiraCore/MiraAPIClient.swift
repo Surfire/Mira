@@ -1,18 +1,75 @@
 import Foundation
 
-public enum MiraAPIError: LocalizedError, Sendable {
-    case httpError(statusCode: Int, message: String)
+public enum MiraAPIError: LocalizedError, Sendable, Equatable {
+    case httpError(
+        statusCode: Int,
+        message: String,
+        code: String? = nil,
+        type: String? = nil,
+        retryable: Bool = false,
+        hint: String? = nil
+    )
     case invalidResponse
     case invalidURL(String)
 
-    public var errorDescription: String? {
+    public var statusCode: Int? {
+        if case let .httpError(code, _, _, _, _, _) = self {
+            return code
+        }
+        return nil
+    }
+
+    public var errorCode: String? {
+        if case let .httpError(_, _, code, _, _, _) = self {
+            return code
+        }
+        return nil
+    }
+
+    public var errorType: String? {
+        if case let .httpError(_, _, _, type, _, _) = self {
+            return type
+        }
+        return nil
+    }
+
+    public var isRetryable: Bool {
         switch self {
-        case let .httpError(code, msg):
-            return msg.isEmpty ? "HTTP \(code)" : msg
+        case let .httpError(_, _, _, _, retryable, _):
+            return retryable
         case .invalidResponse:
-            return "网关响应异常"
+            return true
+        case .invalidURL:
+            return false
+        }
+    }
+
+    public var hint: String? {
+        if case let .httpError(_, _, _, _, _, hint) = self {
+            let trimmed = hint?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (trimmed?.isEmpty == false) ? trimmed : nil
+        }
+        return nil
+    }
+
+    public var errorDescription: String? {
+        localizedDescription(locale: .zhCN)
+    }
+
+    public var recoverySuggestion: String? {
+        hint
+    }
+
+    public func localizedDescription(locale: MiraLocale) -> String {
+        let strings = MiraStrings(locale: locale)
+        switch self {
+        case let .httpError(code, msg, _, _, _, _):
+            let trimmed = msg.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "HTTP \(code)" : trimmed
+        case .invalidResponse:
+            return strings.text(.errorInvalidResponse)
         case let .invalidURL(path):
-            return "无效请求路径: \(path)"
+            return strings.errorInvalidURL(path)
         }
     }
 }
@@ -20,6 +77,10 @@ public enum MiraAPIError: LocalizedError, Sendable {
 private struct ErrorEnvelope: Decodable {
     struct Inner: Decodable {
         let message: String?
+        let type: String?
+        let code: String?
+        let retryable: Bool?
+        let hint: String?
     }
     let error: Inner?
 }
@@ -357,7 +418,11 @@ public final class MiraAPIClient: Sendable {
                         throw MiraAPIError.invalidResponse
                     }
                     guard (200..<300).contains(http.statusCode) else {
-                        throw MiraAPIError.httpError(statusCode: http.statusCode, message: "SSE HTTP \(http.statusCode)")
+                        throw MiraAPIError.httpError(
+                            statusCode: http.statusCode,
+                            message: "SSE HTTP \(http.statusCode)",
+                            retryable: http.statusCode >= 500
+                        )
                     }
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
@@ -423,14 +488,30 @@ public final class MiraAPIClient: Sendable {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
+    public static func decodeAPIError(statusCode: Int, data: Data) -> MiraAPIError {
+        let decoded = try? JSONDecoder().decode(ErrorEnvelope.self, from: data)
+        let inner = decoded?.error
+        let rawMsg = inner?.message ?? String(data: data, encoding: .utf8) ?? ""
+        let cleanMsg = rawMsg.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCode = inner?.code?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanType = inner?.type?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanHint = inner?.hint?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .httpError(
+            statusCode: statusCode,
+            message: cleanMsg,
+            code: (cleanCode?.isEmpty == false) ? cleanCode : nil,
+            type: (cleanType?.isEmpty == false) ? cleanType : nil,
+            retryable: inner?.retryable ?? false,
+            hint: (cleanHint?.isEmpty == false) ? cleanHint : nil
+        )
+    }
+
     private func validateHTTP(response: URLResponse, data: Data) throws {
         guard let http = response as? HTTPURLResponse else {
             throw MiraAPIError.invalidResponse
         }
         guard (200..<300).contains(http.statusCode) else {
-            let decoded = try? JSONDecoder().decode(ErrorEnvelope.self, from: data)
-            let msg = decoded?.error?.message ?? String(data: data, encoding: .utf8) ?? ""
-            throw MiraAPIError.httpError(statusCode: http.statusCode, message: msg.trimmingCharacters(in: .whitespacesAndNewlines))
+            throw Self.decodeAPIError(statusCode: http.statusCode, data: data)
         }
     }
 }

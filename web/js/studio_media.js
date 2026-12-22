@@ -1,6 +1,6 @@
 import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
-import { apiJson, authHeaders, safeUrl, buildAudioDownloadUrl, watchJobEvents } from "./api.js";
+import { apiJson, authHeaders, safeUrl, buildAudioDownloadUrl, watchJobEvents, normalizeApiError } from "./api.js";
 import { openModal, closeModal, isModalOpen, showToast } from "./modal.js";
 import { renderMusicStage } from "./music.js";
 import { findNodeRecord, getNodeReadiness } from "./models_nodes.js";
@@ -1331,7 +1331,13 @@ async function runImageGen() {
     );
   } catch (err) {
     $("btn-img-gen").disabled = false;
-    showToast({ message: err.message, type: "error" });
+    const apiErr = normalizeApiError(err);
+    showToast({
+      message: apiErr.message,
+      hint: apiErr.hint,
+      type: "error",
+      onRetry: apiErr.retryable ? () => runImageGen() : null,
+    });
   }
 }
 
@@ -1422,7 +1428,13 @@ async function runVideoGen() {
     );
   } catch (err) {
     $("btn-vid-gen").disabled = false;
-    showToast({ message: err.message, type: "error" });
+    const apiErr = normalizeApiError(err);
+    showToast({
+      message: apiErr.message,
+      hint: apiErr.hint,
+      type: "error",
+      onRetry: apiErr.retryable ? () => runVideoGen() : null,
+    });
   }
 }
 

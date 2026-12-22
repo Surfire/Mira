@@ -13,13 +13,24 @@ public struct StatusBanner: Equatable, Sendable {
     }
 
     public let message: String
+    public let hint: String?
     public let tone: Tone
+    public let isRetryable: Bool
     public let linkURL: URL?
     public let linkLabel: String?
 
-    public init(message: String, tone: Tone, linkURL: URL? = nil, linkLabel: String? = nil) {
+    public init(
+        message: String,
+        tone: Tone,
+        hint: String? = nil,
+        isRetryable: Bool = false,
+        linkURL: URL? = nil,
+        linkLabel: String? = nil
+    ) {
         self.message = message
+        self.hint = hint
         self.tone = tone
+        self.isRetryable = isRetryable
         self.linkURL = linkURL
         self.linkLabel = linkLabel
     }
@@ -98,6 +109,7 @@ public final class MiraStore {
     @ObservationIgnored private var sseTask: Task<Void, Never>?
     @ObservationIgnored private var jobsPollTask: Task<Void, Never>?
     @ObservationIgnored private var bannerClearTask: Task<Void, Never>?
+    @ObservationIgnored private var bannerRetryAction: (@MainActor () async -> Void)?
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private var started = false
 
@@ -419,7 +431,7 @@ public final class MiraStore {
             if !gpuShareSupported {
                 gpuShareSupported = true
             }
-        } catch let MiraAPIError.httpError(statusCode, _) where statusCode == 404 {
+        } catch let MiraAPIError.httpError(statusCode, _, _, _, _, _) where statusCode == 404 {
             if gpuShareSupported {
                 gpuShareSupported = false
             }
@@ -451,12 +463,18 @@ public final class MiraStore {
             gpuShare = MiraAPIClient.clampGpuShare(response.gpuShare)
             gpuShareSupported = true
             showBanner(strings.bannerGpuShareUpdated(gpuShare), tone: .success)
-        } catch let MiraAPIError.httpError(statusCode, _) where statusCode == 404 {
+        } catch let MiraAPIError.httpError(statusCode, _, _, _, _, _) where statusCode == 404 {
             gpuShare = previous
             gpuShareSupported = false
         } catch {
             gpuShare = previous
-            showBanner(strings.bannerGpuShareFailed(error.localizedDescription), tone: .error)
+            showErrorBanner(
+                strings.bannerGpuShareFailed(localizedErrorDetail(error)),
+                error: error,
+                retryAction: { [weak self] in
+                    await self?.updateGpuShare(target)
+                }
+            )
         }
     }
 
@@ -532,7 +550,13 @@ public final class MiraStore {
             WidgetCenter.shared.reloadAllTimelines()
             showBanner(strings.text(.bannerWSLReleased), tone: .success)
         } catch {
-            showBanner(strings.bannerWSLReleaseFailed(error.localizedDescription), tone: .error)
+            showErrorBanner(
+                strings.bannerWSLReleaseFailed(localizedErrorDetail(error)),
+                error: error,
+                retryAction: { [weak self] in
+                    await self?.unloadWSL()
+                }
+            )
         }
     }
 
@@ -554,7 +578,13 @@ public final class MiraStore {
             await refreshOverview(quiet: true)
             WidgetCenter.shared.reloadAllTimelines()
         } catch {
-            showBanner(strings.bannerColabFailed(stopping: stopping, detail: error.localizedDescription), tone: .error)
+            showErrorBanner(
+                strings.bannerColabFailed(stopping: stopping, detail: localizedErrorDetail(error)),
+                error: error,
+                retryAction: { [weak self] in
+                    await self?.toggleColab()
+                }
+            )
         }
     }
 
@@ -574,7 +604,13 @@ public final class MiraStore {
             await refreshOverview(quiet: true)
             WidgetCenter.shared.reloadAllTimelines()
         } catch {
-            showBanner(strings.bannerModelActionFailed(wasLoaded: model.isLoaded, detail: error.localizedDescription), tone: .error)
+            showErrorBanner(
+                strings.bannerModelActionFailed(wasLoaded: model.isLoaded, detail: localizedErrorDetail(error)),
+                error: error,
+                retryAction: { [weak self] in
+                    await self?.releaseOrLoadModel(model)
+                }
+            )
         }
     }
 
@@ -590,7 +626,13 @@ public final class MiraStore {
             await refreshOverview(quiet: true)
             showBanner(strings.bannerModelPinChanged(pinned: targetPinned, name: model.displayName), tone: .success)
         } catch {
-            showBanner(strings.bannerModelPinFailed(error.localizedDescription), tone: .error)
+            showErrorBanner(
+                strings.bannerModelPinFailed(localizedErrorDetail(error)),
+                error: error,
+                retryAction: { [weak self] in
+                    await self?.togglePinModel(model)
+                }
+            )
         }
     }
 
@@ -605,7 +647,13 @@ public final class MiraStore {
             await refreshOverview(quiet: true)
             showBanner(strings.bannerJobCancelRequested(job.shortModelName), tone: .info)
         } catch {
-            showBanner(strings.bannerJobCancelFailed(error.localizedDescription), tone: .error)
+            showErrorBanner(
+                strings.bannerJobCancelFailed(localizedErrorDetail(error)),
+                error: error,
+                retryAction: { [weak self] in
+                    await self?.cancelJob(job)
+                }
+            )
         }
     }
 
@@ -640,30 +688,88 @@ public final class MiraStore {
                 showBanner(strings.text(.bannerUpdateCheckFailed), tone: .warning, autoClear: true)
             }
         } catch {
-            showBanner(strings.bannerUpdateFailed(error.localizedDescription), tone: .warning, autoClear: true)
+            showErrorBanner(
+                strings.bannerUpdateFailed(localizedErrorDetail(error)),
+                error: error,
+                tone: .warning,
+                autoClear: true,
+                retryAction: { [weak self] in
+                    await self?.checkForUpdates(force: force)
+                }
+            )
         }
+    }
+
+    public func localizedErrorDetail(_ error: Error) -> String {
+        if let apiErr = error as? MiraAPIError {
+            return apiErr.localizedDescription(locale: locale)
+        }
+        if let launchErr = error as? GatewayLaunchError {
+            return launchErr.localizedDescription(locale: locale)
+        }
+        return error.localizedDescription
+    }
+
+    public func showErrorBanner(
+        _ message: String,
+        error: Error,
+        tone: StatusBanner.Tone = .error,
+        autoClear: Bool = true,
+        retryAction: (@MainActor () async -> Void)? = nil
+    ) {
+        let suggestion = (error as? LocalizedError)?.recoverySuggestion?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let hint = (suggestion?.isEmpty == false) ? suggestion : nil
+        let isRetryable = retryAction != nil && ((error as? MiraAPIError)?.isRetryable ?? false)
+        showBanner(
+            message,
+            tone: tone,
+            hint: hint,
+            retryAction: isRetryable ? retryAction : nil,
+            autoClear: autoClear
+        )
     }
 
     public func showBanner(
         _ message: String,
         tone: StatusBanner.Tone,
+        hint: String? = nil,
+        retryAction: (@MainActor () async -> Void)? = nil,
         linkURL: URL? = nil,
         linkLabel: String? = nil,
         autoClear: Bool = true
     ) {
         bannerClearTask?.cancel()
-        banner = StatusBanner(message: message, tone: tone, linkURL: linkURL, linkLabel: linkLabel)
+        bannerRetryAction = retryAction
+        let cleanHint = hint?.trimmingCharacters(in: .whitespacesAndNewlines)
+        banner = StatusBanner(
+            message: message,
+            tone: tone,
+            hint: (cleanHint?.isEmpty == false) ? cleanHint : nil,
+            isRetryable: retryAction != nil,
+            linkURL: linkURL,
+            linkLabel: linkLabel
+        )
         if autoClear {
+            let durationSeconds = (cleanHint?.isEmpty == false || retryAction != nil) ? 6 : 4
             bannerClearTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(4))
+                try? await Task.sleep(for: .seconds(durationSeconds))
                 guard !Task.isCancelled else { return }
                 self?.banner = nil
+                self?.bannerRetryAction = nil
             }
         }
     }
 
+    public func retryBannerAction() async {
+        guard let action = bannerRetryAction else { return }
+        dismissBanner()
+        await action()
+    }
+
     public func dismissBanner() {
         bannerClearTask?.cancel()
+        bannerRetryAction = nil
         banner = nil
     }
 

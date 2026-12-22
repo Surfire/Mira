@@ -174,6 +174,9 @@ public struct MiraStrings: Sendable, Equatable {
         case bannerColabWakeSent
         case bannerUpdateCheckFailed
         case bannerOpenReleasePage
+        case bannerRetry
+        case errorInvalidResponse
+        case errorInvalidURL
         case notificationJobSucceededTitle
         case notificationJobFailedTitle
 
@@ -324,6 +327,10 @@ public struct MiraStrings: Sendable, Equatable {
 
     public func bannerUpdateFailed(_ detail: String) -> String {
         isEnglish ? "Update check failed: \(detail)" : "检查更新失败: \(detail)"
+    }
+
+    public func errorInvalidURL(_ path: String) -> String {
+        "\(text(.errorInvalidURL)): \(path)"
     }
 
     public func aboutNewVersionBadge(_ latest: String) -> String {
@@ -529,6 +536,9 @@ public struct MiraStrings: Sendable, Equatable {
         .bannerColabWakeSent: "已触发 Colab 唤醒",
         .bannerUpdateCheckFailed: "检查更新失败，请检查网络连接",
         .bannerOpenReleasePage: "前往发布页",
+        .bannerRetry: "重试",
+        .errorInvalidResponse: "网关响应异常",
+        .errorInvalidURL: "无效请求路径",
         .notificationJobSucceededTitle: "Mira 作业已完成",
         .notificationJobFailedTitle: "Mira 作业失败",
 
@@ -686,6 +696,9 @@ public struct MiraStrings: Sendable, Equatable {
         .bannerColabWakeSent: "Triggered Colab wake",
         .bannerUpdateCheckFailed: "Update check failed; check network connection",
         .bannerOpenReleasePage: "Release Page",
+        .bannerRetry: "Retry",
+        .errorInvalidResponse: "Unexpected gateway response",
+        .errorInvalidURL: "Invalid request path",
         .notificationJobSucceededTitle: "Mira Job Completed",
         .notificationJobFailedTitle: "Mira Job Failed",
 

@@ -106,15 +106,27 @@ export function closeAllModals() {
 }
 
 /**
- * Non-blocking Toast notification with deduplication and optional Undo action.
+ * Non-blocking Toast notification with deduplication, optional hint line, and Undo/Retry actions.
  */
-export function showToast({ message, type = "info", undoLabel = null, onUndo = null, durationMs = 3600 } = {}) {
+export function showToast({
+  message,
+  hint = null,
+  type = "info",
+  undoLabel = null,
+  onUndo = null,
+  retryLabel = null,
+  onRetry = null,
+  durationMs = null,
+} = {}) {
   const stack = $("toast-stack");
   const text = String(message ?? "").trim();
+  const hintText = String(hint ?? "").trim();
   if (!stack || !text) return null;
 
-  const ttl = Math.max(1500, durationMs);
-  const dedupKey = typeof onUndo === "function" ? null : `${type}:${text}`;
+  const hasInteractiveAction = typeof onUndo === "function" || typeof onRetry === "function";
+  const defaultDuration = hintText || hasInteractiveAction ? 5200 : 3600;
+  const ttl = Math.max(1500, durationMs ?? defaultDuration);
+  const dedupKey = hasInteractiveAction ? null : `${type}:${text}:${hintText}`;
 
   if (dedupKey && activeToasts.has(dedupKey)) {
     const existing = activeToasts.get(dedupKey);
@@ -137,12 +149,25 @@ export function showToast({ message, type = "info", undoLabel = null, onUndo = n
   }
 
   const el = document.createElement("div");
-  el.className = `toast-item${type === "error" ? " is-error" : type === "ok" ? " is-ok" : type === "undo" ? " is-undo" : ""}`;
+  el.className = `toast-item${type === "error" ? " is-error" : type === "ok" ? " is-ok" : type === "undo" ? " is-undo" : ""}${hintText ? " has-hint" : ""}`;
   el.setAttribute("role", type === "error" ? "alert" : "status");
 
+  const body = document.createElement("div");
+  body.className = "toast-body";
+
   const msgSpan = document.createElement("span");
+  msgSpan.className = "toast-message";
   msgSpan.textContent = text;
-  el.appendChild(msgSpan);
+  body.appendChild(msgSpan);
+
+  if (hintText) {
+    const hintSpan = document.createElement("span");
+    hintSpan.className = "toast-hint";
+    hintSpan.textContent = hintText;
+    body.appendChild(hintSpan);
+  }
+
+  el.appendChild(body);
 
   let dismissed = false;
   const entry = { el, timer: null, dismiss: null };
@@ -156,6 +181,18 @@ export function showToast({ message, type = "info", undoLabel = null, onUndo = n
     el.remove();
   };
   entry.dismiss = dismiss;
+
+  if (typeof onRetry === "function") {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "toast-retry-btn";
+    btn.textContent = retryLabel || t("chat.retry", "重试");
+    btn.addEventListener("click", () => {
+      dismiss();
+      onRetry();
+    });
+    el.appendChild(btn);
+  }
 
   if (typeof onUndo === "function") {
     const btn = document.createElement("button");

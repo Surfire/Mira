@@ -213,6 +213,61 @@ struct MiraAPIClientTests {
         #expect(MiraAPIClient.clampGpuShare(75) == 75)
         #expect(MiraAPIClient.clampGpuShare(120) == 100)
     }
+
+    @Test("Decodes structured gateway error envelopes (code, type, retryable, hint) and localizes fallback errors")
+    func decodesStructuredAPIErrorEnvelopesAndLocalizesFallbacks() {
+        let retryableJSON = """
+        {
+          "error": {
+            "message": "Upstream compute node is unavailable",
+            "type": "service_unavailable",
+            "code": "service_unavailable",
+            "retryable": true,
+            "hint": "Ensure the target compute node or local engine is enabled and ready"
+          }
+        }
+        """
+        let err503 = MiraAPIClient.decodeAPIError(statusCode: 503, data: Data(retryableJSON.utf8))
+        #expect(err503.statusCode == 503)
+        #expect(err503.errorType == "service_unavailable")
+        #expect(err503.errorCode == "service_unavailable")
+        #expect(err503.isRetryable == true)
+        #expect(err503.hint == "Ensure the target compute node or local engine is enabled and ready")
+        #expect(err503.recoverySuggestion == "Ensure the target compute node or local engine is enabled and ready")
+        #expect(err503.localizedDescription(locale: .enUS) == "Upstream compute node is unavailable")
+
+        let nonRetryableJSON = """
+        {
+          "error": {
+            "message": "Invalid temperature parameter",
+            "type": "invalid_request_error",
+            "code": "bad_request",
+            "retryable": false,
+            "hint": "Verify request parameters and JSON schema"
+          }
+        }
+        """
+        let err400 = MiraAPIClient.decodeAPIError(statusCode: 400, data: Data(nonRetryableJSON.utf8))
+        #expect(err400.statusCode == 400)
+        #expect(err400.errorType == "invalid_request_error")
+        #expect(err400.errorCode == "bad_request")
+        #expect(err400.isRetryable == false)
+        #expect(err400.recoverySuggestion == "Verify request parameters and JSON schema")
+
+        let plainTextErr = MiraAPIClient.decodeAPIError(statusCode: 502, data: Data("Bad Gateway\n".utf8))
+        #expect(plainTextErr.statusCode == 502)
+        #expect(plainTextErr.localizedDescription(locale: .enUS) == "Bad Gateway")
+        #expect(plainTextErr.isRetryable == false)
+        #expect(plainTextErr.recoverySuggestion == nil)
+
+        #expect(MiraAPIError.invalidResponse.localizedDescription(locale: .enUS) == "Unexpected gateway response")
+        #expect(MiraAPIError.invalidResponse.localizedDescription(locale: .zhCN) == "网关响应异常")
+        #expect(MiraAPIError.invalidResponse.isRetryable == true)
+
+        #expect(MiraAPIError.invalidURL("/bad/path").localizedDescription(locale: .enUS) == "Invalid request path: /bad/path")
+        #expect(MiraAPIError.invalidURL("/bad/path").localizedDescription(locale: .zhCN) == "无效请求路径: /bad/path")
+        #expect(MiraAPIError.invalidURL("/bad/path").isRetryable == false)
+    }
 }
 
 // MARK: - 3. MiraTheme Suite (Lumen Editorial 2.0 Bit-for-Bit Parity)
@@ -649,6 +704,66 @@ struct MiraStoreTests {
         await store.refreshGpuShare()
         #expect(!store.gpuShareSupported)
         #expect(store.gpuShare == 100)
+    }
+
+    @Test("Surfaces recoverySuggestion, English localized fallbacks, and conditional retry on error banners")
+    @MainActor
+    func structuredErrorBannersRespectLocaleHintAndRetryable() async {
+        let store = MiraStore(config: MiraConfig(host: "127.0.0.1", port: 8003, defaultLocale: "en-US"))
+        store.gatewayOnline = true
+
+        // 1. Retryable HTTP 503 error surfaces hint and enables Retry action
+        var attempts = 0
+        store.setGpuShareOverride = { target in
+            attempts += 1
+            if attempts == 1 {
+                throw MiraAPIError.httpError(
+                    statusCode: 503,
+                    message: "Local engine offline",
+                    code: "service_unavailable",
+                    type: "service_unavailable",
+                    retryable: true,
+                    hint: "Ensure the target compute node or local engine is enabled and ready"
+                )
+            }
+            return GpuShareUpdateResponse(ok: true, gpuShare: target, applied: ["qwen4"], persisted: true)
+        }
+        await store.updateGpuShare(75)
+        #expect(store.banner?.tone == .error)
+        #expect(store.banner?.message == "Failed to update GPU share: Local engine offline")
+        #expect(store.banner?.hint == "Ensure the target compute node or local engine is enabled and ready")
+        #expect(store.banner?.isRetryable == true)
+
+        // Triggering banner retry executes the failed action again and succeeds
+        await store.retryBannerAction()
+        #expect(attempts == 2)
+        #expect(store.gpuShare == 75)
+        #expect(store.banner?.tone == .success)
+
+        // 2. Non-retryable HTTP 400 error surfaces hint but omits Retry action
+        store.setGpuShareOverride = { _ in
+            throw MiraAPIError.httpError(
+                statusCode: 400,
+                message: "Invalid gpu_share",
+                code: "bad_request",
+                type: "invalid_request_error",
+                retryable: false,
+                hint: "Verify request parameters and JSON schema"
+            )
+        }
+        await store.updateGpuShare(50)
+        #expect(store.banner?.tone == .error)
+        #expect(store.banner?.hint == "Verify request parameters and JSON schema")
+        #expect(store.banner?.isRetryable == false)
+
+        // 3. Invalid transport response uses English localized fallback when en-US is active
+        store.setGpuShareOverride = { _ in
+            throw MiraAPIError.invalidResponse
+        }
+        await store.updateGpuShare(50)
+        #expect(store.banner?.tone == .error)
+        #expect(store.banner?.message == "Failed to update GPU share: Unexpected gateway response")
+        #expect(store.banner?.isRetryable == true)
     }
 }
 

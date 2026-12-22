@@ -1,6 +1,6 @@
 import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, modelsFingerprint } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
-import { apiJson, safeUrl, watchJobEvents } from "./api.js";
+import { apiJson, safeUrl, watchJobEvents, normalizeApiError, formatApiErrorInline } from "./api.js";
 import { openModal, closeModal, showToast, confirmDialog } from "./modal.js";
 
 let pendingSelectRefresh = false;
@@ -1704,8 +1704,14 @@ async function runCustomWorkflow() {
     });
   } catch (err) {
     $("btn-wf-run").disabled = false;
-    $("wf-status").textContent = err.message;
-    showToast({ message: err.message, type: "error" });
+    const apiErr = normalizeApiError(err);
+    $("wf-status").textContent = formatApiErrorInline(apiErr);
+    showToast({
+      message: apiErr.message,
+      hint: apiErr.hint,
+      type: "error",
+      onRetry: apiErr.retryable ? () => runCustomWorkflow() : null,
+    });
   }
 }
 
