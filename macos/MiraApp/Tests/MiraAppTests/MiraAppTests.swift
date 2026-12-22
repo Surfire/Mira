@@ -1063,6 +1063,49 @@ struct StudioWindowControllerTests {
         #expect(!AppWindowManager.shouldGrantMediaCapturePermission(host: "", type: .microphone))
         #expect(!AppWindowManager.shouldGrantMediaCapturePermission(host: nil, type: .microphone))
     }
+
+    @Test("Settings window content height matches SettingsView in both online and offline states")
+    @MainActor
+    func settingsWindowHeightMatchesSettingsViewOnlineAndOffline() async throws {
+        #expect(SettingsView.contentPadding.top > SettingsView.contentPadding.bottom)
+
+        let cases: [(isOnline: Bool, locale: String)] = [
+            (true, "en-US"),
+            (false, "en-US"),
+            (false, "zh-CN"),
+        ]
+
+        for testCase in cases {
+            let store = MiraStore(config: MiraConfig(host: "127.0.0.1", port: 8003, defaultLocale: testCase.locale))
+            store.gatewayOnline = testCase.isOnline
+            store.gpuShareSupported = testCase.isOnline
+            if testCase.isOnline {
+                store.fetchGpuShareOverride = { GpuShareStatus(ok: true, gpuShare: 100) }
+            }
+
+            let manager = AppWindowManager(store: store, teardownGraceInterval: 0.05)
+            manager.openSettings()
+            defer { manager.settingsWindowForTesting?.close() }
+
+            let window = try #require(manager.settingsWindowForTesting)
+            let hosting = try #require(window.contentViewController as? NSHostingController<SettingsView>)
+            #expect(hosting.sizingOptions.contains(.preferredContentSize))
+
+            hosting.view.layoutSubtreeIfNeeded()
+            window.layoutIfNeeded()
+            try? await Task.sleep(for: .milliseconds(50))
+            hosting.view.layoutSubtreeIfNeeded()
+            window.layoutIfNeeded()
+
+            let contentSize = window.contentRect(forFrameRect: window.frame).size
+            let fittingSize = hosting.view.fittingSize
+
+            #expect(contentSize.width == SettingsView.windowSize.width)
+            #expect(contentSize.height >= SettingsView.windowSize.height)
+            #expect(contentSize.height >= fittingSize.height)
+            #expect(abs(contentSize.height - fittingSize.height) <= 1.0)
+        }
+    }
 }
 
 // MARK: - 8. WidgetSnapshot Suite

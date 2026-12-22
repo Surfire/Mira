@@ -96,6 +96,7 @@ public final class AppWindowManager: NSObject {
     public var activeStreamCheckOverride: (() async -> Bool)?
     public var onStudioTeardownCompleted: (() -> Void)?
     internal var studioWebViewForTesting: MiraStudioWebView? { webView }
+    internal var settingsWindowForTesting: NSWindow? { settingsWindow }
 
     public init(
         store: MiraStore,
@@ -389,8 +390,9 @@ public final class AppWindowManager: NSObject {
         }
 
         let hosting = NSHostingController(rootView: SettingsView(store: store))
+        hosting.sizingOptions = .preferredContentSize
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 396),
+            contentRect: NSRect(origin: .zero, size: SettingsView.windowSize),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false

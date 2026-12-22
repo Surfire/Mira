@@ -3,6 +3,9 @@ import MiraCore
 import SwiftUI
 
 public struct SettingsView: View {
+    public static let windowSize = CGSize(width: 420, height: 560)
+    public static let contentPadding = EdgeInsets(top: 36, leading: 16, bottom: 16, trailing: 16)
+
     @Environment(\.colorScheme) private var colorScheme
     @Bindable public var store: MiraStore
 
@@ -166,6 +169,7 @@ public struct SettingsView: View {
                     Text(strings.text(.settingsEnergyOfflineHint))
                         .font(.system(size: 10))
                         .foregroundStyle(palette.inkTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(12)
@@ -219,9 +223,10 @@ public struct SettingsView: View {
                 .foregroundStyle(palette.inkTertiary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(16)
-        .frame(width: 420, height: 472)
+        .padding(Self.contentPadding)
+        .frame(width: Self.windowSize.width, minHeight: Self.windowSize.height, alignment: .topLeading)
         .background(palette.canvasBg)
+        .ignoresSafeArea(.container, edges: .top)
         .task {
             if store.gatewayOnline {
                 await store.refreshGpuShare()
