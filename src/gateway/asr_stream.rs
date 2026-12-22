@@ -397,8 +397,8 @@ impl EnergyVad {
             return 0.0;
         }
         let mut sum_sq = 0.0f64;
-        for chunk in frame_pcm.chunks_exact(2) {
-            let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+        for &chunk in frame_pcm.as_chunks::<2>().0 {
+            let sample = i16::from_le_bytes(chunk);
             let norm = f64::from(sample) / 32768.0;
             sum_sq += norm * norm;
         }
@@ -1229,6 +1229,24 @@ mod tests {
             VadTransition::SpeechEnd { ms: 1420 }
         ));
         assert!(!vad.in_speech());
+    }
+
+    #[test]
+    fn energy_vad_frame_rms_handles_zero_samples_and_odd_length_slice() {
+        assert_eq!(EnergyVad::frame_rms(&[], 0), 0.0);
+        assert_eq!(EnergyVad::frame_rms(&[0xFF, 0x7F], 0), 0.0);
+
+        let mut even_pcm = Vec::new();
+        even_pcm.extend_from_slice(&16_384i16.to_le_bytes());
+        even_pcm.extend_from_slice(&(-16_384i16).to_le_bytes());
+
+        let even_rms = EnergyVad::frame_rms(&even_pcm, 2);
+        assert!((even_rms - 0.5).abs() < 1e-12);
+
+        let mut odd_pcm = even_pcm.clone();
+        odd_pcm.push(0x7F);
+        let odd_rms = EnergyVad::frame_rms(&odd_pcm, 2);
+        assert_eq!(odd_rms, even_rms);
     }
 
     #[test]
