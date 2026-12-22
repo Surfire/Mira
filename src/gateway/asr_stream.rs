@@ -702,9 +702,14 @@ async fn finalize_utterance(
     queued_msgs: &mut VecDeque<Message>,
 ) -> ControlFlow<()> {
     let pcm = rt.utterance.snapshot_bytes();
+    let prev_partial = rt.inflight_partial.take();
     rt.reset_utterance_only();
     let final_epoch = rt.utterance_epoch;
     state.voice.cancel_asr_session(&rt.session_id, final_epoch);
+    if let Some(mut prev) = prev_partial {
+        prev.handle.abort();
+        let _ = (&mut prev.handle).await;
+    }
 
     if pcm.is_empty() {
         if send_json_frame(
@@ -1485,6 +1490,13 @@ mod tests {
         let max_c = Arc::clone(&max_inflight);
         let pcalls_c = Arc::clone(&partial_calls);
 
+        struct InflightGuard(Arc<AtomicUsize>);
+        impl Drop for InflightGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
         let mock_asr = Router::new()
             .route(
                 "/health",
@@ -1500,6 +1512,7 @@ mod tests {
                         assert_eq!(q.language, "zh");
                         assert_eq!(q.sample_rate, 16_000);
                         let cur = inflight_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _inflight_guard = InflightGuard(inflight_c);
                         max_c.fetch_max(cur, Ordering::SeqCst);
 
                         let samples = body.len() / 2;
@@ -1522,7 +1535,6 @@ mod tests {
                             "今天天气真好啊朋友们一起来测试流式语音识别。".to_string()
                         };
 
-                        inflight_c.fetch_sub(1, Ordering::SeqCst);
                         axum::Json(serde_json::json!({
                             "ok": true,
                             "text": text,
