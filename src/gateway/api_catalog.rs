@@ -91,7 +91,7 @@ pub(crate) async fn api_catalog_add(
                     .and_then(|n| n.hf_endpoint.clone())
                     .unwrap_or_else(|| "https://hf-mirror.com".to_string());
                 match catalog::spawn_mac_download_job(
-                    state.catalog.mac_mlx_cache_dir().to_path_buf(),
+                    Arc::clone(&state.catalog),
                     hf_endpoint,
                     saved.repo_or_url.clone(),
                     Arc::clone(&state.jobs),

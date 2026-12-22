@@ -3,10 +3,13 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const COLAB_OVERVIEW_CACHE_TTL: Duration = Duration::from_secs(15);
+const DIR_SIZE_CACHE_MAX_ENTRIES: usize = 512;
 
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
@@ -323,11 +326,126 @@ pub fn validate_add_request_with_config(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DirSizeCacheEntry {
+    mtime: SystemTime,
+    bytes: u64,
+    last_used: Instant,
+}
+
+#[derive(Debug)]
+struct DirSizeCache {
+    max_entries: usize,
+    entries: Mutex<HashMap<(PathBuf, usize), DirSizeCacheEntry>>,
+    #[cfg(test)]
+    walk_count: AtomicU64,
+}
+
+impl Default for DirSizeCache {
+    fn default() -> Self {
+        Self::with_capacity(DIR_SIZE_CACHE_MAX_ENTRIES)
+    }
+}
+
+impl DirSizeCache {
+    fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            walk_count: AtomicU64::new(0),
+        }
+    }
+
+    fn compute_and_count(&self, canonical: &Path, max_depth: usize) -> u64 {
+        #[cfg(test)]
+        self.walk_count.fetch_add(1, Ordering::Relaxed);
+        dir_size_bytes(canonical, max_depth)
+    }
+
+    fn dir_size_bytes(&self, root: &Path, max_depth: usize) -> u64 {
+        let Ok(canonical) = fs::canonicalize(root) else {
+            return 0;
+        };
+        let Ok(mtime) = fs::metadata(&canonical).and_then(|m| m.modified()) else {
+            return self.compute_and_count(&canonical, max_depth);
+        };
+        let key = (canonical.clone(), max_depth);
+        {
+            let mut guard = self.entries.lock().unwrap();
+            if let Some(entry) = guard.get_mut(&key)
+                && entry.mtime == mtime
+            {
+                entry.last_used = Instant::now();
+                return entry.bytes;
+            }
+        }
+        let bytes = self.compute_and_count(&canonical, max_depth);
+        {
+            let mut guard = self.entries.lock().unwrap();
+            if !guard.contains_key(&key)
+                && guard.len() >= self.max_entries
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_used)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+            guard.insert(
+                key,
+                DirSizeCacheEntry {
+                    mtime,
+                    bytes,
+                    last_used: Instant::now(),
+                },
+            );
+        }
+        bytes
+    }
+
+    fn invalidate_paths(&self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut guard = self.entries.lock().unwrap();
+        guard.retain(|(cached_path, _), _| {
+            !paths
+                .iter()
+                .any(|p| cached_path == p || cached_path.starts_with(p))
+        });
+    }
+
+    fn invalidate_under(&self, root: &Path) {
+        let canonical = fs::canonicalize(root).ok();
+        let mut guard = self.entries.lock().unwrap();
+        guard.retain(|(cached_path, _), _| {
+            if let Some(ref canon) = canonical
+                && (cached_path == canon || cached_path.starts_with(canon))
+            {
+                return false;
+            }
+            !(cached_path == root || cached_path.starts_with(root))
+        });
+    }
+
+    #[cfg(test)]
+    fn walk_count(&self) -> u64 {
+        self.walk_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.lock().unwrap().len()
+    }
+}
+
 pub struct CatalogStore {
     path: PathBuf,
     mac_mlx_cache_dir: PathBuf,
     lock: Mutex<()>,
     colab_overview_cache: Mutex<Option<(String, Instant, serde_json::Value)>>,
+    dir_size_cache: Arc<DirSizeCache>,
 }
 
 impl CatalogStore {
@@ -337,7 +455,30 @@ impl CatalogStore {
             mac_mlx_cache_dir,
             lock: Mutex::new(()),
             colab_overview_cache: Mutex::new(None),
+            dir_size_cache: Arc::new(DirSizeCache::default()),
         })
+    }
+
+    pub fn dir_size_bytes(&self, root: &Path, max_depth: usize) -> u64 {
+        self.dir_size_cache.dir_size_bytes(root, max_depth)
+    }
+
+    pub fn scan_mac_mlx_cache_cached(&self) -> Vec<CatalogModel> {
+        scan_mac_mlx_cache_with_cache(&self.mac_mlx_cache_dir, Some(&self.dir_size_cache))
+    }
+
+    pub fn invalidate_dir_size_cache_under(&self, root: &Path) {
+        self.dir_size_cache.invalidate_under(root);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dir_size_walk_count(&self) -> u64 {
+        self.dir_size_cache.walk_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dir_size_cache_len(&self) -> usize {
+        self.dir_size_cache.len()
     }
 
     pub fn cached_colab_overview(&self, base_url: &str) -> Option<serde_json::Value> {
@@ -449,7 +590,12 @@ impl CatalogStore {
     }
 
     pub fn delete_mac_mlx_files(&self, id: &str) -> Result<bool> {
-        delete_mac_mlx_cached_model(&self.mac_mlx_cache_dir, id)
+        let (deleted, deleted_paths) =
+            delete_mac_mlx_cached_model_with_paths(&self.mac_mlx_cache_dir, id)?;
+        if !deleted_paths.is_empty() {
+            self.dir_size_cache.invalidate_paths(&deleted_paths);
+        }
+        Ok(deleted)
     }
 }
 
@@ -550,6 +696,13 @@ fn round2(v: f64) -> f64 {
 
 /// Scan local Mac MLX cache dirs (`~/.cache/mira/mac-mlx/modelscope/models/*/*` & `hf/hub/models--*`).
 pub fn scan_mac_mlx_cache(cache_root: &Path) -> Vec<CatalogModel> {
+    scan_mac_mlx_cache_with_cache(cache_root, None)
+}
+
+fn scan_mac_mlx_cache_with_cache(
+    cache_root: &Path,
+    cache: Option<&DirSizeCache>,
+) -> Vec<CatalogModel> {
     let mut out = Vec::new();
     let mut seen_repos: HashSet<String> = HashSet::new();
 
@@ -577,7 +730,10 @@ pub fn scan_mac_mlx_cache(cache_root: &Path) -> Vec<CatalogModel> {
                         continue;
                     }
                     let repo_id = format!("{owner_name}/{repo_name}");
-                    let bytes = dir_size_bytes(&repo_path, 4);
+                    let bytes = match cache {
+                        Some(c) => c.dir_size_bytes(&repo_path, 4),
+                        None => dir_size_bytes(&repo_path, 4),
+                    };
                     seen_repos.insert(repo_id.clone());
                     out.push(CatalogModel {
                         id: repo_id.clone(),
@@ -617,7 +773,10 @@ pub fn scan_mac_mlx_cache(cache_root: &Path) -> Vec<CatalogModel> {
             if seen_repos.contains(&repo_id) {
                 continue;
             }
-            let bytes = dir_size_bytes(&path, 5);
+            let bytes = match cache {
+                Some(c) => c.dir_size_bytes(&path, 5),
+                None => dir_size_bytes(&path, 5),
+            };
             let short_name = derive_display_name(&repo_id);
             out.push(CatalogModel {
                 id: repo_id.clone(),
@@ -644,9 +803,17 @@ pub fn scan_mac_mlx_cache(cache_root: &Path) -> Vec<CatalogModel> {
 /// Strictly delete ONLY a validated model directory anchored inside `cache_root` (`~/.cache/mira/mac-mlx`).
 /// Uses canonicalized path checks so symlink or `..` traversal outside the cache root is impossible.
 pub fn delete_mac_mlx_cached_model(cache_root: &Path, id: &str) -> Result<bool> {
+    let (deleted, _) = delete_mac_mlx_cached_model_with_paths(cache_root, id)?;
+    Ok(deleted)
+}
+
+fn delete_mac_mlx_cached_model_with_paths(
+    cache_root: &Path,
+    id: &str,
+) -> Result<(bool, Vec<PathBuf>)> {
     let clean = validate_catalog_item_id(id)?;
     if !cache_root.is_dir() {
-        return Ok(false);
+        return Ok((false, Vec::new()));
     }
     let canonical_root = fs::canonicalize(cache_root)
         .with_context(|| format!("failed to canonicalize {}", cache_root.display()))?;
@@ -673,6 +840,7 @@ pub fn delete_mac_mlx_cached_model(cache_root: &Path, id: &str) -> Result<bool> 
     }
 
     let mut deleted = false;
+    let mut deleted_paths = Vec::new();
     for cand in candidates {
         if !cand.exists() {
             continue;
@@ -697,10 +865,11 @@ pub fn delete_mac_mlx_cached_model(cache_root: &Path, id: &str) -> Result<bool> 
         } else {
             fs::remove_dir_all(&resolved)?;
         }
+        deleted_paths.push(resolved);
         deleted = true;
     }
 
-    Ok(deleted)
+    Ok((deleted, deleted_paths))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1022,6 +1191,7 @@ pub async fn build_unified_catalog(
     refresh_wsl: bool,
 ) -> CatalogResponse {
     let mac_cache_dir = store.mac_mlx_cache_dir().to_path_buf();
+    let dir_size_cache = Arc::clone(&store.dir_size_cache);
     let mac_fut = async move {
         let splash_snaps = arbiter.model_snapshots(false).await;
         tokio::task::spawn_blocking(move || {
@@ -1029,7 +1199,7 @@ pub async fn build_unified_catalog(
             for snap in splash_snaps {
                 let dir_path = PathBuf::from(&snap.model_dir);
                 let size_gb = if dir_path.is_dir() {
-                    let bytes = dir_size_bytes(&dir_path, 2);
+                    let bytes = dir_size_cache.dir_size_bytes(&dir_path, 2);
                     if bytes > 0 {
                         Some(round2(bytes as f64 / (1024.0 * 1024.0 * 1024.0)))
                     } else {
@@ -1054,7 +1224,10 @@ pub async fn build_unified_catalog(
                     detail: format!("Splash · {} · max {}", snap.family, snap.max_memory),
                 });
             }
-            local_models.extend(scan_mac_mlx_cache(&mac_cache_dir));
+            local_models.extend(scan_mac_mlx_cache_with_cache(
+                &mac_cache_dir,
+                Some(&dir_size_cache),
+            ));
             local_models
         })
         .await
@@ -1229,12 +1402,13 @@ pub async fn build_unified_catalog(
 /// Spawn a tracked background model download job on the local Mac (`~/.cache/mira/mac-mlx`),
 /// prioritizing domestic ModelScope CDN with `hf-mirror.com` fallback.
 pub fn spawn_mac_download_job(
-    cache_root: PathBuf,
+    catalog: Arc<CatalogStore>,
     hf_endpoint: String,
     repo_or_url: String,
     jobs: Arc<JobRegistry>,
     ledger: Arc<Ledger>,
 ) -> Result<String> {
+    let cache_root = catalog.mac_mlx_cache_dir().to_path_buf();
     let repo_or_url = validate_repo_or_url(&repo_or_url)?;
     let job_id = format!("dl-{}", &Uuid::new_v4().to_string()[..8]);
     let mut cancel_rx = jobs.create_job(
@@ -1502,6 +1676,7 @@ if not used_ms:
         if !cancelled && *cancel_rx.borrow() {
             cancelled = true;
         }
+        catalog.invalidate_dir_size_cache_under(&cache_root);
 
         let (status, err) = if cancelled {
             (
@@ -1744,5 +1919,142 @@ mod tests {
             normalize_catalog_node_for_config("wsl", &cfg).unwrap(),
             "wsl_cuda"
         );
+    }
+
+    #[tokio::test]
+    async fn dir_size_cache_reuses_entries_when_mtime_unchanged_and_recomputes_on_changes() {
+        let dir = std::env::temp_dir().join(format!("mira-dir-cache-test-{}", Uuid::new_v4()));
+        let cache_root = dir.join("mac-mlx");
+        let ms_repo = cache_root.join("modelscope/models/mlx-community/Cached-MS");
+        let hf_repo = cache_root.join("hf/hub/models--mlx-community--Cached-HF");
+        fs::create_dir_all(&ms_repo).unwrap();
+        fs::create_dir_all(&hf_repo).unwrap();
+        fs::write(ms_repo.join("shard-1.bin"), vec![1u8; 4096]).unwrap();
+        fs::write(hf_repo.join("shard-1.bin"), vec![2u8; 8192]).unwrap();
+
+        let store = CatalogStore::new(dir.join("models.json"), cache_root.clone());
+
+        // 1. Cold scan walks both ModelScope and HuggingFace repo directories once.
+        let first_scan = store.scan_mac_mlx_cache_cached();
+        assert_eq!(first_scan.len(), 2);
+        assert_eq!(store.dir_size_walk_count(), 2);
+        assert_eq!(store.dir_size_bytes(&ms_repo, 4), 4096);
+        assert_eq!(store.dir_size_bytes(&hf_repo, 5), 8192);
+        assert_eq!(
+            store.dir_size_walk_count(),
+            2,
+            "unchanged mtime must hit dir_size_cache without extra walks"
+        );
+
+        // 2. Repeated scan_mac_mlx_cache_cached executes zero recursive walks.
+        let second_scan = store.scan_mac_mlx_cache_cached();
+        assert_eq!(second_scan.len(), 2);
+        assert_eq!(
+            store.dir_size_walk_count(),
+            2,
+            "warm scan_mac_mlx_cache_cached must reuse cached sizes"
+        );
+
+        // 3. Repeated build_unified_catalog executes zero recursive walks when mtime is unchanged.
+        let mut cfg = crate::config::MiraConfig::default();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+        for n in cfg.nodes.values_mut() {
+            n.enabled = false;
+        }
+        let live_cfg = Arc::new(std::sync::RwLock::new(cfg.clone()));
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let telemetry = crate::telemetry::TelemetryHub::new(
+            Arc::clone(&arbiter),
+            Arc::clone(&ledger),
+            false,
+            false,
+        );
+        let jobs = JobRegistry::new();
+        let wsl = WslRunner::new(
+            Arc::clone(&live_cfg),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            Arc::clone(&telemetry),
+        );
+        let colab = ColabClient::new(
+            Arc::clone(&live_cfg),
+            Arc::clone(&telemetry),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            dir.join("outputs"),
+        );
+
+        let cat1 = build_unified_catalog(&store, &arbiter, &wsl, &colab, false).await;
+        let cat2 = build_unified_catalog(&store, &arbiter, &wsl, &colab, false).await;
+        assert_eq!(cat1.models.len(), 2);
+        assert_eq!(cat2.models.len(), 2);
+        assert_eq!(
+            store.dir_size_walk_count(),
+            2,
+            "warm build_unified_catalog calls must not perform recursive walks"
+        );
+
+        // 4. Adding a file updates directory mtime -> cache miss -> recomputes new byte total.
+        std::thread::sleep(Duration::from_millis(25));
+        fs::write(ms_repo.join("shard-2.bin"), vec![3u8; 2048]).unwrap();
+        assert_eq!(store.dir_size_bytes(&ms_repo, 4), 4096 + 2048);
+        assert_eq!(store.dir_size_walk_count(), 3);
+        // Subsequent read is warm again.
+        assert_eq!(store.dir_size_bytes(&ms_repo, 4), 4096 + 2048);
+        assert_eq!(store.dir_size_walk_count(), 3);
+
+        // 5. Replacing/modifying a file (atomic temp + rename updates dir mtime) -> recomputes.
+        std::thread::sleep(Duration::from_millis(25));
+        let tmp_file = ms_repo.join(".shard-2.tmp");
+        fs::write(&tmp_file, vec![4u8; 10240]).unwrap();
+        fs::rename(&tmp_file, ms_repo.join("shard-2.bin")).unwrap();
+        assert_eq!(store.dir_size_bytes(&ms_repo, 4), 4096 + 10240);
+        assert_eq!(store.dir_size_walk_count(), 4);
+
+        // 6. Deleting a file updates directory mtime -> recomputes smaller size.
+        std::thread::sleep(Duration::from_millis(25));
+        fs::remove_file(ms_repo.join("shard-2.bin")).unwrap();
+        assert_eq!(store.dir_size_bytes(&ms_repo, 4), 4096);
+        assert_eq!(store.dir_size_walk_count(), 5);
+
+        // 7. delete_mac_mlx_files invalidates deleted model's cache entry while keeping HF cached.
+        assert!(
+            store
+                .delete_mac_mlx_files("mlx-community/Cached-MS")
+                .unwrap()
+        );
+        assert_eq!(store.dir_size_cache_len(), 1);
+        let after_del = store.scan_mac_mlx_cache_cached();
+        assert_eq!(after_del.len(), 1);
+        assert_eq!(after_del[0].id, "mlx-community/Cached-HF");
+        assert_eq!(
+            store.dir_size_walk_count(),
+            5,
+            "untouched HF model should remain cached after deleting MS model"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_size_cache_enforces_max_entries_cap() {
+        let dir = std::env::temp_dir().join(format!("mira-dir-cap-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cache = DirSizeCache::with_capacity(3);
+        for i in 0..5usize {
+            let sub = dir.join(format!("model-{i}"));
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("weights.bin"), vec![0u8; 512]).unwrap();
+            assert_eq!(cache.dir_size_bytes(&sub, 2), 512);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            cache.len(),
+            3,
+            "DirSizeCache must stay bounded by max_entries"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

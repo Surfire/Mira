@@ -269,7 +269,7 @@ export function renderMusicStage(items) {
   const current = items.find((x) => x.job_id === state.selectedMusicJobId) || items[0];
   const curUrl = safeUrl(current.media_url);
   const bars = deterministicWaveHeights(current.job_id || "mira");
-  const rawLyrics = String(current.metadata?.lyrics || "").trim();
+  const rawLyrics = String(current.lyrics ?? current.metadata?.lyrics ?? "").trim();
   const lyricLines = rawLyrics ? rawLyrics.split("\n").filter((l) => l.trim() !== "") : [];
 
   const nowPlayingHtml = `<div class="music-now-playing" id="music-now-playing">

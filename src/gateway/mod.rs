@@ -6606,4 +6606,169 @@ mod tests {
         splash_srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn gallery_trims_redundant_metadata_and_promotes_quant_lyrics_instrumental() {
+        let dir = std::env::temp_dir().join(format!("mira-gallery-trim-{}", Uuid::new_v4()));
+        let outputs_dir = dir.join("outputs");
+        let img_dir = outputs_dir.join("img-trim-1");
+        let mus_dir = outputs_dir.join("mus-trim-2");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        std::fs::create_dir_all(&mus_dir).unwrap();
+
+        // Minimal valid 1x1 PNG and valid WAV header so artifact validation accepts them.
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(img_dir.join("output.png"), PNG_1X1).unwrap();
+        std::fs::write(
+            img_dir.join("metadata.json"),
+            serde_json::to_string(&serde_json::json!({
+                "prompt": "editorial ceramic cup",
+                "width": 1024,
+                "height": 1024,
+                "quant": "Q4_K_M",
+                "engine_version": "0.2.3"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut wav = Vec::with_capacity(44 + 64);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + 64).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&32000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&64u32.to_le_bytes());
+        wav.resize(44 + 64, 0);
+        std::fs::write(mus_dir.join("music.wav"), &wav).unwrap();
+        std::fs::write(
+            mus_dir.join("metadata.json"),
+            serde_json::to_string(&serde_json::json!({
+                "prompt": "warm lo-fi acoustic guitar",
+                "quant": "8bit",
+                "lyrics": "[verse]\nSunlit paper on the desk",
+                "instrumental": false,
+                "scheduler": "flow_match"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "test-gallery-trim-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+
+        let state = make_test_state(&dir, cfg.clone(), dir.join("mira.toml"), None);
+        let now = Utc::now().to_rfc3339();
+        for (jid, modality, fname) in [
+            ("img-trim-1", "image", "output.png"),
+            ("mus-trim-2", "music", "music.wav"),
+        ] {
+            state
+                .ledger
+                .record_job_commit(crate::ledger::JobRecord {
+                    id: jid.into(),
+                    modality: modality.into(),
+                    node: "mac_local".into(),
+                    model: "test-model".into(),
+                    status: "succeeded".into(),
+                    created_at: now.clone(),
+                    finished_at: Some(now.clone()),
+                    duration_ms: Some(1500),
+                    ttft_ms: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    tok_per_sec: None,
+                    rtf: None,
+                    peak_vram_mb: None,
+                    avg_power_w: None,
+                    gpu_seconds: None,
+                    estimated_cu: None,
+                    artifact_path: Some(format!("/api/artifacts/{jid}/{fname}")),
+                    summary: None,
+                    error: None,
+                    delivery_state: Some("local".into()),
+                    remote_handle: None,
+                    request_mode: None,
+                    queue_load_ms: None,
+                    first_visible_ms: None,
+                    output_chars: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        let gal: serde_json::Value = client
+            .get(format!("{base}/api/gallery?limit=24"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let items = gal["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+
+        for item in items {
+            assert!(
+                item.get("metadata").is_none(),
+                "gallery item must not embed duplicate raw metadata blob: {item}"
+            );
+        }
+
+        let img = items.iter().find(|i| i["job_id"] == "img-trim-1").unwrap();
+        assert_eq!(img["quant"], "Q4_K_M");
+        assert!(img["lyrics"].is_null());
+        assert!(img["instrumental"].is_null());
+
+        let mus = items.iter().find(|i| i["job_id"] == "mus-trim-2").unwrap();
+        assert_eq!(mus["quant"], "8bit");
+        assert_eq!(mus["lyrics"], "[verse]\nSunlit paper on the desk");
+        assert_eq!(mus["instrumental"], false);
+
+        // Raw metadata.json remains available on demand at /api/artifacts/{job_id}/metadata.json.
+        let raw_meta: serde_json::Value = client
+            .get(format!("{base}/api/artifacts/mus-trim-2/metadata.json"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(raw_meta["scheduler"], "flow_match");
+        assert_eq!(raw_meta["lyrics"], "[verse]\nSunlit paper on the desk");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

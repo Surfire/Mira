@@ -738,11 +738,10 @@ export async function continueFromVideoLastFrame(jobId) {
   });
 }
 
-export function openMetaModal(jobId) {
-  const it = state.galleryById[jobId];
-  if (!it) return;
-  state.currentMetaJobId = jobId;
-  const m = it.metadata || {};
+function renderMetaModalBody(it, rawMeta = null) {
+  const m = rawMeta || it.metadata || {};
+  const quant = it.quant ?? m.quant;
+  const lyrics = it.lyrics ?? m.lyrics;
   const dim = it.width && it.height ? `${it.width} × ${it.height}` : "-";
   const pairs = [
     [t("meta.field_model", "模型"), it.model],
@@ -771,7 +770,7 @@ export function openMetaModal(jobId) {
         .filter(Boolean)
         .join(" · ") || "-",
     ],
-    [t("meta.field_lora", "LoRA / 量化"), [it.lora || t("meta.none", "无"), m.quant ? `Quant: ${m.quant}` : null].filter(Boolean).join(" · ")],
+    [t("meta.field_lora", "LoRA / 量化"), [it.lora || t("meta.none", "无"), quant ? `Quant: ${quant}` : null].filter(Boolean).join(" · ")],
   ];
   if (it.modality === "video") {
     pairs.push([t("meta.field_frames_fps", "帧数 / 帧率"), `${it.num_frames || "-"} · ${it.fps || "-"} fps`]);
@@ -792,14 +791,21 @@ export function openMetaModal(jobId) {
     ? `<div><div class="meta-k" style="margin-bottom:4px">${escapeHtml(t("meta.ref_image", "参考原图"))}</div><img class="meta-ref-thumb" src="${escapeAttr(safeRefUrl)}" alt="ref" /></div>`
     : "";
   const promptHtml = `<div><div class="meta-k" style="margin-bottom:4px">${escapeHtml(t("meta.prompt", "提示词"))}</div><div class="meta-text-block">${escapeHtml(it.prompt || "-")}</div></div>`;
-  const lyricsHtml = m.lyrics
-    ? `<div><div class="meta-k" style="margin-bottom:4px">${escapeHtml(t("music.lyrics_label", "结构化歌词"))}</div><div class="meta-text-block">${escapeHtml(m.lyrics)}</div></div>`
+  const lyricsHtml = lyrics
+    ? `<div><div class="meta-k" style="margin-bottom:4px">${escapeHtml(t("music.lyrics_label", "结构化歌词"))}</div><div class="meta-text-block">${escapeHtml(lyrics)}</div></div>`
     : "";
   const negHtml = it.negative_prompt
     ? `<div><div class="meta-k" style="margin-bottom:4px">${escapeHtml(t("studio.neg_prompt", "负向提示词"))}</div><div class="meta-text-block">${escapeHtml(it.negative_prompt)}</div></div>`
     : "";
 
-  $("meta-body").innerHTML = gridHtml + refHtml + promptHtml + lyricsHtml + negHtml;
+  return gridHtml + refHtml + promptHtml + lyricsHtml + negHtml;
+}
+
+export function openMetaModal(jobId) {
+  const it = state.galleryById[jobId];
+  if (!it) return;
+  state.currentMetaJobId = jobId;
+  $("meta-body").innerHTML = renderMetaModalBody(it);
   const isMusic = it.modality === "music";
   $("meta-music-format-wrap").classList.toggle("hidden", !isMusic);
   $("btn-meta-download").classList.toggle("hidden", isMusic);
@@ -813,6 +819,25 @@ export function openMetaModal(jobId) {
   }
   $("btn-meta-reuse").classList.toggle("hidden", !["image", "video", "music"].includes(it.modality));
   openModal("meta-modal", { focusEl: $("btn-meta-close") });
+
+  const needsRawMeta = !it._rawMetaFetched && !it.metadata && (it.quant == null || (isMusic && it.lyrics == null));
+  if (needsRawMeta) {
+    it._rawMetaFetched = true;
+    apiJson(`/api/artifacts/${encodeURIComponent(jobId)}/metadata.json`)
+      .then((raw) => {
+        if (!raw || typeof raw !== "object") return;
+        it.metadata = raw;
+        if (it.quant == null && raw.quant != null) it.quant = raw.quant;
+        if (it.lyrics == null && raw.lyrics != null) it.lyrics = raw.lyrics;
+        if (it.instrumental == null && typeof raw.instrumental === "boolean") it.instrumental = raw.instrumental;
+        if (state.currentMetaJobId === jobId && isModalOpen("meta-modal")) {
+          $("meta-body").innerHTML = renderMetaModalBody(it, raw);
+        }
+      })
+      .catch(() => {
+        // non-fatal: legacy jobs may not have metadata.json on disk
+      });
+  }
 }
 
 /* --- Job Detail Modal & Fetch Retry (Task G-web) --- */
@@ -1003,8 +1028,10 @@ export async function reuseJobParams(jobId) {
   } else if (it.modality === "music") {
     hooks.switchView("music");
     $("music-prompt").value = it.prompt || "";
-    if (it.metadata?.lyrics != null) $("music-lyrics").value = it.metadata.lyrics;
-    if (typeof it.metadata?.instrumental === "boolean") $("music-instrumental").checked = it.metadata.instrumental;
+    const lyrics = it.lyrics ?? it.metadata?.lyrics;
+    const instrumental = typeof it.instrumental === "boolean" ? it.instrumental : it.metadata?.instrumental;
+    if (lyrics != null) $("music-lyrics").value = lyrics;
+    if (typeof instrumental === "boolean") $("music-instrumental").checked = instrumental;
     if (it.model) {
       state.musicModel = it.model;
       $("music-presets")?.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c.dataset.model === it.model));

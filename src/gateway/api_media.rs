@@ -2173,7 +2173,9 @@ pub(crate) async fn api_gallery(
                 "gen_sec": meta.get("gen_sec"),
                 "load_sec": meta.get("load_sec"),
                 "warm_hit": meta.get("warm_hit"),
-                "metadata": meta,
+                "quant": meta.get("quant"),
+                "lyrics": meta.get("lyrics"),
+                "instrumental": meta.get("instrumental"),
             });
             if let Some(tu) = thumb_url
                 && let Some(map) = item.as_object_mut()
