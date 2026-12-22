@@ -1485,6 +1485,13 @@ mod tests {
         let max_c = Arc::clone(&max_inflight);
         let pcalls_c = Arc::clone(&partial_calls);
 
+        struct InflightGuard(Arc<AtomicUsize>);
+        impl Drop for InflightGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
         let mock_asr = Router::new()
             .route(
                 "/health",
@@ -1499,14 +1506,21 @@ mod tests {
                     async move {
                         assert_eq!(q.language, "zh");
                         assert_eq!(q.sample_rate, 16_000);
-                        let cur = inflight_c.fetch_add(1, Ordering::SeqCst) + 1;
-                        max_c.fetch_max(cur, Ordering::SeqCst);
 
                         let samples = body.len() / 2;
                         let audio_ms = (samples as u64) * 1000 / 16_000;
                         let is_partial = q.partial == "true";
 
                         let text = if is_partial {
+                            // Track single-flight concurrency across partial requests with a Drop
+                            // guard: `finalize_utterance` intentionally aborts any in-flight
+                            // partial and immediately dispatches the final request, so counting
+                            // partial + final together (or omitting a Drop guard on abort) races
+                            // on async HTTP connection teardown.
+                            let cur = inflight_c.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_c.fetch_max(cur, Ordering::SeqCst);
+                            let _guard = InflightGuard(Arc::clone(&inflight_c));
+
                             let n = pcalls_c.fetch_add(1, Ordering::SeqCst) + 1;
                             // Delay 45ms so single-flight coalescing is exercised realistically
                             tokio::time::sleep(Duration::from_millis(45)).await;
@@ -1522,7 +1536,6 @@ mod tests {
                             "今天天气真好啊朋友们一起来测试流式语音识别。".to_string()
                         };
 
-                        inflight_c.fetch_sub(1, Ordering::SeqCst);
                         axum::Json(serde_json::json!({
                             "ok": true,
                             "text": text,
