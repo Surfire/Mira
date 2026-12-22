@@ -1310,63 +1310,7 @@ pub fn spawn_mac_download_job(
         })
         .to_string();
 
-        let script = r#"import json, os, sys, urllib.request
-from pathlib import Path
-from urllib.parse import urlparse
-
-req = json.loads(sys.stdin.read())
-raw = req["repo"].strip()
-root = Path(os.path.expanduser(req["cache_dir"]))
-ms_cache = root / "modelscope"
-hf_cache = root / "hf"
-ms_cache.mkdir(parents=True, exist_ok=True)
-hf_cache.mkdir(parents=True, exist_ok=True)
-os.environ["MODELSCOPE_CACHE"] = str(ms_cache)
-os.environ["HF_HOME"] = str(hf_cache)
-os.environ["HF_ENDPOINT"] = req.get("hf_endpoint") or "https://hf-mirror.com"
-
-def progress(pct, phase):
-    print(f"MIRA_PROGRESS {json.dumps({'step': int(pct), 'total': 100, 'pct': pct, 'phase': phase}, ensure_ascii=False)}", flush=True)
-
-if raw.startswith("https://"):
-    parsed = urlparse(raw)
-    fname = Path(parsed.path).name or "model.safetensors"
-    dest_dir = ms_cache / "models" / "custom" / Path(fname).stem
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / fname
-    progress(20, f"downloading {fname}")
-    urllib.request.urlretrieve(raw, dest)
-    progress(100, "completed")
-    print(f"[mira-dl] saved {dest}", flush=True)
-    sys.exit(0)
-
-repo_id = raw.removeprefix("modelscope:").removeprefix("hf:")
-explicit_hf = raw.startswith("hf:")
-used_ms = False
-if not explicit_hf and "/" in repo_id:
-    try:
-        probe = urllib.request.Request(f"https://www.modelscope.cn/api/v1/models/{repo_id}", headers={"User-Agent": "Mira/0.1"})
-        with urllib.request.urlopen(probe, timeout=8) as r:
-            data = json.loads(r.read().decode("utf-8", errors="ignore"))
-            if data.get("Code") == 200:
-                from modelscope import snapshot_download
-                progress(20, f"downloading {repo_id} via ModelScope")
-                print(f"[mira-dl] downloading {repo_id} via ModelScope...", flush=True)
-                p = snapshot_download(repo_id, cache_dir=str(ms_cache))
-                progress(100, "completed")
-                print(f"[mira-dl] ModelScope ready -> {p}", flush=True)
-                used_ms = True
-    except Exception as exc:
-        print(f"[mira-dl] ModelScope fallback to HF mirror: {exc}", flush=True)
-
-if not used_ms:
-    from huggingface_hub import snapshot_download
-    progress(25, f"downloading {repo_id} via {os.environ['HF_ENDPOINT']}")
-    print(f"[mira-dl] downloading {repo_id} via {os.environ['HF_ENDPOINT']}...", flush=True)
-    p = snapshot_download(repo_id, cache_dir=str(hf_cache / "hub"))
-    progress(100, "completed")
-    print(f"[mira-dl] HF ready -> {p}", flush=True)
-"#;
+        let script = INSTRUMENTED_DOWNLOAD_SCRIPT;
 
         let uv_bin = ["/opt/homebrew/bin/uv", "/usr/local/bin/uv"]
             .into_iter()
@@ -1460,16 +1404,10 @@ if not used_ms:
             if let Some(s) = stdout {
                 let mut lines = BufReader::new(s).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(rest) = line.strip_prefix("MIRA_PROGRESS ")
-                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(rest)
+                    if let Some((pct, phase, transfer)) =
+                        crate::jobs::parse_mira_progress_line(&line)
                     {
-                        let pct = val.get("pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let phase = val
-                            .get("phase")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("downloading")
-                            .to_string();
-                        j_out.set_progress(&id_out, pct, phase);
+                        j_out.set_progress_with_transfer(&id_out, pct, phase, transfer);
                     }
                     j_out.push_log(&id_out, line);
                 }
@@ -1555,6 +1493,233 @@ if not used_ms:
 
     Ok(job_id)
 }
+
+/// Shared instrumented Python download runner for both local Mac (`src/catalog.rs`)
+/// and remote WSL SSH (`src/wsl/cache.rs`). Emits throttled (<= 2 Hz) `MIRA_PROGRESS`
+/// JSON lines with `downloaded_bytes`, `total_size_bytes`, `bytes_per_second`, and `eta_seconds`.
+pub(crate) const INSTRUMENTED_DOWNLOAD_SCRIPT: &str = r#"import inspect, json, os, sys, threading, time, urllib.request
+from pathlib import Path
+from urllib.parse import urlparse
+
+req = json.loads(sys.stdin.read())
+raw = req["repo"].strip()
+root = Path(os.path.expanduser(req["cache_dir"]))
+ms_cache = root / "modelscope"
+hf_cache = root / "hf"
+ms_cache.mkdir(parents=True, exist_ok=True)
+hf_cache.mkdir(parents=True, exist_ok=True)
+os.environ["MODELSCOPE_CACHE"] = str(ms_cache)
+os.environ["HF_HOME"] = str(hf_cache)
+os.environ["HF_ENDPOINT"] = req.get("hf_endpoint") or "https://hf-mirror.com"
+
+MIN_EMIT_INTERVAL = 0.5
+
+class ProgressEmitter:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.started_at = time.monotonic()
+        self.last_emit_at = 0.0
+        self.last_downloaded = 0
+        self.last_total = 0
+
+    def reset_clock(self):
+        with self.lock:
+            self.started_at = time.monotonic()
+            self.last_emit_at = 0.0
+            self.last_downloaded = 0
+            self.last_total = 0
+
+    def emit(self, pct, phase, downloaded=None, total=None, force=False):
+        now = time.monotonic()
+        with self.lock:
+            if not force and (now - self.last_emit_at) < MIN_EMIT_INTERVAL:
+                return
+            self.last_emit_at = now
+            payload = {
+                "step": int(max(0.0, min(100.0, pct))),
+                "total": 100,
+                "pct": round(max(0.0, min(100.0, float(pct))), 2),
+                "phase": phase,
+            }
+            if downloaded is not None and downloaded >= 0:
+                self.last_downloaded = int(downloaded)
+                payload["downloaded_bytes"] = int(downloaded)
+            if total is not None and total > 0:
+                self.last_total = int(total)
+                payload["total_size_bytes"] = int(total)
+            elapsed = max(now - self.started_at, 0.001)
+            dl = payload.get("downloaded_bytes")
+            tot = payload.get("total_size_bytes")
+            if dl is not None and dl > 0:
+                bps = dl / elapsed
+                payload["bytes_per_second"] = round(bps, 1)
+                if tot is not None and tot > dl and bps > 0:
+                    payload["eta_seconds"] = round((tot - dl) / bps, 1)
+                elif tot is not None and dl >= tot:
+                    payload["eta_seconds"] = 0.0
+            print(f"MIRA_PROGRESS {json.dumps(payload, ensure_ascii=False)}", flush=True)
+
+emitter = ProgressEmitter()
+
+def progress(pct, phase, downloaded=None, total=None, force=True):
+    emitter.emit(pct, phase, downloaded=downloaded, total=total, force=force)
+
+def make_urlretrieve_hook(phase):
+    emitter.reset_clock()
+    def _hook(block_num, block_size, total_size):
+        downloaded = max(0, int(block_num) * int(block_size))
+        total = int(total_size) if total_size and total_size > 0 else None
+        if total is not None:
+            downloaded = min(downloaded, total)
+            pct = (downloaded / total) * 100.0 if total > 0 else 0.0
+        else:
+            pct = 20.0
+        emitter.emit(pct, phase, downloaded=downloaded, total=total, force=(total is not None and downloaded >= total))
+    return _hook
+
+def build_mira_tqdm(phase):
+    try:
+        from tqdm import tqdm as _BaseTqdm
+    except Exception:
+        class _BaseTqdm:
+            def __init__(self, iterable=None, *args, **kwargs):
+                self.iterable = iterable
+                self.total = kwargs.get("total")
+                self.n = kwargs.get("initial", 0) or 0
+                self.unit = kwargs.get("unit", "")
+                self.unit_scale = kwargs.get("unit_scale", False)
+            def __iter__(self):
+                if self.iterable is None:
+                    return iter(())
+                for item in self.iterable:
+                    yield item
+                    self.update(1)
+            def update(self, n=1):
+                self.n += n
+            def close(self):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, exc_type, exc, tb):
+                self.close()
+                return False
+
+    bars_lock = threading.Lock()
+    bars = {}
+    bar_seq = [0]
+    emitter.reset_clock()
+
+    class MiraTqdm(_BaseTqdm):
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("disable", True)
+            super().__init__(*args, **kwargs)
+            unit = str(kwargs.get("unit") or getattr(self, "unit", "") or "").lower()
+            unit_scale = bool(kwargs.get("unit_scale") or getattr(self, "unit_scale", False))
+            total = kwargs.get("total", getattr(self, "total", None))
+            self._mira_is_bytes = (unit in ("b", "bytes", "byte") or unit_scale) and (total is None or total > 0)
+            with bars_lock:
+                bar_seq[0] += 1
+                self._mira_id = bar_seq[0]
+                if self._mira_is_bytes:
+                    bars[self._mira_id] = [int(getattr(self, "n", 0) or 0), int(total or 0)]
+
+        def _report(self, force=False):
+            if not self._mira_is_bytes:
+                return
+            with bars_lock:
+                cur_n = int(getattr(self, "n", 0) or 0)
+                cur_t = int(getattr(self, "total", 0) or 0)
+                bars[self._mira_id] = [cur_n, max(cur_t, cur_n)]
+                dl = sum(v[0] for v in bars.values())
+                tot = sum(v[1] for v in bars.values())
+            pct = (dl / tot) * 100.0 if tot > 0 else 20.0
+            emitter.emit(pct, phase, downloaded=dl, total=(tot if tot > 0 else None), force=force)
+
+        def update(self, n=1):
+            res = super().update(n)
+            self._report(force=False)
+            return res
+
+        def close(self):
+            self._report(force=True)
+            return super().close()
+
+    return MiraTqdm
+
+if raw.startswith("https://") or raw.startswith("http://"):
+    parsed = urlparse(raw)
+    fname = Path(parsed.path).name or "model.safetensors"
+    dest_dir = ms_cache / "models" / "custom" / Path(fname).stem
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / fname
+    phase = f"downloading {fname}"
+    progress(5, phase, force=True)
+    urllib.request.urlretrieve(raw, dest, reporthook=make_urlretrieve_hook(phase))
+    final_size = dest.stat().st_size if dest.exists() else None
+    progress(100, "completed", downloaded=final_size, total=final_size, force=True)
+    print(f"[mira-dl] saved {dest}", flush=True)
+    sys.exit(0)
+
+repo_id = raw.removeprefix("modelscope:").removeprefix("hf:")
+explicit_hf = raw.startswith("hf:")
+used_ms = False
+if not explicit_hf and "/" in repo_id:
+    try:
+        probe = urllib.request.Request(f"https://www.modelscope.cn/api/v1/models/{repo_id}", headers={"User-Agent": "Mira/0.2"})
+        with urllib.request.urlopen(probe, timeout=8) as r:
+            data = json.loads(r.read().decode("utf-8", errors="ignore"))
+            if data.get("Code") == 200:
+                from modelscope import snapshot_download
+                phase = f"downloading {repo_id} via ModelScope"
+                progress(5, phase, force=True)
+                print(f"[mira-dl] downloading {repo_id} via ModelScope...", flush=True)
+                MiraTqdm = build_mira_tqdm(phase)
+                kwargs = {"cache_dir": str(ms_cache)}
+                sig_params = inspect.signature(snapshot_download).parameters
+                if "tqdm_class" in sig_params:
+                    kwargs["tqdm_class"] = MiraTqdm
+                orig_tqdm = None
+                orig_auto_tqdm = None
+                try:
+                    import tqdm as _tqdm_mod
+                    orig_tqdm = _tqdm_mod.tqdm
+                    _tqdm_mod.tqdm = MiraTqdm
+                    import tqdm.auto as _tqdm_auto
+                    orig_auto_tqdm = _tqdm_auto.tqdm
+                    _tqdm_auto.tqdm = MiraTqdm
+                except Exception:
+                    pass
+                try:
+                    p = snapshot_download(repo_id, **kwargs)
+                finally:
+                    try:
+                        if orig_tqdm is not None:
+                            import tqdm as _tqdm_mod
+                            _tqdm_mod.tqdm = orig_tqdm
+                        if orig_auto_tqdm is not None:
+                            import tqdm.auto as _tqdm_auto
+                            _tqdm_auto.tqdm = orig_auto_tqdm
+                    except Exception:
+                        pass
+                progress(100, "completed", downloaded=emitter.last_downloaded or None, total=emitter.last_total or emitter.last_downloaded or None, force=True)
+                print(f"[mira-dl] ModelScope ready -> {p}", flush=True)
+                used_ms = True
+    except Exception as exc:
+        print(f"[mira-dl] ModelScope fallback to HF mirror: {exc}", flush=True)
+
+if not used_ms:
+    from huggingface_hub import snapshot_download
+    phase = f"downloading {repo_id} via {os.environ['HF_ENDPOINT']}"
+    progress(5, phase, force=True)
+    print(f"[mira-dl] downloading {repo_id} via {os.environ['HF_ENDPOINT']}...", flush=True)
+    MiraTqdm = build_mira_tqdm(phase)
+    kwargs = {"cache_dir": str(hf_cache / "hub")}
+    if "tqdm_class" in inspect.signature(snapshot_download).parameters:
+        kwargs["tqdm_class"] = MiraTqdm
+    p = snapshot_download(repo_id, **kwargs)
+    progress(100, "completed", downloaded=emitter.last_downloaded or None, total=emitter.last_total or emitter.last_downloaded or None, force=True)
+    print(f"[mira-dl] HF ready -> {p}", flush=True)
+"#;
 
 #[cfg(test)]
 mod tests {

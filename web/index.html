@@ -1121,6 +1121,7 @@
                 <span id="catalog-job-step" data-i18n="status.preparing">准备中...</span>
                 <button type="button" class="link-btn hidden" id="btn-catalog-job-cancel" data-i18n="action.cancel">取消</button>
               </div>
+              <div class="job-transfer-meta hidden" id="catalog-job-transfer"></div>
               <div class="meter"><div class="meter-bar amber" id="catalog-job-bar" style="width:0%"></div></div>
               <details class="log-toggle" open><summary data-i18n="studio.runtime_logs">运行日志</summary><pre class="log-box" id="catalog-job-logs"></pre></details>
             </div>
@@ -1518,8 +1519,19 @@ print("GPU:", gpu)
         </div>
 
         <div class="mini-field">
+          <label for="add-model-search" data-i18n="catalog.search_label">搜索模型仓库（ModelScope / HuggingFace）</label>
+          <div class="hub-search-row">
+            <input id="add-model-search" type="search" data-i18n-placeholder="catalog.search_placeholder" placeholder="输入关键词搜索，例如 qwen 8b mlx、flux、wan2..." autocomplete="off" />
+            <button type="button" class="btn-soft" id="btn-add-model-search" data-i18n="catalog.search_btn">搜索</button>
+          </div>
+          <div class="hub-search-status hidden" id="add-model-search-status"></div>
+          <div class="hub-search-results hidden" id="add-model-search-results" role="listbox" aria-label="Search results"></div>
+        </div>
+
+        <div class="mini-field">
           <label for="add-model-repo" data-i18n="catalog.add_repo_label">3. ModelScope / HuggingFace 仓库 ID 或直链 URL</label>
           <input id="add-model-repo" type="text" class="mono-input" placeholder="e.g. mlx-community/MiniMax-Music3-4bit" required />
+          <div class="hub-inspect-preview hidden" id="add-model-inspect-preview"></div>
           <div class="add-model-examples">
             <span class="add-examples-label" data-i18n="catalog.add_examples_label">示例（点击填入）：</span>
             <div class="add-examples-chips" id="add-model-examples"></div>
@@ -1552,6 +1564,7 @@ print("GPU:", gpu)
             <span id="add-model-job-step" data-i18n="status.preparing">准备中...</span>
             <button type="button" class="link-btn hidden" id="btn-add-model-job-cancel" data-i18n="action.cancel">取消</button>
           </div>
+          <div class="job-transfer-meta hidden" id="add-model-job-transfer"></div>
           <div class="meter"><div class="meter-bar amber" id="add-model-job-bar" style="width:0%"></div></div>
           <details class="log-toggle" open><summary data-i18n="studio.runtime_logs">运行日志</summary><pre class="log-box" id="add-model-job-logs"></pre></details>
         </div>

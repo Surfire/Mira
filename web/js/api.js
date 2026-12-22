@@ -181,6 +181,10 @@ export function watchJobEvents(jobId, handlers = {}) {
           data: {
             status: st || "running",
             progress_pct: job?.progress_pct ?? undefined,
+            downloaded_bytes: job?.downloaded_bytes ?? undefined,
+            total_size_bytes: job?.total_size_bytes ?? undefined,
+            bytes_per_second: job?.bytes_per_second ?? undefined,
+            eta_seconds: job?.eta_seconds ?? undefined,
             reconciled: true,
           },
         });

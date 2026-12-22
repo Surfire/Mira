@@ -2268,15 +2268,28 @@ pub(crate) async fn api_job_events(
             return Sse::new(stream).into_response();
         }
         if let Some(rx) = rx_opt {
+            let mut snap_data = serde_json::json!({
+                "status": job.status,
+                "progress_pct": job.progress_pct.unwrap_or(0.0),
+            });
+            if let Some(v) = job.downloaded_bytes {
+                snap_data["downloaded_bytes"] = serde_json::json!(v);
+            }
+            if let Some(v) = job.total_size_bytes {
+                snap_data["total_size_bytes"] = serde_json::json!(v);
+            }
+            if let Some(v) = job.bytes_per_second {
+                snap_data["bytes_per_second"] = serde_json::json!(v);
+            }
+            if let Some(v) = job.eta_seconds {
+                snap_data["eta_seconds"] = serde_json::json!(v);
+            }
             let snapshot_ev = crate::jobs::JobEvent {
                 job_id: job.id.clone(),
                 ts: Utc::now().to_rfc3339(),
                 kind: "status".to_string(),
                 message: job.step_info.clone().unwrap_or_else(|| job.status.clone()),
-                data: Some(serde_json::json!({
-                    "status": job.status,
-                    "progress_pct": job.progress_pct.unwrap_or(0.0),
-                })),
+                data: Some(snap_data),
             };
             let stream = futures_util::stream::unfold(
                 JobSseState::EmitOnceThen {

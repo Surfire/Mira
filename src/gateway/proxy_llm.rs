@@ -2695,6 +2695,7 @@ mod tests {
             fetch_inflight: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             vision_cache: Arc::new(crate::gateway::VisionByteCache::default()),
             priority_gate: Arc::new(crate::gateway::InteractivePriorityGate::new()),
+            hub_cache: Arc::new(crate::hub_search::HubSearchCache::default()),
         })
     }
 

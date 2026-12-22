@@ -8,6 +8,7 @@ use bytes::Bytes;
 use serde::Deserialize;
 
 use crate::catalog::{self, CatalogAddRequest, CatalogDeleteRequest, CatalogModel};
+use crate::hub_search::{self, HardwareContext};
 
 use super::AppState;
 use super::auth::{check_access, json_error, json_with_cors};
@@ -16,6 +17,28 @@ use super::auth::{check_access, json_error, json_with_cors};
 pub(crate) struct CatalogQuery {
     #[serde(default)]
     refresh_wsl: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CatalogSearchQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    modality: Option<String>,
+    #[serde(default)]
+    node: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CatalogInspectQuery {
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    node: Option<String>,
+    #[serde(default)]
+    modality: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -281,4 +304,144 @@ pub(crate) async fn api_catalog_delete_item(
             "deleted_files": deleted_files,
         }),
     )
+}
+
+fn resolve_hf_endpoint_for_node(cfg: &crate::config::MiraConfig, node: &str) -> String {
+    cfg.nodes
+        .get(node)
+        .and_then(|n| n.hf_endpoint.clone())
+        .or_else(|| {
+            cfg.nodes
+                .get("wsl_cuda")
+                .and_then(|n| n.hf_endpoint.clone())
+        })
+        .unwrap_or_else(|| "https://hf-mirror.com".to_string())
+}
+
+pub(crate) async fn api_catalog_search(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CatalogSearchQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let cfg_snap = state.cfg_snapshot();
+    let node = q
+        .node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mac_local")
+        .to_string();
+    let is_remote_ssh = cfg_snap
+        .nodes
+        .get(&node)
+        .and_then(|n| crate::nodes::canonical_node_kind(&n.kind))
+        == Some(crate::nodes::KIND_REMOTE_SSH);
+    let hf_endpoint = resolve_hf_endpoint_for_node(&cfg_snap, &node);
+
+    let mac_snap = state
+        .telemetry
+        .latest_snapshot()
+        .map(|s| s.mac)
+        .unwrap_or_else(crate::telemetry::sample_mac_memory);
+    let wsl_snap = state.telemetry.current_wsl_for_node(&node).or_else(|| {
+        if node == "wsl_cuda" {
+            Some(state.telemetry.current_wsl())
+        } else {
+            None
+        }
+    });
+    let hw = HardwareContext {
+        node: &node,
+        is_remote_ssh,
+        mac: Some(&mac_snap),
+        wsl: wsl_snap.as_ref(),
+    };
+
+    let resp = hub_search::search_hub(
+        &state.hub_cache,
+        q.q.as_deref().unwrap_or(""),
+        q.modality.as_deref(),
+        q.limit.unwrap_or(12),
+        &hf_endpoint,
+        &hw,
+    )
+    .await;
+
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::to_value(resp).unwrap_or_default(),
+    )
+}
+
+pub(crate) async fn api_catalog_inspect(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CatalogInspectQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let repo = q.repo.as_deref().map(str::trim).unwrap_or("");
+    if repo.is_empty() {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "missing required 'repo' query parameter",
+        );
+    }
+
+    let cfg_snap = state.cfg_snapshot();
+    let node = q
+        .node
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mac_local")
+        .to_string();
+    let is_remote_ssh = cfg_snap
+        .nodes
+        .get(&node)
+        .and_then(|n| crate::nodes::canonical_node_kind(&n.kind))
+        == Some(crate::nodes::KIND_REMOTE_SSH);
+    let hf_endpoint = resolve_hf_endpoint_for_node(&cfg_snap, &node);
+
+    let mac_snap = state
+        .telemetry
+        .latest_snapshot()
+        .map(|s| s.mac)
+        .unwrap_or_else(crate::telemetry::sample_mac_memory);
+    let wsl_snap = state.telemetry.current_wsl_for_node(&node).or_else(|| {
+        if node == "wsl_cuda" {
+            Some(state.telemetry.current_wsl())
+        } else {
+            None
+        }
+    });
+    let hw = HardwareContext {
+        node: &node,
+        is_remote_ssh,
+        mac: Some(&mac_snap),
+        wsl: wsl_snap.as_ref(),
+    };
+
+    match hub_search::inspect_hub(
+        &state.hub_cache,
+        repo,
+        q.modality.as_deref(),
+        &hf_endpoint,
+        &hw,
+    )
+    .await
+    {
+        Ok(resp) => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::to_value(resp).unwrap_or_default(),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
 }

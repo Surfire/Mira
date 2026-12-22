@@ -74,6 +74,7 @@ pub struct AppState {
     pub fetch_inflight: Arc<parking_lot::Mutex<HashSet<String>>>,
     pub vision_cache: Arc<vision_cache::VisionByteCache>,
     pub priority_gate: Arc<priority_gate::InteractivePriorityGate>,
+    pub hub_cache: Arc<crate::hub_search::HubSearchCache>,
 }
 
 impl AppState {
@@ -144,6 +145,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(api_models::api_get_gpu_share).post(api_models::api_set_gpu_share),
         )
         .route("/catalog", get(api_catalog::api_catalog))
+        .route("/catalog/search", get(api_catalog::api_catalog_search))
+        .route("/catalog/inspect", get(api_catalog::api_catalog_inspect))
         .route("/catalog/add", post(api_catalog::api_catalog_add))
         .route(
             "/catalog/item",
@@ -418,6 +421,7 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         vision_cache: Arc::new(vision_cache::VisionByteCache::default()),
         priority_gate: Arc::new(priority_gate::InteractivePriorityGate::new()),
+        hub_cache: Arc::new(crate::hub_search::HubSearchCache::default()),
     });
 
     let app = build_router(state);
@@ -571,6 +575,7 @@ mod tests {
             fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             vision_cache: Arc::new(vision_cache::VisionByteCache::default()),
             priority_gate: Arc::new(priority_gate::InteractivePriorityGate::new()),
+            hub_cache: Arc::new(crate::hub_search::HubSearchCache::default()),
         })
     }
 

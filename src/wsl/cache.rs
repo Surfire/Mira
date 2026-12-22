@@ -408,63 +408,7 @@ print(json.dumps({"deleted": deleted}))
             })
             .to_string();
 
-            let script = r#"import json, os, sys, time, urllib.request
-from pathlib import Path
-
-req = json.loads(sys.stdin.read())
-raw = req["repo"].strip()
-root = Path(os.path.expanduser(req["cache_dir"]))
-ms_cache = root / "modelscope"
-hf_cache = root / "hf"
-ms_cache.mkdir(parents=True, exist_ok=True)
-hf_cache.mkdir(parents=True, exist_ok=True)
-os.environ["MODELSCOPE_CACHE"] = str(ms_cache)
-os.environ["HF_HOME"] = str(hf_cache)
-os.environ["HF_ENDPOINT"] = req.get("hf_endpoint") or "https://hf-mirror.com"
-
-def progress(pct, phase):
-    print(f"MIRA_PROGRESS {json.dumps({'step': int(pct), 'total': 100, 'pct': pct, 'phase': phase}, ensure_ascii=False)}", flush=True)
-
-if raw.startswith("https://") or raw.startswith("http://"):
-    from urllib.parse import urlparse
-    parsed = urlparse(raw)
-    fname = Path(parsed.path).name or "model.safetensors"
-    dest_dir = ms_cache / "models" / "custom" / Path(fname).stem
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / fname
-    progress(15, f"downloading {fname}")
-    urllib.request.urlretrieve(raw, dest)
-    progress(100, "completed")
-    print(f"[mira-dl] saved {dest}", flush=True)
-    sys.exit(0)
-
-repo_id = raw.removeprefix("modelscope:").removeprefix("hf:")
-explicit_hf = raw.startswith("hf:")
-used_ms = False
-if not explicit_hf and "/" in repo_id:
-    try:
-        probe = urllib.request.Request(f"https://www.modelscope.cn/api/v1/models/{repo_id}", headers={"User-Agent": "Mira/0.1"})
-        with urllib.request.urlopen(probe, timeout=8) as r:
-            data = json.loads(r.read().decode("utf-8", errors="ignore"))
-            if data.get("Code") == 200:
-                from modelscope import snapshot_download
-                progress(20, f"downloading {repo_id} via ModelScope")
-                print(f"[mira-dl] downloading {repo_id} via ModelScope...", flush=True)
-                p = snapshot_download(repo_id, cache_dir=str(ms_cache))
-                progress(100, "completed")
-                print(f"[mira-dl] ModelScope ready -> {p}", flush=True)
-                used_ms = True
-    except Exception as exc:
-        print(f"[mira-dl] ModelScope fallback to HF mirror: {exc}", flush=True)
-
-if not used_ms:
-    from huggingface_hub import snapshot_download
-    progress(25, f"downloading {repo_id} via {os.environ['HF_ENDPOINT']}")
-    print(f"[mira-dl] downloading {repo_id} via {os.environ['HF_ENDPOINT']}...", flush=True)
-    p = snapshot_download(repo_id, cache_dir=str(hf_cache / "hub"))
-    progress(100, "completed")
-    print(f"[mira-dl] HF ready -> {p}", flush=True)
-"#;
+            let script = crate::catalog::INSTRUMENTED_DOWNLOAD_SCRIPT;
 
             let remote_pid = format!("/tmp/mira-dl-{job_id_bg}.pgid");
             let remote_cmd = format!(
@@ -546,16 +490,10 @@ if not used_ms:
                 if let Some(s) = stdout {
                     let mut lines = BufReader::new(s).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
-                        if let Some(rest) = line.strip_prefix("MIRA_PROGRESS ")
-                            && let Ok(val) = serde_json::from_str::<serde_json::Value>(rest)
+                        if let Some((pct, phase, transfer)) =
+                            crate::jobs::parse_mira_progress_line(&line)
                         {
-                            let pct = val.get("pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                            let phase = val
-                                .get("phase")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("downloading")
-                                .to_string();
-                            j_out.set_progress(&id_out, pct, phase);
+                            j_out.set_progress_with_transfer(&id_out, pct, phase, transfer);
                         }
                         j_out.push_log(&id_out, line);
                     }

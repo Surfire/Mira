@@ -630,6 +630,59 @@ export async function refreshWslCache(prune = false) {
   }
 }
 
+function formatByteSize(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return "";
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GB`;
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${Math.round(n)} B`;
+}
+
+function formatTransferRate(bps) {
+  const n = Number(bps);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MB/s`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB/s`;
+  return `${Math.round(n)} B/s`;
+}
+
+function formatEtaDuration(seconds) {
+  const s = Math.round(Number(seconds));
+  if (!Number.isFinite(s) || s < 0) return "";
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return `${m}m ${rem}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
+
+function formatTransferSummary(data) {
+  if (!data || typeof data !== "object") return "";
+  const parts = [];
+  if (data.progress_pct != null && Number.isFinite(Number(data.progress_pct))) {
+    parts.push(`${Math.min(100, Math.max(0, Number(data.progress_pct))).toFixed(1)}%`);
+  }
+  const hasDl = data.downloaded_bytes != null && Number.isFinite(Number(data.downloaded_bytes));
+  const hasTot = data.total_size_bytes != null && Number.isFinite(Number(data.total_size_bytes)) && Number(data.total_size_bytes) > 0;
+  if (hasDl && hasTot) {
+    parts.push(`${formatByteSize(data.downloaded_bytes)} / ${formatByteSize(data.total_size_bytes)}`);
+  } else if (hasDl && Number(data.downloaded_bytes) > 0) {
+    parts.push(formatByteSize(data.downloaded_bytes));
+  }
+  if (data.bytes_per_second != null && Number(data.bytes_per_second) > 0) {
+    parts.push(formatTransferRate(data.bytes_per_second));
+  }
+  if (data.eta_seconds != null && Number.isFinite(Number(data.eta_seconds)) && Number(data.eta_seconds) > 0) {
+    const etaStr = formatEtaDuration(data.eta_seconds);
+    if (etaStr) parts.push(t("catalog.transfer_eta", { eta: etaStr }, `ETA ${etaStr}`));
+  }
+  return hasDl || hasTot || (data.bytes_per_second != null && Number(data.bytes_per_second) > 0)
+    ? parts.join(" · ")
+    : "";
+}
+
 function watchCatalogJob(jobId, opts = {}) {
   const showInModal = Boolean(opts.showInModal);
   if (state.activeCatalogWatch) {
@@ -643,6 +696,7 @@ function watchCatalogJob(jobId, opts = {}) {
     {
       monitor: $("catalog-job-monitor"),
       step: $("catalog-job-step"),
+      transfer: $("catalog-job-transfer"),
       bar: $("catalog-job-bar"),
       logs: $("catalog-job-logs"),
       cancelBtn: $("btn-catalog-job-cancel"),
@@ -652,6 +706,7 @@ function watchCatalogJob(jobId, opts = {}) {
     targets.push({
       monitor: $("add-model-job-monitor"),
       step: $("add-model-job-step"),
+      transfer: $("add-model-job-transfer"),
       bar: $("add-model-job-bar"),
       logs: $("add-model-job-logs"),
       cancelBtn: $("btn-add-model-job-cancel"),
@@ -661,6 +716,10 @@ function watchCatalogJob(jobId, opts = {}) {
   for (const el of targets) {
     el.monitor?.classList.remove("hidden");
     if (el.logs) el.logs.textContent = "";
+    if (el.transfer) {
+      el.transfer.textContent = "";
+      el.transfer.classList.add("hidden");
+    }
     if (el.bar) el.bar.style.width = "4%";
     if (el.step) el.step.textContent = `${jobId} ...`;
     el.cancelBtn?.classList.remove("hidden");
@@ -675,8 +734,15 @@ function watchCatalogJob(jobId, opts = {}) {
       }
     },
     onStatus(d) {
+      const transferText = formatTransferSummary(d.data);
       for (const el of targets) {
         if (el.step && d.message) el.step.textContent = d.message;
+        if (el.transfer) {
+          if (transferText) {
+            el.transfer.textContent = transferText;
+            el.transfer.classList.remove("hidden");
+          }
+        }
         if (el.bar && d.data?.progress_pct != null) {
           el.bar.style.width = `${Math.min(100, d.data.progress_pct)}%`;
         }
@@ -865,6 +931,234 @@ export function renderAddModelExamples() {
     .join("");
 }
 
+let hubSearchTimer = null;
+let hubSearchSeq = 0;
+let hubInspectTimer = null;
+let hubInspectSeq = 0;
+let lastHubSearchResults = [];
+
+function renderFitBadgeHtml(fit) {
+  const status = fit?.status || "unknown";
+  const labelMap = {
+    fits: t("catalog.fit_fits", "适配"),
+    tight: t("catalog.fit_tight", "偏紧"),
+    too_large: t("catalog.fit_too_large", "超出显存"),
+    unknown: t("catalog.fit_unknown", "未知适配"),
+  };
+  const label = labelMap[status] || labelMap.unknown;
+  const title = fit?.reason ? ` title="${escapeAttr(fit.reason)}"` : "";
+  return `<span class="fit-badge fit-${escapeAttr(status)}"${title}>${escapeHtml(label)}</span>`;
+}
+
+function setHubSearchStatus(text, isWarn = false) {
+  const el = $("add-model-search-status");
+  if (!el) return;
+  if (!text) {
+    el.textContent = "";
+    el.className = "hub-search-status hidden";
+    return;
+  }
+  el.textContent = text;
+  el.className = `hub-search-status${isWarn ? " is-warn" : ""}`;
+}
+
+function renderAddModelSearchResults(items, selectedRepo = "") {
+  const listEl = $("add-model-search-results");
+  if (!listEl) return;
+  lastHubSearchResults = Array.isArray(items) ? items : [];
+  if (!lastHubSearchResults.length) {
+    listEl.innerHTML = "";
+    listEl.classList.add("hidden");
+    return;
+  }
+  listEl.innerHTML = lastHubSearchResults
+    .map((item, idx) => {
+      const isSelected = selectedRepo && item.repo_id === selectedRepo;
+      const sizeLabel =
+        item.total_size_bytes != null && item.total_size_bytes > 0
+          ? formatByteSize(item.total_size_bytes)
+          : t("catalog.size_unknown", "体积未知");
+      const quantBadge = item.quantization
+        ? `<span class="hub-tag">${escapeHtml(item.quantization)}</span>`
+        : "";
+      const srcBadge = item.source
+        ? `<span class="hub-tag">${escapeHtml(item.source === "modelscope" ? "ModelScope" : "HF")}</span>`
+        : "";
+      const variantsHtml =
+        Array.isArray(item.variants) && item.variants.length > 0
+          ? `<div class="hub-variants-row">${item.variants
+              .slice(0, 4)
+              .map(
+                (v) =>
+                  `<span class="hub-tag" title="${escapeAttr(v.filename)}">${escapeHtml(
+                    v.quantization || v.filename
+                  )} · ${escapeHtml(formatByteSize(v.size_bytes))}</span>`
+              )
+              .join("")}</div>`
+          : "";
+      const reasonText = item.fit?.reason ? escapeHtml(item.fit.reason) : "";
+      return `<button type="button" class="hub-result-card${isSelected ? " selected" : ""}" role="option" aria-selected="${
+        isSelected ? "true" : "false"
+      }" data-hub-idx="${idx}">
+        <div class="hub-result-head">
+          <span class="hub-result-repo">${escapeHtml(item.repo_id)}</span>
+          <span class="hub-result-badges">${srcBadge}${quantBadge}${renderFitBadgeHtml(item.fit)}</span>
+        </div>
+        <div class="hub-result-meta">
+          <span>${escapeHtml(sizeLabel)}</span>
+          <span>${reasonText}</span>
+        </div>
+        ${variantsHtml}
+      </button>`;
+    })
+    .join("");
+  listEl.classList.remove("hidden");
+}
+
+function renderInspectPreview(item, opts = {}) {
+  const el = $("add-model-inspect-preview");
+  if (!el) return;
+  if (opts.loading) {
+    el.innerHTML = `<span>${escapeHtml(t("catalog.inspect_loading", "正在检查权重体积与硬件适配..."))}</span>`;
+    el.classList.remove("hidden");
+    return;
+  }
+  if (!item) {
+    el.innerHTML = "";
+    el.classList.add("hidden");
+    return;
+  }
+  const sizeLabel =
+    item.total_size_bytes != null && item.total_size_bytes > 0
+      ? formatByteSize(item.total_size_bytes)
+      : t("catalog.size_unknown", "体积未知");
+  const quantBadge = item.quantization ? `<span class="hub-tag">${escapeHtml(item.quantization)}</span>` : "";
+  const warnHtml = opts.degraded
+    ? `<div>${escapeHtml(t("catalog.inspect_offline", "暂无法获取远端体积元数据，仍可直接注册并开始下载。"))}</div>`
+    : "";
+  const variantsHtml =
+    Array.isArray(item.variants) && item.variants.length > 0
+      ? `<div class="hub-variants-row">${item.variants
+          .slice(0, 5)
+          .map(
+            (v) =>
+              `<span class="hub-tag">${escapeHtml(v.quantization || v.filename)} · ${escapeHtml(
+                formatByteSize(v.size_bytes)
+              )}</span>`
+          )
+          .join("")}</div>`
+      : "";
+  el.innerHTML = `
+    <div class="hub-inspect-row">
+      <span><strong>${escapeHtml(sizeLabel)}</strong> ${quantBadge}</span>
+      <span>${renderFitBadgeHtml(item.fit)}</span>
+    </div>
+    ${item.fit?.reason ? `<div>${escapeHtml(item.fit.reason)}</div>` : ""}
+    ${variantsHtml}
+    ${warnHtml}
+  `;
+  el.classList.remove("hidden");
+}
+
+async function runAddModelSearch(explicitQuery = null) {
+  const query = (explicitQuery != null ? explicitQuery : $("add-model-search")?.value || "").trim();
+  if (!query) {
+    setHubSearchStatus("");
+    renderAddModelSearchResults([]);
+    return;
+  }
+  const seq = ++hubSearchSeq;
+  const node = $("add-model-node")?.value || "mac_local";
+  const modality = $("add-model-modality")?.value || "chat";
+  setHubSearchStatus(t("catalog.search_loading", "正在检索 ModelScope 与 HuggingFace..."), false);
+
+  try {
+    const qs = new URLSearchParams({ q: query, modality, node, limit: "10" });
+    const res = await apiJson(`/api/catalog/search?${qs.toString()}`);
+    if (seq !== hubSearchSeq) return;
+    if (res?.degraded) {
+      renderAddModelSearchResults([]);
+      setHubSearchStatus(
+        t("catalog.search_offline", "当前无法连接上游模型搜索，您仍可在下方直接填写仓库 ID 或 HTTPS 直链继续下载。"),
+        true
+      );
+      return;
+    }
+    const items = Array.isArray(res?.results) ? res.results : [];
+    const currentRepo = $("add-model-repo")?.value?.trim() || "";
+    renderAddModelSearchResults(items, currentRepo);
+    if (!items.length) {
+      setHubSearchStatus(
+        t("catalog.search_empty", "未找到匹配模型，您仍可在下方直接填写仓库 ID 或直链 URL。"),
+        false
+      );
+    } else {
+      const srcLabel = res.source === "modelscope" ? "ModelScope" : "HuggingFace";
+      setHubSearchStatus(t("catalog.search_source_hint", { source: srcLabel }, `结果来源：${srcLabel}`), false);
+    }
+  } catch {
+    if (seq !== hubSearchSeq) return;
+    renderAddModelSearchResults([]);
+    setHubSearchStatus(
+      t("catalog.search_offline", "当前无法连接上游模型搜索，您仍可在下方直接填写仓库 ID 或 HTTPS 直链继续下载。"),
+      true
+    );
+  }
+}
+
+function scheduleAddModelSearch() {
+  if (hubSearchTimer) clearTimeout(hubSearchTimer);
+  const query = ($("add-model-search")?.value || "").trim();
+  if (!query) {
+    setHubSearchStatus("");
+    renderAddModelSearchResults([]);
+    return;
+  }
+  hubSearchTimer = setTimeout(() => {
+    hubSearchTimer = null;
+    runAddModelSearch();
+  }, 320);
+}
+
+async function runAddModelInspect(repoValue = null) {
+  const repo = (repoValue != null ? repoValue : $("add-model-repo")?.value || "").trim();
+  if (!repo || (!repo.includes("/") && !repo.startsWith("https://"))) {
+    renderInspectPreview(null);
+    return;
+  }
+  const seq = ++hubInspectSeq;
+  const node = $("add-model-node")?.value || "mac_local";
+  const modality = $("add-model-modality")?.value || "chat";
+  renderInspectPreview(null, { loading: true });
+
+  try {
+    const qs = new URLSearchParams({ repo, node, modality });
+    const res = await apiJson(`/api/catalog/inspect?${qs.toString()}`);
+    if (seq !== hubInspectSeq) return;
+    if (res?.item) {
+      renderInspectPreview(res.item, { degraded: Boolean(res.degraded) });
+    } else {
+      renderInspectPreview(null);
+    }
+  } catch {
+    if (seq !== hubInspectSeq) return;
+    renderInspectPreview(null);
+  }
+}
+
+function scheduleAddModelInspect() {
+  if (hubInspectTimer) clearTimeout(hubInspectTimer);
+  const repo = ($("add-model-repo")?.value || "").trim();
+  if (!repo || (!repo.includes("/") && !repo.startsWith("https://"))) {
+    renderInspectPreview(null);
+    return;
+  }
+  hubInspectTimer = setTimeout(() => {
+    hubInspectTimer = null;
+    runAddModelInspect();
+  }, 450);
+}
+
 function setAddModelNode(node) {
   const targets = getAddModelNodeTargets();
   const allowedIds = targets.map((item) => item.id);
@@ -879,29 +1173,51 @@ function setAddModelNode(node) {
     c.classList.toggle("active", c.dataset.addNode === normalized);
   });
   renderAddModelExamples();
+  if (($("add-model-search")?.value || "").trim()) {
+    runAddModelSearch();
+  }
+  if (($("add-model-repo")?.value || "").trim()) {
+    runAddModelInspect();
+  }
 }
 
-export function openAddModelModal() {
+export function openAddModelModal(opts = {}) {
+  const options = opts && typeof opts === "object" && !(opts instanceof Event) ? opts : {};
   const targets = renderAddModelNodeCards();
-  const filter = state.catalogFilter;
+  const filter = options.node || state.catalogFilter;
   const initialNode =
     targets.some((item) => item.id === filter)
       ? filter
       : filter === "wsl_cuda"
       ? targets.find((item) => item.id !== "mac_local" && item.id !== "colab")?.id || targets[0]?.id || "mac_local"
       : targets[0]?.id || "mac_local";
-  setAddModelNode(initialNode);
-  if ($("add-model-modality")) $("add-model-modality").value = "image";
+  const initialModality = ["chat", "image", "video", "music"].includes(options.modality)
+    ? options.modality
+    : "image";
+
+  if ($("add-model-search")) $("add-model-search").value = options.query || "";
   if ($("add-model-repo")) $("add-model-repo").value = "";
   if ($("add-model-name")) $("add-model-name").value = "";
   if ($("add-model-steps")) $("add-model-steps").value = "";
   if ($("add-model-guidance")) $("add-model-guidance").value = "";
   if ($("add-model-download")) $("add-model-download").checked = true;
   if ($("add-model-adv")) $("add-model-adv").open = false;
+  setHubSearchStatus("");
+  renderAddModelSearchResults([]);
+  renderInspectPreview(null);
   $("add-model-feedback")?.classList.add("hidden");
   $("add-model-job-monitor")?.classList.add("hidden");
+
+  if ($("add-model-modality")) $("add-model-modality").value = initialModality;
+  setAddModelNode(initialNode);
   renderAddModelExamples();
-  openModal("add-model-modal", { focusEl: $("add-model-repo") });
+  openModal("add-model-modal", { focusEl: $("add-model-search") || $("add-model-repo") });
+
+  const initialQuery = options.query || (initialModality === "chat" ? "qwen mlx" : "");
+  if (initialQuery && $("add-model-search")) {
+    $("add-model-search").value = initialQuery;
+    runAddModelSearch(initialQuery);
+  }
 }
 
 export function closeAddModelModal() {
@@ -1836,7 +2152,7 @@ export function bindModelsNodesEvents() {
   });
   $("btn-catalog-refresh-wsl")?.addEventListener("click", () => refreshCatalog(true));
   $("btn-colab-prepare")?.addEventListener("click", runColabPrepare);
-  $("btn-add-model")?.addEventListener("click", openAddModelModal);
+  $("btn-add-model")?.addEventListener("click", () => openAddModelModal());
   $("btn-add-model-close")?.addEventListener("click", closeAddModelModal);
   $("btn-add-model-cancel")?.addEventListener("click", closeAddModelModal);
   $("add-model-modal")?.addEventListener("click", (e) => {
@@ -1846,12 +2162,47 @@ export function bindModelsNodesEvents() {
     const card = e.target.closest(".add-node-card");
     if (card) setAddModelNode(card.dataset.addNode);
   });
-  $("add-model-modality")?.addEventListener("change", renderAddModelExamples);
+  $("add-model-modality")?.addEventListener("change", () => {
+    renderAddModelExamples();
+    if (($("add-model-search")?.value || "").trim()) {
+      runAddModelSearch();
+    }
+  });
+  $("add-model-search")?.addEventListener("input", scheduleAddModelSearch);
+  $("add-model-search")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (hubSearchTimer) {
+        clearTimeout(hubSearchTimer);
+        hubSearchTimer = null;
+      }
+      runAddModelSearch();
+    }
+  });
+  $("btn-add-model-search")?.addEventListener("click", () => {
+    if (hubSearchTimer) {
+      clearTimeout(hubSearchTimer);
+      hubSearchTimer = null;
+    }
+    runAddModelSearch();
+  });
+  $("add-model-search-results")?.addEventListener("click", (e) => {
+    const card = e.target.closest(".hub-result-card[data-hub-idx]");
+    if (!card) return;
+    const item = lastHubSearchResults[Number(card.dataset.hubIdx)];
+    if (!item) return;
+    if ($("add-model-repo")) $("add-model-repo").value = item.repo_id;
+    if ($("add-model-name")) $("add-model-name").value = item.name || "";
+    renderAddModelSearchResults(lastHubSearchResults, item.repo_id);
+    renderInspectPreview(item, { degraded: false });
+  });
+  $("add-model-repo")?.addEventListener("input", scheduleAddModelInspect);
   $("add-model-examples")?.addEventListener("click", (e) => {
     const ex = e.target.closest("button[data-example-repo]");
     if (!ex) return;
     $("add-model-repo").value = ex.dataset.exampleRepo;
     $("add-model-repo").focus();
+    runAddModelInspect(ex.dataset.exampleRepo);
   });
   $("add-model-form")?.addEventListener("submit", submitAddModel);
 

@@ -38,6 +38,60 @@ pub struct JobEvent {
     pub data: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TransferProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_second: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_seconds: Option<f64>,
+}
+
+impl TransferProgress {
+    pub fn is_empty(&self) -> bool {
+        self.downloaded_bytes.is_none()
+            && self.total_size_bytes.is_none()
+            && self.bytes_per_second.is_none()
+            && self.eta_seconds.is_none()
+    }
+}
+
+/// Parse a `MIRA_PROGRESS {...}` stdout line emitted by Python workers or download runners.
+/// Missing byte/rate/ETA fields degrade cleanly to `None` for backward compatibility.
+pub fn parse_mira_progress_line(line: &str) -> Option<(f64, String, TransferProgress)> {
+    let rest = line.strip_prefix("MIRA_PROGRESS ")?;
+    let val = serde_json::from_str::<serde_json::Value>(rest).ok()?;
+    let pct = val.get("pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let phase = val
+        .get("phase")
+        .and_then(|v| v.as_str())
+        .unwrap_or("downloading")
+        .to_string();
+    let parse_u64 = |key: &str| -> Option<u64> {
+        let v = val.get(key)?;
+        v.as_u64().or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f as u64)
+        })
+    };
+    let parse_f64 = |key: &str| -> Option<f64> {
+        val.get(key)
+            .and_then(|v| v.as_f64())
+            .filter(|f| f.is_finite() && *f >= 0.0)
+    };
+    let transfer = TransferProgress {
+        downloaded_bytes: parse_u64("downloaded_bytes"),
+        total_size_bytes: parse_u64("total_size_bytes"),
+        bytes_per_second: parse_f64("bytes_per_second"),
+        eta_seconds: parse_f64("eta_seconds"),
+    };
+    Some((pct, phase, transfer))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveJob {
     pub id: String,
@@ -49,6 +103,14 @@ pub struct ActiveJob {
     pub finished_at: Option<String>,
     pub progress_pct: Option<f64>,
     pub step_info: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_second: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_seconds: Option<f64>,
     pub artifacts: Vec<String>,
     pub logs: VecDeque<String>,
     pub error: Option<String>,
@@ -73,6 +135,14 @@ pub struct ActiveJobSummary {
     pub finished_at: Option<String>,
     pub progress_pct: Option<f64>,
     pub step_info: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_second: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_seconds: Option<f64>,
     pub artifacts: Vec<String>,
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +165,10 @@ impl From<&ActiveJob> for ActiveJobSummary {
             finished_at: job.finished_at.clone(),
             progress_pct: job.progress_pct,
             step_info: job.step_info.clone(),
+            downloaded_bytes: job.downloaded_bytes,
+            total_size_bytes: job.total_size_bytes,
+            bytes_per_second: job.bytes_per_second,
+            eta_seconds: job.eta_seconds,
             artifacts: job.artifacts.clone(),
             error: job.error.clone(),
             cleanup_state: job.cleanup_state.clone(),
@@ -140,6 +214,10 @@ impl JobRegistry {
             finished_at: None,
             progress_pct: Some(0.0),
             step_info: Some("initializing".to_string()),
+            downloaded_bytes: None,
+            total_size_bytes: None,
+            bytes_per_second: None,
+            eta_seconds: None,
             artifacts: Vec::new(),
             logs: VecDeque::new(),
             error: None,
@@ -219,6 +297,16 @@ impl JobRegistry {
     }
 
     pub fn set_progress(&self, job_id: &str, pct: f64, step_info: String) {
+        self.set_progress_with_transfer(job_id, pct, step_info, TransferProgress::default());
+    }
+
+    pub fn set_progress_with_transfer(
+        &self,
+        job_id: &str,
+        pct: f64,
+        step_info: String,
+        transfer: TransferProgress,
+    ) {
         let mut map = self.jobs.write();
         if let Some(entry) = map.get_mut(job_id) {
             if is_terminal_status(&entry.info.status) {
@@ -226,17 +314,40 @@ impl JobRegistry {
             }
             let clamped = pct.clamp(0.0, 100.0);
             entry.info.progress_pct = Some(clamped);
+            if !transfer.is_empty() {
+                if transfer.downloaded_bytes.is_some() {
+                    entry.info.downloaded_bytes = transfer.downloaded_bytes;
+                }
+                if transfer.total_size_bytes.is_some() {
+                    entry.info.total_size_bytes = transfer.total_size_bytes;
+                }
+                entry.info.bytes_per_second = transfer.bytes_per_second;
+                entry.info.eta_seconds = transfer.eta_seconds;
+            }
             if entry.tx.receiver_count() > 0 {
                 entry.info.step_info = Some(step_info.clone());
+                let mut data = serde_json::json!({
+                    "status": entry.info.status,
+                    "progress_pct": clamped,
+                });
+                if let Some(v) = entry.info.downloaded_bytes {
+                    data["downloaded_bytes"] = serde_json::json!(v);
+                }
+                if let Some(v) = entry.info.total_size_bytes {
+                    data["total_size_bytes"] = serde_json::json!(v);
+                }
+                if let Some(v) = entry.info.bytes_per_second {
+                    data["bytes_per_second"] = serde_json::json!(v);
+                }
+                if let Some(v) = entry.info.eta_seconds {
+                    data["eta_seconds"] = serde_json::json!(v);
+                }
                 let _ = entry.tx.send(JobEvent {
                     job_id: job_id.to_string(),
                     ts: Utc::now().to_rfc3339(),
                     kind: "status".to_string(),
                     message: step_info,
-                    data: Some(serde_json::json!({
-                        "status": entry.info.status,
-                        "progress_pct": clamped,
-                    })),
+                    data: Some(data),
                 });
             } else {
                 entry.info.step_info = Some(step_info);
@@ -989,5 +1100,69 @@ mod tests {
         assert!(reg.remove("job-life"));
         assert!(!reg.remove("job-life"));
         assert!(reg.get("job-life").is_none());
+    }
+
+    #[tokio::test]
+    async fn set_progress_with_transfer_broadcasts_and_persists_fields() {
+        let reg = JobRegistry::new();
+        let _rx = reg.create_job(
+            "job-dl-1".into(),
+            "download".into(),
+            "mac_local".into(),
+            "Qwen/Qwen3-8B-MLX-4bit".into(),
+        );
+        let mut ev_rx = reg.subscribe("job-dl-1").unwrap();
+
+        reg.set_progress_with_transfer(
+            "job-dl-1",
+            45.5,
+            "downloading Qwen/Qwen3-8B-MLX-4bit".into(),
+            TransferProgress {
+                downloaded_bytes: Some(2_275_000_000),
+                total_size_bytes: Some(5_000_000_000),
+                bytes_per_second: Some(52_428_800.0),
+                eta_seconds: Some(52.0),
+            },
+        );
+
+        let ev = ev_rx.recv().await.unwrap();
+        assert_eq!(ev.kind, "status");
+        let data = ev.data.unwrap();
+        assert_eq!(data["progress_pct"].as_f64(), Some(45.5));
+        assert_eq!(data["downloaded_bytes"].as_u64(), Some(2_275_000_000));
+        assert_eq!(data["total_size_bytes"].as_u64(), Some(5_000_000_000));
+        assert_eq!(data["bytes_per_second"].as_f64(), Some(52_428_800.0));
+        assert_eq!(data["eta_seconds"].as_f64(), Some(52.0));
+
+        let job = reg.get("job-dl-1").unwrap();
+        assert_eq!(job.downloaded_bytes, Some(2_275_000_000));
+        assert_eq!(job.total_size_bytes, Some(5_000_000_000));
+        assert_eq!(job.bytes_per_second, Some(52_428_800.0));
+        assert_eq!(job.eta_seconds, Some(52.0));
+
+        let summary = ActiveJobSummary::from(&job);
+        assert_eq!(summary.downloaded_bytes, Some(2_275_000_000));
+        assert_eq!(summary.total_size_bytes, Some(5_000_000_000));
+    }
+
+    #[test]
+    fn parse_mira_progress_line_handles_full_and_percentage_only_payloads() {
+        let full = r#"MIRA_PROGRESS {"step":50,"total":100,"pct":50.0,"phase":"downloading","downloaded_bytes":1000,"total_size_bytes":2000,"bytes_per_second":250.5,"eta_seconds":4.0}"#;
+        let (pct, phase, tp) = parse_mira_progress_line(full).expect("must parse full payload");
+        assert_eq!(pct, 50.0);
+        assert_eq!(phase, "downloading");
+        assert_eq!(tp.downloaded_bytes, Some(1000));
+        assert_eq!(tp.total_size_bytes, Some(2000));
+        assert_eq!(tp.bytes_per_second, Some(250.5));
+        assert_eq!(tp.eta_seconds, Some(4.0));
+
+        let legacy = r#"MIRA_PROGRESS {"step":25,"total":100,"pct":25,"phase":"sampling"}"#;
+        let (pct2, phase2, tp2) =
+            parse_mira_progress_line(legacy).expect("must parse legacy percentage-only payload");
+        assert_eq!(pct2, 25.0);
+        assert_eq!(phase2, "sampling");
+        assert!(tp2.is_empty());
+
+        assert!(parse_mira_progress_line("regular log line").is_none());
     }
 }

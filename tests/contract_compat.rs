@@ -224,6 +224,7 @@ fn make_contract_state(dir: &Path, cfg: MiraConfig, cfg_path: PathBuf) -> Arc<Ap
         fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         vision_cache: Arc::new(VisionByteCache::default()),
         priority_gate: Arc::new(InteractivePriorityGate::new()),
+        hub_cache: Arc::new(mira::hub_search::HubSearchCache::default()),
     })
 }
 
@@ -1118,6 +1119,137 @@ async fn golden_rust_to_swift_codable_contract_backward_and_current() {
 
     let persisted_cfg = MiraConfig::load_or_default(&cfg_path).expect("reload mira.toml");
     assert_eq!(persisted_cfg.llm.gpu_share, Some(75));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn catalog_search_inspect_and_job_transfer_progress_contracts() {
+    let guard = TempDirGuard::new("mira-contract-hub-progress");
+    let key = "contract-hub-key";
+    let mut cfg = MiraConfig::default();
+    cfg.server.api_key = key.to_string();
+    let cfg_path = guard.path().join("mira.toml");
+    let state = make_contract_state(guard.path(), cfg, cfg_path);
+    let app = build_router(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Auth guard on /api/catalog/search & /api/catalog/inspect
+    let unauth = client
+        .get(format!("{base}/api/catalog/search?q=qwen"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Empty search query returns valid 200 structure without hitting upstream
+    let search_empty: Value = client
+        .get(format!(
+            "{base}/api/catalog/search?q=&modality=chat&node=mac_local"
+        ))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search_empty["node"].as_str(), Some("mac_local"));
+    assert_eq!(search_empty["modality"].as_str(), Some("chat"));
+    assert_array(&search_empty, "results", "GET /api/catalog/search");
+
+    // 3. /api/catalog/inspect rejects missing or traversal repo IDs
+    let inspect_missing = client
+        .get(format!("{base}/api/catalog/inspect"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inspect_missing.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let inspect_bad = client
+        .get(format!("{base}/api/catalog/inspect?repo=../etc/passwd"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inspect_bad.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 4. Active download job exposes transfer progress via GET /api/jobs/{id} & SSE /api/jobs/{id}/events
+    let _cancel_rx = state.jobs.create_job(
+        "dl-contract-1".into(),
+        "download".into(),
+        "mac_local".into(),
+        "Qwen/Qwen3-8B-MLX-4bit".into(),
+    );
+    state.jobs.set_progress_with_transfer(
+        "dl-contract-1",
+        50.0,
+        "downloading Qwen/Qwen3-8B-MLX-4bit".into(),
+        mira::jobs::TransferProgress {
+            downloaded_bytes: Some(2_500_000_000),
+            total_size_bytes: Some(5_000_000_000),
+            bytes_per_second: Some(50_000_000.0),
+            eta_seconds: Some(50.0),
+        },
+    );
+
+    let job_json: Value = client
+        .get(format!("{base}/api/jobs/dl-contract-1"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(job_json["downloaded_bytes"].as_u64(), Some(2_500_000_000));
+    assert_eq!(job_json["total_size_bytes"].as_u64(), Some(5_000_000_000));
+    assert_eq!(job_json["bytes_per_second"].as_f64(), Some(50_000_000.0));
+    assert_eq!(job_json["eta_seconds"].as_f64(), Some(50.0));
+
+    // Verify SSE initial snapshot event includes transfer progress fields
+    let mut sse_resp = client
+        .get(format!("{base}/api/jobs/dl-contract-1/events"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let first_chunk = sse_resp
+        .chunk()
+        .await
+        .unwrap()
+        .expect("must emit initial SSE snapshot");
+    let sse_text = String::from_utf8_lossy(&first_chunk);
+    assert!(
+        sse_text.contains("downloaded_bytes"),
+        "SSE snapshot missing downloaded_bytes: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("total_size_bytes"),
+        "SSE snapshot missing total_size_bytes: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("bytes_per_second"),
+        "SSE snapshot missing bytes_per_second: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("eta_seconds"),
+        "SSE snapshot missing eta_seconds: {sse_text}"
+    );
 
     server.abort();
 }

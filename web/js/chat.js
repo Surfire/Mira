@@ -150,6 +150,7 @@ function openModelCatalogFromChat() {
   hooks.switchView("models");
   const localTab = document.querySelector('#models-tabs .seg-tab[data-mtab="local"]');
   if (localTab) localTab.click();
+  hooks.openAddModelModal({ modality: "chat", node: "mac_local" });
 }
 
 function makeSessionId() {
