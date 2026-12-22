@@ -143,6 +143,164 @@ def check_skill_and_mcp_parity(
     return errors
 
 
+ALLOWED_TOP_LEVEL_PERMISSION_LEVELS = frozenset({"read", "none"})
+
+
+def _strip_yaml_comment(line: str) -> str:
+    return line.split("#", 1)[0].rstrip()
+
+
+def _extract_job_header(workflow_text: str, job_name: str) -> str | None:
+    jobs_match = re.search(r"(?m)^jobs:\s*$", workflow_text)
+    if not jobs_match:
+        return None
+    jobs_section = workflow_text[jobs_match.end() :]
+    marker = f"\n  {job_name}:\n"
+    start = jobs_section.find(marker)
+    if start < 0:
+        return None
+    rest = jobs_section[start + len(marker) :]
+    next_job = re.search(r"(?m)^  [A-Za-z0-9_-]+:\s*$", rest)
+    job_block = rest[: next_job.start()] if next_job else rest
+    steps_match = re.search(r"(?m)^    steps:\s*$", job_block)
+    return job_block[: steps_match.start()] if steps_match else job_block
+
+
+def _extract_job_permissions(workflow_text: str, job_name: str) -> dict[str, str]:
+    header = _extract_job_header(workflow_text, job_name)
+    if header is None:
+        return {}
+    lines = header.splitlines()
+    perms: dict[str, str] = {}
+    i = 0
+    while i < len(lines):
+        clean = _strip_yaml_comment(lines[i])
+        m = re.match(r"^    permissions\s*:(.*)$", clean)
+        if not m:
+            i += 1
+            continue
+        inline = m.group(1).strip()
+        if inline.startswith("{") and inline.endswith("}"):
+            inner = inline[1:-1].strip()
+            if inner:
+                for part in inner.split(","):
+                    if ":" in part:
+                        scope, level = (p.strip() for p in part.split(":", 1))
+                        perms[scope] = level
+            i += 1
+            continue
+        i += 1
+        while i < len(lines):
+            sub_clean = _strip_yaml_comment(lines[i])
+            if not sub_clean.strip():
+                i += 1
+                continue
+            if not lines[i].startswith("      "):
+                break
+            entry_m = re.match(r"^\s+([A-Za-z0-9_-]+)\s*:\s*([A-Za-z0-9_-]+)\s*$", sub_clean)
+            if entry_m:
+                perms[entry_m.group(1)] = entry_m.group(2)
+            i += 1
+    return perms
+
+
+def check_workflow_top_level_permissions(name: str, text: str) -> list[str]:
+    """Verify a GitHub Actions workflow declares explicit read-only top-level permissions."""
+    lines = text.splitlines()
+    found = False
+    errors: list[str] = []
+
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        stripped = _strip_yaml_comment(raw)
+        m = re.match(r"^permissions\s*:(.*)$", stripped)
+        if not m:
+            i += 1
+            continue
+
+        found = True
+        inline = m.group(1).strip()
+        if inline:
+            if inline in ("read-all", "{}"):
+                pass
+            elif inline == "write-all":
+                errors.append(f"{name}: top-level permissions must not use 'write-all'")
+            elif inline.startswith("{") and inline.endswith("}"):
+                inner = inline[1:-1].strip()
+                if inner:
+                    for part in inner.split(","):
+                        if ":" not in part:
+                            errors.append(f"{name}: malformed top-level permission entry {part.strip()!r}")
+                            continue
+                        scope, level = (p.strip() for p in part.split(":", 1))
+                        if level not in ALLOWED_TOP_LEVEL_PERMISSION_LEVELS:
+                            errors.append(
+                                f"{name}: top-level permission '{scope}: {level}' is not read-only "
+                                f"(allowed: {sorted(ALLOWED_TOP_LEVEL_PERMISSION_LEVELS)})"
+                            )
+            else:
+                errors.append(f"{name}: unsupported top-level permissions value {inline!r}")
+            i += 1
+            continue
+
+        entries = 0
+        i += 1
+        while i < len(lines):
+            sub_raw = lines[i]
+            sub_clean = _strip_yaml_comment(sub_raw)
+            if not sub_clean.strip():
+                i += 1
+                continue
+            if not sub_raw.startswith((" ", "\t")):
+                break
+            entry_m = re.match(r"^\s+([A-Za-z0-9_-]+)\s*:\s*([A-Za-z0-9_-]+)\s*$", sub_clean)
+            if not entry_m:
+                errors.append(f"{name}: malformed top-level permission line: {sub_raw.strip()!r}")
+            else:
+                entries += 1
+                scope, level = entry_m.group(1), entry_m.group(2)
+                if level not in ALLOWED_TOP_LEVEL_PERMISSION_LEVELS:
+                    errors.append(
+                        f"{name}: top-level permission '{scope}: {level}' is not read-only "
+                        f"(allowed: {sorted(ALLOWED_TOP_LEVEL_PERMISSION_LEVELS)})"
+                    )
+            i += 1
+        if entries == 0:
+            errors.append(f"{name}: top-level permissions block is empty")
+
+    if not found:
+        errors.append(f"{name}: missing explicit top-level 'permissions:' block")
+    return errors
+
+
+def check_workflow_permissions(
+    *,
+    root: pathlib.Path = ROOT,
+    workflow_texts: dict[str, str] | None = None,
+) -> list[str]:
+    """Verify every workflow under .github/workflows/ enforces least-privilege token scopes."""
+    errors: list[str] = []
+    if workflow_texts is None:
+        wf_dir = root / ".github/workflows"
+        files = sorted(p for p in wf_dir.iterdir() if p.is_file() and p.suffix in (".yml", ".yaml"))
+        if not files:
+            return ["No workflow files found under .github/workflows/"]
+        workflow_texts = {f".github/workflows/{p.name}": p.read_text(encoding="utf-8") for p in files}
+
+    for name, text in sorted(workflow_texts.items()):
+        errors.extend(check_workflow_top_level_permissions(name, text))
+        if name.endswith("/release.yml") or name == "release.yml":
+            build_perms = _extract_job_permissions(text, "build-macos")
+            if any(level == "write" for level in build_perms.values()):
+                errors.append(f"{name}: build-macos job must not request write permissions ({build_perms})")
+            publish_perms = _extract_job_permissions(text, "publish")
+            if publish_perms.get("contents") != "write":
+                errors.append(f"{name}: publish job must declare 'contents: write' (found {publish_perms})")
+
+    return errors
+
+
 def run_cmd(cmd: list[str], *, cwd: pathlib.Path = ROOT) -> tuple[int, str]:
     proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
     out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
@@ -178,6 +336,9 @@ def check_preflight(version: str) -> list[str]:
 
     # 3. Agent SKILL.md <-> CLI & MCP parity
     errors.extend(check_skill_and_mcp_parity())
+
+    # 3b. GitHub Actions workflow least-privilege token permissions policy
+    errors.extend(check_workflow_permissions())
 
     # 4. Script syntax, JS syntax, i18n & sanitization gates
     syntax_checks = [
@@ -348,6 +509,35 @@ fn is_known_tool(name: &str) -> bool { false }
     assert any("ACE-Step" in e for e in errs), f"Expected ACE-Step error, got {errs}"
 
     assert parse_build_script_fallback_version('  VERSION="0.2.2"\n') == "0.2.2"
+
+    # Workflow permissions policy positive & negative fixtures
+    good_ci = "name: CI\non: [push]\npermissions:\n  contents: read\njobs:\n  verify:\n    runs-on: macos-15\n    steps: []\n"
+    good_rel = (
+        "name: Release\non: [push]\npermissions:\n  contents: read\njobs:\n"
+        "  build-macos:\n    runs-on: macos-15\n    steps: []\n"
+        "  publish:\n    permissions:\n      contents: write\n    runs-on: ubuntu-latest\n    steps: []\n"
+    )
+    assert check_workflow_permissions(workflow_texts={"ci.yml": good_ci, "release.yml": good_rel}) == []
+
+    missing_perms = "name: CI\non: [push]\njobs:\n  verify:\n    runs-on: macos-15\n    steps: []\n"
+    missing_errs = check_workflow_top_level_permissions("ci.yml", missing_perms)
+    assert any("missing explicit top-level 'permissions:'" in e for e in missing_errs), missing_errs
+
+    top_write = "name: Release\non: [push]\npermissions:\n  contents: write\njobs:\n  build-macos:\n    runs-on: macos-15\n    steps: []\n"
+    top_write_errs = check_workflow_top_level_permissions("release.yml", top_write)
+    assert any("not read-only" in e for e in top_write_errs), top_write_errs
+
+    write_all = "name: Bad\non: [push]\npermissions: write-all\njobs:\n  verify:\n    runs-on: ubuntu-latest\n"
+    write_all_errs = check_workflow_top_level_permissions("bad.yml", write_all)
+    assert any("write-all" in e for e in write_all_errs), write_all_errs
+
+    bad_build_rel = good_rel.replace(
+        "  build-macos:\n    runs-on: macos-15\n",
+        "  build-macos:\n    permissions:\n      contents: write\n    runs-on: macos-15\n",
+    )
+    build_write_errs = check_workflow_permissions(workflow_texts={"release.yml": bad_build_rel})
+    assert any("build-macos job must not request write permissions" in e for e in build_write_errs), build_write_errs
+
     print("OK: check-release-readiness.py self-test passed.")
     return 0
 

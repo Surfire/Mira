@@ -45,7 +45,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
-python3 -B scripts/check-release-readiness.py
+python3 -B scripts/check-release-readiness.py --self-test  # workflow permissions & readiness self-tests
+python3 -B scripts/check-release-readiness.py              # includes workflow permissions policy check
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```
 

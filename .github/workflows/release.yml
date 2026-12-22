@@ -16,7 +16,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-macos:
@@ -190,6 +190,8 @@ jobs:
           retention-days: 5
 
   publish:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     needs: [build-macos]
     steps:
