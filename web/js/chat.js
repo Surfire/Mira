@@ -1,15 +1,15 @@
 import { state, $, escapeHtml, escapeAttr, hooks } from "./state.js";
 import { t } from "./i18n.js";
-import { authHeaders } from "./api.js";
+import { apiJson, authHeaders } from "./api.js";
 import { renderMarkdown, createMarkdownStreamRenderer } from "./markdown.js";
-import { showToast } from "./modal.js";
+import { showToast, confirmDialog } from "./modal.js";
 
-const SESSIONS_KEY = "mira.chatSessions.v2";
-const MAX_SESSIONS = 16;
-const MAX_PERSISTED_MSGS = 60;
+const LEGACY_SESSIONS_KEY = "mira.chatSessions.v2";
+const MIGRATED_FLAG_KEY = "mira.chatMigrated.v1";
+const ACTIVE_SESSION_KEY = "mira.activeChatSessionId";
+const SIDEBAR_COLLAPSED_KEY = "mira.chatSidebarCollapsed";
 const MAX_CONTEXT_MESSAGES = 48;
 const MAX_HISTORY_IMAGES = 2;
-const MAX_STORAGE_CHARS = 1_800_000;
 const MAX_THUMB_CHARS = 160_000;
 
 let activeControllers = [];
@@ -17,13 +17,43 @@ let autoScrollLocked = false;
 let isSyncingModelSelect = false;
 let pendingComposerFocusOnReturn = false;
 
+let activeSessionData = {
+  session: makeDraftSession(),
+  messages: [],
+};
+let isDraftSession = true;
+let sidebarSearchQuery = "";
+let sidebarSearchTimer = null;
+let systemPromptSaveTimer = null;
+let renamingSessionId = null;
+let exportingSessionId = null;
+let chatInitPromise = null;
+
+function makeDraftSession() {
+  const now = new Date().toISOString();
+  return {
+    id: null,
+    title: "",
+    system_prompt: "",
+    active_leaf_id: null,
+    model_a: null,
+    model_b: null,
+    pinned: false,
+    created_at: now,
+    updated_at: now,
+    message_count: 0,
+  };
+}
+
 export function hasActiveStream() {
   return activeControllers.length > 0;
 }
 
 function hasAvailableChatModel(selA = $("chat-model-a")) {
   if (!selA || !selA.options) return false;
-  return Array.from(selA.options).some((opt) => Boolean(String(opt.value || "").trim()) && !opt.dataset?.emptyPlaceholder);
+  return Array.from(selA.options).some(
+    (opt) => Boolean(String(opt.value || "").trim()) && !opt.dataset?.emptyPlaceholder
+  );
 }
 
 export function validateChatPreflight({
@@ -57,11 +87,16 @@ export function validateChatPreflight({
       return {
         ok: false,
         reason: "same_compare_model",
-        message: t("chat.compare_same_model", "对比模型不能与主模型相同，请选择不同的模型或切回单模型"),
+        message: t(
+          "chat.compare_same_model",
+          "对比模型不能与主模型相同，请选择不同的模型或切回单模型"
+        ),
       };
     }
     if (modelB === undefined && selB?.options) {
-      const hasOptionB = Array.from(selB.options).some((opt) => String(opt.value || "").trim() === resolvedB);
+      const hasOptionB = Array.from(selB.options).some(
+        (opt) => String(opt.value || "").trim() === resolvedB
+      );
       if (!hasOptionB) {
         return {
           ok: false,
@@ -152,10 +187,6 @@ function openModelCatalogFromChat() {
   if (localTab) localTab.click();
 }
 
-function makeSessionId() {
-  return `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-}
-
 async function createLightThumbnail(dataUrl, maxDim = 640, quality = 0.78) {
   if (!dataUrl || !dataUrl.startsWith("data:image/")) return null;
   return new Promise((resolve) => {
@@ -186,244 +217,471 @@ async function createLightThumbnail(dataUrl, maxDim = 640, quality = 0.78) {
   });
 }
 
-function compactComparePayload(compare, maxText, maxReasoning) {
-  if (!compare || typeof compare !== "object") return null;
-  const compactSide = (val) => {
-    const side = {
-      content: String(val?.content || "").slice(0, maxText),
-      reasoning: val?.reasoning ? String(val.reasoning).slice(0, maxReasoning) : "",
-      metrics: val?.metrics ? String(val.metrics) : "",
-    };
-    if (val?.error) {
-      side.error = true;
-      side.errorMessage = val.errorMessage ? String(val.errorMessage).slice(0, 500) : "";
-    }
-    return side;
-  };
-  return {
-    modelA: compare.modelA || null,
-    valA: compactSide(compare.valA),
-    modelB: compare.modelB || null,
-    valB: compactSide(compare.valB),
-    picked: compare.picked === "A" || compare.picked === "B" ? compare.picked : null,
-  };
-}
-
-function compactTurnForStorage(turn, { maxText, maxReasoning, keepThumb }) {
-  const rawThumb = keepThumb && turn.thumb ? String(turn.thumb) : null;
-  const safeThumb = rawThumb && rawThumb.length <= MAX_THUMB_CHARS ? rawThumb : null;
-  const out = {
-    role: turn.role,
-    text: String(turn.text || "").slice(0, maxText),
-    thumb: safeThumb,
-    model: turn.model || null,
-    metrics: turn.metrics || null,
-    reasoning: turn.reasoning ? String(turn.reasoning).slice(0, maxReasoning) : null,
-  };
-  if (turn.error) {
-    out.error = true;
-    out.errorMessage = turn.errorMessage ? String(turn.errorMessage).slice(0, 500) : "";
-  }
-  if (turn.compare) {
-    out.compare = compactComparePayload(turn.compare, maxText, maxReasoning);
-  }
-  return out;
-}
-
-/**
- * Serialize chat sessions under a strict character budget by progressively trimming
- * oldest non-active sessions first, then oldest thumbnails, then oldest turns,
- * while always preserving truncated `reasoning` and `compare` metadata.
- */
-export function serializeSessionsWithinBudget(
-  sessions,
-  {
-    maxChars = MAX_STORAGE_CHARS,
-    activeSessionId = null,
-    maxSessions = MAX_SESSIONS,
-    maxTurns = MAX_PERSISTED_MSGS,
-    maxText = 60_000,
-    maxReasoning = 16_000,
-    keepThumbs = true,
-  } = {}
-) {
-  const list = (Array.isArray(sessions) ? sessions : []).slice(0, maxSessions).map((s) => ({
-    id: s.id,
-    title: s.title || "",
-    updatedAt: s.updatedAt || 0,
-    turns: (s.turns || []).slice(-maxTurns).map((turn) =>
-      compactTurnForStorage(turn, { maxText, maxReasoning, keepThumb: keepThumbs })
-    ),
-  }));
-
-  let json = JSON.stringify(list);
-  if (json.length <= maxChars) return json;
-
-  // Stage 1: Drop oldest non-active sessions from the back
-  while (json.length > maxChars && list.length > 1) {
-    let dropIdx = list.length - 1;
-    while (dropIdx >= 0 && activeSessionId && list[dropIdx].id === activeSessionId) {
-      dropIdx -= 1;
-    }
-    if (dropIdx < 0) break;
-    list.splice(dropIdx, 1);
-    json = JSON.stringify(list);
-  }
-  if (json.length <= maxChars) return json;
-
-  // Stage 2: Drop thumbnails from oldest turns first (keep newest images when possible)
-  for (let sIdx = list.length - 1; sIdx >= 0 && json.length > maxChars; sIdx--) {
-    const turns = list[sIdx].turns;
-    for (let tIdx = 0; tIdx < turns.length && json.length > maxChars; tIdx++) {
-      if (turns[tIdx].thumb) {
-        turns[tIdx].thumb = null;
-        json = JSON.stringify(list);
-      }
-    }
-  }
-  if (json.length <= maxChars) return json;
-
-  // Stage 3: Trim oldest turns from remaining sessions (keep at least last 2 turns)
-  for (let sIdx = list.length - 1; sIdx >= 0 && json.length > maxChars; sIdx--) {
-    const turns = list[sIdx].turns;
-    while (turns.length > 2 && json.length > maxChars) {
-      turns.shift();
-      json = JSON.stringify(list);
-    }
-  }
-  if (json.length <= maxChars) return json;
-
-  // Stage 4: Progressively cap long text/reasoning while preserving reasoning
-  const caps = [
-    [20_000, 8_000],
-    [8_000, 4_000],
-    [3_000, 1_500],
-  ];
-  for (const [tCap, rCap] of caps) {
-    for (const s of list) {
-      s.turns = s.turns.map((turn) =>
-        compactTurnForStorage(turn, { maxText: tCap, maxReasoning: rCap, keepThumb: false })
-      );
-    }
-    json = JSON.stringify(list);
-    if (json.length <= maxChars) return json;
-  }
-
-  return json;
-}
-
-function loadSessionsFromStorage() {
+function parseJsonSafe(raw) {
+  if (!raw) return null;
+  if (typeof raw === "object") return raw;
   try {
-    const raw = localStorage.getItem(SESSIONS_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    if (Array.isArray(parsed) && parsed.length) {
-      state.chatSessions = parsed.slice(0, MAX_SESSIONS);
-      state.activeChatSessionId = state.chatSessions[0].id;
-      return;
-    }
+    return JSON.parse(raw);
   } catch {
-    // ignore corrupted storage
-  }
-  const initial = { id: makeSessionId(), title: "", updatedAt: Date.now(), turns: [] };
-  state.chatSessions = [initial];
-  state.activeChatSessionId = initial.id;
-}
-
-function saveSessionsToStorage() {
-  const activeId = state.activeChatSessionId;
-  try {
-    const payload = serializeSessionsWithinBudget(state.chatSessions, {
-      maxChars: MAX_STORAGE_CHARS,
-      activeSessionId: activeId,
-    });
-    localStorage.setItem(SESSIONS_KEY, payload);
-  } catch {
-    // Storage quota tighter than 1.8MB — degrade gracefully while preserving truncated reasoning
-    try {
-      const trimmed = serializeSessionsWithinBudget(state.chatSessions, {
-        maxChars: 600_000,
-        activeSessionId: activeId,
-        maxSessions: 6,
-        maxTurns: 16,
-        maxText: 20_000,
-        maxReasoning: 8_000,
-        keepThumbs: false,
-      });
-      localStorage.setItem(SESSIONS_KEY, trimmed);
-    } catch {
-      try {
-        const activeOnly = state.chatSessions.filter((s) => s.id === activeId);
-        const minimal = serializeSessionsWithinBudget(activeOnly.length ? activeOnly : state.chatSessions.slice(0, 1), {
-          maxChars: 160_000,
-          activeSessionId: activeId,
-          maxSessions: 1,
-          maxTurns: 6,
-          maxText: 12_000,
-          maxReasoning: 4_000,
-          keepThumbs: false,
-        });
-        localStorage.setItem(SESSIONS_KEY, minimal);
-      } catch {
-        // noop
-      }
-    }
+    return null;
   }
 }
 
-function getActiveSession() {
-  let s = state.chatSessions.find((x) => x.id === state.activeChatSessionId);
-  if (!s) {
-    s = { id: makeSessionId(), title: "", updatedAt: Date.now(), turns: [] };
-    state.chatSessions.unshift(s);
-    state.activeChatSessionId = s.id;
+function nodeCompare(node) {
+  return parseJsonSafe(node?.compare_json || node?.compare);
+}
+
+function nodeError(node) {
+  if (node?.error === true) {
+    return { error: true, message: node.errorMessage || "" };
   }
-  return s;
+  const parsed = parseJsonSafe(node?.error_json);
+  if (parsed && parsed.error) return parsed;
+  return null;
+}
+
+export function buildActiveBranch(messages, activeLeafId) {
+  const list = Array.isArray(messages) ? messages : [];
+  const byId = new Map();
+  const childrenByParent = new Map();
+  for (const m of list) {
+    byId.set(m.id, m);
+    const pKey = m.parent_id || "__root__";
+    if (!childrenByParent.has(pKey)) childrenByParent.set(pKey, []);
+    childrenByParent.get(pKey).push(m);
+  }
+  if (!list.length) {
+    return { path: [], byId, childrenByParent };
+  }
+  let cur = (activeLeafId && byId.get(activeLeafId)) || list[list.length - 1];
+  const path = [];
+  const visited = new Set();
+  while (cur && !visited.has(cur.id)) {
+    visited.add(cur.id);
+    path.push(cur);
+    cur = cur.parent_id ? byId.get(cur.parent_id) : null;
+  }
+  path.reverse();
+  return { path, byId, childrenByParent };
+}
+
+function findLatestDescendantLeaf(messages, startNodeId) {
+  const { byId, childrenByParent } = buildActiveBranch(messages, startNodeId);
+  let cur = byId.get(startNodeId);
+  const visited = new Set();
+  while (cur && !visited.has(cur.id)) {
+    visited.add(cur.id);
+    const kids = childrenByParent.get(cur.id);
+    if (!kids || !kids.length) break;
+    cur = kids[kids.length - 1];
+  }
+  return cur ? cur.id : startNodeId;
+}
+
+function getAncestorsIncluding(messages, nodeId) {
+  if (!nodeId) return [];
+  return buildActiveBranch(messages, nodeId).path;
 }
 
 export function buildHistoryMessagesFromTurns(turns) {
-  // Keep text history clean; cap embedded images to last MAX_HISTORY_IMAGES turns to prevent memory bloat
   const list = Array.isArray(turns) ? turns : [];
   let imgCount = 0;
   const result = [];
   for (let i = list.length - 1; i >= 0; i--) {
     const turn = list[i];
+    const text = turn.content !== undefined ? turn.content : turn.text || "";
+    const thumb = turn.thumb_data || turn.thumb || null;
+    const errObj = nodeError(turn);
     if (turn.role === "user") {
-      const imgUrl = turn.fullImage || turn.thumb;
+      const imgUrl = turn.fullImage || thumb;
       if (imgUrl && imgCount < MAX_HISTORY_IMAGES) {
         imgCount += 1;
         result.unshift({
           role: "user",
           content: [
-            { type: "text", text: turn.text || "Describe this image." },
+            { type: "text", text: text || "Describe this image." },
             { type: "image_url", image_url: { url: imgUrl } },
           ],
         });
       } else {
-        result.unshift({ role: "user", content: turn.text || "[image]" });
+        result.unshift({ role: "user", content: text || "[image]" });
       }
-    } else if (turn.role === "assistant" && turn.text && !turn.error) {
+    } else if (turn.role === "assistant" && text && !errObj) {
       // NEVER mix reasoning into chatHistory, and never include broken/failed turns!
-      result.unshift({ role: "assistant", content: turn.text });
+      result.unshift({ role: "assistant", content: text });
     }
   }
   return result.slice(-MAX_CONTEXT_MESSAGES);
 }
 
-export function rebuildChatHistoryFromSession(session) {
-  state.chatHistory = buildHistoryMessagesFromTurns(session?.turns || []);
+export function rebuildChatHistoryFromSession(sessionOrData) {
+  if (Array.isArray(sessionOrData?.turns)) {
+    state.chatHistory = buildHistoryMessagesFromTurns(sessionOrData.turns);
+    return state.chatHistory;
+  }
+  const messages = sessionOrData?.messages || activeSessionData.messages || [];
+  const leafId = sessionOrData?.session?.active_leaf_id ?? activeSessionData.session?.active_leaf_id;
+  const { path } = buildActiveBranch(messages, leafId);
+  state.chatHistory = buildHistoryMessagesFromTurns(path);
   return state.chatHistory;
 }
 
-export function renderSessionSelect() {
-  const sel = $("chat-session-select");
-  if (!sel) return;
-  sel.innerHTML = state.chatSessions
+function saveActiveSessionIdLocal(id) {
+  try {
+    if (id) localStorage.setItem(ACTIVE_SESSION_KEY, id);
+    else localStorage.removeItem(ACTIVE_SESSION_KEY);
+  } catch {
+    // noop
+  }
+}
+
+async function migrateLegacyLocalStorageOnce() {
+  let raw = null;
+  try {
+    if (localStorage.getItem(MIGRATED_FLAG_KEY) === "1") return 0;
+    raw = localStorage.getItem(LEGACY_SESSIONS_KEY);
+  } catch {
+    return 0;
+  }
+  if (!raw) {
+    try {
+      localStorage.setItem(MIGRATED_FLAG_KEY, "1");
+    } catch {
+      // noop
+    }
+    return 0;
+  }
+
+  let parsed = [];
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    try {
+      localStorage.removeItem(LEGACY_SESSIONS_KEY);
+      localStorage.setItem(MIGRATED_FLAG_KEY, "1");
+    } catch {
+      // noop
+    }
+    return 0;
+  }
+
+  if (!Array.isArray(parsed) || !parsed.length) {
+    try {
+      localStorage.removeItem(LEGACY_SESSIONS_KEY);
+      localStorage.setItem(MIGRATED_FLAG_KEY, "1");
+    } catch {
+      // noop
+    }
+    return 0;
+  }
+
+  let migratedCount = 0;
+  let lastMigratedId = null;
+  // Import oldest-first so newest ends up on top by updated_at
+  for (let i = parsed.length - 1; i >= 0; i--) {
+    const legacy = parsed[i];
+    const turns = Array.isArray(legacy?.turns) ? legacy.turns : [];
+    if (!turns.length) continue;
+    const messages = turns.map((turn) => ({
+      role: turn.role === "assistant" ? "assistant" : "user",
+      content: String(turn.text || ""),
+      reasoning: turn.reasoning ? String(turn.reasoning) : null,
+      model: turn.model || null,
+      metrics: turn.metrics || null,
+      compare_json: turn.compare ? JSON.stringify(turn.compare) : null,
+      thumb_data: turn.thumb || null,
+      error_json: turn.error
+        ? JSON.stringify({ error: true, message: turn.errorMessage || "" })
+        : null,
+    }));
+    const updatedIso =
+      typeof legacy.updatedAt === "number" && Number.isFinite(legacy.updatedAt) && legacy.updatedAt > 0
+        ? new Date(legacy.updatedAt).toISOString()
+        : undefined;
+    const resp = await apiJson("/api/chats", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: String(legacy.title || "").slice(0, 200),
+        updated_at: updatedIso,
+        created_at: updatedIso,
+        messages,
+      }),
+    });
+    if (resp?.session?.id) {
+      lastMigratedId = resp.session.id;
+      migratedCount += 1;
+    }
+  }
+
+  try {
+    localStorage.removeItem(LEGACY_SESSIONS_KEY);
+    localStorage.setItem(MIGRATED_FLAG_KEY, "1");
+    if (lastMigratedId) localStorage.setItem(ACTIVE_SESSION_KEY, lastMigratedId);
+  } catch {
+    // noop
+  }
+
+  if (migratedCount > 0) {
+    showToast({
+      message: t(
+        "chat.migrated_toast",
+        { n: migratedCount },
+        `已将 ${migratedCount} 条本地会话迁移至 SQLite`
+      ),
+      type: "ok",
+      durationMs: 3600,
+    });
+  }
+  return migratedCount;
+}
+
+async function refreshChatSessions(query = sidebarSearchQuery) {
+  const params = new URLSearchParams({ limit: "100", offset: "0" });
+  if (query && query.trim()) params.set("q", query.trim());
+  const data = await apiJson(`/api/chats?${params.toString()}`);
+  state.chatSessions = Array.isArray(data?.sessions) ? data.sessions : [];
+  renderChatSidebar();
+  return state.chatSessions;
+}
+
+function syncSessionInputsFromActive() {
+  const sysInput = $("chat-system");
+  if (sysInput) {
+    sysInput.value = activeSessionData.session?.system_prompt || "";
+  }
+  const selA = $("chat-model-a");
+  const modelA = activeSessionData.session?.model_a;
+  if (selA && modelA) {
+    const hasA = Array.from(selA.options).some((o) => o.value === modelA);
+    if (hasA) selA.value = modelA;
+  }
+  const selB = $("chat-model-b");
+  if (selB) {
+    const modelB = activeSessionData.session?.model_b || "";
+    const hasB = Array.from(selB.options).some((o) => o.value === modelB);
+    if (hasB) selB.value = modelB;
+    else if (!modelB) selB.value = "";
+  }
+}
+
+async function loadChatSessionById(id) {
+  const data = await apiJson(`/api/chats/${encodeURIComponent(id)}`);
+  activeSessionData = {
+    session: data.session,
+    messages: Array.isArray(data.messages) ? data.messages : [],
+  };
+  isDraftSession = false;
+  state.activeChatSessionId = data.session.id;
+  saveActiveSessionIdLocal(data.session.id);
+  syncSessionInputsFromActive();
+  renderChatSidebar();
+  renderActiveSessionFeed();
+  return activeSessionData;
+}
+
+async function ensureActiveSessionOnServer({ title = "" } = {}) {
+  if (!isDraftSession && activeSessionData.session?.id) {
+    return activeSessionData.session;
+  }
+  const sys = $("chat-system")?.value || activeSessionData.session?.system_prompt || "";
+  const modelA = String($("chat-model-a")?.value || "").trim() || null;
+  const modelB = String($("chat-model-b")?.value || "").trim() || null;
+  const data = await apiJson("/api/chats", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      title: title || activeSessionData.session?.title || "",
+      system_prompt: sys,
+      model_a: modelA,
+      model_b: modelB,
+    }),
+  });
+  activeSessionData = {
+    session: data.session,
+    messages: Array.isArray(data.messages) ? data.messages : [],
+  };
+  isDraftSession = false;
+  state.activeChatSessionId = data.session.id;
+  saveActiveSessionIdLocal(data.session.id);
+  await refreshChatSessions();
+  return data.session;
+}
+
+async function initChatSessions() {
+  if (chatInitPromise) return chatInitPromise;
+  chatInitPromise = (async () => {
+    try {
+      await migrateLegacyLocalStorageOnce();
+      const sessions = await refreshChatSessions("");
+      const savedId = localStorage.getItem(ACTIVE_SESSION_KEY);
+      const target =
+        (savedId && sessions.find((s) => s.id === savedId)) || sessions[0] || null;
+      if (target) {
+        await loadChatSessionById(target.id);
+      } else {
+        activeSessionData = { session: makeDraftSession(), messages: [] };
+        isDraftSession = true;
+        state.activeChatSessionId = null;
+        syncSessionInputsFromActive();
+        renderChatSidebar();
+        renderActiveSessionFeed();
+      }
+    } catch (err) {
+      console.warn("Failed to initialize chat sessions from SQLite:", err);
+      renderChatSidebar();
+      renderActiveSessionFeed();
+    }
+  })();
+  return chatInitPromise;
+}
+
+function formatRelativeDate(isoStr) {
+  if (!isoStr) return "";
+  const ts = Date.parse(isoStr);
+  if (!Number.isFinite(ts)) return "";
+  const d = new Date(ts);
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+  return d.toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
+export function renderChatSidebar() {
+  const listEl = $("chat-sidebar-list");
+  if (!listEl) return;
+  const sessions = Array.isArray(state.chatSessions) ? state.chatSessions : [];
+  if (!sessions.length) {
+    const emptyText = sidebarSearchQuery.trim()
+      ? t("chat.search_empty", "未找到匹配的会话")
+      : t("chat.no_sessions", "暂无已保存会话");
+    listEl.innerHTML = `<div class="chat-sidebar-empty">${escapeHtml(emptyText)}</div>`;
+    return;
+  }
+
+  listEl.innerHTML = sessions
     .map((s, idx) => {
-      const label = s.title || t("chat.untitled_session", { n: idx + 1 }, `会话 ${idx + 1}`);
-      return `<option value="${escapeAttr(s.id)}">${escapeHtml(label)}</option>`;
+      const isActive = !isDraftSession && s.id === state.activeChatSessionId;
+      const title = s.title || t("chat.untitled_session", { n: idx + 1 }, `会话 ${idx + 1}`);
+      const isRenaming = renamingSessionId === s.id;
+      const isExporting = exportingSessionId === s.id;
+      const countText = t("chat.msgs_count", { n: s.message_count ?? 0 }, `${s.message_count ?? 0} 条消息`);
+      const timeText = formatRelativeDate(s.updated_at);
+      return `<div class="chat-session-item${isActive ? " active" : ""}" role="listitem" data-session-id="${escapeAttr(s.id)}">
+        <div class="chat-session-row-top">
+          ${
+            isRenaming
+              ? `<input type="text" class="chat-session-rename-input" data-rename-input="${escapeAttr(s.id)}" value="${escapeAttr(s.title || "")}" placeholder="${escapeAttr(t("chat.rename_placeholder", "输入会话标题..."))}" />`
+              : `<span class="chat-session-title" title="${escapeAttr(title)}">${escapeHtml(title)}</span>`
+          }
+          ${s.pinned ? `<span class="chat-session-pin-badge" title="${escapeAttr(t("chat.unpin", "取消置顶"))}">★</span>` : ""}
+        </div>
+        <div class="chat-session-meta">
+          <span>${escapeHtml(countText)}${timeText ? ` · ${escapeHtml(timeText)}` : ""}</span>
+        </div>
+        <div class="chat-session-actions">
+          <button type="button" class="chat-sess-btn${s.pinned ? " is-pinned" : ""}" data-sess-pin="${escapeAttr(s.id)}">${escapeHtml(s.pinned ? t("chat.unpin", "取消置顶") : t("chat.pin", "置顶"))}</button>
+          <button type="button" class="chat-sess-btn" data-sess-rename="${escapeAttr(s.id)}">${escapeHtml(t("chat.rename", "重命名"))}</button>
+          <button type="button" class="chat-sess-btn" data-sess-export-toggle="${escapeAttr(s.id)}">${escapeHtml(t("chat.export", "导出"))}</button>
+          <button type="button" class="chat-sess-btn is-danger" data-sess-delete="${escapeAttr(s.id)}">${escapeHtml(t("chat.delete_session", "删除"))}</button>
+        </div>
+        ${
+          isExporting
+            ? `<div class="chat-session-export-row">
+                <button type="button" class="chat-sess-btn" data-sess-export="${escapeAttr(s.id)}" data-export-fmt="json">${escapeHtml(t("chat.export_json", "JSON"))}</button>
+                <button type="button" class="chat-sess-btn" data-sess-export="${escapeAttr(s.id)}" data-export-fmt="md">${escapeHtml(t("chat.export_md", "Markdown"))}</button>
+                <button type="button" class="chat-sess-btn" data-sess-export="${escapeAttr(s.id)}" data-export-fmt="txt">${escapeHtml(t("chat.export_txt", "纯文本"))}</button>
+              </div>`
+            : ""
+        }
+      </div>`;
     })
     .join("");
-  if (state.activeChatSessionId) sel.value = state.activeChatSessionId;
+
+  if (renamingSessionId) {
+    const inp = listEl.querySelector(`input[data-rename-input="${CSS.escape(renamingSessionId)}"]`);
+    if (inp) {
+      inp.focus();
+      inp.select();
+    }
+  }
+}
+
+// Backward-compatible export for web/app.js
+export function renderSessionSelect() {
+  renderChatSidebar();
+}
+
+function applySidebarCollapsedUi(collapsed) {
+  const ws = $("chat-workspace");
+  const btn = $("btn-chat-sidebar-toggle");
+  if (!ws) return;
+  ws.classList.toggle("is-sidebar-collapsed", collapsed);
+  btn?.setAttribute("aria-expanded", collapsed ? "false" : "true");
+}
+
+function closeMobileChatSidebar() {
+  const ws = $("chat-workspace");
+  const backdrop = $("chat-sidebar-backdrop");
+  ws?.classList.remove("is-mobile-sidebar-open");
+  backdrop?.classList.add("hidden");
+}
+
+function toggleChatSidebar() {
+  const ws = $("chat-workspace");
+  const backdrop = $("chat-sidebar-backdrop");
+  if (!ws) return;
+  const isMobile = window.matchMedia("(max-width: 820px)").matches;
+  if (isMobile) {
+    const open = ws.classList.toggle("is-mobile-sidebar-open");
+    backdrop?.classList.toggle("hidden", !open);
+    $("btn-chat-sidebar-toggle")?.setAttribute("aria-expanded", open ? "true" : "false");
+    return;
+  }
+  const nextCollapsed = !ws.classList.contains("is-sidebar-collapsed");
+  applySidebarCollapsedUi(nextCollapsed);
+  try {
+    localStorage.setItem(SIDEBAR_COLLAPSED_KEY, nextCollapsed ? "1" : "0");
+  } catch {
+    // noop
+  }
+}
+
+async function downloadExportUrl(url, fallbackFilename, formatLabel) {
+  try {
+    const resp = await fetch(url, {
+      credentials: "same-origin",
+      headers: authHeaders(),
+    });
+    if (!resp.ok) {
+      const errData = await resp.json().catch(() => ({}));
+      throw new Error(errData?.error?.message || `HTTP ${resp.status}`);
+    }
+    const cd = resp.headers.get("content-disposition") || "";
+    const match = cd.match(/filename="([^"]+)"/i);
+    const filename = match ? match[1] : fallbackFilename;
+    const blob = await resp.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+    showToast({
+      message: t("chat.exported_toast", { format: formatLabel }, `已导出 ${formatLabel}`),
+      type: "ok",
+      durationMs: 2200,
+    });
+  } catch (err) {
+    showToast({ message: err?.message || "Export failed", type: "error" });
+  }
 }
 
 function updateJumpPill() {
@@ -457,8 +715,14 @@ function renderEmptyFeed() {
     ? t("chat.empty_title_ready", { model: shortModel }, `对话已就绪 · ${shortModel}`)
     : t("chat.empty_title_unconfigured", "尚未加载可用对话模型");
   const sub = activeModel
-    ? t("chat.empty_sub", "输入问题、粘贴或拖入图片开始对话，也可在右上角选择第二个模型并行测速对比。")
-    : t("chat.empty_sub_unconfigured", "请先前往「模型中心」加载本地模型或配置远端对话节点，返回后即可开始对话。");
+    ? t(
+        "chat.empty_sub",
+        "输入问题、粘贴或拖入图片开始对话，也可在右上角选择第二个模型并行测速对比。"
+      )
+    : t(
+        "chat.empty_sub_unconfigured",
+        "请先前往「模型中心」加载本地模型或配置远端对话节点，返回后即可开始对话。"
+      );
   feed.innerHTML = `<div class="empty-canvas">
     <div class="empty-title">${escapeHtml(title)}</div>
     <div class="empty-sub">${escapeHtml(sub)}</div>
@@ -466,7 +730,7 @@ function renderEmptyFeed() {
 }
 
 export function refreshChatLocale() {
-  renderSessionSelect();
+  renderChatSidebar();
   syncChatModelReadiness();
   if (!hasActiveStream()) {
     renderActiveSessionFeed();
@@ -478,8 +742,11 @@ function clearCardErrorBanner(card) {
   card.box.querySelector(".msg-error-banner")?.remove();
 }
 
-function renderCardErrorBanner(card, errorMessage, { retryAction = "regen", compareSide = null } = {}) {
-  card.box.classList.add("is-streaming");
+function renderCardErrorBanner(
+  card,
+  errorMessage,
+  { retryAction = "regen", compareSide = null } = {}
+) {
   clearCardErrorBanner(card);
   card.box.classList.add("is-error");
   const banner = document.createElement("div");
@@ -506,19 +773,31 @@ function populateAssistantCard(card, val, { retryAction = "regen", compareSide =
   const text = val?.content ?? val?.text ?? "";
   card.bodyEl.innerHTML = text ? renderMarkdown(text) : "";
   card.box.dataset.rawText = text;
-  if (val?.error) {
-    renderCardErrorBanner(card, val.errorMessage || t("status.failed", "失败"), {
+  const errObj = nodeError(val);
+  if (errObj) {
+    renderCardErrorBanner(card, errObj.message || t("status.failed", "失败"), {
       retryAction,
       compareSide,
     });
   } else {
-    card.box.classList.add("is-streaming");
-  clearCardErrorBanner(card);
+    clearCardErrorBanner(card);
   }
 }
 
-function attachComparePickButtons(session, turn, cardA, cardB) {
-  const cmp = turn?.compare;
+function buildBranchNavHtml(node, siblings) {
+  if (!Array.isArray(siblings) || siblings.length <= 1) return "";
+  const idx = siblings.findIndex((s) => s.id === node.id);
+  if (idx < 0) return "";
+  const prevId = idx > 0 ? siblings[idx - 1].id : "";
+  const nextId = idx < siblings.length - 1 ? siblings[idx + 1].id : "";
+  return `<span class="msg-branch-nav">
+    <button type="button" class="msg-branch-btn" data-branch-switch="${escapeAttr(prevId)}" ${!prevId ? "disabled" : ""} title="${escapeAttr(t("chat.branch_prev", "上一版本"))}" aria-label="${escapeAttr(t("chat.branch_prev", "上一版本"))}">‹</button>
+    <span>${idx + 1} / ${siblings.length}</span>
+    <button type="button" class="msg-branch-btn" data-branch-switch="${escapeAttr(nextId)}" ${!nextId ? "disabled" : ""} title="${escapeAttr(t("chat.branch_next", "下一版本"))}" aria-label="${escapeAttr(t("chat.branch_next", "下一版本"))}">›</button>
+  </span>`;
+}
+
+function attachComparePickButtons(node, cmp, cardA, cardB) {
   if (!cmp) return;
 
   const btnA = document.createElement("button");
@@ -551,20 +830,51 @@ function attachComparePickButtons(session, turn, cardA, cardB) {
         : t("chat.use_model_b", "采用模型 B");
   };
 
-  const applyPick = (side, modelId, val) => {
+  const applyPick = async (side, modelId, val) => {
     if (!val?.content) return;
     cmp.picked = side;
-    turn.text = val.content || "";
-    turn.reasoning = val.reasoning || "";
-    turn.model = modelId;
-    turn.metrics = val.metrics || "";
-    turn.error = Boolean(val.error && !val.content);
-    session.updatedAt = Date.now();
+    const compareJsonStr = JSON.stringify(cmp);
+    node.compare_json = compareJsonStr;
+    node.content = val.content || "";
+    node.reasoning = val.reasoning || null;
+    node.model = modelId || null;
+    node.metrics = val.metrics || null;
+    node.error_json =
+      val.error && !val.content
+        ? JSON.stringify({ error: true, message: val.errorMessage || "" })
+        : null;
     syncPickedUi();
-    rebuildChatHistoryFromSession(session);
-    saveSessionsToStorage();
+    rebuildChatHistoryFromSession(activeSessionData);
+
+    const sid = activeSessionData.session?.id;
+    if (sid && node.id) {
+      try {
+        await apiJson(
+          `/api/chats/${encodeURIComponent(sid)}/messages/${encodeURIComponent(node.id)}`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              content: node.content,
+              reasoning: node.reasoning,
+              model: node.model,
+              metrics: node.metrics,
+              compare_json: compareJsonStr,
+              error_json: node.error_json,
+            }),
+          }
+        );
+      } catch (err) {
+        console.warn("Failed to persist compare pick:", err);
+      }
+    }
+
     showToast({
-      message: t("chat.picked_model", { model: String(modelId || "").split("/").pop() }, `已选用 ${String(modelId || "").split("/").pop()} 继续对话`),
+      message: t(
+        "chat.picked_model",
+        { model: String(modelId || "").split("/").pop() },
+        `已选用 ${String(modelId || "").split("/").pop()} 继续对话`
+      ),
       type: "ok",
       durationMs: 2200,
     });
@@ -580,11 +890,9 @@ function attachComparePickButtons(session, turn, cardA, cardB) {
 
 export function extractCleanPromptFromMessage(rawText) {
   let text = String(rawText ?? "");
-  // Strip <think>...</think> blocks and any unclosed trailing <think>... block
   text = text.replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, "");
   text = text.replace(/<think\b[^>]*>[\s\S]*$/gi, "");
   text = text.trim();
-  // Unwrap a single outer fenced code block (``` or ~~~)
   const fenceMatch = text.match(/^(?:`{3,}|~{3,})[^\n]*\r?\n([\s\S]*?)\r?\n(?:`{3,}|~{3,})[ \t]*$/);
   if (fenceMatch) {
     text = fenceMatch[1].trim();
@@ -592,11 +900,16 @@ export function extractCleanPromptFromMessage(rawText) {
   return text.replace(/\n{3,}/g, "\n\n").trim();
 }
 
-function createAssistantMessageCard(modelId, { turnIndex = -1, showRegenerate = true, streaming = false } = {}) {
+function createAssistantMessageCard(
+  modelId,
+  { msgId = "", parentId = "", siblings = null, node = null, showRegenerate = true, streaming = false } = {}
+) {
   const box = document.createElement("div");
   box.className = streaming ? "msg is-streaming" : "msg";
-  box.dataset.turnIndex = String(turnIndex);
+  if (msgId) box.dataset.msgId = msgId;
+  if (parentId) box.dataset.parentId = parentId;
   const shortName = String(modelId || "Model").split("/").pop();
+  const branchNav = node && siblings ? buildBranchNavHtml(node, siblings) : "";
   box.innerHTML = `
     <div class="msg-head">
       <strong>${escapeHtml(shortName)}</strong>
@@ -608,8 +921,10 @@ function createAssistantMessageCard(modelId, { turnIndex = -1, showRegenerate = 
     </details>
     <div class="msg-body md-body"></div>
     <div class="msg-actions">
+      ${branchNav}
       <button type="button" class="msg-action-btn" data-chat-copy>${escapeHtml(t("chat.copy_msg", "复制"))}</button>
       ${showRegenerate ? `<button type="button" class="msg-action-btn" data-chat-regen>${escapeHtml(t("chat.regenerate", "重新生成"))}</button>` : ""}
+      ${msgId ? `<button type="button" class="msg-action-btn" data-chat-fork>${escapeHtml(t("chat.fork", "分叉"))}</button>` : ""}
       <span class="msg-handoff-group">
         <button type="button" class="msg-action-btn is-handoff" data-chat-to-studio="image">${escapeHtml(t("chat.send_to_image", "生图"))}</button>
         <button type="button" class="msg-action-btn is-handoff" data-chat-to-studio="video">${escapeHtml(t("chat.send_to_video", "视频"))}</button>
@@ -626,43 +941,89 @@ function createAssistantMessageCard(modelId, { turnIndex = -1, showRegenerate = 
   };
 }
 
+function createUserMessageCard(node, siblings = null) {
+  const div = document.createElement("div");
+  div.className = "msg user";
+  if (node.id) div.dataset.msgId = node.id;
+  if (node.parent_id) div.dataset.parentId = node.parent_id;
+  div.dataset.rawText = node.content || "";
+  const thumb = node.thumb_data || node.thumb || null;
+  const thumbHtml = thumb ? `<img class="msg-thumb" src="${escapeAttr(thumb)}" alt="attached" />` : "";
+  const branchNav = siblings ? buildBranchNavHtml(node, siblings) : "";
+  div.innerHTML = `${thumbHtml}<div class="msg-body"></div>
+    <div class="msg-actions">
+      ${branchNav}
+      <button type="button" class="msg-action-btn" data-chat-edit>${escapeHtml(t("chat.edit_msg", "编辑"))}</button>
+      ${node.id ? `<button type="button" class="msg-action-btn" data-chat-fork>${escapeHtml(t("chat.fork", "分叉"))}</button>` : ""}
+      <button type="button" class="msg-action-btn" data-chat-copy>${escapeHtml(t("chat.copy_msg", "复制"))}</button>
+    </div>`;
+  div.querySelector(".msg-body").textContent =
+    node.content || t("chat.attached_image_tag", "[已附图片]");
+  return div;
+}
+
 function renderActiveSessionFeed() {
   const feed = $("chat-feed");
   if (!feed) return;
-  const session = getActiveSession();
-  rebuildChatHistoryFromSession(session);
-  if (!session.turns.length) {
+  const { path, childrenByParent } = buildActiveBranch(
+    activeSessionData.messages,
+    activeSessionData.session?.active_leaf_id
+  );
+  state.chatHistory = buildHistoryMessagesFromTurns(path);
+
+  if (!path.length) {
     renderEmptyFeed();
     return;
   }
+
   feed.innerHTML = "";
-  session.turns.forEach((turn, idx) => {
-    if (turn.role === "user") {
-      const div = document.createElement("div");
-      div.className = "msg user";
-      const thumbHtml = turn.thumb ? `<img class="msg-thumb" src="${escapeAttr(turn.thumb)}" alt="attached" />` : "";
-      div.innerHTML = `${thumbHtml}<div class="msg-body"></div>`;
-      div.querySelector(".msg-body").textContent = turn.text || t("chat.attached_image_tag", "[已附图片]");
-      feed.appendChild(div);
-    } else if (turn.compare && turn.compare.modelA && turn.compare.modelB) {
+  for (const node of path) {
+    const pKey = node.parent_id || "__root__";
+    const siblings = childrenByParent.get(pKey) || [node];
+
+    if (node.role === "user") {
+      feed.appendChild(createUserMessageCard(node, siblings));
+      continue;
+    }
+
+    const cmp = nodeCompare(node);
+    if (cmp && cmp.modelA && cmp.modelB) {
       const wrap = document.createElement("div");
       wrap.className = "compare-grid";
-      const cardA = createAssistantMessageCard(turn.compare.modelA, { turnIndex: idx, showRegenerate: true });
-      const cardB = createAssistantMessageCard(turn.compare.modelB, { turnIndex: idx, showRegenerate: true });
+      wrap.dataset.msgId = node.id;
+      if (node.parent_id) wrap.dataset.parentId = node.parent_id;
+      const cardA = createAssistantMessageCard(cmp.modelA, {
+        msgId: node.id,
+        parentId: node.parent_id || "",
+        siblings,
+        node,
+        showRegenerate: true,
+      });
+      const cardB = createAssistantMessageCard(cmp.modelB, {
+        msgId: node.id,
+        parentId: node.parent_id || "",
+        showRegenerate: true,
+      });
       cardA.box.dataset.compareSide = "A";
       cardB.box.dataset.compareSide = "B";
-      populateAssistantCard(cardA, turn.compare.valA, { retryAction: "compare", compareSide: "A" });
-      populateAssistantCard(cardB, turn.compare.valB, { retryAction: "compare", compareSide: "B" });
-      attachComparePickButtons(session, turn, cardA, cardB);
+      populateAssistantCard(cardA, cmp.valA, { retryAction: "compare", compareSide: "A" });
+      populateAssistantCard(cardB, cmp.valB, { retryAction: "compare", compareSide: "B" });
+      attachComparePickButtons(node, cmp, cardA, cardB);
       wrap.appendChild(cardA.box);
       wrap.appendChild(cardB.box);
       feed.appendChild(wrap);
     } else {
-      const card = createAssistantMessageCard(turn.model || "Assistant", { turnIndex: idx });
-      populateAssistantCard(card, turn, { retryAction: "regen" });
+      const card = createAssistantMessageCard(node.model || "Assistant", {
+        msgId: node.id,
+        parentId: node.parent_id || "",
+        siblings,
+        node,
+        showRegenerate: true,
+      });
+      populateAssistantCard(card, node, { retryAction: "regen" });
       feed.appendChild(card.box);
     }
-  });
+  }
   scrollFeedToBottom(true);
 }
 
@@ -832,7 +1193,6 @@ export async function streamCompletion(
       try {
         chunk = JSON.parse(payload);
       } catch {
-        // ignore partial/malformed JSON line
         return;
       }
       if (chunk?.error) {
@@ -877,7 +1237,6 @@ export async function streamCompletion(
       }
     }
 
-    // Flush trailing UTF-8 bytes and any final SSE line lacking a trailing newline
     buf += decoder.decode();
     if (buf.trim()) {
       for (const raw of buf.split("\n")) {
@@ -931,7 +1290,14 @@ export async function streamCompletion(
     card.box.classList.remove("is-streaming");
   }
 
-  return { content, reasoning, metrics: card.metricsEl.textContent, error: false, errorMessage: "", partial: false };
+  return {
+    content,
+    reasoning,
+    metrics: card.metricsEl.textContent,
+    error: false,
+    errorMessage: "",
+    partial: false,
+  };
 }
 
 function setStreamingUi(isStreaming) {
@@ -951,68 +1317,56 @@ export function stopActiveStreams() {
   setStreamingUi(false);
 }
 
-async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) {
+function buildPromptMessagesForUserNode(userNode, fullImageOverride = null) {
+  const priorPath = userNode.parent_id
+    ? getAncestorsIncluding(activeSessionData.messages, userNode.parent_id)
+    : [];
+  const priorHistory = buildHistoryMessagesFromTurns(priorPath);
+  const messages = [];
+  const sys = ($("chat-system")?.value ?? activeSessionData.session?.system_prompt ?? "").trim();
+  if (sys) messages.push({ role: "system", content: sys });
+  for (const h of priorHistory) messages.push(h);
+
+  const imgUrl = fullImageOverride || userNode.fullImage || userNode.thumb_data || null;
+  const userContent = imgUrl
+    ? [
+        { type: "text", text: userNode.content || "Describe this image." },
+        { type: "image_url", image_url: { url: imgUrl } },
+      ]
+    : userNode.content || "";
+  messages.push({ role: "user", content: userContent });
+  return messages;
+}
+
+async function streamAssistantReplyForUserNode(userNode, { fullImage = null } = {}) {
   const preflight = validateChatPreflight();
   if (!preflight.ok) {
     handlePreflightFailure(preflight);
     return false;
   }
   const { modelA, modelB, isCompare } = preflight;
-
-  const session = getActiveSession();
+  const session = await ensureActiveSessionOnServer();
   const feed = $("chat-feed");
   if (feed.querySelector(".empty-canvas")) feed.innerHTML = "";
 
-  const userContent = imageDataUrl
-    ? [
-        { type: "text", text: text || "Describe this image." },
-        { type: "image_url", image_url: { url: imageDataUrl } },
-      ]
-    : text;
-
-  const thumb = imageDataUrl ? await createLightThumbnail(imageDataUrl) : null;
-
-  if (!skipAppendUser) {
-    const userDiv = document.createElement("div");
-    userDiv.className = "msg user";
-    if (thumb) {
-      const img = document.createElement("img");
-      img.className = "msg-thumb";
-      img.src = thumb;
-      img.alt = "attached";
-      userDiv.appendChild(img);
-    }
-    const body = document.createElement("div");
-    body.className = "msg-body";
-    body.textContent = text || t("chat.attached_image_tag", "[已附图片]");
-    userDiv.appendChild(body);
-    feed.appendChild(userDiv);
-
-    if (!session.title) {
-      session.title = (text || t("chat.attached_image_tag", "[已附图片]")).slice(0, 28);
-      renderSessionSelect();
-    }
-    session.turns.push({ role: "user", text, thumb, fullImage: imageDataUrl || null });
-    session.updatedAt = Date.now();
-  }
-
-  const messages = [];
-  const sys = $("chat-system")?.value.trim();
-  if (sys) messages.push({ role: "system", content: sys });
-  for (const h of state.chatHistory.slice(-MAX_CONTEXT_MESSAGES)) messages.push(h);
-  messages.push({ role: "user", content: userContent });
-
+  const messages = buildPromptMessagesForUserNode(userNode, fullImage);
   setStreamingUi(true);
   scrollFeedToBottom(true);
 
   try {
     if (isCompare) {
-      // True parallel A/B dual-model compare via Promise.allSettled
-      const turnIdx = session.turns.length;
       const wrap = document.createElement("div");
       wrap.className = "compare-grid";
-      const cardA = createAssistantMessageCard(modelA, { turnIndex: turnIdx, showRegenerate: true, streaming: true });
-      const cardB = createAssistantMessageCard(modelB, { turnIndex: turnIdx, showRegenerate: true, streaming: true });
+      const cardA = createAssistantMessageCard(modelA, {
+        parentId: userNode.id,
+        showRegenerate: true,
+        streaming: true,
+      });
+      const cardB = createAssistantMessageCard(modelB, {
+        parentId: userNode.id,
+        showRegenerate: true,
+        streaming: true,
+      });
       cardA.box.dataset.compareSide = "A";
       cardB.box.dataset.compareSide = "B";
       wrap.appendChild(cardA.box);
@@ -1038,19 +1392,32 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
       const valA =
         resA.status === "fulfilled"
           ? resA.value
-          : { content: "", reasoning: "", metrics: t("status.failed", "失败"), error: true, errorMessage: "Stream error" };
+          : {
+              content: "",
+              reasoning: "",
+              metrics: t("status.failed", "失败"),
+              error: true,
+              errorMessage: "Stream error",
+            };
       const valB =
         resB.status === "fulfilled"
           ? resB.value
-          : { content: "", reasoning: "", metrics: t("status.failed", "失败"), error: true, errorMessage: "Stream error" };
+          : {
+              content: "",
+              reasoning: "",
+              metrics: t("status.failed", "失败"),
+              error: true,
+              errorMessage: "Stream error",
+            };
 
       const bothEmptyFailed = Boolean(valA.error && !valA.content && valB.error && !valB.content);
       if (bothEmptyFailed) {
-        // Do not store broken empty assistant turn; switch both error banners to full-turn retry
-        cardA.box.dataset.turnIndex = "-1";
-        cardB.box.dataset.turnIndex = "-1";
-        renderCardErrorBanner(cardA, valA.errorMessage || t("status.failed", "失败"), { retryAction: "regen" });
-        renderCardErrorBanner(cardB, valB.errorMessage || t("status.failed", "失败"), { retryAction: "regen" });
+        renderCardErrorBanner(cardA, valA.errorMessage || t("status.failed", "失败"), {
+          retryAction: "regen",
+        });
+        renderCardErrorBanner(cardB, valB.errorMessage || t("status.failed", "失败"), {
+          retryAction: "regen",
+        });
       } else {
         const compare = {
           modelA,
@@ -1069,47 +1436,79 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
           },
           picked: null,
         };
-        const primaryVal = !valA.error && valA.content ? valA : !valB.error && valB.content ? valB : valA;
+        const primaryVal =
+          !valA.error && valA.content ? valA : !valB.error && valB.content ? valB : valA;
         const primaryModel = primaryVal === valB ? modelB : modelA;
-        const assistantTurn = {
-          role: "assistant",
-          text: primaryVal.content || valA.content || valB.content || "",
-          reasoning: primaryVal.reasoning || "",
-          model: primaryModel,
-          metrics: primaryVal.metrics || "",
-          ...(valA.error && valB.error ? { error: true, errorMessage: valA.errorMessage || valB.errorMessage || "" } : {}),
-          compare,
-        };
-        session.turns.push(assistantTurn);
-        attachComparePickButtons(session, assistantTurn, cardA, cardB);
+        const appended = await apiJson(
+          `/api/chats/${encodeURIComponent(session.id)}/messages`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              parent_id: userNode.id,
+              role: "assistant",
+              content: primaryVal.content || valA.content || valB.content || "",
+              reasoning: primaryVal.reasoning || null,
+              model: primaryModel,
+              metrics: primaryVal.metrics || null,
+              compare_json: JSON.stringify(compare),
+              error_json:
+                valA.error && valB.error
+                  ? JSON.stringify({
+                      error: true,
+                      message: valA.errorMessage || valB.errorMessage || "",
+                    })
+                  : null,
+              set_active_leaf: true,
+            }),
+          }
+        );
+        activeSessionData.messages.push(appended.message);
+        activeSessionData.session = appended.session;
+        renderActiveSessionFeed();
       }
     } else {
-      const turnIdx = session.turns.length;
-      const card = createAssistantMessageCard(modelA, { turnIndex: turnIdx, streaming: true });
+      const card = createAssistantMessageCard(modelA, {
+        parentId: userNode.id,
+        streaming: true,
+      });
       feed.appendChild(card.box);
       scrollFeedToBottom(true);
 
       const ctrl = new AbortController();
       activeControllers = [ctrl];
-      const res = await streamCompletion(modelA, messages, card, ctrl.signal, { retryAction: "regen" });
+      const res = await streamCompletion(modelA, messages, card, ctrl.signal, {
+        retryAction: "regen",
+      });
       if (res.error && !res.content) {
         // Failed before any tokens arrived: do not store broken empty assistant turn
-        card.box.dataset.turnIndex = "-1";
       } else {
-        session.turns.push({
-          role: "assistant",
-          text: res.content || "",
-          reasoning: res.reasoning || "",
-          model: modelA,
-          metrics: res.metrics || "",
-          ...(res.error ? { error: true, errorMessage: res.errorMessage || "" } : {}),
-        });
+        const appended = await apiJson(
+          `/api/chats/${encodeURIComponent(session.id)}/messages`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              parent_id: userNode.id,
+              role: "assistant",
+              content: res.content || "",
+              reasoning: res.reasoning || null,
+              model: modelA,
+              metrics: res.metrics || null,
+              error_json: res.error
+                ? JSON.stringify({ error: true, message: res.errorMessage || "" })
+                : null,
+              set_active_leaf: true,
+            }),
+          }
+        );
+        activeSessionData.messages.push(appended.message);
+        activeSessionData.session = appended.session;
+        renderActiveSessionFeed();
       }
     }
 
-    session.updatedAt = Date.now();
-    rebuildChatHistoryFromSession(session);
-    saveSessionsToStorage();
+    await refreshChatSessions();
     hooks.markOverviewDirty();
     return true;
   } finally {
@@ -1119,20 +1518,83 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
   }
 }
 
-async function retryCompareSide(turnIndex, side, cardBox) {
+async function runChatTurn(text, imageDataUrl) {
+  const preflight = validateChatPreflight();
+  if (!preflight.ok) {
+    handlePreflightFailure(preflight);
+    return false;
+  }
+
+  const autoTitle = (text || t("chat.attached_image_tag", "[已附图片]")).slice(0, 40);
+  const session = await ensureActiveSessionOnServer({ title: autoTitle });
+  if (!session.title) {
+    try {
+      const updated = await apiJson(`/api/chats/${encodeURIComponent(session.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: autoTitle }),
+      });
+      if (updated?.session) activeSessionData.session = updated.session;
+    } catch {
+      // non-fatal
+    }
+  }
+
+  const thumb = imageDataUrl ? await createLightThumbnail(imageDataUrl) : null;
+  const parentId = activeSessionData.session.active_leaf_id || null;
+
+  const appendedUser = await apiJson(
+    `/api/chats/${encodeURIComponent(session.id)}/messages`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        parent_id: parentId,
+        role: "user",
+        content: text,
+        thumb_data: thumb,
+        set_active_leaf: true,
+      }),
+    }
+  );
+  const userNode = { ...appendedUser.message, fullImage: imageDataUrl || null };
+  activeSessionData.messages.push(userNode);
+  activeSessionData.session = appendedUser.session;
+  renderActiveSessionFeed();
+  await refreshChatSessions();
+
+  return streamAssistantReplyForUserNode(userNode, { fullImage: imageDataUrl || null });
+}
+
+async function regenerateUnderUserNode(userNodeId) {
   if (hasActiveStream()) return;
-  const session = getActiveSession();
-  const turn = session.turns[turnIndex];
-  if (!turn?.compare) {
-    await regenerateLastTurn();
+  const userNode = activeSessionData.messages.find((m) => m.id === userNodeId);
+  if (!userNode || userNode.role !== "user") return;
+
+  const preflight = validateChatPreflight();
+  if (!preflight.ok) {
+    handlePreflightFailure(preflight);
     return;
   }
-  const userTurn = session.turns[turnIndex - 1];
-  if (!userTurn || userTurn.role !== "user") {
-    await regenerateLastTurn();
+
+  // Temporarily set active leaf to userNode so feed shows the exact ancestor path up to userNode
+  activeSessionData.session.active_leaf_id = userNode.id;
+  renderActiveSessionFeed();
+  await streamAssistantReplyForUserNode(userNode);
+}
+
+async function retryCompareSide(msgId, side, cardBox) {
+  if (hasActiveStream()) return;
+  const node = activeSessionData.messages.find((m) => m.id === msgId);
+  const cmp = nodeCompare(node);
+  if (!node || !cmp) {
+    if (node?.parent_id) await regenerateUnderUserNode(node.parent_id);
     return;
   }
-  const targetModel = side === "B" ? turn.compare.modelB : turn.compare.modelA;
+  const userNode = activeSessionData.messages.find((m) => m.id === node.parent_id);
+  if (!userNode || userNode.role !== "user") return;
+
+  const targetModel = side === "B" ? cmp.modelB : cmp.modelA;
   const preflight = validateChatPreflight({ modelA: targetModel, modelB: "" });
   if (!preflight.ok) {
     handlePreflightFailure(preflight);
@@ -1155,22 +1617,7 @@ async function retryCompareSide(turnIndex, side, cardBox) {
   card.thinkingBody.textContent = "";
   card.box.dataset.rawText = "";
 
-  const priorHistory = buildHistoryMessagesFromTurns(session.turns.slice(0, turnIndex - 1));
-  const messages = [];
-  const sys = $("chat-system")?.value.trim();
-  if (sys) messages.push({ role: "system", content: sys });
-  for (const h of priorHistory) messages.push(h);
-  const imgUrl = userTurn.fullImage || userTurn.thumb || null;
-  messages.push({
-    role: "user",
-    content: imgUrl
-      ? [
-          { type: "text", text: userTurn.text || "Describe this image." },
-          { type: "image_url", image_url: { url: imgUrl } },
-        ]
-      : userTurn.text,
-  });
-
+  const messages = buildPromptMessagesForUserNode(userNode);
   setStreamingUi(true);
   const ctrl = new AbortController();
   activeControllers = [ctrl];
@@ -1185,40 +1632,190 @@ async function retryCompareSide(turnIndex, side, cardBox) {
       metrics: res.metrics || "",
       ...(res.error ? { error: true, errorMessage: res.errorMessage || "" } : {}),
     };
-    if (side === "B") turn.compare.valB = nextVal;
-    else turn.compare.valA = nextVal;
+    if (side === "B") cmp.valB = nextVal;
+    else cmp.valA = nextVal;
 
-    const valA = turn.compare.valA;
-    const valB = turn.compare.valB;
-    if (turn.compare.picked === side || (!turn.compare.picked && (!turn.text || turn.error))) {
+    const valA = cmp.valA;
+    const valB = cmp.valB;
+    if (cmp.picked === side || (!cmp.picked && (!node.content || nodeError(node)))) {
       const chosen =
-        turn.compare.picked === "B"
+        cmp.picked === "B"
           ? valB
-          : turn.compare.picked === "A"
+          : cmp.picked === "A"
             ? valA
             : !valA.error && valA.content
               ? valA
               : !valB.error && valB.content
                 ? valB
                 : nextVal;
-      turn.text = chosen.content || "";
-      turn.reasoning = chosen.reasoning || "";
-      turn.metrics = chosen.metrics || "";
-      turn.model = chosen === valB ? turn.compare.modelB : turn.compare.modelA;
+      node.content = chosen.content || "";
+      node.reasoning = chosen.reasoning || null;
+      node.metrics = chosen.metrics || null;
+      node.model = chosen === valB ? cmp.modelB : cmp.modelA;
     }
-    turn.error = Boolean(valA.error && valB.error);
+    node.compare_json = JSON.stringify(cmp);
+    node.error_json =
+      valA.error && valB.error
+        ? JSON.stringify({ error: true, message: valA.errorMessage || valB.errorMessage || "" })
+        : null;
 
     const pickBtn = cardBox.querySelector(`button[data-pick-side="${side}"]`);
     if (pickBtn) pickBtn.disabled = !nextVal.content;
 
-    session.updatedAt = Date.now();
-    rebuildChatHistoryFromSession(session);
-    saveSessionsToStorage();
+    const sid = activeSessionData.session?.id;
+    if (sid) {
+      await apiJson(
+        `/api/chats/${encodeURIComponent(sid)}/messages/${encodeURIComponent(node.id)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            content: node.content,
+            reasoning: node.reasoning,
+            model: node.model,
+            metrics: node.metrics,
+            compare_json: node.compare_json,
+            error_json: node.error_json,
+          }),
+        }
+      );
+    }
+
+    rebuildChatHistoryFromSession(activeSessionData);
     hooks.markOverviewDirty();
   } finally {
     activeControllers = [];
     setStreamingUi(false);
     scrollFeedToBottom(false);
+  }
+}
+
+async function switchBranchToNode(targetNodeId) {
+  if (!targetNodeId || hasActiveStream()) return;
+  const leafId = findLatestDescendantLeaf(activeSessionData.messages, targetNodeId);
+  activeSessionData.session.active_leaf_id = leafId;
+  renderActiveSessionFeed();
+
+  const sid = activeSessionData.session?.id;
+  if (sid) {
+    try {
+      const updated = await apiJson(`/api/chats/${encodeURIComponent(sid)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ active_leaf_id: leafId }),
+      });
+      if (updated?.session) activeSessionData.session = updated.session;
+    } catch (err) {
+      console.warn("Failed to persist active branch leaf:", err);
+    }
+  }
+}
+
+function openInlineUserEdit(cardEl) {
+  if (hasActiveStream()) return;
+  const msgId = cardEl?.dataset.msgId;
+  const origNode = activeSessionData.messages.find((m) => m.id === msgId);
+  if (!origNode || origNode.role !== "user") return;
+  if (cardEl.querySelector(".msg-edit-box")) return;
+
+  const bodyEl = cardEl.querySelector(".msg-body");
+  const actionsEl = cardEl.querySelector(".msg-actions");
+  if (!bodyEl) return;
+
+  bodyEl.classList.add("hidden");
+  actionsEl?.classList.add("hidden");
+
+  const editBox = document.createElement("div");
+  editBox.className = "msg-edit-box";
+  editBox.innerHTML = `<textarea class="msg-edit-textarea" rows="3"></textarea>
+    <div class="msg-edit-actions">
+      <button type="button" class="btn-soft" data-edit-cancel>${escapeHtml(t("action.cancel", "取消"))}</button>
+      <button type="button" class="btn-cta" data-edit-save>${escapeHtml(t("chat.edit_save", "保存并发送"))}</button>
+    </div>`;
+  const ta = editBox.querySelector("textarea");
+  ta.value = origNode.content || "";
+  cardEl.insertBefore(editBox, actionsEl || null);
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+
+  const cancel = () => {
+    editBox.remove();
+    bodyEl.classList.remove("hidden");
+    actionsEl?.classList.remove("hidden");
+  };
+
+  const commit = async () => {
+    const newText = ta.value.trim();
+    if (!newText && !origNode.thumb_data) {
+      cancel();
+      return;
+    }
+    const preflight = validateChatPreflight();
+    if (!preflight.ok) {
+      handlePreflightFailure(preflight);
+      return;
+    }
+    const sid = activeSessionData.session?.id;
+    if (!sid) return;
+
+    const appended = await apiJson(`/api/chats/${encodeURIComponent(sid)}/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        parent_id: origNode.parent_id || null,
+        role: "user",
+        content: newText,
+        thumb_data: origNode.thumb_data || null,
+        set_active_leaf: true,
+      }),
+    });
+    const newUserNode = appended.message;
+    activeSessionData.messages.push(newUserNode);
+    activeSessionData.session = appended.session;
+    renderActiveSessionFeed();
+    await streamAssistantReplyForUserNode(newUserNode);
+  };
+
+  editBox.querySelector("[data-edit-cancel]")?.addEventListener("click", cancel);
+  editBox.querySelector("[data-edit-save]")?.addEventListener("click", commit);
+  ta.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      cancel();
+    } else if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+      ev.preventDefault();
+      commit();
+    }
+  });
+}
+
+async function forkFromNode(nodeId) {
+  if (!nodeId || hasActiveStream()) return;
+  const sid = activeSessionData.session?.id;
+  if (!sid) return;
+  try {
+    const forked = await apiJson(`/api/chats/${encodeURIComponent(sid)}/fork`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ node_id: nodeId }),
+    });
+    activeSessionData = {
+      session: forked.session,
+      messages: Array.isArray(forked.messages) ? forked.messages : [],
+    };
+    isDraftSession = false;
+    state.activeChatSessionId = forked.session.id;
+    saveActiveSessionIdLocal(forked.session.id);
+    syncSessionInputsFromActive();
+    await refreshChatSessions();
+    renderActiveSessionFeed();
+    showToast({
+      message: t("chat.forked_toast", "已分叉为新会话"),
+      type: "ok",
+      durationMs: 2400,
+    });
+  } catch (err) {
+    showToast({ message: err?.message || "Fork failed", type: "error" });
   }
 }
 
@@ -1239,68 +1836,279 @@ async function handleChatSubmit(e) {
   await runChatTurn(text, imgData);
 }
 
-async function regenerateLastTurn() {
-  if (hasActiveStream()) return;
-  const session = getActiveSession();
-  if (!session.turns.length) return;
-  const preflight = validateChatPreflight();
-  if (!preflight.ok) {
-    handlePreflightFailure(preflight);
-    return;
-  }
-
-  let lastUserIdx = session.turns.length - 1;
-  while (lastUserIdx >= 0 && session.turns[lastUserIdx].role === "assistant") {
-    lastUserIdx -= 1;
-  }
-  const lastUser = lastUserIdx >= 0 ? session.turns[lastUserIdx] : null;
-  if (!lastUser || lastUser.role !== "user") return;
-
-  // Drop trailing assistant turn(s) only after preflight and user-turn lookup succeed
-  session.turns.length = lastUserIdx + 1;
-  renderActiveSessionFeed();
-  const prevTurns = session.turns.slice(0, -1);
-  rebuildChatHistoryFromSession({ turns: prevTurns });
-  await runChatTurn(lastUser.text, lastUser.fullImage || lastUser.thumb || null, { skipAppendUser: true });
-}
-
 export function startNewChatSession() {
   if (hasActiveStream()) stopActiveStreams();
-  const s = { id: makeSessionId(), title: "", updatedAt: Date.now(), turns: [] };
-  state.chatSessions.unshift(s);
-  if (state.chatSessions.length > MAX_SESSIONS) state.chatSessions.pop();
-  state.activeChatSessionId = s.id;
-  saveSessionsToStorage();
-  renderSessionSelect();
+  activeSessionData = { session: makeDraftSession(), messages: [] };
+  isDraftSession = true;
+  state.activeChatSessionId = null;
+  saveActiveSessionIdLocal(null);
+  syncSessionInputsFromActive();
+  renderChatSidebar();
   renderActiveSessionFeed();
   clearAttachedImage();
+  closeMobileChatSidebar();
   $("chat-input")?.focus();
 }
 
+async function persistSystemPromptNow() {
+  const val = $("chat-system")?.value || "";
+  activeSessionData.session.system_prompt = val;
+  if (isDraftSession) {
+    if (!val.trim()) return;
+    try {
+      await ensureActiveSessionOnServer();
+    } catch {
+      return;
+    }
+    return;
+  }
+  const sid = activeSessionData.session?.id;
+  if (!sid) return;
+  try {
+    const updated = await apiJson(`/api/chats/${encodeURIComponent(sid)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ system_prompt: val }),
+    });
+    if (updated?.session) activeSessionData.session = updated.session;
+  } catch (err) {
+    console.warn("Failed to persist system prompt:", err);
+  }
+}
+
+async function persistSelectedModels() {
+  if (isDraftSession || !activeSessionData.session?.id) return;
+  const modelA = String($("chat-model-a")?.value || "").trim() || null;
+  const modelB = String($("chat-model-b")?.value || "").trim() || null;
+  try {
+    const updated = await apiJson(
+      `/api/chats/${encodeURIComponent(activeSessionData.session.id)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_a: modelA, model_b: modelB }),
+      }
+    );
+    if (updated?.session) activeSessionData.session = updated.session;
+  } catch {
+    // non-fatal
+  }
+}
+
+async function commitSessionRename(sessionId, newTitle) {
+  renamingSessionId = null;
+  const trimmed = String(newTitle || "").trim();
+  try {
+    const updated = await apiJson(`/api/chats/${encodeURIComponent(sessionId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: trimmed }),
+    });
+    if (updated?.session && activeSessionData.session?.id === sessionId) {
+      activeSessionData.session = updated.session;
+    }
+    await refreshChatSessions();
+  } catch (err) {
+    showToast({ message: err?.message || "Rename failed", type: "error" });
+    renderChatSidebar();
+  }
+}
+
+async function deleteSessionById(sessionId) {
+  const ok = await confirmDialog(
+    t("chat.delete_confirm", "确定永久删除此会话及其所有分支吗？"),
+    {
+      title: t("chat.delete_session", "删除"),
+      confirmLabel: t("chat.delete_session", "删除"),
+    }
+  );
+  if (!ok) return;
+  try {
+    await apiJson(`/api/chats/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+    if (activeSessionData.session?.id === sessionId) {
+      if (hasActiveStream()) stopActiveStreams();
+      const remaining = await refreshChatSessions();
+      if (remaining.length) {
+        await loadChatSessionById(remaining[0].id);
+      } else {
+        startNewChatSession();
+      }
+    } else {
+      await refreshChatSessions();
+    }
+    showToast({ message: t("chat.deleted_toast", "已删除会话"), type: "ok", durationMs: 2200 });
+  } catch (err) {
+    showToast({ message: err?.message || "Delete failed", type: "error" });
+  }
+}
+
 export function bindChatEvents() {
-  loadSessionsFromStorage();
-  renderSessionSelect();
   syncChatModelReadiness();
-  renderActiveSessionFeed();
+
+  // Restore desktop sidebar collapsed preference
+  try {
+    if (localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1") {
+      applySidebarCollapsedUi(true);
+    }
+  } catch {
+    // noop
+  }
+
+  initChatSessions();
 
   $("chat-form")?.addEventListener("submit", handleChatSubmit);
   $("btn-chat-stop")?.addEventListener("click", stopActiveStreams);
   $("btn-chat-jump")?.addEventListener("click", () => scrollFeedToBottom(true));
   $("chat-feed")?.addEventListener("scroll", updateJumpPill, { passive: true });
   $("btn-chat-configure-models")?.addEventListener("click", openModelCatalogFromChat);
+  $("btn-chat-sidebar-toggle")?.addEventListener("click", toggleChatSidebar);
+  $("chat-sidebar-backdrop")?.addEventListener("click", closeMobileChatSidebar);
+
+  $("btn-chat-export-all")?.addEventListener("click", () => {
+    downloadExportUrl("/api/chats/export", "mira-chats-backup.json", "JSON");
+  });
+
+  $("chat-sidebar-search")?.addEventListener("input", (e) => {
+    sidebarSearchQuery = e.target.value || "";
+    if (sidebarSearchTimer) clearTimeout(sidebarSearchTimer);
+    sidebarSearchTimer = setTimeout(() => {
+      refreshChatSessions(sidebarSearchQuery).catch(() => {});
+    }, 220);
+  });
+
+  // Sidebar delegated click & rename key handling
+  $("chat-sidebar-list")?.addEventListener("click", async (e) => {
+    const pinBtn = e.target.closest("button[data-sess-pin]");
+    if (pinBtn) {
+      e.stopPropagation();
+      const sid = pinBtn.dataset.sessPin;
+      const cur = state.chatSessions.find((s) => s.id === sid);
+      if (!cur) return;
+      try {
+        const updated = await apiJson(`/api/chats/${encodeURIComponent(sid)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pinned: !cur.pinned }),
+        });
+        if (updated?.session && activeSessionData.session?.id === sid) {
+          activeSessionData.session = updated.session;
+        }
+        await refreshChatSessions();
+      } catch (err) {
+        showToast({ message: err?.message || "Pin failed", type: "error" });
+      }
+      return;
+    }
+
+    const renameBtn = e.target.closest("button[data-sess-rename]");
+    if (renameBtn) {
+      e.stopPropagation();
+      renamingSessionId = renameBtn.dataset.sessRename;
+      renderChatSidebar();
+      return;
+    }
+
+    const expToggle = e.target.closest("button[data-sess-export-toggle]");
+    if (expToggle) {
+      e.stopPropagation();
+      const sid = expToggle.dataset.sessExportToggle;
+      exportingSessionId = exportingSessionId === sid ? null : sid;
+      renderChatSidebar();
+      return;
+    }
+
+    const expBtn = e.target.closest("button[data-sess-export]");
+    if (expBtn) {
+      e.stopPropagation();
+      const sid = expBtn.dataset.sessExport;
+      const fmt = expBtn.dataset.exportFmt || "json";
+      exportingSessionId = null;
+      renderChatSidebar();
+      await downloadExportUrl(
+        `/api/chats/${encodeURIComponent(sid)}/export?format=${encodeURIComponent(fmt)}`,
+        `mira-chat-${sid}.${fmt}`,
+        fmt.toUpperCase()
+      );
+      return;
+    }
+
+    const delBtn = e.target.closest("button[data-sess-delete]");
+    if (delBtn) {
+      e.stopPropagation();
+      await deleteSessionById(delBtn.dataset.sessDelete);
+      return;
+    }
+
+    if (e.target.closest("input[data-rename-input]")) {
+      e.stopPropagation();
+      return;
+    }
+
+    const item = e.target.closest(".chat-session-item");
+    if (item?.dataset.sessionId) {
+      if (hasActiveStream()) stopActiveStreams();
+      renamingSessionId = null;
+      exportingSessionId = null;
+      await loadChatSessionById(item.dataset.sessionId);
+      closeMobileChatSidebar();
+    }
+  });
+
+  $("chat-sidebar-list")?.addEventListener("keydown", async (e) => {
+    const inp = e.target.closest("input[data-rename-input]");
+    if (!inp) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      await commitSessionRename(inp.dataset.renameInput, inp.value);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      renamingSessionId = null;
+      renderChatSidebar();
+    }
+  });
+
+  $("chat-sidebar-list")?.addEventListener(
+    "blur",
+    async (e) => {
+      const inp = e.target.closest("input[data-rename-input]");
+      if (!inp || renamingSessionId !== inp.dataset.renameInput) return;
+      await commitSessionRename(inp.dataset.renameInput, inp.value);
+    },
+    true
+  );
+
+  // Per-session System Prompt persistence
+  const sysInput = $("chat-system");
+  if (sysInput) {
+    sysInput.addEventListener("input", () => {
+      if (systemPromptSaveTimer) clearTimeout(systemPromptSaveTimer);
+      systemPromptSaveTimer = setTimeout(() => {
+        persistSystemPromptNow();
+      }, 400);
+    });
+    sysInput.addEventListener("change", () => {
+      if (systemPromptSaveTimer) clearTimeout(systemPromptSaveTimer);
+      persistSystemPromptNow();
+    });
+  }
 
   const selA = $("chat-model-a");
   if (selA) {
     selA.addEventListener("change", () => {
+      persistSelectedModels();
       if ($("chat-feed")?.querySelector(".empty-canvas") && !hasActiveStream()) {
         renderEmptyFeed();
       }
     });
     if (typeof MutationObserver !== "undefined") {
-      const modelObserver = new MutationObserver(() => syncChatModelReadiness());
+      const modelObserver = new MutationObserver(() => {
+        syncChatModelReadiness();
+        syncSessionInputsFromActive();
+      });
       modelObserver.observe(selA, { childList: true });
     }
   }
+  $("chat-model-b")?.addEventListener("change", persistSelectedModels);
 
   const chatViewEl = $("view-chat");
   if (chatViewEl && typeof MutationObserver !== "undefined") {
@@ -1315,25 +2123,15 @@ export function bindChatEvents() {
     viewObserver.observe(chatViewEl, { attributes: true, attributeFilter: ["class"] });
   }
 
-  $("chat-session-select")?.addEventListener("change", (e) => {
-    if (hasActiveStream()) stopActiveStreams();
-    state.activeChatSessionId = e.target.value;
-    renderActiveSessionFeed();
-  });
-
   $("btn-chat-new-session")?.addEventListener("click", startNewChatSession);
 
-  $("btn-chat-clear")?.addEventListener("click", () => {
+  $("btn-chat-clear")?.addEventListener("click", async () => {
     if (hasActiveStream()) stopActiveStreams();
-    const session = getActiveSession();
-    session.turns = [];
-    session.title = "";
-    session.updatedAt = Date.now();
-    state.chatHistory = [];
-    saveSessionsToStorage();
-    renderSessionSelect();
-    renderEmptyFeed();
-    clearAttachedImage();
+    if (!isDraftSession && activeSessionData.session?.id) {
+      await deleteSessionById(activeSessionData.session.id);
+    } else {
+      startNewChatSession();
+    }
   });
 
   $("btn-chat-opts")?.addEventListener("click", () => {
@@ -1390,7 +2188,7 @@ export function bindChatEvents() {
     }
   });
 
-  // Real Drag-and-Drop onto Chat view
+  // Drag-and-Drop onto Chat view
   const chatView = $("view-chat");
   const composer = $("chat-form");
   if (chatView) {
@@ -1417,11 +2215,12 @@ export function bindChatEvents() {
     });
   }
 
-  // Delegated Copy code block, Copy message, Regenerate
+  // Delegated feed interactions: copy code, copy msg, branch switch, edit, fork, retry, handoff, per-turn regenerate
   $("chat-feed")?.addEventListener("click", async (e) => {
     const codeCopy = e.target.closest("button[data-copy-code]");
     if (codeCopy) {
-      const txt = codeCopy.closest(".md-code-block, .md-code-wrap")?.querySelector("code")?.textContent || "";
+      const txt =
+        codeCopy.closest(".md-code-block, .md-code-wrap")?.querySelector("code")?.textContent || "";
       try {
         await navigator.clipboard.writeText(txt);
         const orig = codeCopy.textContent;
@@ -1431,6 +2230,28 @@ export function bindChatEvents() {
         }, 1200);
       } catch {
         showToast({ message: t("toast.copy_failed", "复制失败"), type: "error" });
+      }
+      return;
+    }
+
+    const branchBtn = e.target.closest("button[data-branch-switch]");
+    if (branchBtn && branchBtn.dataset.branchSwitch) {
+      await switchBranchToNode(branchBtn.dataset.branchSwitch);
+      return;
+    }
+
+    const editBtn = e.target.closest("button[data-chat-edit]");
+    if (editBtn) {
+      const card = editBtn.closest(".msg.user");
+      if (card) openInlineUserEdit(card);
+      return;
+    }
+
+    const forkBtn = e.target.closest("button[data-chat-fork]");
+    if (forkBtn) {
+      const card = forkBtn.closest(".msg");
+      if (card?.dataset.msgId) {
+        await forkFromNode(card.dataset.msgId);
       }
       return;
     }
@@ -1450,16 +2271,19 @@ export function bindChatEvents() {
 
     const retryBtn = e.target.closest("button[data-chat-retry]");
     if (retryBtn) {
-      if (retryBtn.dataset.chatRetry === "compare") {
-        const cardBox = retryBtn.closest(".msg");
-        const turnIdx = Number(cardBox?.dataset.turnIndex ?? -1);
+      const cardBox = retryBtn.closest(".msg");
+      const msgId = cardBox?.dataset.msgId;
+      const parentId = cardBox?.dataset.parentId;
+      if (retryBtn.dataset.chatRetry === "compare" && msgId) {
         const side = retryBtn.dataset.compareSide || cardBox?.dataset.compareSide;
-        if (Number.isInteger(turnIdx) && turnIdx >= 0 && (side === "A" || side === "B")) {
-          await retryCompareSide(turnIdx, side, cardBox);
+        if (side === "A" || side === "B") {
+          await retryCompareSide(msgId, side, cardBox);
           return;
         }
       }
-      await regenerateLastTurn();
+      if (parentId) {
+        await regenerateUnderUserNode(parentId);
+      }
       return;
     }
 
@@ -1470,10 +2294,14 @@ export function bindChatEvents() {
       const raw = card?.dataset.rawText || card?.querySelector(".msg-body")?.textContent || "";
       const cleanPrompt = extractCleanPromptFromMessage(raw);
       if (!cleanPrompt) {
-        showToast({ message: t("chat.handoff_empty", "该回复没有可发送的提示词内容"), type: "info" });
+        showToast({
+          message: t("chat.handoff_empty", "该回复没有可发送的提示词内容"),
+          type: "info",
+        });
         return;
       }
-      const promptId = target === "image" ? "img-prompt" : target === "video" ? "vid-prompt" : "music-prompt";
+      const promptId =
+        target === "image" ? "img-prompt" : target === "video" ? "vid-prompt" : "music-prompt";
       const promptEl = $(promptId);
       if (promptEl) promptEl.value = cleanPrompt;
       hooks.switchView(target);
@@ -1482,10 +2310,14 @@ export function bindChatEvents() {
         target === "image"
           ? t("nav.image", "生图")
           : target === "video"
-          ? t("nav.video", "生视频")
-          : t("nav.music", "音乐");
+            ? t("nav.video", "生视频")
+            : t("nav.music", "音乐");
       showToast({
-        message: t("chat.handoff_ready", { target: targetName }, `已填入「${targetName}」提示词，可直接生成`),
+        message: t(
+          "chat.handoff_ready",
+          { target: targetName },
+          `已填入「${targetName}」提示词，可直接生成`
+        ),
         type: "ok",
         durationMs: 2400,
       });
@@ -1494,7 +2326,11 @@ export function bindChatEvents() {
 
     const regenBtn = e.target.closest("button[data-chat-regen]");
     if (regenBtn) {
-      await regenerateLastTurn();
+      const card = regenBtn.closest(".msg");
+      const parentId = card?.dataset.parentId;
+      if (parentId) {
+        await regenerateUnderUserNode(parentId);
+      }
     }
   });
 }

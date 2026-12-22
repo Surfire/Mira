@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::warn;
+use uuid::Uuid;
 
 pub fn validate_safe_job_id(job_id: &str) -> bool {
     !job_id.is_empty()
@@ -17,6 +18,10 @@ pub fn validate_safe_job_id(job_id: &str) -> bool {
         && job_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+pub fn validate_safe_chat_id(id: &str) -> bool {
+    validate_safe_job_id(id)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -287,6 +292,111 @@ pub struct OverviewLedgerBundle {
     pub today: OverviewTodayStats,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatSessionRecord {
+    pub id: String,
+    pub title: String,
+    pub system_prompt: String,
+    #[serde(default)]
+    pub active_leaf_id: Option<String>,
+    #[serde(default)]
+    pub model_a: Option<String>,
+    #[serde(default)]
+    pub model_b: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub message_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMessageRecord {
+    pub id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    pub role: String,
+    pub content: String,
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub metrics: Option<String>,
+    #[serde(default)]
+    pub compare_json: Option<String>,
+    #[serde(default)]
+    pub thumb_data: Option<String>,
+    #[serde(default)]
+    pub error_json: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatSessionWithMessages {
+    pub session: ChatSessionRecord,
+    pub messages: Vec<ChatMessageRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatSessionList {
+    pub sessions: Vec<ChatSessionRecord>,
+    pub total: i64,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChatMessageCreate {
+    pub id: Option<String>,
+    pub parent_id: Option<String>,
+    pub role: String,
+    pub content: String,
+    pub reasoning: Option<String>,
+    pub model: Option<String>,
+    pub metrics: Option<String>,
+    pub compare_json: Option<String>,
+    pub thumb_data: Option<String>,
+    pub error_json: Option<String>,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChatSessionCreate {
+    pub id: Option<String>,
+    pub title: String,
+    pub system_prompt: String,
+    pub active_leaf_id: Option<String>,
+    pub model_a: Option<String>,
+    pub model_b: Option<String>,
+    pub pinned: bool,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub messages: Vec<ChatMessageCreate>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChatSessionPatch {
+    pub title: Option<String>,
+    pub system_prompt: Option<String>,
+    pub active_leaf_id: Option<Option<String>>,
+    pub model_a: Option<Option<String>>,
+    pub model_b: Option<Option<String>>,
+    pub pinned: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChatMessagePatch {
+    pub content: Option<String>,
+    pub reasoning: Option<Option<String>>,
+    pub model: Option<Option<String>>,
+    pub metrics: Option<Option<String>>,
+    pub compare_json: Option<Option<String>>,
+    pub error_json: Option<Option<String>>,
+}
+
 enum LedgerCmd {
     UpsertJob(Box<JobRecord>),
     UpsertJobCommit(
@@ -296,6 +406,33 @@ enum LedgerCmd {
     UpsertWorkflow(Box<WorkflowRecord>),
     RecordTelemetry(TelemetrySample),
     DeleteJob(String, Option<tokio::sync::oneshot::Sender<()>>),
+    CreateChatSession(
+        Box<ChatSessionCreate>,
+        tokio::sync::oneshot::Sender<Result<ChatSessionWithMessages, String>>,
+    ),
+    UpdateChatSession(
+        String,
+        Box<ChatSessionPatch>,
+        tokio::sync::oneshot::Sender<Result<Option<ChatSessionRecord>, String>>,
+    ),
+    DeleteChatSession(String, tokio::sync::oneshot::Sender<Result<bool, String>>),
+    AppendChatMessage(
+        Box<ChatMessageRecord>,
+        bool,
+        tokio::sync::oneshot::Sender<Result<(ChatMessageRecord, ChatSessionRecord), String>>,
+    ),
+    UpdateChatMessage(
+        String,
+        String,
+        Box<ChatMessagePatch>,
+        tokio::sync::oneshot::Sender<Result<Option<ChatMessageRecord>, String>>,
+    ),
+    ForkChatSession(
+        String,
+        String,
+        Option<String>,
+        tokio::sync::oneshot::Sender<Result<Option<ChatSessionWithMessages>, String>>,
+    ),
     Flush(tokio::sync::oneshot::Sender<()>),
 }
 
@@ -364,6 +501,85 @@ impl Ledger {
                                 let _ = tx.send(());
                             }
                             r
+                        }
+                        LedgerCmd::CreateChatSession(req, ack) => {
+                            let r = create_chat_session_tx(&write_conn, *req);
+                            match r {
+                                Ok(val) => {
+                                    let _ = ack.send(Ok(val));
+                                    Ok(())
+                                }
+                                Err(err) => {
+                                    let _ = ack.send(Err(err.to_string()));
+                                    Err(err)
+                                }
+                            }
+                        }
+                        LedgerCmd::UpdateChatSession(id, patch, ack) => {
+                            let r = update_chat_session_tx(&write_conn, &id, *patch);
+                            match r {
+                                Ok(val) => {
+                                    let _ = ack.send(Ok(val));
+                                    Ok(())
+                                }
+                                Err(err) => {
+                                    let _ = ack.send(Err(err.to_string()));
+                                    Err(err)
+                                }
+                            }
+                        }
+                        LedgerCmd::DeleteChatSession(id, ack) => {
+                            let r = delete_chat_session_tx(&write_conn, &id);
+                            match r {
+                                Ok(deleted) => {
+                                    let _ = ack.send(Ok(deleted));
+                                    Ok(())
+                                }
+                                Err(err) => {
+                                    let _ = ack.send(Err(err.to_string()));
+                                    Err(err)
+                                }
+                            }
+                        }
+                        LedgerCmd::AppendChatMessage(msg, set_active_leaf, ack) => {
+                            let r = append_chat_message_tx(&write_conn, *msg, set_active_leaf);
+                            match r {
+                                Ok(val) => {
+                                    let _ = ack.send(Ok(val));
+                                    Ok(())
+                                }
+                                Err(err) => {
+                                    let _ = ack.send(Err(err.to_string()));
+                                    Err(err)
+                                }
+                            }
+                        }
+                        LedgerCmd::UpdateChatMessage(session_id, msg_id, patch, ack) => {
+                            let r =
+                                update_chat_message_tx(&write_conn, &session_id, &msg_id, *patch);
+                            match r {
+                                Ok(val) => {
+                                    let _ = ack.send(Ok(val));
+                                    Ok(())
+                                }
+                                Err(err) => {
+                                    let _ = ack.send(Err(err.to_string()));
+                                    Err(err)
+                                }
+                            }
+                        }
+                        LedgerCmd::ForkChatSession(session_id, node_id, title, ack) => {
+                            let r = fork_chat_session_tx(&write_conn, &session_id, &node_id, title);
+                            match r {
+                                Ok(val) => {
+                                    let _ = ack.send(Ok(val));
+                                    Ok(())
+                                }
+                                Err(err) => {
+                                    let _ = ack.send(Err(err.to_string()));
+                                    Err(err)
+                                }
+                            }
                         }
                         LedgerCmd::Flush(ack) => {
                             let r = write_conn
@@ -441,6 +657,137 @@ impl Ledger {
 
     pub fn record_telemetry_async(&self, sample: TelemetrySample) {
         let _ = self.tx.try_send(LedgerCmd::RecordTelemetry(sample));
+    }
+
+    pub async fn create_chat_session(
+        &self,
+        req: ChatSessionCreate,
+    ) -> Result<ChatSessionWithMessages> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(LedgerCmd::CreateChatSession(Box::new(req), ack_tx))
+            .await
+            .map_err(|_| anyhow::anyhow!("ledger writer channel closed"))?;
+        ack_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("ledger writer dropped chat session create ack"))?
+            .map_err(|msg| anyhow::anyhow!("{msg}"))
+    }
+
+    pub async fn update_chat_session(
+        &self,
+        id: &str,
+        patch: ChatSessionPatch,
+    ) -> Result<Option<ChatSessionRecord>> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(LedgerCmd::UpdateChatSession(
+                id.to_string(),
+                Box::new(patch),
+                ack_tx,
+            ))
+            .await
+            .map_err(|_| anyhow::anyhow!("ledger writer channel closed"))?;
+        ack_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("ledger writer dropped chat session update ack"))?
+            .map_err(|msg| anyhow::anyhow!("{msg}"))
+    }
+
+    pub async fn delete_chat_session(&self, id: &str) -> Result<bool> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(LedgerCmd::DeleteChatSession(id.to_string(), ack_tx))
+            .await
+            .map_err(|_| anyhow::anyhow!("ledger writer channel closed"))?;
+        ack_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("ledger writer dropped chat session delete ack"))?
+            .map_err(|msg| anyhow::anyhow!("{msg}"))
+    }
+
+    pub async fn append_chat_message(
+        &self,
+        msg: ChatMessageRecord,
+        set_active_leaf: bool,
+    ) -> Result<(ChatMessageRecord, ChatSessionRecord)> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(LedgerCmd::AppendChatMessage(
+                Box::new(msg),
+                set_active_leaf,
+                ack_tx,
+            ))
+            .await
+            .map_err(|_| anyhow::anyhow!("ledger writer channel closed"))?;
+        ack_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("ledger writer dropped chat message append ack"))?
+            .map_err(|msg| anyhow::anyhow!("{msg}"))
+    }
+
+    pub async fn update_chat_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        patch: ChatMessagePatch,
+    ) -> Result<Option<ChatMessageRecord>> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(LedgerCmd::UpdateChatMessage(
+                session_id.to_string(),
+                message_id.to_string(),
+                Box::new(patch),
+                ack_tx,
+            ))
+            .await
+            .map_err(|_| anyhow::anyhow!("ledger writer channel closed"))?;
+        ack_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("ledger writer dropped chat message update ack"))?
+            .map_err(|msg| anyhow::anyhow!("{msg}"))
+    }
+
+    pub async fn fork_chat_session(
+        &self,
+        session_id: &str,
+        node_id: &str,
+        title: Option<String>,
+    ) -> Result<Option<ChatSessionWithMessages>> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(LedgerCmd::ForkChatSession(
+                session_id.to_string(),
+                node_id.to_string(),
+                title,
+                ack_tx,
+            ))
+            .await
+            .map_err(|_| anyhow::anyhow!("ledger writer channel closed"))?;
+        ack_rx
+            .await
+            .map_err(|_| anyhow::anyhow!("ledger writer dropped chat session fork ack"))?
+            .map_err(|msg| anyhow::anyhow!("{msg}"))
+    }
+
+    pub fn list_chat_sessions(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<ChatSessionList> {
+        let conn = self.read_conn.lock();
+        query_list_chat_sessions(&conn, query, limit, offset)
+    }
+
+    pub fn get_chat_session(&self, id: &str) -> Result<Option<ChatSessionWithMessages>> {
+        let conn = self.read_conn.lock();
+        query_get_chat_session(&conn, id)
+    }
+
+    pub fn export_all_chat_sessions(&self) -> Result<Vec<ChatSessionWithMessages>> {
+        let conn = self.read_conn.lock();
+        query_export_all_chat_sessions(&conn)
     }
 
     pub fn list_jobs(&self, limit: usize, modality: Option<&str>) -> Result<Vec<JobRecord>> {
@@ -1115,7 +1462,47 @@ fn init_schema(conn: &Connection) -> Result<()> {
              power_w REAL
          );
          CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry_samples(ts DESC);
-         CREATE INDEX IF NOT EXISTS idx_telemetry_node_id ON telemetry_samples(node, id DESC);",
+         CREATE INDEX IF NOT EXISTS idx_telemetry_node_id ON telemetry_samples(node, id DESC);
+
+         CREATE TABLE IF NOT EXISTS chat_sessions (
+             id TEXT PRIMARY KEY,
+             title TEXT NOT NULL DEFAULT '',
+             system_prompt TEXT NOT NULL DEFAULT '',
+             active_leaf_id TEXT,
+             model_a TEXT,
+             model_b TEXT,
+             pinned INTEGER NOT NULL DEFAULT 0,
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_chat_sessions_pinned_updated
+             ON chat_sessions(pinned DESC, updated_at DESC);
+
+         CREATE TABLE IF NOT EXISTS chat_messages (
+             id TEXT PRIMARY KEY,
+             session_id TEXT NOT NULL,
+             parent_id TEXT,
+             role TEXT NOT NULL,
+             content TEXT NOT NULL DEFAULT '',
+             reasoning TEXT,
+             model TEXT,
+             metrics TEXT,
+             compare_json TEXT,
+             thumb_data TEXT,
+             error_json TEXT,
+             created_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_chat_messages_session_created
+             ON chat_messages(session_id, created_at ASC);
+         CREATE INDEX IF NOT EXISTS idx_chat_messages_parent
+             ON chat_messages(session_id, parent_id);
+
+         CREATE VIRTUAL TABLE IF NOT EXISTS chat_messages_fts USING fts5(
+             content,
+             reasoning,
+             message_id UNINDEXED,
+             session_id UNINDEXED
+         );",
     )?;
     ensure_jobs_columns(conn)?;
     Ok(())
@@ -1279,6 +1666,715 @@ fn prune_telemetry_and_checkpoint(conn: &Connection) -> Result<()> {
         .execute(params![cutoff])?;
     conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
     Ok(())
+}
+
+/// Walk from root down to `active_leaf_id` (or the latest message if `active_leaf_id` is absent).
+/// Guards against cycles so malformed trees never loop indefinitely.
+pub fn active_branch_messages<'a>(
+    messages: &'a [ChatMessageRecord],
+    active_leaf_id: Option<&str>,
+) -> Vec<&'a ChatMessageRecord> {
+    if messages.is_empty() {
+        return Vec::new();
+    }
+    let by_id: HashMap<&str, &'a ChatMessageRecord> =
+        messages.iter().map(|m| (m.id.as_str(), m)).collect();
+    let start = active_leaf_id
+        .and_then(|id| by_id.get(id).copied())
+        .or_else(|| messages.last());
+    let Some(mut cur) = start else {
+        return Vec::new();
+    };
+    let mut chain = Vec::new();
+    let mut visited = HashSet::new();
+    while visited.insert(cur.id.as_str()) {
+        chain.push(cur);
+        match cur
+            .parent_id
+            .as_deref()
+            .and_then(|pid| by_id.get(pid).copied())
+        {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    chain.reverse();
+    chain
+}
+
+fn build_fts_query(raw: &str) -> Option<String> {
+    let terms: Vec<String> = raw
+        .split_whitespace()
+        .filter_map(|tok| {
+            let cleaned: String = tok.chars().filter(|&c| c != '"' && c != '\0').collect();
+            let trimmed = cleaned.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(format!("\"{trimmed}\"*"))
+            }
+        })
+        .collect();
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" AND "))
+    }
+}
+
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('%');
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('%');
+    out
+}
+
+fn read_chat_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSessionRecord> {
+    Ok(ChatSessionRecord {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        system_prompt: row.get(2)?,
+        active_leaf_id: row.get(3)?,
+        model_a: row.get(4)?,
+        model_b: row.get(5)?,
+        pinned: row.get::<_, i64>(6)? != 0,
+        created_at: row.get(7)?,
+        updated_at: row.get(8)?,
+        message_count: row.get(9)?,
+    })
+}
+
+fn read_chat_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessageRecord> {
+    Ok(ChatMessageRecord {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        parent_id: row.get(2)?,
+        role: row.get(3)?,
+        content: row.get(4)?,
+        reasoning: row.get(5)?,
+        model: row.get(6)?,
+        metrics: row.get(7)?,
+        compare_json: row.get(8)?,
+        thumb_data: row.get(9)?,
+        error_json: row.get(10)?,
+        created_at: row.get(11)?,
+    })
+}
+
+fn fetch_chat_session_meta(conn: &Connection, id: &str) -> Result<Option<ChatSessionRecord>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.id, s.title, s.system_prompt, s.active_leaf_id, s.model_a, s.model_b,
+                s.pinned, s.created_at, s.updated_at,
+                (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id)
+         FROM chat_sessions s
+         WHERE s.id = ?1",
+    )?;
+    Ok(stmt
+        .query_row(params![id], read_chat_session_row)
+        .optional()?)
+}
+
+fn fetch_chat_messages(conn: &Connection, session_id: &str) -> Result<Vec<ChatMessageRecord>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, session_id, parent_id, role, content, reasoning, model, metrics,
+                compare_json, thumb_data, error_json, created_at
+         FROM chat_messages
+         WHERE session_id = ?1
+         ORDER BY created_at ASC, rowid ASC",
+    )?;
+    let rows = stmt.query_map(params![session_id], read_chat_message_row)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn query_get_chat_session(conn: &Connection, id: &str) -> Result<Option<ChatSessionWithMessages>> {
+    let Some(session) = fetch_chat_session_meta(conn, id)? else {
+        return Ok(None);
+    };
+    let messages = fetch_chat_messages(conn, id)?;
+    Ok(Some(ChatSessionWithMessages { session, messages }))
+}
+
+fn query_list_chat_sessions(
+    conn: &Connection,
+    query: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> Result<ChatSessionList> {
+    let limit = limit.clamp(1, 200);
+    let q_trimmed = query.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(q) = q_trimmed {
+        let like = escape_like_pattern(q);
+        let fts_opt = build_fts_query(q);
+        let (total, sessions) = if let Some(fts) = fts_opt {
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(*)
+                 FROM chat_sessions s
+                 WHERE s.title LIKE ?1 ESCAPE '\\'
+                    OR s.id IN (SELECT session_id FROM chat_messages_fts WHERE chat_messages_fts MATCH ?2)
+                    OR EXISTS (
+                        SELECT 1 FROM chat_messages m
+                        WHERE m.session_id = s.id
+                          AND (m.content LIKE ?1 ESCAPE '\\' OR COALESCE(m.reasoning, '') LIKE ?1 ESCAPE '\\')
+                    )",
+                params![like, fts],
+                |r| r.get(0),
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT s.id, s.title, s.system_prompt, s.active_leaf_id, s.model_a, s.model_b,
+                        s.pinned, s.created_at, s.updated_at,
+                        (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id)
+                 FROM chat_sessions s
+                 WHERE s.title LIKE ?1 ESCAPE '\\'
+                    OR s.id IN (SELECT session_id FROM chat_messages_fts WHERE chat_messages_fts MATCH ?2)
+                    OR EXISTS (
+                        SELECT 1 FROM chat_messages m
+                        WHERE m.session_id = s.id
+                          AND (m.content LIKE ?1 ESCAPE '\\' OR COALESCE(m.reasoning, '') LIKE ?1 ESCAPE '\\')
+                    )
+                 ORDER BY s.pinned DESC, s.updated_at DESC
+                 LIMIT ?3 OFFSET ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![like, fts, limit as i64, offset as i64],
+                read_chat_session_row,
+            )?;
+            let mut items = Vec::new();
+            for r in rows {
+                items.push(r?);
+            }
+            (total, items)
+        } else {
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(*)
+                 FROM chat_sessions s
+                 WHERE s.title LIKE ?1 ESCAPE '\\'",
+                params![like],
+                |r| r.get(0),
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT s.id, s.title, s.system_prompt, s.active_leaf_id, s.model_a, s.model_b,
+                        s.pinned, s.created_at, s.updated_at,
+                        (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id)
+                 FROM chat_sessions s
+                 WHERE s.title LIKE ?1 ESCAPE '\\'
+                 ORDER BY s.pinned DESC, s.updated_at DESC
+                 LIMIT ?2 OFFSET ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![like, limit as i64, offset as i64],
+                read_chat_session_row,
+            )?;
+            let mut items = Vec::new();
+            for r in rows {
+                items.push(r?);
+            }
+            (total, items)
+        };
+        Ok(ChatSessionList {
+            sessions,
+            total,
+            limit,
+            offset,
+        })
+    } else {
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM chat_sessions", [], |r| r.get(0))?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT s.id, s.title, s.system_prompt, s.active_leaf_id, s.model_a, s.model_b,
+                    s.pinned, s.created_at, s.updated_at,
+                    (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id)
+             FROM chat_sessions s
+             ORDER BY s.pinned DESC, s.updated_at DESC
+             LIMIT ?1 OFFSET ?2",
+        )?;
+        let rows = stmt.query_map(params![limit as i64, offset as i64], read_chat_session_row)?;
+        let mut sessions = Vec::new();
+        for r in rows {
+            sessions.push(r?);
+        }
+        Ok(ChatSessionList {
+            sessions,
+            total,
+            limit,
+            offset,
+        })
+    }
+}
+
+fn query_export_all_chat_sessions(conn: &Connection) -> Result<Vec<ChatSessionWithMessages>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, s.title, s.system_prompt, s.active_leaf_id, s.model_a, s.model_b,
+                s.pinned, s.created_at, s.updated_at,
+                (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id)
+         FROM chat_sessions s
+         ORDER BY s.pinned DESC, s.updated_at DESC",
+    )?;
+    let rows = stmt.query_map([], read_chat_session_row)?;
+    let mut sessions = Vec::new();
+    for r in rows {
+        let session = r?;
+        let messages = fetch_chat_messages(conn, &session.id)?;
+        sessions.push(ChatSessionWithMessages { session, messages });
+    }
+    Ok(sessions)
+}
+
+fn insert_chat_message_row(conn: &Connection, msg: &ChatMessageRecord) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO chat_messages (
+            id, session_id, parent_id, role, content, reasoning, model, metrics,
+            compare_json, thumb_data, error_json, created_at
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+    )?
+    .execute(params![
+        msg.id,
+        msg.session_id,
+        msg.parent_id,
+        msg.role,
+        msg.content,
+        msg.reasoning,
+        msg.model,
+        msg.metrics,
+        msg.compare_json,
+        msg.thumb_data,
+        msg.error_json,
+        msg.created_at,
+    ])?;
+    conn.prepare_cached(
+        "INSERT INTO chat_messages_fts (content, reasoning, message_id, session_id)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![
+        msg.content,
+        msg.reasoning.as_deref().unwrap_or(""),
+        msg.id,
+        msg.session_id,
+    ])?;
+    Ok(())
+}
+
+fn create_chat_session_tx(
+    conn: &Connection,
+    req: ChatSessionCreate,
+) -> Result<ChatSessionWithMessages> {
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let session_id = req
+        .id
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("chat_{}", Uuid::new_v4().simple()));
+    let created_at = req.created_at.unwrap_or_else(|| now.clone());
+    let updated_at = req.updated_at.unwrap_or_else(|| created_at.clone());
+
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO chat_sessions (
+            id, title, system_prompt, active_leaf_id, model_a, model_b, pinned, created_at, updated_at
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            session_id,
+            req.title,
+            req.system_prompt,
+            req.active_leaf_id,
+            req.model_a,
+            req.model_b,
+            if req.pinned { 1i64 } else { 0i64 },
+            created_at,
+            updated_at,
+        ],
+    )?;
+
+    // Build message nodes: if explicit parent_id is absent on all messages after the first,
+    // chain them linearly so legacy localStorage imports form a clean root-to-leaf path.
+    let has_any_parent = req.messages.iter().any(|m| m.parent_id.is_some());
+    let mut inserted_messages = Vec::with_capacity(req.messages.len());
+    let mut prev_id: Option<String> = None;
+    let mut id_map: HashMap<String, String> = HashMap::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for (idx, m) in req.messages.into_iter().enumerate() {
+        let orig_id = m.id.clone();
+        let msg_id = match m.id {
+            Some(id) if validate_safe_chat_id(&id) && !seen_ids.contains(&id) => id,
+            _ => format!("msg_{}", Uuid::new_v4().simple()),
+        };
+        seen_ids.insert(msg_id.clone());
+        if let Some(orig) = orig_id {
+            id_map.insert(orig, msg_id.clone());
+        }
+
+        let parent_id = if has_any_parent {
+            m.parent_id.and_then(|pid| {
+                let mapped = id_map.get(&pid).cloned().unwrap_or(pid);
+                if seen_ids.contains(&mapped) {
+                    Some(mapped)
+                } else {
+                    None
+                }
+            })
+        } else if idx == 0 {
+            None
+        } else {
+            prev_id.clone()
+        };
+
+        let msg_created = m.created_at.unwrap_or_else(|| {
+            // Preserve deterministic ordering across imported messages
+            (Utc::now() + chrono::Duration::milliseconds(idx as i64))
+                .to_rfc3339_opts(SecondsFormat::Millis, true)
+        });
+
+        let rec = ChatMessageRecord {
+            id: msg_id.clone(),
+            session_id: session_id.clone(),
+            parent_id,
+            role: m.role,
+            content: m.content,
+            reasoning: m.reasoning,
+            model: m.model,
+            metrics: m.metrics,
+            compare_json: m.compare_json,
+            thumb_data: m.thumb_data,
+            error_json: m.error_json,
+            created_at: msg_created,
+        };
+        insert_chat_message_row(&tx, &rec)?;
+        prev_id = Some(msg_id);
+        inserted_messages.push(rec);
+    }
+
+    let resolved_leaf = req
+        .active_leaf_id
+        .and_then(|lid| {
+            let mapped = id_map.get(&lid).cloned().unwrap_or(lid);
+            if seen_ids.contains(&mapped) {
+                Some(mapped)
+            } else {
+                None
+            }
+        })
+        .or_else(|| inserted_messages.last().map(|m| m.id.clone()));
+
+    if resolved_leaf.is_some() {
+        tx.execute(
+            "UPDATE chat_sessions SET active_leaf_id = ?1 WHERE id = ?2",
+            params![resolved_leaf, session_id],
+        )?;
+    }
+
+    tx.commit()?;
+
+    let session = fetch_chat_session_meta(conn, &session_id)?
+        .ok_or_else(|| anyhow::anyhow!("created chat session missing"))?;
+    Ok(ChatSessionWithMessages {
+        session,
+        messages: inserted_messages,
+    })
+}
+
+fn update_chat_session_tx(
+    conn: &Connection,
+    id: &str,
+    patch: ChatSessionPatch,
+) -> Result<Option<ChatSessionRecord>> {
+    let tx = conn.unchecked_transaction()?;
+    let Some(mut cur) = fetch_chat_session_meta(&tx, id)? else {
+        return Ok(None);
+    };
+
+    if let Some(ref leaf_opt) = patch.active_leaf_id
+        && let Some(leaf_id) = leaf_opt
+    {
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM chat_messages WHERE id = ?1 AND session_id = ?2",
+                params![leaf_id, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            anyhow::bail!("active_leaf_id '{leaf_id}' does not belong to session '{id}'");
+        }
+    }
+
+    if let Some(title) = patch.title {
+        cur.title = title;
+    }
+    if let Some(system_prompt) = patch.system_prompt {
+        cur.system_prompt = system_prompt;
+    }
+    if let Some(active_leaf_id) = patch.active_leaf_id {
+        cur.active_leaf_id = active_leaf_id;
+    }
+    if let Some(model_a) = patch.model_a {
+        cur.model_a = model_a;
+    }
+    if let Some(model_b) = patch.model_b {
+        cur.model_b = model_b;
+    }
+    if let Some(pinned) = patch.pinned {
+        cur.pinned = pinned;
+    }
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    cur.updated_at = now;
+
+    tx.execute(
+        "UPDATE chat_sessions
+         SET title = ?1, system_prompt = ?2, active_leaf_id = ?3,
+             model_a = ?4, model_b = ?5, pinned = ?6, updated_at = ?7
+         WHERE id = ?8",
+        params![
+            cur.title,
+            cur.system_prompt,
+            cur.active_leaf_id,
+            cur.model_a,
+            cur.model_b,
+            if cur.pinned { 1i64 } else { 0i64 },
+            cur.updated_at,
+            id,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(Some(cur))
+}
+
+fn delete_chat_session_tx(conn: &Connection, id: &str) -> Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM chat_messages_fts WHERE session_id = ?1",
+        params![id],
+    )?;
+    tx.execute(
+        "DELETE FROM chat_messages WHERE session_id = ?1",
+        params![id],
+    )?;
+    let deleted = tx.execute("DELETE FROM chat_sessions WHERE id = ?1", params![id])?;
+    tx.commit()?;
+    Ok(deleted > 0)
+}
+
+fn append_chat_message_tx(
+    conn: &Connection,
+    mut msg: ChatMessageRecord,
+    set_active_leaf: bool,
+) -> Result<(ChatMessageRecord, ChatSessionRecord)> {
+    let tx = conn.unchecked_transaction()?;
+    let Some(mut session) = fetch_chat_session_meta(&tx, &msg.session_id)? else {
+        anyhow::bail!("session_not_found: {}", msg.session_id);
+    };
+
+    if let Some(ref pid) = msg.parent_id {
+        let parent_exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM chat_messages WHERE id = ?1 AND session_id = ?2",
+                params![pid, msg.session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if parent_exists.is_none() {
+            anyhow::bail!(
+                "invalid_parent_id: parent '{pid}' not found in session '{}'",
+                msg.session_id
+            );
+        }
+    }
+
+    if msg.id.is_empty() {
+        msg.id = format!("msg_{}", Uuid::new_v4().simple());
+    }
+    if msg.created_at.is_empty() {
+        msg.created_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    }
+
+    insert_chat_message_row(&tx, &msg)?;
+
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    session.updated_at = now.clone();
+    if set_active_leaf {
+        session.active_leaf_id = Some(msg.id.clone());
+    }
+    tx.execute(
+        "UPDATE chat_sessions SET active_leaf_id = ?1, updated_at = ?2 WHERE id = ?3",
+        params![session.active_leaf_id, now, msg.session_id],
+    )?;
+    tx.commit()?;
+
+    session.message_count += 1;
+    Ok((msg, session))
+}
+
+fn update_chat_message_tx(
+    conn: &Connection,
+    session_id: &str,
+    message_id: &str,
+    patch: ChatMessagePatch,
+) -> Result<Option<ChatMessageRecord>> {
+    let tx = conn.unchecked_transaction()?;
+    let cur: Option<ChatMessageRecord> = tx
+        .query_row(
+            "SELECT id, session_id, parent_id, role, content, reasoning, model, metrics,
+                    compare_json, thumb_data, error_json, created_at
+             FROM chat_messages
+             WHERE id = ?1 AND session_id = ?2",
+            params![message_id, session_id],
+            read_chat_message_row,
+        )
+        .optional()?;
+    let Some(mut msg) = cur else {
+        return Ok(None);
+    };
+
+    if let Some(content) = patch.content {
+        msg.content = content;
+    }
+    if let Some(reasoning) = patch.reasoning {
+        msg.reasoning = reasoning;
+    }
+    if let Some(model) = patch.model {
+        msg.model = model;
+    }
+    if let Some(metrics) = patch.metrics {
+        msg.metrics = metrics;
+    }
+    if let Some(compare_json) = patch.compare_json {
+        msg.compare_json = compare_json;
+    }
+    if let Some(error_json) = patch.error_json {
+        msg.error_json = error_json;
+    }
+
+    tx.execute(
+        "UPDATE chat_messages
+         SET content = ?1, reasoning = ?2, model = ?3, metrics = ?4, compare_json = ?5, error_json = ?6
+         WHERE id = ?7 AND session_id = ?8",
+        params![
+            msg.content,
+            msg.reasoning,
+            msg.model,
+            msg.metrics,
+            msg.compare_json,
+            msg.error_json,
+            message_id,
+            session_id,
+        ],
+    )?;
+    tx.execute(
+        "DELETE FROM chat_messages_fts WHERE message_id = ?1 AND session_id = ?2",
+        params![message_id, session_id],
+    )?;
+    tx.execute(
+        "INSERT INTO chat_messages_fts (content, reasoning, message_id, session_id)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            msg.content,
+            msg.reasoning.as_deref().unwrap_or(""),
+            message_id,
+            session_id,
+        ],
+    )?;
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    tx.execute(
+        "UPDATE chat_sessions SET updated_at = ?1 WHERE id = ?2",
+        params![now, session_id],
+    )?;
+    tx.commit()?;
+    Ok(Some(msg))
+}
+
+fn fork_chat_session_tx(
+    conn: &Connection,
+    source_session_id: &str,
+    node_id: &str,
+    title: Option<String>,
+) -> Result<Option<ChatSessionWithMessages>> {
+    let tx = conn.unchecked_transaction()?;
+    let Some(source) = fetch_chat_session_meta(&tx, source_session_id)? else {
+        return Ok(None);
+    };
+    let all_messages = fetch_chat_messages(&tx, source_session_id)?;
+    if !all_messages.iter().any(|m| m.id == node_id) {
+        anyhow::bail!(
+            "node_not_found: node '{node_id}' not found in session '{source_session_id}'"
+        );
+    }
+
+    let path = active_branch_messages(&all_messages, Some(node_id));
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let new_session_id = format!("chat_{}", Uuid::new_v4().simple());
+    let new_title = title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if source.title.trim().is_empty() {
+                "Forked Chat".to_string()
+            } else {
+                format!("{} (Fork)", source.title.trim())
+            }
+        });
+
+    tx.execute(
+        "INSERT INTO chat_sessions (
+            id, title, system_prompt, active_leaf_id, model_a, model_b, pinned, created_at, updated_at
+         ) VALUES (?1,?2,?3,NULL,?4,?5,0,?6,?6)",
+        params![
+            new_session_id,
+            new_title,
+            source.system_prompt,
+            source.model_a,
+            source.model_b,
+            now,
+        ],
+    )?;
+
+    let mut cloned_messages = Vec::with_capacity(path.len());
+    let mut prev_id: Option<String> = None;
+    for (idx, orig) in path.into_iter().enumerate() {
+        let new_msg_id = format!("msg_{}", Uuid::new_v4().simple());
+        let cloned = ChatMessageRecord {
+            id: new_msg_id.clone(),
+            session_id: new_session_id.clone(),
+            parent_id: prev_id.clone(),
+            role: orig.role.clone(),
+            content: orig.content.clone(),
+            reasoning: orig.reasoning.clone(),
+            model: orig.model.clone(),
+            metrics: orig.metrics.clone(),
+            compare_json: orig.compare_json.clone(),
+            thumb_data: orig.thumb_data.clone(),
+            error_json: orig.error_json.clone(),
+            created_at: (Utc::now() + chrono::Duration::milliseconds(idx as i64))
+                .to_rfc3339_opts(SecondsFormat::Millis, true),
+        };
+        insert_chat_message_row(&tx, &cloned)?;
+        prev_id = Some(new_msg_id);
+        cloned_messages.push(cloned);
+    }
+
+    let leaf_id = cloned_messages.last().map(|m| m.id.clone());
+    tx.execute(
+        "UPDATE chat_sessions SET active_leaf_id = ?1 WHERE id = ?2",
+        params![leaf_id, new_session_id],
+    )?;
+    tx.commit()?;
+
+    let new_session = fetch_chat_session_meta(conn, &new_session_id)?
+        .ok_or_else(|| anyhow::anyhow!("forked chat session missing"))?;
+    Ok(Some(ChatSessionWithMessages {
+        session: new_session,
+        messages: cloned_messages,
+    }))
 }
 
 #[cfg(test)]
@@ -2731,6 +3827,190 @@ mod tests {
         assert_eq!(succeeded_images.len(), 2);
         assert!(succeeded_images.iter().all(|j| j.status == "succeeded"));
 
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+    }
+
+    #[tokio::test]
+    async fn chat_tree_branching_fork_and_fts_search() {
+        let tmp = std::env::temp_dir().join(format!("mira_chat_tree_{}.db", uuid::Uuid::new_v4()));
+        let ledger = Ledger::open(&tmp).expect("open ledger");
+
+        // Create session with system prompt
+        let created = ledger
+            .create_chat_session(ChatSessionCreate {
+                title: "Quantum Discussion".into(),
+                system_prompt: "You are a physics tutor.".into(),
+                model_a: Some("qwen-35b".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("create session");
+        let sid = created.session.id.clone();
+
+        // Root user turn -> assistant branch A -> follow-up user turn -> assistant A2
+        let (u1, _) = ledger
+            .append_chat_message(
+                ChatMessageRecord {
+                    id: "u1".into(),
+                    session_id: sid.clone(),
+                    parent_id: None,
+                    role: "user".into(),
+                    content: "Explain entanglement simply".into(),
+                    reasoning: None,
+                    model: None,
+                    metrics: None,
+                    compare_json: None,
+                    thumb_data: None,
+                    error_json: None,
+                    created_at: "2026-06-15T10:00:01.000Z".into(),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        let (a1, _) = ledger
+            .append_chat_message(
+                ChatMessageRecord {
+                    id: "a1".into(),
+                    session_id: sid.clone(),
+                    parent_id: Some(u1.id.clone()),
+                    role: "assistant".into(),
+                    content: "Version 1: correlated particles".into(),
+                    reasoning: Some("Think about Bell pairs".into()),
+                    model: Some("qwen-35b".into()),
+                    metrics: Some("TTFT 120 ms".into()),
+                    compare_json: None,
+                    thumb_data: None,
+                    error_json: None,
+                    created_at: "2026-06-15T10:00:02.000Z".into(),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        let (u2, _) = ledger
+            .append_chat_message(
+                ChatMessageRecord {
+                    id: "u2".into(),
+                    session_id: sid.clone(),
+                    parent_id: Some(a1.id.clone()),
+                    role: "user".into(),
+                    content: "Give an analogy".into(),
+                    reasoning: None,
+                    model: None,
+                    metrics: None,
+                    compare_json: None,
+                    thumb_data: None,
+                    error_json: None,
+                    created_at: "2026-06-15T10:00:03.000Z".into(),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+
+        // Regenerate a1 -> sibling a1_v2 under u1 without modifying u2
+        let (a1_v2, sess_after_v2) = ledger
+            .append_chat_message(
+                ChatMessageRecord {
+                    id: "a1_v2".into(),
+                    session_id: sid.clone(),
+                    parent_id: Some(u1.id.clone()),
+                    role: "assistant".into(),
+                    content: "Version 2: magic dice analogy".into(),
+                    reasoning: None,
+                    model: Some("qwen-35b".into()),
+                    metrics: None,
+                    compare_json: None,
+                    thumb_data: None,
+                    error_json: None,
+                    created_at: "2026-06-15T10:00:04.000Z".into(),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sess_after_v2.active_leaf_id.as_deref(),
+            Some(a1_v2.id.as_str())
+        );
+
+        let full = ledger.get_chat_session(&sid).unwrap().unwrap();
+        assert_eq!(full.messages.len(), 4);
+        let active_v2 =
+            active_branch_messages(&full.messages, full.session.active_leaf_id.as_deref());
+        assert_eq!(
+            active_v2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["u1", "a1_v2"]
+        );
+
+        // Switching active leaf back to u2 restores original branch [u1, a1, u2]
+        let updated = ledger
+            .update_chat_session(
+                &sid,
+                ChatSessionPatch {
+                    active_leaf_id: Some(Some(u2.id.clone())),
+                    pinned: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(updated.pinned);
+        let active_v1 = active_branch_messages(&full.messages, updated.active_leaf_id.as_deref());
+        assert_eq!(
+            active_v1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["u1", "a1", "u2"]
+        );
+
+        // Fork up to a1 -> independent session with only [u1, a1]
+        let forked = ledger
+            .fork_chat_session(&sid, &a1.id, Some("Forked Physics".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(forked.session.id, sid);
+        assert_eq!(forked.session.title, "Forked Physics");
+        assert_eq!(forked.session.system_prompt, "You are a physics tutor.");
+        assert_eq!(forked.messages.len(), 2);
+        assert_eq!(forked.messages[0].content, "Explain entanglement simply");
+        assert_eq!(
+            forked.messages[1].content,
+            "Version 1: correlated particles"
+        );
+        assert_eq!(
+            forked.messages[1].parent_id.as_deref(),
+            Some(forked.messages[0].id.as_str())
+        );
+
+        // FTS5 search matches message content, reasoning, and title safely
+        let hit_content = ledger
+            .list_chat_sessions(Some("magic dice"), 20, 0)
+            .unwrap();
+        assert_eq!(hit_content.total, 1);
+        assert_eq!(hit_content.sessions[0].id, sid);
+
+        let hit_reasoning = ledger
+            .list_chat_sessions(Some("Bell pairs"), 20, 0)
+            .unwrap();
+        assert_eq!(hit_reasoning.total, 2); // original + fork
+
+        let hit_punct = ledger
+            .list_chat_sessions(Some("C++ \"unclosed-quote"), 20, 0)
+            .unwrap();
+        assert_eq!(hit_punct.total, 0);
+
+        // Delete session removes both session and FTS rows
+        assert!(ledger.delete_chat_session(&sid).await.unwrap());
+        let after_del = ledger
+            .list_chat_sessions(Some("magic dice"), 20, 0)
+            .unwrap();
+        assert_eq!(after_del.total, 0);
+
+        ledger.shutdown().await;
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
         let _ = std::fs::remove_file(tmp.with_extension("db-shm"));

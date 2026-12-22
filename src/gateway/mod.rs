@@ -1,4 +1,5 @@
 mod api_catalog;
+mod api_chats;
 mod api_media;
 mod api_models;
 mod api_nodes;
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use tracing::info;
 use uuid::Uuid;
 
@@ -222,6 +223,27 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/telemetry/stream", get(api_system::api_telemetry_stream))
         .route("/ledger/summary", get(api_system::api_ledger_summary))
+        .route(
+            "/chats",
+            get(api_chats::api_list_chats).post(api_chats::api_create_chat),
+        )
+        .route("/chats/export", get(api_chats::api_export_all_chats))
+        .route(
+            "/chats/{id}",
+            get(api_chats::api_get_chat)
+                .patch(api_chats::api_update_chat)
+                .delete(api_chats::api_delete_chat),
+        )
+        .route(
+            "/chats/{id}/messages",
+            post(api_chats::api_append_chat_message),
+        )
+        .route(
+            "/chats/{id}/messages/{msg_id}",
+            patch(api_chats::api_update_chat_message),
+        )
+        .route("/chats/{id}/fork", post(api_chats::api_fork_chat))
+        .route("/chats/{id}/export", get(api_chats::api_export_chat))
         .route(
             "/artifacts/{job_id}/{filename}",
             get(artifacts::api_serve_artifact),
@@ -6604,6 +6626,194 @@ mod tests {
 
         srv.abort();
         splash_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn api_chats_crud_branching_fork_search_and_export() {
+        let dir = std::env::temp_dir().join(format!("mira-chats-api-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+        let cfg = MiraConfig::default();
+        let state = make_test_state(&dir, cfg.clone(), cfg_path, None);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+        let key = cfg.server.api_key.clone();
+
+        // 1) Auth check
+        let unauth = client
+            .get(format!("{base}/api/chats"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2) Create / import a session with linear messages
+        let create_resp = client
+            .post(format!("{base}/api/chats"))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "title": "Rust Async Guide",
+                "system_prompt": "Be concise.",
+                "model_a": "qwen-35b",
+                "messages": [
+                    { "role": "user", "content": "How does Tokio work?" },
+                    { "role": "assistant", "content": "Tokio is a work-stealing async runtime.", "model": "qwen-35b" }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created: serde_json::Value = create_resp.json().await.unwrap();
+        let sid = created["session"]["id"].as_str().unwrap().to_string();
+        let u1_id = created["messages"][0]["id"].as_str().unwrap().to_string();
+        let a1_id = created["messages"][1]["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            created["messages"][1]["parent_id"].as_str(),
+            Some(u1_id.as_str())
+        );
+
+        // 3) Append sibling assistant turn under u1 (per-turn regenerate)
+        let append_resp = client
+            .post(format!("{base}/api/chats/{sid}/messages"))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "parent_id": u1_id,
+                "role": "assistant",
+                "content": "Tokio schedules Rust futures on a multi-threaded executor.",
+                "model": "qwen-35b"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(append_resp.status(), StatusCode::CREATED);
+        let appended: serde_json::Value = append_resp.json().await.unwrap();
+        let a1_v2_id = appended["message"]["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            appended["session"]["active_leaf_id"].as_str(),
+            Some(a1_v2_id.as_str())
+        );
+
+        // 4) Invalid parent_id returns 400
+        let bad_parent = client
+            .post(format!("{base}/api/chats/{sid}/messages"))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "parent_id": "nonexistent_parent",
+                "role": "assistant",
+                "content": "nope"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_parent.status(), StatusCode::BAD_REQUEST);
+
+        // 5) PATCH session metadata and switch active_leaf_id back to a1_id
+        let patch_resp = client
+            .patch(format!("{base}/api/chats/{sid}"))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({
+                "pinned": true,
+                "active_leaf_id": a1_id
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let patched: serde_json::Value = patch_resp.json().await.unwrap();
+        assert_eq!(patched["session"]["pinned"], true);
+        assert_eq!(
+            patched["session"]["active_leaf_id"].as_str(),
+            Some(a1_id.as_str())
+        );
+
+        // 6) Search via GET /api/chats?q=...
+        let search_json: serde_json::Value = client
+            .get(format!("{base}/api/chats?q=work-stealing"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(search_json["total"], 1);
+        assert_eq!(
+            search_json["sessions"][0]["id"].as_str(),
+            Some(sid.as_str())
+        );
+
+        // 7) Fork up to a1_v2_id
+        let fork_resp = client
+            .post(format!("{base}/api/chats/{sid}/fork"))
+            .bearer_auth(&key)
+            .json(&serde_json::json!({ "node_id": a1_v2_id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fork_resp.status(), StatusCode::CREATED);
+        let forked: serde_json::Value = fork_resp.json().await.unwrap();
+        let forked_id = forked["session"]["id"].as_str().unwrap().to_string();
+        assert_ne!(forked_id, sid);
+        assert_eq!(forked["messages"].as_array().unwrap().len(), 2);
+
+        // 8) Export single session as json, md, txt; invalid format -> 400
+        for fmt in ["json", "md", "txt"] {
+            let exp = client
+                .get(format!("{base}/api/chats/{sid}/export?format={fmt}"))
+                .bearer_auth(&key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(exp.status(), StatusCode::OK, "format={fmt}");
+            let body = exp.text().await.unwrap();
+            assert!(body.contains("Rust Async Guide"), "format={fmt}");
+        }
+        let bad_fmt = client
+            .get(format!("{base}/api/chats/{sid}/export?format=pdf"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_fmt.status(), StatusCode::BAD_REQUEST);
+
+        // 9) Workspace export returns both sessions
+        let all_exp: serde_json::Value = client
+            .get(format!("{base}/api/chats/export"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(all_exp["sessions"].as_array().unwrap().len(), 2);
+
+        // 10) Delete session
+        let del = client
+            .delete(format!("{base}/api/chats/{sid}"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+        let get_after = client
+            .get(format!("{base}/api/chats/{sid}"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_after.status(), StatusCode::NOT_FOUND);
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

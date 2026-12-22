@@ -123,7 +123,7 @@ pub(crate) fn cors_headers(req_headers: &HeaderMap, resp_headers: &mut HeaderMap
         resp_headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
         resp_headers.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+            HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
         );
         resp_headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
