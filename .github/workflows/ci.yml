@@ -16,8 +16,27 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Read Rust toolchain from rust-toolchain.toml
+        id: rust-toolchain
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          text = pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8")
+          m_ch = re.search(r'^\s*channel\s*=\s*"([^"]+)"', text, re.MULTILINE)
+          if not m_ch:
+              raise SystemExit("error: channel not found in rust-toolchain.toml")
+          m_co = re.search(r'^\s*components\s*=\s*\[([^\]]*)\]', text, re.MULTILINE)
+          comps = ",".join(re.findall(r'"([^"]+)"', m_co.group(1))) if m_co else ""
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("channel=" + m_ch.group(1) + "\n")
+              f.write("components=" + comps + "\n")
+          PY
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          components: ${{ steps.rust-toolchain.outputs.components }}
 
       - name: Verify Rust formatting
         run: cargo fmt --check
@@ -40,8 +59,27 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Read Rust toolchain from rust-toolchain.toml
+        id: rust-toolchain
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          text = pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8")
+          m_ch = re.search(r'^\s*channel\s*=\s*"([^"]+)"', text, re.MULTILINE)
+          if not m_ch:
+              raise SystemExit("error: channel not found in rust-toolchain.toml")
+          m_co = re.search(r'^\s*components\s*=\s*\[([^\]]*)\]', text, re.MULTILINE)
+          comps = ",".join(re.findall(r'"([^"]+)"', m_co.group(1))) if m_co else ""
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("channel=" + m_ch.group(1) + "\n")
+              f.write("components=" + comps + "\n")
+          PY
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          components: ${{ steps.rust-toolchain.outputs.components }}
 
       - name: Cache Cargo dependencies
         uses: actions/cache@v4
@@ -87,8 +125,27 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Read Rust toolchain from rust-toolchain.toml
+        id: rust-toolchain
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          text = pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8")
+          m_ch = re.search(r'^\s*channel\s*=\s*"([^"]+)"', text, re.MULTILINE)
+          if not m_ch:
+              raise SystemExit("error: channel not found in rust-toolchain.toml")
+          m_co = re.search(r'^\s*components\s*=\s*\[([^\]]*)\]', text, re.MULTILINE)
+          comps = ",".join(re.findall(r'"([^"]+)"', m_co.group(1))) if m_co else ""
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("channel=" + m_ch.group(1) + "\n")
+              f.write("components=" + comps + "\n")
+          PY
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          components: ${{ steps.rust-toolchain.outputs.components }}
 
       - name: Cache Cargo dependencies
         uses: actions/cache@v4
