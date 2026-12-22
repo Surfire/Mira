@@ -1499,14 +1499,22 @@ mod tests {
                     async move {
                         assert_eq!(q.language, "zh");
                         assert_eq!(q.sample_rate, 16_000);
-                        let cur = inflight_c.fetch_add(1, Ordering::SeqCst) + 1;
-                        max_c.fetch_max(cur, Ordering::SeqCst);
+
+                        struct InflightGuard(Arc<AtomicUsize>);
+                        impl Drop for InflightGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
 
                         let samples = body.len() / 2;
                         let audio_ms = (samples as u64) * 1000 / 16_000;
                         let is_partial = q.partial == "true";
 
                         let text = if is_partial {
+                            let cur = inflight_c.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _guard = InflightGuard(Arc::clone(&inflight_c));
+                            max_c.fetch_max(cur, Ordering::SeqCst);
                             let n = pcalls_c.fetch_add(1, Ordering::SeqCst) + 1;
                             // Delay 45ms so single-flight coalescing is exercised realistically
                             tokio::time::sleep(Duration::from_millis(45)).await;
@@ -1522,7 +1530,6 @@ mod tests {
                             "今天天气真好啊朋友们一起来测试流式语音识别。".to_string()
                         };
 
-                        inflight_c.fetch_sub(1, Ordering::SeqCst);
                         axum::Json(serde_json::json!({
                             "ok": true,
                             "text": text,
