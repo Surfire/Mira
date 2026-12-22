@@ -11,6 +11,9 @@ const MAX_CONTEXT_MESSAGES = 48;
 const MAX_HISTORY_IMAGES = 2;
 const MAX_STORAGE_CHARS = 1_800_000;
 const MAX_THUMB_CHARS = 160_000;
+const MAX_DOC_EXCERPT_CHARS = 8_000;
+const LARGE_ATTACHMENTS_TOKEN_WARN = 80_000;
+const MAX_CLIENT_UPLOAD_BYTES = 16 * 1024 * 1024;
 
 let activeControllers = [];
 let autoScrollLocked = false;
@@ -30,10 +33,13 @@ export function validateChatPreflight({
   requireInput = false,
   text = "",
   imageDataUrl = null,
+  attachments = null,
   modelA,
   modelB,
 } = {}) {
-  if (requireInput && !String(text || "").trim() && !imageDataUrl) {
+  const hasAttachments =
+    Boolean(imageDataUrl) || (Array.isArray(attachments) && attachments.length > 0);
+  if (requireInput && !String(text || "").trim() && !hasAttachments) {
     return { ok: false, reason: "empty_input", message: "" };
   }
 
@@ -209,17 +215,53 @@ function compactComparePayload(compare, maxText, maxReasoning) {
   };
 }
 
-function compactTurnForStorage(turn, { maxText, maxReasoning, keepThumb }) {
+function compactDocumentForStorage(doc, maxDocExcerpt) {
+  if (!doc || typeof doc !== "object") return null;
+  const rawBody = String(doc.text ?? doc.excerpt ?? "");
+  return {
+    id: doc.id || "",
+    filename: String(doc.filename || "document.txt").slice(0, 240),
+    mimeType: String(doc.mimeType || "text/plain").slice(0, 120),
+    charCount: Number(doc.charCount || rawBody.length),
+    estimatedTokens: Number(doc.estimatedTokens || 0),
+    pageCount: doc.pageCount ?? null,
+    truncated: Boolean(doc.truncated),
+    warnings: Array.isArray(doc.warnings) ? doc.warnings.slice(0, 4).map((w) => String(w).slice(0, 240)) : [],
+    excerpt: maxDocExcerpt > 0 ? rawBody.slice(0, maxDocExcerpt) : "",
+  };
+}
+
+function compactTurnForStorage(
+  turn,
+  { maxText, maxReasoning, keepThumb, maxDocExcerpt = MAX_DOC_EXCERPT_CHARS }
+) {
   const rawThumb = keepThumb && turn.thumb ? String(turn.thumb) : null;
   const safeThumb = rawThumb && rawThumb.length <= MAX_THUMB_CHARS ? rawThumb : null;
+  const safeThumbs =
+    keepThumb && Array.isArray(turn.thumbs)
+      ? turn.thumbs
+          .map((u) => String(u || ""))
+          .filter((u) => u && u.length <= MAX_THUMB_CHARS)
+      : [];
   const out = {
     role: turn.role,
     text: String(turn.text || "").slice(0, maxText),
-    thumb: safeThumb,
+    thumb: safeThumb || safeThumbs[0] || null,
     model: turn.model || null,
     metrics: turn.metrics || null,
     reasoning: turn.reasoning ? String(turn.reasoning).slice(0, maxReasoning) : null,
   };
+  if (safeThumbs.length > 1) {
+    out.thumbs = safeThumbs;
+  }
+  if (Array.isArray(turn.documents) && turn.documents.length > 0) {
+    const compactedDocs = turn.documents
+      .map((d) => compactDocumentForStorage(d, maxDocExcerpt))
+      .filter(Boolean);
+    if (compactedDocs.length > 0) {
+      out.documents = compactedDocs;
+    }
+  }
   if (turn.error) {
     out.error = true;
     out.errorMessage = turn.errorMessage ? String(turn.errorMessage).slice(0, 500) : "";
@@ -233,7 +275,7 @@ function compactTurnForStorage(turn, { maxText, maxReasoning, keepThumb }) {
 /**
  * Serialize chat sessions under a strict character budget by progressively trimming
  * oldest non-active sessions first, then oldest thumbnails, then oldest turns,
- * while always preserving truncated `reasoning` and `compare` metadata.
+ * while always preserving truncated `reasoning`, `compare`, and document metadata.
  */
 export function serializeSessionsWithinBudget(
   sessions,
@@ -244,6 +286,7 @@ export function serializeSessionsWithinBudget(
     maxTurns = MAX_PERSISTED_MSGS,
     maxText = 60_000,
     maxReasoning = 16_000,
+    maxDocExcerpt = MAX_DOC_EXCERPT_CHARS,
     keepThumbs = true,
   } = {}
 ) {
@@ -252,7 +295,12 @@ export function serializeSessionsWithinBudget(
     title: s.title || "",
     updatedAt: s.updatedAt || 0,
     turns: (s.turns || []).slice(-maxTurns).map((turn) =>
-      compactTurnForStorage(turn, { maxText, maxReasoning, keepThumb: keepThumbs })
+      compactTurnForStorage(turn, {
+        maxText,
+        maxReasoning,
+        keepThumb: keepThumbs,
+        maxDocExcerpt,
+      })
     ),
   }));
 
@@ -275,8 +323,9 @@ export function serializeSessionsWithinBudget(
   for (let sIdx = list.length - 1; sIdx >= 0 && json.length > maxChars; sIdx--) {
     const turns = list[sIdx].turns;
     for (let tIdx = 0; tIdx < turns.length && json.length > maxChars; tIdx++) {
-      if (turns[tIdx].thumb) {
+      if (turns[tIdx].thumb || turns[tIdx].thumbs) {
         turns[tIdx].thumb = null;
+        delete turns[tIdx].thumbs;
         json = JSON.stringify(list);
       }
     }
@@ -293,16 +342,21 @@ export function serializeSessionsWithinBudget(
   }
   if (json.length <= maxChars) return json;
 
-  // Stage 4: Progressively cap long text/reasoning while preserving reasoning
+  // Stage 4: Progressively cap long text/reasoning/document excerpts while preserving metadata
   const caps = [
-    [20_000, 8_000],
-    [8_000, 4_000],
-    [3_000, 1_500],
+    [20_000, 8_000, 2_000],
+    [8_000, 4_000, 500],
+    [3_000, 1_500, 0],
   ];
-  for (const [tCap, rCap] of caps) {
+  for (const [tCap, rCap, dCap] of caps) {
     for (const s of list) {
       s.turns = s.turns.map((turn) =>
-        compactTurnForStorage(turn, { maxText: tCap, maxReasoning: rCap, keepThumb: false })
+        compactTurnForStorage(turn, {
+          maxText: tCap,
+          maxReasoning: rCap,
+          keepThumb: false,
+          maxDocExcerpt: dCap,
+        })
       );
     }
     json = JSON.stringify(list);
@@ -380,6 +434,88 @@ function getActiveSession() {
   return s;
 }
 
+function formatTokenCount(tokens) {
+  const n = Number(tokens || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1000) return `${(n / 1000).toFixed(n >= 10_000 ? 0 : 1)}k`;
+  return String(Math.round(n));
+}
+
+function getDocFormatBadge(filename, mimeType = "") {
+  const name = String(filename || "");
+  const dotIdx = name.lastIndexOf(".");
+  if (dotIdx > 0 && dotIdx < name.length - 1) {
+    const ext = name.slice(dotIdx + 1).toUpperCase();
+    if (ext.length <= 5) return ext;
+  }
+  const mime = String(mimeType || "").toLowerCase();
+  if (mime.includes("pdf")) return "PDF";
+  if (mime.includes("wordprocessingml")) return "DOCX";
+  if (mime.includes("json")) return "JSON";
+  if (mime.includes("markdown")) return "MD";
+  if (mime.includes("csv")) return "CSV";
+  if (mime.includes("xml")) return "XML";
+  return "TXT";
+}
+
+export function formatDocumentBlock(doc) {
+  const safeName = String(doc?.filename || "document.txt").replace(/"/g, "'");
+  const attrs = [`filename="${safeName}"`];
+  if (doc?.mimeType) {
+    attrs.push(`type="${String(doc.mimeType).replace(/"/g, "'")}"`);
+  }
+  if (doc?.pageCount != null) {
+    attrs.push(`pages="${doc.pageCount}"`);
+  }
+  if (doc?.estimatedTokens != null) {
+    attrs.push(`tokens="${doc.estimatedTokens}"`);
+  }
+  if (doc?.truncated) {
+    attrs.push('truncated="true"');
+  }
+  const body = String(doc?.text ?? doc?.excerpt ?? "");
+  return `<attachment ${attrs.join(" ")}>\n${body}\n</attachment>`;
+}
+
+export function buildUserMessageContent(text, images = [], documents = []) {
+  const docBlocks = (Array.isArray(documents) ? documents : [])
+    .filter((d) => d && (d.text || d.excerpt || d.filename))
+    .map((d) => formatDocumentBlock(d));
+  const promptText = String(text || "").trim();
+  const combinedParts = [...docBlocks];
+  if (promptText) combinedParts.push(promptText);
+  const combinedText = combinedParts.join("\n\n");
+
+  const validImages = (Array.isArray(images) ? images : []).filter(Boolean);
+  if (validImages.length > 0) {
+    return [
+      { type: "text", text: combinedText || "Describe this image." },
+      ...validImages.map((url) => ({ type: "image_url", image_url: { url } })),
+    ];
+  }
+  return combinedText || "[image]";
+}
+
+function getTurnImages(turn) {
+  if (!turn) return [];
+  if (Array.isArray(turn.fullImages) && turn.fullImages.length) {
+    return turn.fullImages.filter(Boolean);
+  }
+  if (Array.isArray(turn.thumbs) && turn.thumbs.length) {
+    return turn.thumbs.filter(Boolean);
+  }
+  const single = turn.fullImage || turn.thumb;
+  return single ? [single] : [];
+}
+
+function getTurnThumbs(turn) {
+  if (!turn) return [];
+  if (Array.isArray(turn.thumbs) && turn.thumbs.length) {
+    return turn.thumbs.filter(Boolean);
+  }
+  return turn.thumb ? [turn.thumb] : [];
+}
+
 export function buildHistoryMessagesFromTurns(turns) {
   // Keep text history clean; cap embedded images to last MAX_HISTORY_IMAGES turns to prevent memory bloat
   const list = Array.isArray(turns) ? turns : [];
@@ -388,19 +524,17 @@ export function buildHistoryMessagesFromTurns(turns) {
   for (let i = list.length - 1; i >= 0; i--) {
     const turn = list[i];
     if (turn.role === "user") {
-      const imgUrl = turn.fullImage || turn.thumb;
-      if (imgUrl && imgCount < MAX_HISTORY_IMAGES) {
+      const turnImages = getTurnImages(turn);
+      const turnDocs = Array.isArray(turn.documents) ? turn.documents : [];
+      let allowedImages = [];
+      if (turnImages.length > 0 && imgCount < MAX_HISTORY_IMAGES) {
         imgCount += 1;
-        result.unshift({
-          role: "user",
-          content: [
-            { type: "text", text: turn.text || "Describe this image." },
-            { type: "image_url", image_url: { url: imgUrl } },
-          ],
-        });
-      } else {
-        result.unshift({ role: "user", content: turn.text || "[image]" });
+        allowedImages = turnImages;
       }
+      result.unshift({
+        role: "user",
+        content: buildUserMessageContent(turn.text, allowedImages, turnDocs),
+      });
     } else if (turn.role === "assistant" && turn.text && !turn.error) {
       // NEVER mix reasoning into chatHistory, and never include broken/failed turns!
       result.unshift({ role: "assistant", content: turn.text });
@@ -626,6 +760,30 @@ function createAssistantMessageCard(modelId, { turnIndex = -1, showRegenerate = 
   };
 }
 
+function renderUserMessageAttachmentsHtml(thumbs, documents) {
+  const thumbHtml = (thumbs || [])
+    .map((src) => `<img class="msg-thumb" src="${escapeAttr(src)}" alt="attached" />`)
+    .join("");
+  const docs = Array.isArray(documents) ? documents : [];
+  const docsHtml = docs.length
+    ? `<div class="msg-attachments">${docs
+        .map((doc) => {
+          const badge = getDocFormatBadge(doc.filename, doc.mimeType);
+          const metaParts = [];
+          if (doc.pageCount != null) {
+            metaParts.push(t("chat.doc_pages", { n: doc.pageCount }, `${doc.pageCount} 页`));
+          }
+          if (doc.estimatedTokens > 0) {
+            metaParts.push(`~${formatTokenCount(doc.estimatedTokens)} tok`);
+          }
+          const meta = metaParts.join(" · ");
+          return `<span class="msg-doc-pill"><span class="msg-doc-pill-badge">${escapeHtml(badge)}</span><span class="msg-doc-pill-name" title="${escapeAttr(doc.filename)}">${escapeHtml(doc.filename)}</span>${meta ? `<span class="msg-doc-pill-meta">${escapeHtml(meta)}</span>` : ""}</span>`;
+        })
+        .join("")}</div>`
+    : "";
+  return `${thumbHtml}${docsHtml}`;
+}
+
 function renderActiveSessionFeed() {
   const feed = $("chat-feed");
   if (!feed) return;
@@ -640,9 +798,13 @@ function renderActiveSessionFeed() {
     if (turn.role === "user") {
       const div = document.createElement("div");
       div.className = "msg user";
-      const thumbHtml = turn.thumb ? `<img class="msg-thumb" src="${escapeAttr(turn.thumb)}" alt="attached" />` : "";
-      div.innerHTML = `${thumbHtml}<div class="msg-body"></div>`;
-      div.querySelector(".msg-body").textContent = turn.text || t("chat.attached_image_tag", "[已附图片]");
+      const thumbs = getTurnThumbs(turn);
+      const docs = Array.isArray(turn.documents) ? turn.documents : [];
+      const fallbackTag = docs.length
+        ? t("chat.attached_files_tag", { n: docs.length }, `[已附 ${docs.length} 个文档]`)
+        : t("chat.attached_image_tag", "[已附图片]");
+      div.innerHTML = `${renderUserMessageAttachmentsHtml(thumbs, docs)}<div class="msg-body"></div>`;
+      div.querySelector(".msg-body").textContent = turn.text || fallbackTag;
       feed.appendChild(div);
     } else if (turn.compare && turn.compare.modelA && turn.compare.modelB) {
       const wrap = document.createElement("div");
@@ -666,25 +828,118 @@ function renderActiveSessionFeed() {
   scrollFeedToBottom(true);
 }
 
-export function setAttachedImage(dataUrl, filename = "image.png") {
-  if (!dataUrl || !String(dataUrl).startsWith("data:image/")) return;
-  state.attachedImageDataUrl = dataUrl;
+function makeAttachmentId(prefix = "att") {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function renderAttachedFiles() {
   const p = $("chat-image-preview");
   if (!p) return;
+  const items = Array.isArray(state.attachedFiles) ? state.attachedFiles : [];
+  if (!items.length) {
+    p.classList.add("hidden");
+    p.innerHTML = "";
+    return;
+  }
+
   p.classList.remove("hidden");
-  p.innerHTML = `<img src="${escapeAttr(dataUrl)}" alt="preview" /><span>${escapeHtml(filename)}</span><button type="button" class="link-btn" id="btn-rm-img" data-i18n="action.remove">${escapeHtml(t("action.remove", "移除"))}</button>`;
-  $("btn-rm-img")?.addEventListener("click", clearAttachedImage);
+  let totalDocTokens = 0;
+  let anyTruncated = false;
+
+  const chipsHtml = items
+    .map((item) => {
+      if (item.loading) {
+        const badge = getDocFormatBadge(item.filename, item.mimeType);
+        return `<div class="attach-chip is-loading" data-att-id="${escapeAttr(item.id)}">
+          <span class="attach-chip-badge">${escapeHtml(badge)}</span>
+          <div class="attach-chip-info">
+            <span class="attach-chip-name" title="${escapeAttr(item.filename)}">${escapeHtml(item.filename)}</span>
+            <span class="attach-chip-meta">${escapeHtml(t("chat.extracting_doc", "正在解析..."))}</span>
+          </div>
+        </div>`;
+      }
+      if (item.kind === "image") {
+        return `<div class="attach-chip is-image" data-att-id="${escapeAttr(item.id)}">
+          <img src="${escapeAttr(item.dataUrl)}" alt="preview" />
+          <div class="attach-chip-info">
+            <span class="attach-chip-name" title="${escapeAttr(item.filename)}">${escapeHtml(item.filename)}</span>
+            <span class="attach-chip-meta">${escapeHtml(t("chat.attach_image", "图片"))}</span>
+          </div>
+          <button type="button" class="attach-chip-rm" data-remove-att="${escapeAttr(item.id)}" aria-label="${escapeAttr(t("action.remove", "移除"))}" title="${escapeAttr(t("action.remove", "移除"))}">×</button>
+        </div>`;
+      }
+
+      totalDocTokens += Number(item.estimatedTokens || 0);
+      if (item.truncated) anyTruncated = true;
+      const badge = getDocFormatBadge(item.filename, item.mimeType);
+      const metaParts = [];
+      if (item.pageCount != null) {
+        metaParts.push(t("chat.doc_pages", { n: item.pageCount }, `${item.pageCount} 页`));
+      }
+      metaParts.push(`~${formatTokenCount(item.estimatedTokens)} tok`);
+      const warnings = Array.isArray(item.warnings) ? item.warnings : [];
+      const hasWarn = warnings.length > 0 || Boolean(item.truncated);
+      const warnTitle = warnings.join(" ") || (item.truncated ? t("chat.doc_truncated_badge", "内容已截断") : "");
+      return `<div class="attach-chip is-doc${hasWarn ? " has-warning" : ""}" data-att-id="${escapeAttr(item.id)}">
+        <span class="attach-chip-badge">${escapeHtml(badge)}</span>
+        <div class="attach-chip-info">
+          <span class="attach-chip-name" title="${escapeAttr(item.filename)}">${escapeHtml(item.filename)}</span>
+          <span class="attach-chip-meta">${escapeHtml(metaParts.join(" · "))}</span>
+        </div>
+        ${hasWarn ? `<span class="attach-chip-warn" title="${escapeAttr(warnTitle)}" aria-label="${escapeAttr(warnTitle)}">⚠</span>` : ""}
+        <button type="button" class="attach-chip-rm" data-remove-att="${escapeAttr(item.id)}" aria-label="${escapeAttr(t("action.remove", "移除"))}" title="${escapeAttr(t("action.remove", "移除"))}">×</button>
+      </div>`;
+    })
+    .join("");
+
+  let warningBarHtml = "";
+  if (totalDocTokens >= LARGE_ATTACHMENTS_TOKEN_WARN || anyTruncated) {
+    const warnText =
+      totalDocTokens >= LARGE_ATTACHMENTS_TOKEN_WARN
+        ? t(
+            "chat.attachments_large_warning",
+            { tokens: formatTokenCount(totalDocTokens) },
+            `已附加文档约 ~${formatTokenCount(totalDocTokens)} tokens，请确认当前模型上下文窗口足够。`
+          )
+        : t("chat.attachments_truncated_warning", "部分超长文档已按上限自动截断。");
+    warningBarHtml = `<div class="attach-warning-bar" role="status">⚠ ${escapeHtml(warnText)}</div>`;
+  }
+
+  p.innerHTML = `${chipsHtml}${warningBarHtml}`;
+  p.querySelectorAll("button[data-remove-att]").forEach((btn) => {
+    btn.addEventListener("click", () => removeAttachedFile(btn.dataset.removeAtt));
+  });
+}
+
+export function removeAttachedFile(id) {
+  if (!Array.isArray(state.attachedFiles)) return;
+  state.attachedFiles = state.attachedFiles.filter((item) => item.id !== id);
+  renderAttachedFiles();
+}
+
+export function setAttachedImage(dataUrl, filename = "image.png") {
+  if (!dataUrl || !String(dataUrl).startsWith("data:image/")) return;
+  if (!Array.isArray(state.attachedFiles)) state.attachedFiles = [];
+  const mimeMatch = String(dataUrl).match(/^data:([^;]+);base64,/i);
+  state.attachedFiles.push({
+    id: makeAttachmentId("img"),
+    kind: "image",
+    filename: filename || "image.png",
+    mimeType: mimeMatch ? mimeMatch[1] : "image/png",
+    dataUrl,
+  });
+  renderAttachedFiles();
+}
+
+export function clearAttachedFiles() {
+  state.attachedFiles = [];
+  const input = $("chat-image-file");
+  if (input) input.value = "";
+  renderAttachedFiles();
 }
 
 export function clearAttachedImage() {
-  state.attachedImageDataUrl = null;
-  const input = $("chat-image-file");
-  if (input) input.value = "";
-  const p = $("chat-image-preview");
-  if (p) {
-    p.classList.add("hidden");
-    p.innerHTML = "";
-  }
+  clearAttachedFiles();
 }
 
 function readImageFile(file) {
@@ -694,6 +949,145 @@ function readImageFile(file) {
     reader.onerror = () => reject(new Error("Failed to read image"));
     reader.readAsDataURL(file);
   });
+}
+
+async function extractAndAttachDocument(file) {
+  if (!file) return;
+  if (file.size > MAX_CLIENT_UPLOAD_BYTES) {
+    showToast({
+      message: t(
+        "toast.doc_too_large",
+        { name: file.name || "file", mb: 16 },
+        `文件 ${file.name || "file"} 超过 16 MB 上限`
+      ),
+      type: "error",
+    });
+    return;
+  }
+
+  if (!Array.isArray(state.attachedFiles)) state.attachedFiles = [];
+  const tempId = makeAttachmentId("loading");
+  state.attachedFiles.push({
+    id: tempId,
+    kind: "document",
+    filename: file.name || "document.txt",
+    mimeType: file.type || "",
+    loading: true,
+  });
+  renderAttachedFiles();
+
+  try {
+    const form = new FormData();
+    form.append("file", file, file.name || "document.txt");
+    const resp = await fetch("/api/chat/attachments/extract", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: authHeaders(),
+      body: form,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const errCode = data?.error?.code || "";
+      const errMsg = data?.error?.message || `HTTP ${resp.status}`;
+      let localized = errMsg;
+      if (errCode === "encrypted_pdf") {
+        localized = t("toast.doc_encrypted_pdf", { name: file.name }, `无法解析加密 PDF：${file.name}`);
+      } else if (errCode === "payload_too_large" || resp.status === 413) {
+        localized = t(
+          "toast.doc_too_large",
+          { name: file.name, mb: 16 },
+          `文件 ${file.name} 超过 16 MB 上限`
+        );
+      } else if (errCode === "unsupported_media_type" || resp.status === 415) {
+        localized = t(
+          "toast.doc_unsupported",
+          { name: file.name },
+          `不支持的二进制文件格式：${file.name}`
+        );
+      } else if (errCode === "zip_bomb_detected") {
+        localized = t(
+          "toast.doc_zip_bomb",
+          { name: file.name },
+          `文档 ${file.name} 触发压缩安全限制，已拒绝解析`
+        );
+      } else {
+        localized = t(
+          "toast.doc_extract_failed",
+          { name: file.name, reason: errMsg },
+          `解析 ${file.name} 失败：${errMsg}`
+        );
+      }
+      state.attachedFiles = state.attachedFiles.filter((item) => item.id !== tempId);
+      renderAttachedFiles();
+      showToast({ message: localized, type: "error", durationMs: 4200 });
+      return;
+    }
+
+    const docItem = {
+      id: makeAttachmentId("doc"),
+      serverId: data.id || "",
+      kind: "document",
+      filename: data.filename || file.name || "document.txt",
+      mimeType: data.mime_type || file.type || "text/plain",
+      text: String(data.text || ""),
+      charCount: Number(data.char_count || 0),
+      estimatedTokens: Number(data.estimated_tokens || 0),
+      pageCount: data.page_count ?? null,
+      truncated: Boolean(data.truncated),
+      warnings: Array.isArray(data.warnings) ? data.warnings : [],
+    };
+    const idx = state.attachedFiles.findIndex((item) => item.id === tempId);
+    if (idx >= 0) {
+      state.attachedFiles[idx] = docItem;
+    } else {
+      state.attachedFiles.push(docItem);
+    }
+    renderAttachedFiles();
+
+    if (docItem.warnings.length > 0) {
+      const isEmptyPdf = docItem.charCount === 0 && docItem.mimeType === "application/pdf";
+      showToast({
+        message: isEmptyPdf
+          ? t(
+              "toast.doc_empty_pdf",
+              { name: docItem.filename },
+              `${docItem.filename} 未提取到文本（可能是扫描件或纯图片 PDF）`
+            )
+          : docItem.warnings[0],
+        type: "info",
+        durationMs: 4200,
+      });
+    }
+  } catch (err) {
+    state.attachedFiles = state.attachedFiles.filter((item) => item.id !== tempId);
+    renderAttachedFiles();
+    showToast({
+      message: t(
+        "toast.doc_extract_failed",
+        { name: file.name || "file", reason: err?.message || "network error" },
+        `解析 ${file.name || "file"} 失败：${err?.message || "network error"}`
+      ),
+      type: "error",
+      durationMs: 4200,
+    });
+  }
+}
+
+async function handleIncomingChatFiles(fileList) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) return;
+  for (const file of files) {
+    if (file.type && file.type.startsWith("image/")) {
+      try {
+        const dataUrl = await readImageFile(file);
+        setAttachedImage(dataUrl, file.name || "image.png");
+      } catch {
+        showToast({ message: t("toast.image_read_failed", "读取图片失败"), type: "error" });
+      }
+    } else {
+      await extractAndAttachDocument(file);
+    }
+  }
 }
 
 export async function streamCompletion(
@@ -951,7 +1345,7 @@ export function stopActiveStreams() {
   setStreamingUi(false);
 }
 
-async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) {
+async function runChatTurn(text, attachmentsOrImage, { skipAppendUser = false } = {}) {
   const preflight = validateChatPreflight();
   if (!preflight.ok) {
     handlePreflightFailure(preflight);
@@ -963,36 +1357,60 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
   const feed = $("chat-feed");
   if (feed.querySelector(".empty-canvas")) feed.innerHTML = "";
 
-  const userContent = imageDataUrl
-    ? [
-        { type: "text", text: text || "Describe this image." },
-        { type: "image_url", image_url: { url: imageDataUrl } },
-      ]
-    : text;
+  let images = [];
+  let documents = [];
+  if (typeof attachmentsOrImage === "string" && attachmentsOrImage) {
+    images = [attachmentsOrImage];
+  } else if (Array.isArray(attachmentsOrImage)) {
+    images = attachmentsOrImage
+      .filter((a) => a && a.kind === "image" && a.dataUrl)
+      .map((a) => a.dataUrl);
+    documents = attachmentsOrImage
+      .filter((a) => a && a.kind === "document" && !a.loading)
+      .map((d) => ({
+        id: d.serverId || d.id || "",
+        filename: d.filename,
+        mimeType: d.mimeType,
+        text: d.text ?? d.excerpt ?? "",
+        charCount: d.charCount ?? String(d.text ?? d.excerpt ?? "").length,
+        estimatedTokens: d.estimatedTokens ?? 0,
+        pageCount: d.pageCount ?? null,
+        truncated: Boolean(d.truncated),
+        warnings: Array.isArray(d.warnings) ? d.warnings : [],
+      }));
+  } else if (attachmentsOrImage && typeof attachmentsOrImage === "object") {
+    images = Array.isArray(attachmentsOrImage.images) ? attachmentsOrImage.images.filter(Boolean) : [];
+    documents = Array.isArray(attachmentsOrImage.documents) ? attachmentsOrImage.documents : [];
+  }
 
-  const thumb = imageDataUrl ? await createLightThumbnail(imageDataUrl) : null;
+  const userContent = buildUserMessageContent(text, images, documents);
+  const thumbs = (await Promise.all(images.map((url) => createLightThumbnail(url)))).filter(Boolean);
+  const primaryThumb = thumbs[0] || null;
 
   if (!skipAppendUser) {
     const userDiv = document.createElement("div");
     userDiv.className = "msg user";
-    if (thumb) {
-      const img = document.createElement("img");
-      img.className = "msg-thumb";
-      img.src = thumb;
-      img.alt = "attached";
-      userDiv.appendChild(img);
-    }
-    const body = document.createElement("div");
-    body.className = "msg-body";
-    body.textContent = text || t("chat.attached_image_tag", "[已附图片]");
-    userDiv.appendChild(body);
+    const fallbackTag = documents.length
+      ? t("chat.attached_files_tag", { n: documents.length }, `[已附 ${documents.length} 个文档]`)
+      : t("chat.attached_image_tag", "[已附图片]");
+    userDiv.innerHTML = `${renderUserMessageAttachmentsHtml(thumbs, documents)}<div class="msg-body"></div>`;
+    userDiv.querySelector(".msg-body").textContent = text || fallbackTag;
     feed.appendChild(userDiv);
 
     if (!session.title) {
-      session.title = (text || t("chat.attached_image_tag", "[已附图片]")).slice(0, 28);
+      const titleSeed = text || documents[0]?.filename || fallbackTag;
+      session.title = String(titleSeed).slice(0, 28);
       renderSessionSelect();
     }
-    session.turns.push({ role: "user", text, thumb, fullImage: imageDataUrl || null });
+    session.turns.push({
+      role: "user",
+      text,
+      thumb: primaryThumb,
+      ...(thumbs.length > 1 ? { thumbs } : {}),
+      fullImage: images[0] || null,
+      ...(images.length > 0 ? { fullImages: images } : {}),
+      ...(documents.length > 0 ? { documents } : {}),
+    });
     session.updatedAt = Date.now();
   }
 
@@ -1160,15 +1578,11 @@ async function retryCompareSide(turnIndex, side, cardBox) {
   const sys = $("chat-system")?.value.trim();
   if (sys) messages.push({ role: "system", content: sys });
   for (const h of priorHistory) messages.push(h);
-  const imgUrl = userTurn.fullImage || userTurn.thumb || null;
+  const turnImages = getTurnImages(userTurn);
+  const turnDocs = Array.isArray(userTurn.documents) ? userTurn.documents : [];
   messages.push({
     role: "user",
-    content: imgUrl
-      ? [
-          { type: "text", text: userTurn.text || "Describe this image." },
-          { type: "image_url", image_url: { url: imgUrl } },
-        ]
-      : userTurn.text,
+    content: buildUserMessageContent(userTurn.text, turnImages, turnDocs),
   });
 
   setStreamingUi(true);
@@ -1225,18 +1639,26 @@ async function retryCompareSide(turnIndex, side, cardBox) {
 async function handleChatSubmit(e) {
   e.preventDefault();
   if (hasActiveStream()) return;
+  const pendingAttachments = Array.isArray(state.attachedFiles) ? state.attachedFiles : [];
+  if (pendingAttachments.some((item) => item.loading)) {
+    showToast({
+      message: t("toast.doc_extracting_wait", "正在解析附件，请稍候再发送"),
+      type: "info",
+    });
+    return;
+  }
   const input = $("chat-input");
   const text = input?.value?.trim() || "";
-  const imgData = state.attachedImageDataUrl;
-  const preflight = validateChatPreflight({ requireInput: true, text, imageDataUrl: imgData });
+  const attachments = pendingAttachments.slice();
+  const preflight = validateChatPreflight({ requireInput: true, text, attachments });
   if (!preflight.ok) {
     handlePreflightFailure(preflight);
     return;
   }
 
   input.value = "";
-  clearAttachedImage();
-  await runChatTurn(text, imgData);
+  clearAttachedFiles();
+  await runChatTurn(text, attachments);
 }
 
 async function regenerateLastTurn() {
@@ -1261,7 +1683,14 @@ async function regenerateLastTurn() {
   renderActiveSessionFeed();
   const prevTurns = session.turns.slice(0, -1);
   rebuildChatHistoryFromSession({ turns: prevTurns });
-  await runChatTurn(lastUser.text, lastUser.fullImage || lastUser.thumb || null, { skipAppendUser: true });
+  await runChatTurn(
+    lastUser.text,
+    {
+      images: getTurnImages(lastUser),
+      documents: Array.isArray(lastUser.documents) ? lastUser.documents : [],
+    },
+    { skipAppendUser: true }
+  );
 }
 
 export function startNewChatSession() {
@@ -1362,35 +1791,30 @@ export function bindChatEvents() {
     }
   });
 
-  // Clipboard ⌘V image paste into Chat
+  // Clipboard ⌘V image or file paste into Chat
   $("chat-input")?.addEventListener("paste", async (e) => {
-    const items = Array.from(e.clipboardData?.items || []);
-    const imgItem = items.find((it) => it.type.startsWith("image/"));
-    if (!imgItem) return;
+    const dt = e.clipboardData;
+    const directFiles = Array.from(dt?.files || []).filter(Boolean);
+    const itemFiles = directFiles.length
+      ? directFiles
+      : Array.from(dt?.items || [])
+          .filter((it) => it.kind === "file")
+          .map((it) => it.getAsFile())
+          .filter(Boolean);
+    if (!itemFiles.length) return;
     e.preventDefault();
-    const file = imgItem.getAsFile();
-    if (!file) return;
-    try {
-      const dataUrl = await readImageFile(file);
-      setAttachedImage(dataUrl, file.name || "pasted-image.png");
-    } catch {
-      showToast({ message: t("toast.image_read_failed", "读取图片失败"), type: "error" });
-    }
+    await handleIncomingChatFiles(itemFiles);
   });
 
-  // File picker
+  // File picker (multiple images + documents)
   $("chat-image-file")?.addEventListener("change", async (e) => {
-    const f = e.target.files?.[0];
-    if (!f) return;
-    try {
-      const dataUrl = await readImageFile(f);
-      setAttachedImage(dataUrl, f.name);
-    } catch {
-      showToast({ message: t("toast.image_read_failed", "读取图片失败"), type: "error" });
-    }
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (!files.length) return;
+    await handleIncomingChatFiles(files);
   });
 
-  // Real Drag-and-Drop onto Chat view
+  // Real Drag-and-Drop onto Chat view (images + documents)
   const chatView = $("view-chat");
   const composer = $("chat-form");
   if (chatView) {
@@ -1405,15 +1829,10 @@ export function bindChatEvents() {
     });
     chatView.addEventListener("drop", async (e) => {
       composer?.classList.remove("is-dragover");
-      const file = Array.from(e.dataTransfer?.files || []).find((f) => f.type.startsWith("image/"));
-      if (!file) return;
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (!files.length) return;
       e.preventDefault();
-      try {
-        const dataUrl = await readImageFile(file);
-        setAttachedImage(dataUrl, file.name);
-      } catch {
-        showToast({ message: t("toast.image_read_failed", "读取图片失败"), type: "error" });
-      }
+      await handleIncomingChatFiles(files);
     });
   }
 

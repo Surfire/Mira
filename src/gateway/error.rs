@@ -64,6 +64,12 @@ impl MiraError {
                 false,
                 Some("Reduce request body size or number of inline reference attachments"),
             ),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => (
+                "invalid_request_error",
+                "unsupported_media_type",
+                false,
+                Some("Upload a supported PDF, DOCX, or UTF-8 text/code file"),
+            ),
             StatusCode::BAD_GATEWAY => (
                 "upstream_error",
                 "bad_gateway",

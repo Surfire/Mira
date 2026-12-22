@@ -2694,6 +2694,7 @@ mod tests {
             transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             fetch_inflight: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             vision_cache: Arc::new(crate::gateway::VisionByteCache::default()),
+            doc_cache: Arc::new(crate::gateway::DocumentAttachmentCache::default()),
             priority_gate: Arc::new(crate::gateway::InteractivePriorityGate::new()),
         })
     }

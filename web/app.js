@@ -357,7 +357,9 @@ window.__miraReceiveDrop = (kind, dataUrlOrList, filename = "dropped.png") => {
     return true;
   }
 
-  setAttachedImage(first.dataUrl, first.filename || "dropped.png");
+  for (const item of items) {
+    setAttachedImage(item.dataUrl, item.filename || "dropped.png");
+  }
   return true;
 };
 

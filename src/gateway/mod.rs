@@ -7,6 +7,7 @@ mod api_system;
 pub(crate) mod artifacts;
 pub(crate) mod asr_stream;
 mod auth;
+pub(crate) mod doc_extract;
 mod error;
 pub(crate) mod priority_gate;
 mod proxy_llm;
@@ -42,6 +43,7 @@ pub use api_system::{
     UpdateCheckResult, check_github_release, is_newer_version,
 };
 pub use auth::{SESSION_COOKIE_NAME, is_loopback_host, is_valid_loopback_origin};
+pub use doc_extract::DocumentAttachmentCache;
 pub use error::MiraError;
 pub use priority_gate::InteractivePriorityGate;
 pub use vision_cache::VisionByteCache;
@@ -73,6 +75,7 @@ pub struct AppState {
     pub transcode_locks: TranscodeLockMap,
     pub fetch_inflight: Arc<parking_lot::Mutex<HashSet<String>>>,
     pub vision_cache: Arc<vision_cache::VisionByteCache>,
+    pub doc_cache: Arc<doc_extract::DocumentAttachmentCache>,
     pub priority_gate: Arc<priority_gate::InteractivePriorityGate>,
 }
 
@@ -205,6 +208,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/music/generate", post(api_media::api_generate_music))
         .route("/prompts/enhance", post(api_prompts::api_enhance_prompt))
         .route("/prompts/music", post(api_prompts::api_music_prompt))
+        .route(
+            "/chat/attachments/extract",
+            post(doc_extract::api_extract_chat_attachment),
+        )
         .route("/colab/status", get(api_nodes::api_colab_status))
         .route("/colab/workflows", get(api_nodes::api_colab_workflows))
         .route(
@@ -417,6 +424,7 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         vision_cache: Arc::new(vision_cache::VisionByteCache::default()),
+        doc_cache: Arc::new(doc_extract::DocumentAttachmentCache::default()),
         priority_gate: Arc::new(priority_gate::InteractivePriorityGate::new()),
     });
 
@@ -570,6 +578,7 @@ mod tests {
             transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             vision_cache: Arc::new(vision_cache::VisionByteCache::default()),
+            doc_cache: Arc::new(doc_extract::DocumentAttachmentCache::default()),
             priority_gate: Arc::new(priority_gate::InteractivePriorityGate::new()),
         })
     }

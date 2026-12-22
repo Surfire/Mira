@@ -223,6 +223,7 @@ fn make_contract_state(dir: &Path, cfg: MiraConfig, cfg_path: PathBuf) -> Arc<Ap
         transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         vision_cache: Arc::new(VisionByteCache::default()),
+        doc_cache: Arc::new(mira::gateway::DocumentAttachmentCache::default()),
         priority_gate: Arc::new(InteractivePriorityGate::new()),
     })
 }

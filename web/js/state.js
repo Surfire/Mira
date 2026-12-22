@@ -31,7 +31,7 @@ export const state = {
   chatHistory: [],
   chatSessions: [],
   activeChatSessionId: null,
-  attachedImageDataUrl: null,
+  attachedFiles: [],
   imgRefs: [],
   vidRefs: [],
   galleryById: {},
