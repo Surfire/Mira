@@ -1,5 +1,22 @@
 export const VIEWS = ["overview", "chat", "image", "video", "music", "voice", "models"];
 
+export const LOAD_RESOURCES = [
+  "overview",
+  "charts",
+  "v1Models",
+  "models",
+  "catalog",
+  "workflows",
+  "gallery:image",
+  "gallery:video",
+  "gallery:music",
+  "voices",
+];
+
+function createLoadEntry() {
+  return { status: "idle", error: null, updatedAt: 0 };
+}
+
 export const $ = (id) => document.getElementById(id);
 
 export const state = {
@@ -35,6 +52,7 @@ export const state = {
   imgRefs: [],
   vidRefs: [],
   galleryById: {},
+  galleryItems: { image: [], video: [], music: [] },
   imageGalleryIds: [],
   imageLightboxIndex: -1,
   currentMetaJobId: null,
@@ -68,7 +86,24 @@ export const state = {
   },
   updateInfo: null,
   activeJobs: { image: null, video: null, music: null },
+  loadStatus: Object.fromEntries(LOAD_RESOURCES.map((k) => [k, createLoadEntry()])),
 };
+
+export function getLoadState(resource) {
+  if (!state.loadStatus[resource]) {
+    state.loadStatus[resource] = createLoadEntry();
+  }
+  return state.loadStatus[resource];
+}
+
+export function setLoadState(resource, status, error = null) {
+  state.loadStatus[resource] = {
+    status,
+    error: status === "error" ? error || null : null,
+    updatedAt: Date.now(),
+  };
+  return state.loadStatus[resource];
+}
 
 // Cross-module hooks populated during boot to avoid circular imports
 export const hooks = {
@@ -107,6 +142,8 @@ export const hooks = {
   refreshTaskDrawer: () => Promise.resolve(),
   syncMobileTopbarTitle: () => {},
   closeMobileNav: () => {},
+  syncOverviewOnboarding: () => {},
+  openSettingsPopover: () => {},
 };
 
 export function escapeHtml(s) {

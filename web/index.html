@@ -168,6 +168,8 @@
           <button type="button" class="btn-cta" id="btn-overview-configure-models" data-i18n="chat.configure_models">配置模型</button>
         </section>
 
+        <section class="surface inline-error-banner hidden" id="overview-error-banner" role="alert" aria-live="polite"></section>
+
         <div class="nodes-grid" id="overview-nodes-grid" data-visible-count="3">
           <article class="surface node-card" id="node-card-mac">
             <div class="node-top">
@@ -683,6 +685,7 @@
 
         <div class="voice-pane active" id="vtab-tts">
           <div class="surface stack">
+            <div class="inline-error-slot hidden" id="voice-tts-error" role="alert" aria-live="polite"></div>
             <div class="inline-row">
               <div class="mini-field flex-1">
                 <label for="tts-voice" data-i18n="voice.timbre">音色</label>
@@ -811,6 +814,7 @@
                 </div>
               </form>
 
+              <div class="inline-error-slot hidden" id="voice-profiles-error" role="alert" aria-live="polite"></div>
               <div class="voice-roster-list" id="voice-profile-list"></div>
             </aside>
 
@@ -1125,6 +1129,8 @@
               <details class="log-toggle" open><summary data-i18n="studio.runtime_logs">运行日志</summary><pre class="log-box" id="catalog-job-logs"></pre></details>
             </div>
 
+            <div class="inline-error-slot hidden" id="models-error-banner" role="alert" aria-live="polite"></div>
+
             <div class="table-wrap">
               <table>
                 <thead>
@@ -1170,6 +1176,7 @@ print("GPU:", gpu)
 
             <section class="surface">
               <div class="section-head"><h2 data-i18n="flows.history_title">历史工作流（可回放）</h2></div>
+              <div class="inline-error-slot hidden" id="workflows-error-banner" role="alert" aria-live="polite"></div>
               <div class="table-wrap">
                 <table>
                   <thead>

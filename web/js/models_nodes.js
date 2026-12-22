@@ -1,6 +1,7 @@
-import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, modelsFingerprint } from "./state.js";
+import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, modelsFingerprint, getLoadState, setLoadState } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson, safeUrl, watchJobEvents } from "./api.js";
+import { classifyApiError, renderInlineErrorHtml } from "./errors.js";
 import { openModal, closeModal, showToast, confirmDialog } from "./modal.js";
 
 let pendingSelectRefresh = false;
@@ -425,7 +426,42 @@ export function renderModelsTable({ patchOnly = false } = {}) {
           return meta.key === filter || meta.filterKey === filter;
         });
 
+  const catState = getLoadState("catalog");
+  const modState = getLoadState("models");
+  const activeErrEntry =
+    catState.status === "error"
+      ? { resource: "catalog", error: catState.error }
+      : modState.status === "error"
+      ? { resource: "models", error: modState.error }
+      : null;
+
+  const errBanner = $("models-error-banner");
+  if (errBanner) {
+    if (activeErrEntry && items.length > 0) {
+      errBanner.innerHTML = renderInlineErrorHtml(activeErrEntry.error, {
+        resource: activeErrEntry.resource,
+        variant: "notice",
+        titleKey: "error.models_title",
+        titleFallback: "无法刷新模型目录",
+        cached: true,
+      });
+      errBanner.classList.remove("hidden");
+    } else {
+      errBanner.classList.add("hidden");
+      errBanner.innerHTML = "";
+    }
+  }
+
   if (!visible.length) {
+    if (items.length === 0 && activeErrEntry) {
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-row">${renderInlineErrorHtml(activeErrEntry.error, {
+        resource: activeErrEntry.resource,
+        variant: "panel",
+        titleKey: "error.models_title",
+        titleFallback: "无法加载模型目录",
+      })}</td></tr>`;
+      return;
+    }
     if (items.length === 0) {
       tbody.innerHTML = `<tr><td colspan="6" class="empty-row">
         <div class="catalog-empty-state">
@@ -543,44 +579,60 @@ export function renderCustomStudioChips() {
 }
 
 export async function refreshV1Models() {
+  setLoadState("v1Models", "loading");
   try {
     const data = await apiJson("/v1/models");
     state.v1Models = Array.isArray(data?.data) ? data.data : [];
+    setLoadState("v1Models", "ok");
     populateModelSelects();
+    hooks.syncOverviewOnboarding?.();
   } catch (e) {
+    setLoadState("v1Models", "error", classifyApiError(e));
     console.warn("v1/models fetch failed", e);
+    hooks.syncOverviewOnboarding?.();
   }
 }
 
 export async function refreshModels() {
+  setLoadState("models", "loading");
   try {
     const data = await apiJson("/api/models");
     state.models = data.models || [];
+    setLoadState("models", "ok");
     currentGpuShare = normalizeGpuShare(data.gpu_share ?? 100);
     syncGpuSharePills(currentGpuShare);
     state.lastModelsFingerprint = modelsFingerprint(state.models);
     populateModelSelects();
     renderModelsTable();
+    hooks.syncOverviewOnboarding?.();
   } catch (e) {
+    setLoadState("models", "error", classifyApiError(e));
     console.error(e);
+    renderModelsTable();
+    hooks.syncOverviewOnboarding?.();
   }
 }
 
 export async function refreshCatalog(refreshWsl = false) {
   const wslBtn = $("btn-catalog-refresh-wsl");
   if (refreshWsl && wslBtn) wslBtn.disabled = true;
+  setLoadState("catalog", "loading");
   try {
     const url = refreshWsl ? "/api/catalog?refresh_wsl=true" : "/api/catalog";
     const data = await apiJson(url);
     state.catalog = Array.isArray(data.models) ? data.models : [];
     state.catalogSummary = data.summary || null;
     state.catalogLoaded = true;
+    setLoadState("catalog", "ok");
     renderModelsTable();
     renderCustomStudioChips();
     populateModelSelects();
+    hooks.syncOverviewOnboarding?.();
   } catch (e) {
+    setLoadState("catalog", "error", classifyApiError(e));
     console.warn("catalog fetch failed", e);
     renderModelsTable();
+    hooks.syncOverviewOnboarding?.();
   } finally {
     if (refreshWsl && wslBtn) wslBtn.disabled = false;
   }
@@ -1648,28 +1700,65 @@ async function saveNodeDraft(e) {
 }
 
 /* --- Agent Workflows (stored cleanly in state.workflows) --- */
-export async function refreshWorkflows() {
-  try {
-    const data = await apiJson("/api/workflows");
-    const list = data.workflows || [];
-    state.workflows = list;
-    const tbody = $("workflows-tbody");
-    if (!tbody) return;
-    tbody.innerHTML = list.length
-      ? list
-          .map(
-            (w) => `<tr>
+export function renderWorkflowsTable() {
+  const tbody = $("workflows-tbody");
+  if (!tbody) return;
+  const list = Array.isArray(state.workflows) ? state.workflows : [];
+  const wfState = getLoadState("workflows");
+  const errBanner = $("workflows-error-banner");
+
+  if (errBanner) {
+    if (wfState.status === "error" && list.length > 0) {
+      errBanner.innerHTML = renderInlineErrorHtml(wfState.error, {
+        resource: "workflows",
+        variant: "notice",
+        titleKey: "error.workflows_title",
+        titleFallback: "无法刷新历史工作流",
+        cached: true,
+      });
+      errBanner.classList.remove("hidden");
+    } else {
+      errBanner.classList.add("hidden");
+      errBanner.innerHTML = "";
+    }
+  }
+
+  if (wfState.status === "error" && !list.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty-row">${renderInlineErrorHtml(wfState.error, {
+      resource: "workflows",
+      variant: "panel",
+      titleKey: "error.workflows_title",
+      titleFallback: "无法加载历史工作流",
+    })}</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = list.length
+    ? list
+        .map(
+          (w) => `<tr>
             <td class="mono-input">${escapeHtml(w.job_id)}</td>
             <td>${escapeHtml(w.name)}</td>
             <td>${pill(w.status)}</td>
             <td>${w.duration_ms ? `${(w.duration_ms / 1000).toFixed(1)}s` : "-"}</td>
             <td><button type="button" class="link-btn" data-wf-load="${escapeAttr(w.id)}">${escapeHtml(t("flows.load_script", "载入"))}</button></td>
           </tr>`
-          )
-          .join("")
-      : `<tr><td colspan="5" class="empty-row">${escapeHtml(t("flows.empty", "暂无历史工作流"))}</td></tr>`;
+        )
+        .join("")
+    : `<tr><td colspan="5" class="empty-row">${escapeHtml(t("flows.empty", "暂无历史工作流"))}</td></tr>`;
+}
+
+export async function refreshWorkflows() {
+  setLoadState("workflows", "loading");
+  try {
+    const data = await apiJson("/api/workflows");
+    state.workflows = Array.isArray(data.workflows) ? data.workflows : [];
+    setLoadState("workflows", "ok");
+    renderWorkflowsTable();
   } catch (e) {
+    setLoadState("workflows", "error", classifyApiError(e));
     console.error("workflows load failed", e);
+    renderWorkflowsTable();
   }
 }
 

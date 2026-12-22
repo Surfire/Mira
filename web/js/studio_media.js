@@ -1,6 +1,7 @@
-import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks } from "./state.js";
+import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, getLoadState, setLoadState } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson, authHeaders, safeUrl, buildAudioDownloadUrl, watchJobEvents } from "./api.js";
+import { classifyApiError, renderInlineErrorHtml } from "./errors.js";
 import { openModal, closeModal, isModalOpen, showToast } from "./modal.js";
 import { renderMusicStage } from "./music.js";
 import { findNodeRecord, getNodeReadiness } from "./models_nodes.js";
@@ -472,13 +473,80 @@ export function setVideoRefFrame(dataUrl, label) {
   renderStudioRefs("video");
 }
 
-export async function refreshGallery(modality) {
-  const stageId = modality === "image" ? "img-preview" : modality === "video" ? "vid-preview" : "music-preview";
-  const stage = $(stageId);
+function galleryStageId(modality) {
+  return modality === "image" ? "img-preview" : modality === "video" ? "vid-preview" : "music-preview";
+}
+
+function galleryErrorTitle(modality) {
+  if (modality === "image") return { key: "error.gallery_image_title", fallback: "无法加载图片作品画廊" };
+  if (modality === "video") return { key: "error.gallery_video_title", fallback: "无法加载视频放映台" };
+  return { key: "error.gallery_music_title", fallback: "无法加载音乐作品列表" };
+}
+
+export function renderGalleryError(modality) {
+  const stage = $(galleryStageId(modality));
   if (!stage) return;
+  const resource = `gallery:${modality}`;
+  const load = getLoadState(resource);
+  const existingNotice = stage.querySelector("[data-gallery-error-notice]");
+
+  if (load.status !== "error") {
+    existingNotice?.remove();
+    return;
+  }
+
+  const cachedItems = Array.isArray(state.galleryItems?.[modality]) ? state.galleryItems[modality] : [];
+  const { key: titleKey, fallback: titleFallback } = galleryErrorTitle(modality);
+
+  if (cachedItems.length > 0 && stage.querySelector(".gallery-grid, .music-now-playing")) {
+    const noticeHtml = renderInlineErrorHtml(load.error, {
+      resource,
+      variant: "notice",
+      titleKey,
+      titleFallback,
+      cached: true,
+    });
+    if (existingNotice) {
+      existingNotice.innerHTML = noticeHtml;
+    } else {
+      const wrap = document.createElement("div");
+      wrap.className = "gallery-stage-notice";
+      wrap.dataset.galleryErrorNotice = "1";
+      wrap.setAttribute("role", "alert");
+      wrap.innerHTML = noticeHtml;
+      stage.prepend(wrap);
+    }
+    return;
+  }
+
+  stage.innerHTML = renderInlineErrorHtml(load.error, {
+    resource,
+    variant: "panel",
+    titleKey,
+    titleFallback,
+  });
+}
+
+export function renderGalleryLocaleRefresh(modality) {
+  const resource = `gallery:${modality}`;
+  if (getLoadState(resource).status === "error") {
+    renderGalleryError(modality);
+    return;
+  }
+  refreshGallery(modality);
+}
+
+export async function refreshGallery(modality) {
+  const stage = $(galleryStageId(modality));
+  if (!stage) return;
+  const resource = `gallery:${modality}`;
+  setLoadState(resource, "loading");
   try {
     const data = await apiJson(`/api/gallery?modality=${encodeURIComponent(modality)}&limit=24`);
     const items = (data.items || []).filter((it) => !state.pendingDeletedJobIds.has(it.job_id));
+    setLoadState(resource, "ok");
+    if (!state.galleryItems) state.galleryItems = { image: [], video: [], music: [] };
+    state.galleryItems[modality] = items;
     for (const it of items) state.galleryById[it.job_id] = it;
 
     if (modality === "image") {
@@ -542,7 +610,9 @@ export async function refreshGallery(modality) {
       })
       .join("")}</div>`;
   } catch (e) {
+    setLoadState(resource, "error", classifyApiError(e));
     console.error("gallery load failed", e);
+    renderGalleryError(modality);
   }
 }
 

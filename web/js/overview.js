@@ -1,6 +1,7 @@
-import { state, $, escapeHtml, escapeAttr, hooks, modelsFingerprint } from "./state.js";
+import { state, $, escapeHtml, escapeAttr, hooks, modelsFingerprint, getLoadState, setLoadState } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson } from "./api.js";
+import { classifyApiError, renderInlineErrorHtml } from "./errors.js";
 import { renderOverviewCharts } from "./charts.js";
 import { openModal, closeModal, isModalOpen, showToast, scheduleSoftDelete } from "./modal.js";
 
@@ -38,6 +39,14 @@ export function toggleLedgerCollapse() {
 export function syncOverviewOnboarding() {
   const banner = $("overview-onboarding-banner");
   if (!banner) return;
+  const anyDiscoveryOk =
+    getLoadState("v1Models").status === "ok" ||
+    getLoadState("models").status === "ok" ||
+    getLoadState("catalog").status === "ok";
+  if (!anyDiscoveryOk) {
+    banner.classList.add("hidden");
+    return;
+  }
   const hasChatModel =
     (Array.isArray(state.models) && state.models.length > 0) ||
     (Array.isArray(state.v1Models) && state.v1Models.some((m) => Boolean(m?.id))) ||
@@ -128,6 +137,7 @@ export function renderTelemetry(snap) {
   }
   if ($("mac-thermal")) {
     const th = mac.thermal_state || "nominal";
+    $("mac-thermal").className = th === "nominal" ? "pill pill-green" : "pill pill-amber";
     $("mac-thermal").textContent = th === "nominal" ? t("status.nominal", "正常") : th;
   }
 
@@ -400,15 +410,111 @@ export function renderOverviewSummary(summary, today = state.lastOverviewToday) 
   }
 }
 
+function syncChartsCompactClass() {
+  const charts = state.overviewCharts || {};
+  const hasMem = Array.isArray(charts.memory_series) && charts.memory_series.length > 0;
+  const hasLlm = Array.isArray(charts.llm_series) && charts.llm_series.some((r) => Number(r.tok_per_sec) > 0);
+  const hasMod =
+    (Array.isArray(charts.modality_counts) && charts.modality_counts.some((r) => Number(r.total ?? r.succeeded ?? 0) > 0)) ||
+    (Array.isArray(state.lastOverviewSummary?.by_modality) &&
+      state.lastOverviewSummary.by_modality.some((r) => Number(r.total_jobs ?? 0) > 0));
+  $("overview-charts")?.classList.toggle("is-all-empty", !hasMem && !hasLlm && !hasMod);
+}
+
+function renderChartsErrorPlaceholders(errInfo) {
+  const html = renderInlineErrorHtml(errInfo, {
+    resource: "charts",
+    variant: "chart",
+  });
+  for (const [canvasId, pillsId] of [
+    ["chart-memory", "chart-memory-pills"],
+    ["chart-modality", "chart-modality-pills"],
+    ["chart-llm", "chart-llm-pills"],
+  ]) {
+    const pillsEl = $(pillsId);
+    if (pillsEl) pillsEl.innerHTML = "";
+    const canvasEl = $(canvasId);
+    if (canvasEl) canvasEl.innerHTML = html;
+  }
+  $("overview-charts")?.classList.remove("is-all-empty");
+}
+
+export function renderOverviewErrorState() {
+  const banner = $("overview-error-banner");
+  const ovState = getLoadState("overview");
+  const chState = getLoadState("charts");
+
+  if (ovState.status === "error") {
+    const hasCached = Boolean(state.lastTelemetrySnap || state.lastOverviewSummary);
+    if (banner) {
+      banner.innerHTML = renderInlineErrorHtml(ovState.error, {
+        resource: "overview",
+        variant: "banner",
+        titleKey: "error.overview_title",
+        titleFallback: "无法加载算力总览数据",
+        descKey: "error.overview_desc",
+        descFallback: "本机网关暂时无响应，当前节点指标与图表未更新。请确认 Mira 服务已启动或检查连接设置。",
+        showSettings: true,
+        cached: hasCached,
+      });
+      banner.classList.remove("hidden");
+    }
+    if (!state.lastTelemetrySnap && $("mac-thermal")) {
+      $("mac-thermal").className = "pill";
+      $("mac-thermal").textContent = t("status.offline", "离线");
+    }
+  } else if (chState.status === "error" && state.overviewCharts) {
+    if (banner) {
+      banner.innerHTML = renderInlineErrorHtml(chState.error, {
+        resource: "charts",
+        variant: "banner",
+        titleKey: "error.charts_refresh_title",
+        titleFallback: "图表数据刷新失败",
+        showSettings: chState.error?.kind === "auth",
+        cached: true,
+      });
+      banner.classList.remove("hidden");
+    }
+  } else if (banner) {
+    banner.classList.add("hidden");
+    banner.innerHTML = "";
+  }
+
+  if (chState.status === "error" && !state.overviewCharts) {
+    renderChartsErrorPlaceholders(chState.error);
+  }
+}
+
 export function renderOverviewLocaleRefresh() {
   if (state.lastTelemetrySnap) renderTelemetry(state.lastTelemetrySnap);
   if (state.lastOverviewSummary) renderOverviewSummary(state.lastOverviewSummary, state.lastOverviewToday);
-  renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
+  if (getLoadState("charts").status !== "error" || state.overviewCharts) {
+    renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
+    syncChartsCompactClass();
+  }
+  renderOverviewErrorState();
   applyLedgerCollapseState();
   if (lastRenderedJobs.length) renderLedgerRows(lastRenderedJobs);
   updateGlobalJobsBadge();
   syncOverviewOnboarding();
   if (isModalOpen("task-drawer-modal")) renderTaskDrawerBody();
+}
+
+export async function refreshOverviewCharts() {
+  setLoadState("charts", "loading");
+  try {
+    const chartsData = await apiJson("/api/overview/charts");
+    state.overviewCharts = chartsData;
+    setLoadState("charts", "ok");
+    renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
+    syncChartsCompactClass();
+    renderOverviewErrorState();
+  } catch (e) {
+    const errInfo = classifyApiError(e);
+    setLoadState("charts", "error", errInfo);
+    console.error("overview charts refresh failed", e);
+    renderOverviewErrorState();
+  }
 }
 
 export async function refreshOverview(force = false) {
@@ -417,34 +523,49 @@ export async function refreshOverview(force = false) {
     return;
   }
   state.overviewDirty = false;
+  setLoadState("overview", "loading");
+  setLoadState("charts", "loading");
   try {
     const [overviewRes, chartsRes] = await Promise.allSettled([
       apiJson("/api/overview"),
       apiJson("/api/overview/charts"),
     ]);
-    if (overviewRes.status !== "fulfilled") throw overviewRes.reason;
+
+    if (chartsRes.status === "fulfilled") {
+      state.overviewCharts = chartsRes.value;
+      setLoadState("charts", "ok");
+    } else {
+      setLoadState("charts", "error", classifyApiError(chartsRes.reason));
+    }
+
+    if (overviewRes.status !== "fulfilled") {
+      const ovErr = classifyApiError(overviewRes.reason);
+      setLoadState("overview", "error", ovErr);
+      console.error("overview refresh failed", overviewRes.reason);
+      if (chartsRes.status === "fulfilled") {
+        renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
+        syncChartsCompactClass();
+      }
+      renderOverviewErrorState();
+      syncOverviewOnboarding();
+      return;
+    }
+
     const data = overviewRes.value;
+    setLoadState("overview", "ok");
     state.lastOverviewSummary = data.summary || null;
     state.lastOverviewToday = data.today || null;
     state.lastOverviewActiveJobs = Array.isArray(data.active_jobs) ? data.active_jobs : [];
     state.lastOverviewRecentJobs = Array.isArray(data.recent_jobs) ? data.recent_jobs : [];
 
-    if (chartsRes.status === "fulfilled") {
-      state.overviewCharts = chartsRes.value;
-    }
-
     renderTelemetry(data.telemetry);
     if (data.summary) renderOverviewSummary(data.summary, data.today);
-    renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
 
-    // Compact charts container if all 3 charts have zero samples
-    const charts = state.overviewCharts || {};
-    const hasMem = Array.isArray(charts.memory_series) && charts.memory_series.length > 0;
-    const hasLlm = Array.isArray(charts.llm_series) && charts.llm_series.some((r) => Number(r.tok_per_sec) > 0);
-    const hasMod =
-      (Array.isArray(charts.modality_counts) && charts.modality_counts.some((r) => Number(r.total ?? r.succeeded ?? 0) > 0)) ||
-      (Array.isArray(data.summary?.by_modality) && data.summary.by_modality.some((r) => Number(r.total_jobs ?? 0) > 0));
-    $("overview-charts")?.classList.toggle("is-all-empty", !hasMem && !hasLlm && !hasMod);
+    if (chartsRes.status === "fulfilled" || state.overviewCharts) {
+      renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
+      syncChartsCompactClass();
+    }
+    renderOverviewErrorState();
 
     const jobs = state.lastOverviewRecentJobs;
     const totalCount = data.summary?.total_jobs ?? jobs.length;
@@ -454,7 +575,14 @@ export async function refreshOverview(force = false) {
     updateGlobalJobsBadge(state.lastOverviewActiveJobs, state.lastOverviewRecentJobs);
     syncOverviewOnboarding();
   } catch (e) {
+    const errInfo = classifyApiError(e);
+    setLoadState("overview", "error", errInfo);
+    if (getLoadState("charts").status === "loading") {
+      setLoadState("charts", "error", errInfo);
+    }
     console.error("overview refresh failed", e);
+    renderOverviewErrorState();
+    syncOverviewOnboarding();
   }
 }
 

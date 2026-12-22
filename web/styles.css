@@ -3890,6 +3890,149 @@ html.mira-macos-app .page-head .kicker {
   }
 }
 
+/* --- Inline Error Panels & Chart Unavailable States --- */
+.inline-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 16px 20px;
+  background: #FDF2F2;
+  border-color: #E5B8B8;
+}
+html[data-theme="dark"] .inline-error-banner {
+  background: color-mix(in srgb, var(--red-soft) 72%, var(--surface-bg));
+  border-color: var(--red-border);
+}
+
+.inline-error-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.inline-error-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.inline-error-desc {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.inline-error-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.inline-error-slot {
+  width: 100%;
+}
+
+.inline-error-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-radius: 10px;
+  background: #FDF2F2;
+  border: 1px solid #E5B8B8;
+}
+html[data-theme="dark"] .inline-error-notice {
+  background: color-mix(in srgb, var(--red-soft) 72%, var(--surface-bg));
+  border-color: var(--red-border);
+}
+
+.inline-error-notice-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.inline-error-btn-sm {
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+.inline-error-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  padding: 28px 20px;
+  max-width: 480px;
+  margin: auto;
+}
+
+.inline-error-panel .inline-error-actions {
+  justify-content: center;
+  margin-top: 6px;
+}
+
+.inline-error-ico {
+  width: 22px;
+  height: 22px;
+  color: var(--red);
+  opacity: 0.85;
+  flex-shrink: 0;
+}
+
+.chart-error-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  min-height: 128px;
+  padding: 20px 12px;
+  gap: 6px;
+}
+
+.chart-error-ico {
+  width: 20px;
+  height: 20px;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+.chart-error-msg {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+.chart-error-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 2px;
+}
+
+.chart-error-retry,
+.chart-error-link {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.gallery-stage-notice {
+  margin-bottom: 12px;
+}
+
 /* --- Reduced Motion Accessibility --- */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

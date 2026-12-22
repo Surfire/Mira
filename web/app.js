@@ -1,10 +1,11 @@
-import { state, $, VIEWS, escapeHtml, escapeAttr, formatVersionTag, hooks } from "./js/state.js";
+import { state, $, VIEWS, escapeHtml, escapeAttr, formatVersionTag, hooks, getLoadState } from "./js/state.js";
 import { t, loadLocale, onLocaleChange } from "./js/i18n.js";
 import { apiJson, safeUrl, buildAudioDownloadUrl } from "./js/api.js";
 import { initModalManager, openModal, closeModal, isModalOpen } from "./js/modal.js";
 import { renderOverviewCharts } from "./js/charts.js";
 import {
   refreshOverview,
+  refreshOverviewCharts,
   renderOverviewLocaleRefresh,
   markOverviewDirty,
   applyLedgerCollapseState,
@@ -19,6 +20,7 @@ import {
 import { bindChatEvents, hasActiveStream, setAttachedImage, renderSessionSelect, refreshChatLocale } from "./js/chat.js";
 import {
   refreshGallery,
+  renderGalleryLocaleRefresh,
   openMetaModal,
   openJobDetailModal,
   retryFetchJob,
@@ -39,6 +41,7 @@ import { refreshVoices, receiveDroppedAudio, bindVoiceEvents } from "./js/voice.
 import {
   populateModelSelects,
   renderModelsTable,
+  renderWorkflowsTable,
   renderCustomStudioChips,
   renderComputeNodes,
   syncStudioNodeSelects,
@@ -254,6 +257,56 @@ function openAboutModal() {
   }
 }
 
+function openSettingsPopover() {
+  if (window.innerWidth <= 780) openMobileNav();
+  const pop = $("settings-popover");
+  if (!pop) return;
+  pop.classList.remove("hidden");
+  $("btn-settings")?.setAttribute("aria-expanded", "true");
+  const apiInput = $("api-key-input");
+  if (apiInput) {
+    apiInput.focus();
+    apiInput.select?.();
+  }
+}
+
+async function retryResource(resource) {
+  switch (resource) {
+    case "overview":
+      await refreshOverview(true);
+      break;
+    case "charts":
+      await refreshOverviewCharts();
+      break;
+    case "v1Models":
+      await refreshV1Models();
+      break;
+    case "models":
+      await refreshModels();
+      break;
+    case "catalog":
+      await refreshCatalog(false);
+      break;
+    case "workflows":
+      await refreshWorkflows();
+      break;
+    case "gallery:image":
+      await refreshGallery("image");
+      break;
+    case "gallery:video":
+      await refreshGallery("video");
+      break;
+    case "gallery:music":
+      await refreshGallery("music");
+      break;
+    case "voices":
+      await refreshVoices();
+      break;
+    default:
+      break;
+  }
+}
+
 /* --- Wire Cross-Module Hooks --- */
 Object.assign(hooks, {
   switchView,
@@ -291,6 +344,8 @@ Object.assign(hooks, {
   refreshTaskDrawer,
   syncMobileTopbarTitle,
   closeMobileNav,
+  syncOverviewOnboarding,
+  openSettingsPopover,
 });
 
 /* --- Expose Mira.app WKWebView Bridge Globals --- */
@@ -420,8 +475,25 @@ function bindShellEvents() {
   });
   $("btn-check-update")?.addEventListener("click", () => checkForUpdates(true));
 
-  // Global delegated gallery/ledger actions (Lightbox, Quick Ref, Cross-Modal Chain, Remix, Meta, Fetch Retry, Soft-Delete + 5s Undo)
+  // Global delegated gallery/ledger actions (Lightbox, Quick Ref, Cross-Modal Chain, Remix, Meta, Fetch Retry, Soft-Delete + 5s Undo, Inline Error Retry/Settings)
   document.addEventListener("click", async (e) => {
+    const retryResBtn = e.target.closest("button[data-retry-resource]");
+    if (retryResBtn) {
+      const resource = retryResBtn.dataset.retryResource;
+      retryResBtn.disabled = true;
+      try {
+        await retryResource(resource);
+      } finally {
+        if (retryResBtn.isConnected) retryResBtn.disabled = false;
+      }
+      return;
+    }
+    const openSettingsBtn = e.target.closest("button[data-open-settings]");
+    if (openSettingsBtn) {
+      e.stopPropagation();
+      openSettingsPopover();
+      return;
+    }
     const openJobBtn = e.target.closest("button[data-open-job]");
     if (openJobBtn) {
       await openJobById(openJobBtn.dataset.openJob);
@@ -500,7 +572,17 @@ onLocaleChange(() => {
   renderAboutModal();
   refreshChatLocale();
   if (state.updateInfo) renderUpdateStatus(state.updateInfo);
-  if (state.models.length || state.catalog.length) renderModelsTable();
+  if (
+    state.models.length ||
+    state.catalog.length ||
+    getLoadState("catalog").status === "error" ||
+    getLoadState("models").status === "error"
+  ) {
+    renderModelsTable();
+  }
+  if (state.workflows.length || getLoadState("workflows").status === "error") {
+    renderWorkflowsTable();
+  }
   if (state.catalog.length) renderCustomStudioChips();
   if (state.nodes.length) {
     renderComputeNodes();
@@ -510,7 +592,7 @@ onLocaleChange(() => {
   }
   renderAddModelExamples();
   if (["image", "video", "music"].includes(state.activeView)) {
-    refreshGallery(state.activeView);
+    renderGalleryLocaleRefresh(state.activeView);
   }
 });
 

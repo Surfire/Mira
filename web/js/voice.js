@@ -1,6 +1,7 @@
-import { state, $, escapeHtml, escapeAttr, hooks } from "./state.js";
+import { state, $, escapeHtml, escapeAttr, hooks, getLoadState, setLoadState } from "./state.js";
 import { t, onLocaleChange } from "./i18n.js";
 import { apiJson, safeUrl } from "./api.js";
+import { classifyApiError, renderInlineErrorHtml } from "./errors.js";
 import { showToast, confirmDialog } from "./modal.js";
 
 const EXPRESSIVENESS_PRESETS = {
@@ -554,10 +555,64 @@ function syncInstructChipHighlight() {
   });
 }
 
+function renderVoiceErrorState() {
+  const vState = getLoadState("voices");
+  const ttsErrEl = $("voice-tts-error");
+  const profErrEl = $("voice-profiles-error");
+  const hasCached = Array.isArray(state.voices) && state.voices.length > 0;
+
+  if (vState.status === "error") {
+    if (ttsErrEl) {
+      ttsErrEl.innerHTML = renderInlineErrorHtml(vState.error, {
+        resource: "voices",
+        variant: "notice",
+        titleKey: "error.voices_title",
+        titleFallback: "无法加载音色列表",
+        cached: hasCached,
+      });
+      ttsErrEl.classList.remove("hidden");
+    }
+    if (!hasCached) {
+      const sel = $("tts-voice");
+      if (sel) {
+        sel.innerHTML = `<option value="" disabled selected>${escapeHtml(
+          t("error.voices_unavailable_option", "音色加载失败，请重试")
+        )}</option>`;
+      }
+    }
+    if (profErrEl) {
+      if (hasCached) {
+        profErrEl.innerHTML = renderInlineErrorHtml(vState.error, {
+          resource: "voices",
+          variant: "notice",
+          titleKey: "error.voices_title",
+          titleFallback: "无法加载音色列表",
+          cached: true,
+        });
+        profErrEl.classList.remove("hidden");
+      } else {
+        profErrEl.classList.add("hidden");
+        profErrEl.innerHTML = "";
+      }
+    }
+  } else {
+    if (ttsErrEl) {
+      ttsErrEl.classList.add("hidden");
+      ttsErrEl.innerHTML = "";
+    }
+    if (profErrEl) {
+      profErrEl.classList.add("hidden");
+      profErrEl.innerHTML = "";
+    }
+  }
+}
+
 export async function refreshVoices({ selectVoiceId = null, selectProfile = null } = {}) {
+  setLoadState("voices", "loading");
   try {
     const data = await apiJson("/api/voices");
     state.voices = Array.isArray(data.voices) ? data.voices : [];
+    setLoadState("voices", "ok");
     if (Array.isArray(data.prompt_cards) && data.prompt_cards.length > 0) {
       voicePromptCards = data.prompt_cards;
     }
@@ -582,11 +637,15 @@ export async function refreshVoices({ selectVoiceId = null, selectProfile = null
     }
     if (selectProfile) selectedProfileId = selectProfile;
 
+    renderVoiceErrorState();
     renderTtsVoiceOptions(selectVoiceId);
     syncTtsVoiceControls({ applyParams: Boolean(selectVoiceId), syncLanguage: Boolean(selectVoiceId) });
     renderProfilesView();
   } catch (e) {
+    setLoadState("voices", "error", classifyApiError(e));
     console.error("voices load failed", e);
+    renderVoiceErrorState();
+    renderProfilesView();
   }
 }
 
@@ -755,6 +814,16 @@ function renderRoster() {
   const active = getSelectedProfile();
 
   if (!cloned.length) {
+    const vState = getLoadState("voices");
+    if (vState.status === "error" && (!Array.isArray(state.voices) || state.voices.length === 0)) {
+      listEl.innerHTML = renderInlineErrorHtml(vState.error, {
+        resource: "voices",
+        variant: "panel",
+        titleKey: "error.voices_title",
+        titleFallback: "无法加载音色列表",
+      });
+      return;
+    }
     listEl.innerHTML =
       `<div class="voice-roster-empty">` +
       `<div class="empty-title" style="font-size:15px">${escapeHtml(t("voice.empty_roster_title", "创建你的第一个声音角色"))}</div>` +
@@ -1840,7 +1909,10 @@ async function handleSaveStyle(e) {
 }
 
 function renderVoiceLocaleRefresh() {
-  renderTtsVoiceOptions();
+  if (getLoadState("voices").status !== "error" || (Array.isArray(state.voices) && state.voices.length > 0)) {
+    renderTtsVoiceOptions();
+  }
+  renderVoiceErrorState();
   syncTtsVoiceControls({ applyParams: false, syncLanguage: false });
   renderProfilesView();
   updateRecMeterUi(recDurationSec, isRecording);
