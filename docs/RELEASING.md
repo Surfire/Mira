@@ -94,6 +94,12 @@ Mira 对齐 [Lumen](https://github.com/Surfire/Lumen) 的双轨标准化发布�
 - `mira-update.json` — 版本元数据清单（含 `version`、`build`、`prerelease`、`sha256`、`url`、`notes`）
 - `SHA256SUMS.txt` — 全部产物的 SHA-256 校验文件
 
+### 构建溯源证明校验（SLSA Build Provenance）
+每次正式/预发布都会通过 `actions/attest-build-provenance` 为 `release-assets/` 中的全部产物（DMG、ZIP、CLI 压缩包、`mira-update.json` 与 `SHA256SUMS.txt`）签发 GitHub Artifact Attestations。下载产物后可使用 [GitHub CLI](https://cli.github.com/) 校验其构建来源：
+```sh
+gh attestation verify <ARTIFACT_PATH> --repo Surfire/Mira
+```
+
 ### 社区无签名构建（Path B）首次启动说明
 拖拽 `Mira.app` 至 `/Applications` 后，若 macOS 提示“无法验证开发者/已损坏”，在终端执行一次：
 ```sh
