@@ -39,12 +39,20 @@ Before implementing any new feature, schema change, node adapter, or API contrac
 
 ## Verification & Release Gates
 
+The Rust toolchain version and components (`rustfmt`, `clippy`) are pinned in [`rust-toolchain.toml`](rust-toolchain.toml) and selected automatically by `rustup` locally as well as in `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+bash -n scripts/build-macos-app.sh
+sh -n scripts/package-release.sh
+sh -n scripts/sync-wiki.sh
+for f in web/app.js web/js/*.js; do node --check "$f"; done
+python3 -B -m py_compile scripts/*.py workers/*.py
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
+python3 -B scripts/check-release-readiness.py --self-test
 python3 -B scripts/check-release-readiness.py
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```

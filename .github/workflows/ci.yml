@@ -10,37 +10,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    runs-on: macos-15
+  static-checks:
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+        uses: dtolnay/rust-toolchain@master
 
-      - name: Cache Cargo dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
-
-      - name: Install runtime test & icon tools (ffmpeg, librsvg)
-        run: |
-          command -v ffmpeg >/dev/null 2>&1 && command -v rsvg-convert >/dev/null 2>&1 || brew install ffmpeg librsvg
-
-      - name: Verify Rust formatting, lints, and tests
-        run: |
-          cargo fmt --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
+      - name: Verify Rust formatting
+        run: cargo fmt --check
 
       - name: Verify shell, JS, Python, i18n, release readiness, and privacy sanitization
         run: |
@@ -54,6 +34,41 @@ jobs:
           python3 -B scripts/check-release-readiness.py --self-test
           python3 -B scripts/check-release-readiness.py
 
+  rust-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-rust-macos-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-rust-macos-
+
+      - name: Install runtime test tool (ffmpeg)
+        run: |
+          command -v ffmpeg >/dev/null 2>&1 || brew install ffmpeg
+
+      - name: Verify Rust lints and tests
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+  swift-tests:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Run macOS SwiftUI client tests
         run: |
           set -o pipefail
@@ -66,9 +81,63 @@ jobs:
           fi
           rm -f "$SWIFT_TEST_LOG"
 
+  package-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-package-macos-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-package-macos-
+
+      - name: Install icon tool (librsvg)
+        run: |
+          command -v rsvg-convert >/dev/null 2>&1 || brew install librsvg
+
       - name: Verify community DMG/ZIP/CLI/SHA256 packaging pipeline
         run: |
           printf 'CI packaging dry-run\n' > /tmp/mira-ci-notes.txt
           MIRA_ALLOW_UNSIGNED=1 sh scripts/package-release.sh /tmp/mira-ci-dist /tmp/mira-ci-notes.txt
           (cd /tmp/mira-ci-dist && shasum -a 256 -c SHA256SUMS.txt)
           ls -lh /tmp/mira-ci-dist
+
+  verify:
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [static-checks, rust-macos, swift-tests, package-macos]
+    steps:
+      - name: Check all verification jobs succeeded
+        env:
+          STATIC_CHECKS_RESULT: ${{ needs.static-checks.result }}
+          RUST_MACOS_RESULT: ${{ needs.rust-macos.result }}
+          SWIFT_TESTS_RESULT: ${{ needs.swift-tests.result }}
+          PACKAGE_MACOS_RESULT: ${{ needs.package-macos.result }}
+        run: |
+          failed=0
+          for job_pair in \
+            "static-checks:$STATIC_CHECKS_RESULT" \
+            "rust-macos:$RUST_MACOS_RESULT" \
+            "swift-tests:$SWIFT_TESTS_RESULT" \
+            "package-macos:$PACKAGE_MACOS_RESULT"; do
+            job_name="${job_pair%%:*}"
+            job_result="${job_pair#*:}"
+            echo "${job_name}: ${job_result}"
+            if [ "$job_result" != "success" ]; then
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "error: one or more CI verification jobs did not succeed" >&2
+            exit 1
+          fi

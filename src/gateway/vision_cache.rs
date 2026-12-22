@@ -349,7 +349,7 @@ pub(crate) fn decode_base64_standard(input: &str) -> Result<Vec<u8>, &'static st
     };
     let mut out = Vec::with_capacity(num_chunks * 3 - pad);
 
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = idx + 1 == num_chunks;
         let v0 = DECODE[chunk[0] as usize];
         let v1 = DECODE[chunk[1] as usize];

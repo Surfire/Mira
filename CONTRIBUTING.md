@@ -5,7 +5,7 @@ Thank you for your interest in **Mira**! Questions, architecture feedback, and w
 ## Prerequisites
 
 - **Hardware & OS**: Apple Silicon Mac (`arm64`), **macOS 14 Sonoma** or newer
-- **Rust Toolchain**: Rust stable (2024 edition) with `rustfmt` and `clippy`
+- **Rust Toolchain**: Pinned in [`rust-toolchain.toml`](rust-toolchain.toml) (Rust 2024 edition with `rustfmt` and `clippy`; auto-selected by `rustup`)
 - **macOS App & Widgets**: Xcode Command Line Tools (`xcode-select --install`) for `swift`, `codesign`, `hdiutil`, `iconutil`, plus `librsvg` (`rsvg-convert`) and `ffmpeg` (`brew install ffmpeg librsvg`)
 - **Python 3**: Python 3.11+ for verification scripts (`check-i18n.py`, `check-sanitized.py`, `smoke-*.py`) and isolated worker scripts under `workers/`
 - **Optional Runtime Engines** (for live end-to-end verification):
@@ -39,7 +39,7 @@ Before implementing a new feature, node adapter, config schema change, or API ro
 
 ## Verification Gates
 
-Run all relevant gates locally before opening a pull request (matching [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+Run all relevant gates locally before opening a pull request (matching [`.github/workflows/ci.yml`](.github/workflows/ci.yml) using the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml)):
 
 ```sh
 # Rust formatting, lints, and deterministic unit/property tests
@@ -47,12 +47,16 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 
-# Shell, Python syntax, bilingual i18n parity, and privacy sanitization
+# Shell, JS, Python syntax, bilingual i18n parity, privacy sanitization, and release readiness
 bash -n scripts/build-macos-app.sh
 sh -n scripts/package-release.sh
+sh -n scripts/sync-wiki.sh
+for f in web/app.js web/js/*.js; do node --check "$f"; done
 python3 -B -m py_compile scripts/*.py workers/*.py
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
+python3 -B scripts/check-release-readiness.py --self-test
+python3 -B scripts/check-release-readiness.py
 
 # macOS SwiftUI client tests
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
