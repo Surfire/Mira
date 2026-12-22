@@ -397,7 +397,7 @@ impl EnergyVad {
             return 0.0;
         }
         let mut sum_sq = 0.0f64;
-        for chunk in frame_pcm.chunks_exact(2) {
+        for chunk in frame_pcm.as_chunks::<2>().0 {
             let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
             let norm = f64::from(sample) / 32768.0;
             sum_sq += norm * norm;
