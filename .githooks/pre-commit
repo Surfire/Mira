@@ -1,0 +1,193 @@
+#!/bin/sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+STAGED_FILES="$(git diff --cached --name-only --diff-filter=ACMR)"
+if [ -z "$STAGED_FILES" ]; then
+  exit 0
+fi
+
+PYTHON_BIN=""
+if command -v python3 >/dev/null 2>&1; then
+  PYTHON_BIN="python3"
+elif command -v python >/dev/null 2>&1; then
+  PYTHON_BIN="python"
+fi
+
+run_check() {
+  printf '[pre-commit] %s\n' "$*"
+  if ! "$@"; then
+    printf '[pre-commit] FAILED: %s\n' "$*" >&2
+    exit 1
+  fi
+}
+
+RUN_RUST=0
+RUN_WEB_JS=0
+RUN_PY=0
+RUN_I18N=0
+RUN_SANITIZED=0
+RUN_RELEASE_SELF_TEST=0
+RUN_RELEASE_CHECK=0
+STAGED_SH=""
+STAGED_BASH=""
+
+while IFS= read -r path; do
+  [ -n "$path" ] || continue
+  case "$path" in
+    Cargo.toml|Cargo.lock|build.rs|src/*|tests/*|benches/*|examples/*)
+      RUN_RUST=1
+      RUN_SANITIZED=1
+      ;;
+  esac
+  case "$path" in
+    .githooks/*|scripts/install-hooks.sh|scripts/package-release.sh|scripts/sync-wiki.sh)
+      if [ -f "$path" ]; then
+        STAGED_SH="${STAGED_SH}${STAGED_SH:+
+}${path}"
+      fi
+      RUN_SANITIZED=1
+      ;;
+    scripts/build-macos-app.sh)
+      if [ -f "$path" ]; then
+        STAGED_BASH="${STAGED_BASH}${STAGED_BASH:+
+}${path}"
+      fi
+      RUN_SANITIZED=1
+      ;;
+    scripts/*.sh)
+      if [ -f "$path" ]; then
+        if head -n 1 "$path" 2>/dev/null | grep -q 'bash'; then
+          STAGED_BASH="${STAGED_BASH}${STAGED_BASH:+
+}${path}"
+        else
+          STAGED_SH="${STAGED_SH}${STAGED_SH:+
+}${path}"
+        fi
+      fi
+      RUN_SANITIZED=1
+      ;;
+  esac
+  case "$path" in
+    web/app.js|web/js/*.js)
+      RUN_WEB_JS=1
+      RUN_I18N=1
+      RUN_SANITIZED=1
+      ;;
+    web/*|locales/*)
+      RUN_I18N=1
+      RUN_SANITIZED=1
+      ;;
+  esac
+  case "$path" in
+    scripts/*.py|workers/*.py)
+      RUN_PY=1
+      RUN_SANITIZED=1
+      ;;
+  esac
+  case "$path" in
+    scripts/check-i18n.py)
+      RUN_I18N=1
+      ;;
+    scripts/check-sanitized.py)
+      RUN_SANITIZED=1
+      ;;
+    scripts/check-release-readiness.py)
+      RUN_RELEASE_SELF_TEST=1
+      RUN_RELEASE_CHECK=1
+      ;;
+  esac
+  case "$path" in
+    Cargo.toml|skills/mira/SKILL.md|macos/MiraApp/*)
+      RUN_RELEASE_CHECK=1
+      RUN_SANITIZED=1
+      ;;
+  esac
+done <<EOF
+$STAGED_FILES
+EOF
+
+if [ -n "$STAGED_SH" ]; then
+  while IFS= read -r sh_file; do
+    [ -n "$sh_file" ] || continue
+    run_check sh -n "$sh_file"
+  done <<EOF
+$STAGED_SH
+EOF
+fi
+
+if [ -n "$STAGED_BASH" ]; then
+  if command -v bash >/dev/null 2>&1; then
+    while IFS= read -r bash_file; do
+      [ -n "$bash_file" ] || continue
+      run_check bash -n "$bash_file"
+    done <<EOF
+$STAGED_BASH
+EOF
+  else
+    printf '[pre-commit] Skipping bash syntax check: bash not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_WEB_JS" -eq 1 ]; then
+  if command -v node >/dev/null 2>&1; then
+    for js_file in web/app.js web/js/*.js; do
+      if [ -f "$js_file" ]; then
+        run_check node --check "$js_file"
+      fi
+    done
+  else
+    printf '[pre-commit] Skipping JS syntax check: node not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_PY" -eq 1 ]; then
+  if [ -n "$PYTHON_BIN" ]; then
+    run_check "$PYTHON_BIN" -B -m py_compile scripts/*.py workers/*.py
+  else
+    printf '[pre-commit] Skipping Python syntax check: python3 not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_I18N" -eq 1 ]; then
+  if [ -n "$PYTHON_BIN" ]; then
+    run_check "$PYTHON_BIN" -B scripts/check-i18n.py
+  else
+    printf '[pre-commit] Skipping i18n check: python3 not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_SANITIZED" -eq 1 ]; then
+  if [ -n "$PYTHON_BIN" ]; then
+    run_check "$PYTHON_BIN" -B scripts/check-sanitized.py
+  else
+    printf '[pre-commit] Skipping sanitization check: python3 not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_RELEASE_SELF_TEST" -eq 1 ]; then
+  if [ -n "$PYTHON_BIN" ]; then
+    run_check "$PYTHON_BIN" -B scripts/check-release-readiness.py --self-test
+  else
+    printf '[pre-commit] Skipping release-readiness self-test: python3 not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_RELEASE_CHECK" -eq 1 ]; then
+  if [ -n "$PYTHON_BIN" ]; then
+    run_check "$PYTHON_BIN" -B scripts/check-release-readiness.py
+  else
+    printf '[pre-commit] Skipping release-readiness check: python3 not found in PATH\n' >&2
+  fi
+fi
+
+if [ "$RUN_RUST" -eq 1 ]; then
+  if command -v cargo >/dev/null 2>&1; then
+    run_check cargo fmt --check
+    run_check cargo clippy --locked --all-targets -- -D warnings
+  else
+    printf '[pre-commit] Skipping Rust checks: cargo not found in PATH\n' >&2
+  fi
+fi

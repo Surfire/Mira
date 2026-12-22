@@ -45,6 +45,7 @@ jobs:
       - name: Verify shell, JS, Python, i18n, release readiness, and privacy sanitization
         run: |
           bash -n scripts/build-macos-app.sh
+          sh -n .githooks/pre-commit scripts/install-hooks.sh
           sh -n scripts/package-release.sh
           sh -n scripts/sync-wiki.sh
           for f in web/app.js web/js/*.js; do node --check "$f"; done

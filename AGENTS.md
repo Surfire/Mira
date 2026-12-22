@@ -39,12 +39,25 @@ Before implementing any new feature, schema change, node adapter, or API contrac
 
 ## Verification & Release Gates
 
+Enable the tracked `.githooks/pre-commit` hook once per clone so formatting, Clippy, shell, JS, Python, and sanitization checks run automatically on staged changes:
+
+```sh
+scripts/install-hooks.sh
+```
+
+Run all local CI gates (aligned with `.github/workflows/ci.yml`):
+
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+bash -n scripts/build-macos-app.sh
+sh -n .githooks/pre-commit scripts/install-hooks.sh scripts/package-release.sh scripts/sync-wiki.sh
+for f in web/app.js web/js/*.js; do node --check "$f"; done
+python3 -B -m py_compile scripts/*.py workers/*.py
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
+python3 -B scripts/check-release-readiness.py --self-test
 python3 -B scripts/check-release-readiness.py
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```
