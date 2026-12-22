@@ -1,6 +1,9 @@
+use std::collections::{BTreeMap, HashMap};
 use std::io::SeekFrom;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -807,38 +810,50 @@ pub(crate) fn is_valid_media_bytes(filename: &str, bytes: &[u8]) -> bool {
 
 /// Lightweight file sanity check: exists, regular file, size > 0, and magic-byte header validation
 /// for PNG/JPEG/WEBP/GIF/WAV/FLAC/MP4/MOV/M4A/WEBM/MKV/MP3/OGG/AAC.
-pub(crate) fn is_valid_media_file(path: &StdPath) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
+/// Returns the observed `(mtime, len)` signature when valid.
+fn validate_media_file_sig(path: &StdPath) -> Option<(Option<SystemTime>, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 {
-        return false;
+        return None;
     }
+    let sig = (meta.modified().ok(), meta.len());
     let Some(ext) = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
     else {
-        return true;
+        return Some(sig);
     };
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
+    let mut file = std::fs::File::open(path).ok()?;
     let mut buf = [0u8; 16];
     let mut read_total = 0usize;
     while read_total < buf.len() {
         match std::io::Read::read(&mut file, &mut buf[read_total..]) {
             Ok(0) => break,
             Ok(n) => read_total += n,
-            Err(_) => return false,
+            Err(_) => return None,
         }
     }
-    has_valid_media_magic(&ext, &buf[..read_total])
+    if has_valid_media_magic(&ext, &buf[..read_total]) {
+        Some(sig)
+    } else {
+        None
+    }
 }
 
-/// Inspect `dir` read-only and select the highest-ranked valid primary media file for `modality`.
+/// Lightweight file sanity check: exists, regular file, size > 0, and magic-byte header validation
+/// for PNG/JPEG/WEBP/GIF/WAV/FLAC/MP4/MOV/M4A/WEBM/MKV/MP3/OGG/AAC.
+pub(crate) fn is_valid_media_file(path: &StdPath) -> bool {
+    validate_media_file_sig(path).is_some()
+}
+
+/// Inspect `dir` read-only and select the highest-ranked valid primary media file for `modality`,
+/// returning its filename together with the observed `(mtime, len)` signature.
 /// Rejects 0-byte, truncated, or header-corrupted media files.
-pub(crate) fn pick_valid_primary_media_file(modality: &str, dir: &StdPath) -> Option<String> {
+fn pick_valid_primary_media_file_with_sig(
+    modality: &str,
+    dir: &StdPath,
+) -> Option<(String, Option<SystemTime>, u64)> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut candidates: Vec<(u8, String)> = Vec::new();
     for entry in entries.flatten() {
@@ -853,10 +868,16 @@ pub(crate) fn pick_valid_primary_media_file(modality: &str, dir: &StdPath) -> Op
         }
     }
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    candidates
-        .into_iter()
-        .map(|(_, name)| name)
-        .find(|name| is_valid_media_file(&dir.join(name)))
+    candidates.into_iter().find_map(|(_, name)| {
+        let (mtime, len) = validate_media_file_sig(&dir.join(&name))?;
+        Some((name, mtime, len))
+    })
+}
+
+/// Inspect `dir` read-only and select the highest-ranked valid primary media file for `modality`.
+/// Rejects 0-byte, truncated, or header-corrupted media files.
+pub(crate) fn pick_valid_primary_media_file(modality: &str, dir: &StdPath) -> Option<String> {
+    pick_valid_primary_media_file_with_sig(modality, dir).map(|(name, _, _)| name)
 }
 
 /// Collect ordered `/api/artifacts/{job_id}/{file}` URLs and the single primary media URL (if any)
@@ -1187,27 +1208,263 @@ pub(crate) async fn encode_image_file_as_base64(path: &StdPath) -> Result<String
     Ok(super::api_media::encode_base64_standard(&bytes))
 }
 
-/// Read-only compatibility resolver for historical SQLite `JobRecord` rows.
-/// Never mutates SQLite rows and never fabricates files on disk.
-///
-/// When a succeeded media job's stored `artifact_path` points to `.json`, a raw directory,
-/// a wrong-modality file, or a non-existent `/api/artifacts/...` file, inspects `outputs_dir/{id}`
-/// read-only with `pick_valid_primary_media_file`. If found, exposes the valid
-/// `/api/artifacts/{id}/{file}` URL; if truly missing on disk, keeps the stored record intact
-/// and sets `artifact_missing = true`.
-pub(crate) fn resolve_job_artifact_readonly(
+pub const DEFAULT_ARTIFACT_CACHE_CAPACITY: usize = 2048;
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ArtifactCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub entries: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FileSig {
+    Absent,
+    Present { mtime: SystemTime, len: u64 },
+}
+
+fn stat_file_sig(path: &StdPath) -> Option<FileSig> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let mtime = meta.modified().ok()?;
+            Some(FileSig::Present {
+                mtime,
+                len: meta.len(),
+            })
+        }
+        Ok(_) => Some(FileSig::Absent),
+        Err(_) => Some(FileSig::Absent),
+    }
+}
+
+fn stat_dir_mtime(path: &StdPath) -> Option<Option<SystemTime>> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => Some(Some(meta.modified().ok()?)),
+        _ => Some(None),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CachedArtifactProbe {
+    /// Stored `artifact_path` resolved directly to a valid media file on disk.
+    FoundDirect {
+        path: PathBuf,
+        mtime: SystemTime,
+        len: u64,
+    },
+    /// Stored `artifact_path` was missing/invalid/legacy; fallback directory scan found a valid media file.
+    FoundFallback {
+        path: PathBuf,
+        mtime: SystemTime,
+        len: u64,
+        job_dir: PathBuf,
+        dir_mtime: SystemTime,
+        stored_media: Option<(PathBuf, FileSig)>,
+    },
+    /// No valid media artifact was found on disk.
+    Missing {
+        job_dir: Option<(PathBuf, Option<SystemTime>)>,
+        stored_media: Option<(PathBuf, FileSig)>,
+    },
+}
+
+impl CachedArtifactProbe {
+    fn is_still_valid(&self) -> bool {
+        match self {
+            Self::FoundDirect { path, mtime, len } => match std::fs::metadata(path) {
+                Ok(meta) => {
+                    meta.is_file()
+                        && meta.len() == *len
+                        && meta.len() > 0
+                        && meta.modified().ok() == Some(*mtime)
+                }
+                Err(_) => false,
+            },
+            Self::FoundFallback {
+                path,
+                mtime,
+                len,
+                job_dir,
+                dir_mtime,
+                stored_media,
+            } => {
+                let file_ok = match std::fs::metadata(path) {
+                    Ok(meta) => {
+                        meta.is_file()
+                            && meta.len() == *len
+                            && meta.len() > 0
+                            && meta.modified().ok() == Some(*mtime)
+                    }
+                    Err(_) => false,
+                };
+                if !file_ok {
+                    return false;
+                }
+                let dir_ok = match std::fs::metadata(job_dir) {
+                    Ok(meta) => meta.is_dir() && meta.modified().ok() == Some(*dir_mtime),
+                    Err(_) => false,
+                };
+                if !dir_ok {
+                    return false;
+                }
+                if let Some((stored_path, expected_sig)) = stored_media
+                    && stat_file_sig(stored_path).as_ref() != Some(expected_sig)
+                {
+                    return false;
+                }
+                true
+            }
+            Self::Missing {
+                job_dir,
+                stored_media,
+            } => {
+                if let Some((dir, expected_dir_mtime)) = job_dir
+                    && stat_dir_mtime(dir) != Some(*expected_dir_mtime)
+                {
+                    return false;
+                }
+                if let Some((stored_path, expected_sig)) = stored_media
+                    && stat_file_sig(stored_path).as_ref() != Some(expected_sig)
+                {
+                    return false;
+                }
+                true
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedArtifactEntry {
+    modality: String,
+    stored_artifact_path: Option<String>,
+    probe: CachedArtifactProbe,
+    resolved: ResolvedLegacyArtifact,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct ArtifactCacheInner {
+    entries: HashMap<String, CachedArtifactEntry>,
+    order: BTreeMap<(u64, String), ()>,
+    next_seq: u64,
+}
+
+impl ArtifactCacheInner {
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn remove_key(&mut self, job_id: &str) {
+        if let Some(removed) = self.entries.remove(job_id) {
+            self.order.remove(&(removed.seq, job_id.to_string()));
+        }
+    }
+}
+
+/// Bounded in-memory cache of validated `ResolvedLegacyArtifact` results verified against
+/// filesystem `mtime` and byte size so warm job/gallery polls skip file opens, 16-byte
+/// magic-header reads, and directory scans.
+pub struct ArtifactResolutionCache {
+    max_entries: usize,
+    inner: parking_lot::RwLock<ArtifactCacheInner>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl Default for ArtifactResolutionCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ArtifactResolutionCache {
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_ARTIFACT_CACHE_CAPACITY)
+    }
+
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            inner: parking_lot::RwLock::new(ArtifactCacheInner::default()),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    /// Immediately evict any cached artifact resolution entry for `job_id`.
+    pub fn invalidate(&self, job_id: &str) {
+        self.inner.write().remove_key(job_id);
+    }
+
+    fn get_matching(
+        &self,
+        job_id: &str,
+        modality: &str,
+        stored_artifact_path: Option<&str>,
+    ) -> Option<CachedArtifactEntry> {
+        let guard = self.inner.read();
+        let entry = guard.entries.get(job_id)?;
+        if entry.modality == modality
+            && entry.stored_artifact_path.as_deref() == stored_artifact_path
+        {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert(&self, job_id: String, mut entry: CachedArtifactEntry) {
+        if self.max_entries == 0 {
+            return;
+        }
+        let mut guard = self.inner.write();
+        guard.remove_key(&job_id);
+        let seq = guard.alloc_seq();
+        entry.seq = seq;
+        guard.order.insert((seq, job_id.clone()), ());
+        guard.entries.insert(job_id, entry);
+        while guard.entries.len() > self.max_entries {
+            let Some((oldest_seq, oldest_id)) = guard.order.keys().next().cloned() else {
+                break;
+            };
+            guard.order.remove(&(oldest_seq, oldest_id.clone()));
+            guard.entries.remove(&oldest_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> ArtifactCacheStats {
+        ArtifactCacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            entries: self.inner.read().entries.len(),
+        }
+    }
+}
+
+/// Core uncached resolver shared by `resolve_job_artifact_readonly` and
+/// `resolve_job_artifact_cached`, returning both the resolved artifact and an optional
+/// metadata probe suitable for caching.
+fn resolve_job_artifact_uncached(
     outputs_dir: &StdPath,
     job: &crate::ledger::JobRecord,
-) -> ResolvedLegacyArtifact {
+) -> (ResolvedLegacyArtifact, Option<CachedArtifactProbe>) {
     if job.status != "succeeded" || is_non_media_modality(&job.modality) {
-        return ResolvedLegacyArtifact {
-            artifact_path: job.artifact_path.clone(),
-            primary_filename: None,
-            artifact_missing: false,
-        };
+        return (
+            ResolvedLegacyArtifact {
+                artifact_path: job.artifact_path.clone(),
+                primary_filename: None,
+                artifact_missing: false,
+            },
+            None,
+        );
     }
 
     let mut stored_pointed_to_media = false;
+    let mut stored_media_path: Option<PathBuf> = None;
     if let Some(raw) = job
         .artifact_path
         .as_deref()
@@ -1222,13 +1479,23 @@ pub(crate) fn resolve_job_artifact_readonly(
                 && media_rank_for_modality(&job.modality, fname).is_some()
             {
                 stored_pointed_to_media = true;
-                if is_valid_media_file(&outputs_dir.join(path_job_id).join(fname)) {
-                    return ResolvedLegacyArtifact {
-                        artifact_path: Some(raw.to_string()),
-                        primary_filename: Some(fname.to_string()),
-                        artifact_missing: false,
-                    };
+                let candidate = outputs_dir.join(path_job_id).join(fname);
+                if let Some((mtime_opt, len)) = validate_media_file_sig(&candidate) {
+                    let probe = mtime_opt.map(|mtime| CachedArtifactProbe::FoundDirect {
+                        path: candidate,
+                        mtime,
+                        len,
+                    });
+                    return (
+                        ResolvedLegacyArtifact {
+                            artifact_path: Some(raw.to_string()),
+                            primary_filename: Some(fname.to_string()),
+                            artifact_missing: false,
+                        },
+                        probe,
+                    );
                 }
+                stored_media_path = Some(candidate);
             }
         } else {
             let local_p = StdPath::new(raw);
@@ -1236,34 +1503,144 @@ pub(crate) fn resolve_job_artifact_readonly(
                 && media_rank_for_modality(&job.modality, fname).is_some()
             {
                 stored_pointed_to_media = true;
-                if is_valid_media_file(local_p) {
-                    return ResolvedLegacyArtifact {
-                        artifact_path: Some(raw.to_string()),
-                        primary_filename: Some(fname.to_string()),
-                        artifact_missing: false,
-                    };
+                if let Some((mtime_opt, len)) = validate_media_file_sig(local_p) {
+                    let probe = mtime_opt.map(|mtime| CachedArtifactProbe::FoundDirect {
+                        path: local_p.to_path_buf(),
+                        mtime,
+                        len,
+                    });
+                    return (
+                        ResolvedLegacyArtifact {
+                            artifact_path: Some(raw.to_string()),
+                            primary_filename: Some(fname.to_string()),
+                            artifact_missing: false,
+                        },
+                        probe,
+                    );
                 }
+                stored_media_path = Some(local_p.to_path_buf());
             }
         }
     }
 
+    let stored_media_sig = stored_media_path
+        .as_ref()
+        .and_then(|p| stat_file_sig(p).map(|sig| (p.clone(), sig)));
+    let stored_media_cacheable = stored_media_path.is_none() || stored_media_sig.is_some();
+
+    let mut job_dir_probe: Option<(PathBuf, Option<SystemTime>)> = None;
+    let mut job_dir_cacheable = true;
     if is_safe_path_segment(&job.id) {
         let job_dir = outputs_dir.join(&job.id);
-        if job_dir.is_dir()
-            && let Some(fname) = pick_valid_primary_media_file(&job.modality, &job_dir)
-        {
-            return ResolvedLegacyArtifact {
-                artifact_path: Some(format!("/api/artifacts/{}/{}", job.id, fname)),
-                primary_filename: Some(fname),
-                artifact_missing: false,
-            };
+        match stat_dir_mtime(&job_dir) {
+            Some(Some(dir_mtime)) => {
+                if let Some((fname, mtime_opt, len)) =
+                    pick_valid_primary_media_file_with_sig(&job.modality, &job_dir)
+                {
+                    let probe = if stored_media_cacheable {
+                        mtime_opt.map(|mtime| CachedArtifactProbe::FoundFallback {
+                            path: job_dir.join(&fname),
+                            mtime,
+                            len,
+                            job_dir,
+                            dir_mtime,
+                            stored_media: stored_media_sig,
+                        })
+                    } else {
+                        None
+                    };
+                    return (
+                        ResolvedLegacyArtifact {
+                            artifact_path: Some(format!("/api/artifacts/{}/{}", job.id, fname)),
+                            primary_filename: Some(fname),
+                            artifact_missing: false,
+                        },
+                        probe,
+                    );
+                }
+                job_dir_probe = Some((job_dir, Some(dir_mtime)));
+            }
+            Some(None) => {
+                job_dir_probe = Some((job_dir, None));
+            }
+            None => {
+                job_dir_cacheable = false;
+            }
         }
     }
 
     let artifact_missing = is_strict_media_modality(&job.modality) || stored_pointed_to_media;
-    ResolvedLegacyArtifact {
-        artifact_path: job.artifact_path.clone(),
-        primary_filename: None,
-        artifact_missing,
+    let probe = if stored_media_cacheable && job_dir_cacheable {
+        Some(CachedArtifactProbe::Missing {
+            job_dir: job_dir_probe,
+            stored_media: stored_media_sig,
+        })
+    } else {
+        None
+    };
+    (
+        ResolvedLegacyArtifact {
+            artifact_path: job.artifact_path.clone(),
+            primary_filename: None,
+            artifact_missing,
+        },
+        probe,
+    )
+}
+
+/// Read-only compatibility resolver for historical SQLite `JobRecord` rows.
+/// Never mutates SQLite rows and never fabricates files on disk.
+///
+/// When a succeeded media job's stored `artifact_path` points to `.json`, a raw directory,
+/// a wrong-modality file, or a non-existent `/api/artifacts/...` file, inspects `outputs_dir/{id}`
+/// read-only with `pick_valid_primary_media_file`. If found, exposes the valid
+/// `/api/artifacts/{id}/{file}` URL; if truly missing on disk, keeps the stored record intact
+/// and sets `artifact_missing = true`.
+#[cfg(test)]
+pub(crate) fn resolve_job_artifact_readonly(
+    outputs_dir: &StdPath,
+    job: &crate::ledger::JobRecord,
+) -> ResolvedLegacyArtifact {
+    resolve_job_artifact_uncached(outputs_dir, job).0
+}
+
+/// Cached variant of `resolve_job_artifact_readonly` backed by `ArtifactResolutionCache`.
+/// On warm hits where the cached file's `mtime` and byte size (or directory `mtime` for
+/// missing artifacts) still match `std::fs::metadata`, returns immediately without opening
+/// files, reading 16 magic bytes, or scanning the job directory.
+pub(crate) fn resolve_job_artifact_cached(
+    cache: &ArtifactResolutionCache,
+    outputs_dir: &StdPath,
+    job: &crate::ledger::JobRecord,
+) -> ResolvedLegacyArtifact {
+    if job.status != "succeeded" || is_non_media_modality(&job.modality) {
+        return ResolvedLegacyArtifact {
+            artifact_path: job.artifact_path.clone(),
+            primary_filename: None,
+            artifact_missing: false,
+        };
     }
+
+    if let Some(entry) = cache.get_matching(&job.id, &job.modality, job.artifact_path.as_deref())
+        && entry.probe.is_still_valid()
+    {
+        cache.hits.fetch_add(1, Ordering::Relaxed);
+        return entry.resolved;
+    }
+
+    cache.misses.fetch_add(1, Ordering::Relaxed);
+    let (resolved, probe_opt) = resolve_job_artifact_uncached(outputs_dir, job);
+    if let Some(probe) = probe_opt {
+        cache.insert(
+            job.id.clone(),
+            CachedArtifactEntry {
+                modality: job.modality.clone(),
+                stored_artifact_path: job.artifact_path.clone(),
+                probe,
+                resolved: resolved.clone(),
+                seq: 0,
+            },
+        );
+    }
+    resolved
 }

@@ -41,6 +41,7 @@ pub use api_system::{
     MIRA_RELEASES_API_URL, MIRA_RELEASES_PAGE_URL, MIRA_REPO_URL, MIRA_SLOGAN_EN, MIRA_SLOGAN_ZH,
     UpdateCheckResult, check_github_release, is_newer_version,
 };
+pub use artifacts::ArtifactResolutionCache;
 pub use auth::{SESSION_COOKIE_NAME, is_loopback_host, is_valid_loopback_origin};
 pub use error::MiraError;
 pub use priority_gate::InteractivePriorityGate;
@@ -74,6 +75,7 @@ pub struct AppState {
     pub fetch_inflight: Arc<parking_lot::Mutex<HashSet<String>>>,
     pub vision_cache: Arc<vision_cache::VisionByteCache>,
     pub priority_gate: Arc<priority_gate::InteractivePriorityGate>,
+    pub artifact_cache: Arc<artifacts::ArtifactResolutionCache>,
 }
 
 impl AppState {
@@ -418,6 +420,7 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         vision_cache: Arc::new(vision_cache::VisionByteCache::default()),
         priority_gate: Arc::new(priority_gate::InteractivePriorityGate::new()),
+        artifact_cache: Arc::new(artifacts::ArtifactResolutionCache::default()),
     });
 
     let app = build_router(state);
@@ -571,6 +574,7 @@ mod tests {
             fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             vision_cache: Arc::new(vision_cache::VisionByteCache::default()),
             priority_gate: Arc::new(priority_gate::InteractivePriorityGate::new()),
+            artifact_cache: Arc::new(artifacts::ArtifactResolutionCache::default()),
         })
     }
 
@@ -6604,6 +6608,541 @@ mod tests {
 
         srv.abort();
         splash_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_media_job_record(
+        id: &str,
+        modality: &str,
+        artifact_path: Option<String>,
+    ) -> crate::ledger::JobRecord {
+        crate::ledger::JobRecord {
+            id: id.to_string(),
+            modality: modality.to_string(),
+            node: "mac_local".to_string(),
+            model: "test-model".to_string(),
+            status: "succeeded".to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            finished_at: Some(Utc::now().to_rfc3339()),
+            duration_ms: Some(1200),
+            ttft_ms: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            tok_per_sec: None,
+            rtf: None,
+            peak_vram_mb: None,
+            avg_power_w: None,
+            gpu_seconds: Some(1.2),
+            estimated_cu: None,
+            artifact_path,
+            summary: Some("cache-test".to_string()),
+            error: None,
+            delivery_state: Some("local".to_string()),
+            remote_handle: None,
+            request_mode: None,
+            queue_load_ms: None,
+            first_visible_ms: None,
+            output_chars: None,
+        }
+    }
+
+    #[test]
+    fn artifact_cache_hits_avoid_header_reads_and_respect_key_isolation() {
+        let dir = std::env::temp_dir().join(format!("mira-art-cache-hit-{}", Uuid::new_v4()));
+        let job_dir = dir.join("job-hit-1");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        let png_path = job_dir.join("output.png");
+        std::fs::write(&png_path, b"\x89PNG\r\n\x1a\nvalid-png-payload").unwrap();
+
+        let cache = ArtifactResolutionCache::new();
+        let rec = make_media_job_record(
+            "job-hit-1",
+            "image",
+            Some("/api/artifacts/job-hit-1/output.png".to_string()),
+        );
+
+        let first = artifacts::resolve_job_artifact_cached(&cache, &dir, &rec);
+        assert!(!first.artifact_missing);
+        assert_eq!(first.primary_filename.as_deref(), Some("output.png"));
+        let s1 = cache.stats();
+        assert_eq!(s1.misses, 1);
+        assert_eq!(s1.hits, 0);
+        assert_eq!(s1.entries, 1);
+
+        // On Unix, strip read permissions so File::open would fail with EACCES if attempted.
+        // std::fs::metadata still succeeds and mtime/len remain unchanged, proving warm hits
+        // skip opening the file and reading the 16-byte magic header.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&png_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        let second = artifacts::resolve_job_artifact_cached(&cache, &dir, &rec);
+        assert_eq!(second, first);
+        let s2 = cache.stats();
+        assert_eq!(s2.misses, 1);
+        assert_eq!(s2.hits, 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&png_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // Changing modality or stored artifact_path must not collide with the cached image entry.
+        let mut diff_modality = rec.clone();
+        diff_modality.modality = "video".to_string();
+        let video_res = artifacts::resolve_job_artifact_cached(&cache, &dir, &diff_modality);
+        assert!(video_res.artifact_missing);
+        assert!(video_res.primary_filename.is_none());
+        let s3 = cache.stats();
+        assert_eq!(s3.misses, 2);
+        assert_eq!(s3.hits, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn artifact_cache_invalidates_on_file_truncation_replacement_and_recovery() {
+        let dir = std::env::temp_dir().join(format!("mira-art-cache-mut-{}", Uuid::new_v4()));
+        let job_dir = dir.join("job-mut-1");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        let png_path = job_dir.join("output.png");
+        std::fs::write(&png_path, b"\x89PNG\r\n\x1a\nvalid-png-payload").unwrap();
+
+        let cache = ArtifactResolutionCache::new();
+        let rec = make_media_job_record(
+            "job-mut-1",
+            "image",
+            Some("/api/artifacts/job-mut-1/output.png".to_string()),
+        );
+
+        let r1 = artifacts::resolve_job_artifact_cached(&cache, &dir, &rec);
+        assert!(!r1.artifact_missing);
+        assert_eq!(r1.primary_filename.as_deref(), Some("output.png"));
+
+        // Truncate to 0 bytes: size changes, forcing revalidation -> artifact_missing = true.
+        std::fs::write(&png_path, b"").unwrap();
+        let r2 = artifacts::resolve_job_artifact_cached(&cache, &dir, &rec);
+        assert!(r2.artifact_missing);
+        assert!(r2.primary_filename.is_none());
+
+        // Warm poll while still truncated hits the missing-artifact cache entry.
+        let hits_before = cache.stats().hits;
+        let r3 = artifacts::resolve_job_artifact_cached(&cache, &dir, &rec);
+        assert!(r3.artifact_missing);
+        assert_eq!(cache.stats().hits, hits_before + 1);
+
+        // Replace in-place with valid PNG bytes: signature changes -> immediately valid again.
+        std::fs::write(&png_path, b"\x89PNG\r\n\x1a\nrecovered-valid-png-data").unwrap();
+        let r4 = artifacts::resolve_job_artifact_cached(&cache, &dir, &rec);
+        assert!(!r4.artifact_missing);
+        assert_eq!(r4.primary_filename.as_deref(), Some("output.png"));
+
+        // Replace with corrupt non-PNG bytes of different length -> immediately invalidated.
+        std::fs::write(&png_path, b"corrupt-header-not-a-png").unwrap();
+        let r5 = artifacts::resolve_job_artifact_cached(&cache, &dir, &rec);
+        assert!(r5.artifact_missing);
+        assert!(r5.primary_filename.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn artifact_cache_evicts_oldest_entries_at_capacity() {
+        let dir = std::env::temp_dir().join(format!("mira-art-cache-cap-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cache = ArtifactResolutionCache::with_capacity(4);
+        let mut records = Vec::new();
+        for i in 0..6 {
+            let id = format!("job-cap-{i}");
+            let jdir = dir.join(&id);
+            std::fs::create_dir_all(&jdir).unwrap();
+            std::fs::write(jdir.join("output.png"), b"\x89PNG\r\n\x1a\ncapacity-test").unwrap();
+            let rec = make_media_job_record(
+                &id,
+                "image",
+                Some(format!("/api/artifacts/{id}/output.png")),
+            );
+            let res = artifacts::resolve_job_artifact_cached(&cache, &dir, &rec);
+            assert!(!res.artifact_missing);
+            records.push(rec);
+        }
+
+        let s_after_fill = cache.stats();
+        assert_eq!(s_after_fill.entries, 4);
+        assert_eq!(s_after_fill.misses, 6);
+        assert_eq!(s_after_fill.hits, 0);
+
+        // Most recent entry (job-cap-5) is still cached -> hit.
+        let _ = artifacts::resolve_job_artifact_cached(&cache, &dir, &records[5]);
+        assert_eq!(cache.stats().hits, 1);
+        assert_eq!(cache.stats().misses, 6);
+
+        // Oldest entry (job-cap-0) was evicted -> miss, and total entries stays capped at 4.
+        let _ = artifacts::resolve_job_artifact_cached(&cache, &dir, &records[0]);
+        assert_eq!(cache.stats().misses, 7);
+        assert_eq!(cache.stats().entries, 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn artifact_cache_delete_and_fetch_recovery_invalidate_immediately() {
+        let dir = std::env::temp_dir().join(format!("mira-art-cache-api-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Mock Colab /view server returning a valid PNG for fetch recovery.
+        let colab_app = Router::new().route(
+            "/view",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "image/png")],
+                    b"\x89PNG\r\n\x1a\ncolab-recovered-png-payload".as_slice(),
+                )
+            }),
+        );
+        let colab_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let colab_addr = colab_listener.local_addr().unwrap();
+        let colab_srv = tokio::spawn(async move {
+            let _ = axum::serve(colab_listener, colab_app).await;
+        });
+
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "test-art-cache-key".to_string();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().to_string();
+        cfg.nodes.insert(
+            "colab-mock".to_string(),
+            NodeConfig {
+                kind: KIND_COLAB_GATE.to_string(),
+                enabled: true,
+                base_url: Some(format!("http://{colab_addr}")),
+                ..Default::default()
+            },
+        );
+        let cfg_path = dir.join("mira.toml");
+        let state = make_test_state(&dir, cfg.clone(), cfg_path, None);
+
+        // 1) Seed a succeeded job with a valid PNG, warm the cache via GET /api/jobs & /api/gallery.
+        let del_id = "job-del-cache-1";
+        let del_dir = state.outputs_dir.join(del_id);
+        std::fs::create_dir_all(&del_dir).unwrap();
+        std::fs::write(del_dir.join("output.png"), b"\x89PNG\r\n\x1a\ndelete-me").unwrap();
+        state
+            .ledger
+            .record_job_commit(make_media_job_record(
+                del_id,
+                "image",
+                Some(format!("/api/artifacts/{del_id}/output.png")),
+            ))
+            .await
+            .unwrap();
+
+        // 2) Seed a fetch_failed job eligible for Colab /view recovery.
+        let fetch_id = "job-fetch-cache-1";
+        let mut fetch_rec = make_media_job_record(fetch_id, "image", None);
+        fetch_rec.status = "failed".to_string();
+        fetch_rec.delivery_state = Some("fetch_failed".to_string());
+        fetch_rec.remote_handle = Some(
+            serde_json::to_string(&crate::ledger::RemoteFetchHandle::ColabComfy {
+                node_id: "colab-mock".to_string(),
+                prompt_id: "prompt-123".to_string(),
+                filename: "recovered.png".to_string(),
+                subfolder: String::new(),
+                file_type: "output".to_string(),
+            })
+            .unwrap(),
+        );
+        state.ledger.record_job_commit(fetch_rec).await.unwrap();
+
+        let state_ref = Arc::clone(&state);
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // Cold poll populates the cache for del_id.
+        let list1: serde_json::Value = client
+            .get(format!("{base}/api/jobs"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list1["history"].as_array().unwrap().len(), 2);
+        assert_eq!(state_ref.artifact_cache.stats().entries, 1);
+
+        // Warm poll of /api/jobs and /api/gallery hits the cache.
+        let gallery1: serde_json::Value = client
+            .get(format!("{base}/api/gallery"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(gallery1["items"].as_array().unwrap().len(), 1);
+        assert!(state_ref.artifact_cache.stats().hits >= 1);
+
+        // DELETE /api/jobs/{del_id} immediately evicts del_id from artifact_cache.
+        let del_resp = client
+            .delete(format!("{base}/api/jobs/{del_id}"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        assert_eq!(state_ref.artifact_cache.stats().entries, 0);
+
+        let gallery_after_del: serde_json::Value = client
+            .get(format!("{base}/api/gallery"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(gallery_after_del["items"].as_array().unwrap().len(), 0);
+
+        // Pre-populate a stale missing entry for fetch_id to prove api_fetch_job invalidates it.
+        let stale_rec = make_media_job_record(fetch_id, "image", None);
+        let stale_res = artifacts::resolve_job_artifact_cached(
+            &state_ref.artifact_cache,
+            &state_ref.outputs_dir,
+            &stale_rec,
+        );
+        assert!(stale_res.artifact_missing);
+        assert_eq!(state_ref.artifact_cache.stats().entries, 1);
+
+        // POST /api/jobs/{fetch_id}/fetch recovers the PNG and invalidates the stale cache entry.
+        let fetch_resp = client
+            .post(format!("{base}/api/jobs/{fetch_id}/fetch"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fetch_resp.status(), StatusCode::OK);
+        assert_eq!(state_ref.artifact_cache.stats().entries, 0);
+
+        // Subsequent GET /api/jobs/{fetch_id} and GET /api/gallery immediately reflect the recovered artifact.
+        let job_after_fetch: serde_json::Value = client
+            .get(format!("{base}/api/jobs/{fetch_id}"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(job_after_fetch["status"], "succeeded");
+        assert!(job_after_fetch.get("artifact_missing").is_none());
+        assert!(
+            job_after_fetch["artifact_path"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with(&format!("/api/artifacts/{fetch_id}/"))
+        );
+
+        let gallery_after_fetch: serde_json::Value = client
+            .get(format!("{base}/api/gallery"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(gallery_after_fetch["items"].as_array().unwrap().len(), 1);
+        assert_eq!(gallery_after_fetch["items"][0]["job_id"], fetch_id);
+
+        srv.abort();
+        colab_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn artifact_cache_benchmark_jobs_and_gallery_cold_vs_warm() {
+        let dir = std::env::temp_dir().join(format!("mira-art-cache-bench-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "bench-key".to_string();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().to_string();
+        let cfg_path = dir.join("mira.toml");
+        let state = make_test_state(&dir, cfg.clone(), cfg_path, None);
+
+        // Seed 500 succeeded image jobs with valid PNGs + metadata.json on disk.
+        let total_jobs = 500usize;
+        let mut records = Vec::with_capacity(total_jobs);
+        for i in 0..total_jobs {
+            let id = format!("bench-job-{i:04}");
+            let jdir = state.outputs_dir.join(&id);
+            std::fs::create_dir_all(&jdir).unwrap();
+            std::fs::write(
+                jdir.join("output.png"),
+                b"\x89PNG\r\n\x1a\nbench-png-payload-0123456789",
+            )
+            .unwrap();
+            std::fs::write(
+                jdir.join("metadata.json"),
+                r#"{"prompt":"benchmark scene","width":1024,"height":1024}"#,
+            )
+            .unwrap();
+            let rec = make_media_job_record(
+                &id,
+                "image",
+                Some(format!("/api/artifacts/{id}/output.png")),
+            );
+            state.ledger.record_job_commit(rec.clone()).await.unwrap();
+            records.push(rec);
+        }
+
+        // Before (uncached resolve_job_artifact_readonly) baseline for 50 and 500 rows.
+        let t_uncached_50_start = Instant::now();
+        for rec in records.iter().take(50) {
+            let r = artifacts::resolve_job_artifact_readonly(&state.outputs_dir, rec);
+            assert!(!r.artifact_missing);
+        }
+        let uncached_50 = t_uncached_50_start.elapsed();
+
+        let t_uncached_500_start = Instant::now();
+        for rec in &records {
+            let r = artifacts::resolve_job_artifact_readonly(&state.outputs_dir, rec);
+            assert!(!r.artifact_missing);
+        }
+        let uncached_500 = t_uncached_500_start.elapsed();
+
+        let state_ref = Arc::clone(&state);
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1) api_list_jobs?limit=50 (cold vs warm)
+        let t_cold_50 = Instant::now();
+        let cold_50: serde_json::Value = client
+            .get(format!("{base}/api/jobs?limit=50"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cold_50_dur = t_cold_50.elapsed();
+        assert_eq!(cold_50["history"].as_array().unwrap().len(), 50);
+
+        let misses_after_cold_50 = state_ref.artifact_cache.stats().misses;
+        let t_warm_50 = Instant::now();
+        let warm_50: serde_json::Value = client
+            .get(format!("{base}/api/jobs?limit=50"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let warm_50_dur = t_warm_50.elapsed();
+        assert_eq!(cold_50, warm_50);
+        assert_eq!(
+            state_ref.artifact_cache.stats().misses,
+            misses_after_cold_50
+        );
+
+        // 2) api_list_jobs?limit=500 (cold vs warm)
+        let t_cold_500 = Instant::now();
+        let cold_500: serde_json::Value = client
+            .get(format!("{base}/api/jobs?limit=500"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cold_500_dur = t_cold_500.elapsed();
+        assert_eq!(cold_500["history"].as_array().unwrap().len(), 500);
+
+        let misses_after_cold_500 = state_ref.artifact_cache.stats().misses;
+        let t_warm_500 = Instant::now();
+        let warm_500: serde_json::Value = client
+            .get(format!("{base}/api/jobs?limit=500"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let warm_500_dur = t_warm_500.elapsed();
+        assert_eq!(cold_500, warm_500);
+        assert_eq!(
+            state_ref.artifact_cache.stats().misses,
+            misses_after_cold_500
+        );
+
+        // 3) api_gallery?limit=24 (fresh cold vs warm)
+        for rec in records.iter().take(24) {
+            state_ref.artifact_cache.invalidate(&rec.id);
+        }
+        // Invalidate the 24 newest jobs that api_gallery returns.
+        for rec in records.iter().rev().take(24) {
+            state_ref.artifact_cache.invalidate(&rec.id);
+        }
+        let t_cold_gallery = Instant::now();
+        let cold_gallery: serde_json::Value = client
+            .get(format!("{base}/api/gallery?limit=24"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cold_gallery_dur = t_cold_gallery.elapsed();
+        assert_eq!(cold_gallery["items"].as_array().unwrap().len(), 24);
+
+        let misses_after_cold_gal = state_ref.artifact_cache.stats().misses;
+        let t_warm_gallery = Instant::now();
+        let warm_gallery: serde_json::Value = client
+            .get(format!("{base}/api/gallery?limit=24"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let warm_gallery_dur = t_warm_gallery.elapsed();
+        assert_eq!(cold_gallery, warm_gallery);
+        assert_eq!(
+            state_ref.artifact_cache.stats().misses,
+            misses_after_cold_gal
+        );
+
+        let stats = state_ref.artifact_cache.stats();
+        println!(
+            "artifact_cache benchmark: uncached_50={uncached_50:?} cold_50={cold_50_dur:?} warm_50={warm_50_dur:?} | uncached_500={uncached_500:?} cold_500={cold_500_dur:?} warm_500={warm_500_dur:?} | cold_gallery_24={cold_gallery_dur:?} warm_gallery_24={warm_gallery_dur:?} | stats={stats:?}"
+        );
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

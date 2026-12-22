@@ -37,7 +37,7 @@ use super::artifacts::{
     AudioExportFormat, collect_job_artifacts, encode_image_file_as_base64, ensure_transcoded_audio,
     extract_video_last_frame_png_base64, is_thumbnailable_media_filename, is_valid_media_bytes,
     pick_primary_media_url, pick_valid_primary_media_file, resolve_artifact_file_strict,
-    resolve_job_artifact_readonly, serve_file_streaming,
+    resolve_job_artifact_cached, serve_file_streaming,
 };
 use super::auth::{check_access, cors_headers, json_error, json_with_cors};
 use super::error::MiraError;
@@ -1487,11 +1487,12 @@ pub(crate) async fn api_list_jobs(
         .await
         .unwrap_or_default();
     let outputs_dir = state.outputs_dir.clone();
+    let artifact_cache = Arc::clone(&state.artifact_cache);
     let resolved_history = tokio::task::spawn_blocking(move || {
         ledger_jobs
             .into_iter()
             .map(|mut rec| {
-                let resolved = resolve_job_artifact_readonly(&outputs_dir, &rec);
+                let resolved = resolve_job_artifact_cached(&artifact_cache, &outputs_dir, &rec);
                 rec.artifact_path = resolved.artifact_path;
                 let fetch_retryable = if rec.is_fetch_retryable() {
                     Some(true)
@@ -1544,8 +1545,9 @@ pub(crate) async fn api_get_job(
     }
     if let Ok(Some(rec)) = state.ledger.get_job_async(id.clone()).await {
         let outputs_dir = state.outputs_dir.clone();
+        let artifact_cache = Arc::clone(&state.artifact_cache);
         let payload = tokio::task::spawn_blocking(move || {
-            let resolved = resolve_job_artifact_readonly(&outputs_dir, &rec);
+            let resolved = resolve_job_artifact_cached(&artifact_cache, &outputs_dir, &rec);
             let dir = outputs_dir.join(&rec.id);
             let artifacts = if !rec.id.contains("..")
                 && !rec.id.contains('/')
@@ -1847,6 +1849,7 @@ pub(crate) async fn api_fetch_job(
     let mark_expired = |mut expired_rec: crate::ledger::JobRecord, reason: String| {
         let ledger = Arc::clone(&state.ledger);
         let jobs = Arc::clone(&state.jobs);
+        let artifact_cache = Arc::clone(&state.artifact_cache);
         let jid = id.clone();
         async move {
             expired_rec.delivery_state = Some("expired".to_string());
@@ -1855,6 +1858,7 @@ pub(crate) async fn api_fetch_job(
             if let Err(err) = ledger.record_job_commit(expired_rec).await {
                 warn!(job_id = %jid, %err, "failed to commit expired remote fetch state");
             }
+            artifact_cache.invalidate(&jid);
             jobs.update_after_fetch_retry(
                 &jid,
                 "failed",
@@ -1993,6 +1997,7 @@ pub(crate) async fn api_fetch_job(
             format!("failed to commit recovered job record: {err}"),
         );
     }
+    state.artifact_cache.invalidate(&id);
     state.jobs.update_after_fetch_retry(
         &id,
         "succeeded",
@@ -2087,6 +2092,7 @@ pub(crate) async fn api_delete_job(
     }
     state.jobs.remove(&id);
     state.ledger.delete_job(&id).await;
+    state.artifact_cache.invalidate(&id);
     if let Some((node_id, remote_job_id)) = remote_wsl_cleanup {
         state
             .wsl
@@ -2118,13 +2124,14 @@ pub(crate) async fn api_gallery(
         .unwrap_or_default();
 
     let outputs_dir = state.outputs_dir.clone();
+    let artifact_cache = Arc::clone(&state.artifact_cache);
     let items = tokio::task::spawn_blocking(move || {
         let mut items = Vec::new();
         for job in jobs {
             if job.status != "succeeded" {
                 continue;
             }
-            let resolved = resolve_job_artifact_readonly(&outputs_dir, &job);
+            let resolved = resolve_job_artifact_cached(&artifact_cache, &outputs_dir, &job);
             let Some(fname) = resolved.primary_filename else {
                 continue;
             };
@@ -2369,9 +2376,10 @@ pub(crate) async fn api_job_events(
     // Evicted from in-memory JobRegistry or post-restart: fall back to SQLite ledger.
     if let Ok(Some(rec)) = state.ledger.get_job_async(id.clone()).await {
         let outputs_dir = state.outputs_dir.clone();
+        let artifact_cache = Arc::clone(&state.artifact_cache);
         let rec_for_art = rec.clone();
         let artifacts = tokio::task::spawn_blocking(move || {
-            let resolved = resolve_job_artifact_readonly(&outputs_dir, &rec_for_art);
+            let resolved = resolve_job_artifact_cached(&artifact_cache, &outputs_dir, &rec_for_art);
             let dir = outputs_dir.join(&rec_for_art.id);
             if !rec_for_art.id.contains("..")
                 && !rec_for_art.id.contains('/')
