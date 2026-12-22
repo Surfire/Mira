@@ -404,7 +404,7 @@ html, body {
   position: absolute;
   bottom: 84px;
   left: 0;
-  right: 0;
+  width: 272px;
   background: var(--surface-bg);
   border: 1px solid var(--surface-border);
   border-radius: 12px;
@@ -412,7 +412,7 @@ html, body {
   box-shadow: var(--shadow-float);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   z-index: 20;
 }
 
@@ -3887,6 +3887,194 @@ html.mira-macos-app .page-head .kicker {
   .voice-char-actions .btn-soft,
   .voice-char-actions .btn-cta {
     min-height: 36px;
+  }
+}
+
+/* --- Split Views, Global Hardware Controls & Voice Characters Drawer --- */
+.sidebar-tool-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--surface-border);
+  background: var(--well-bg);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  text-align: left;
+}
+.sidebar-tool-btn:hover {
+  background: var(--surface-bg);
+  color: var(--text-primary);
+  border-color: var(--text-tertiary);
+}
+.sidebar-tool-btn.active {
+  background: var(--text-primary);
+  color: var(--surface-bg);
+  border-color: var(--text-primary);
+}
+.sidebar-tool-ico {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+.sidebar-tool-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-energy-section {
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.settings-energy-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.settings-energy-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.settings-energy-pills {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.settings-energy-pills .seg-btn {
+  padding: 5px 4px;
+  font-size: 11px;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.node-energy-section,
+.node-cache-section {
+  margin-top: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.node-energy-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.node-energy-title,
+.node-cache-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.node-energy-pills {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.node-energy-pills .seg-btn {
+  padding: 6px 6px;
+  font-size: 11.5px;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.node-cache-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.node-cache-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.node-cache-actions .btn-soft {
+  flex: 1;
+  text-align: center;
+  justify-content: center;
+}
+
+.disclosure-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.disclosure-chevron {
+  transition: transform 0.16s ease;
+  opacity: 0.78;
+}
+.disclosure-btn[aria-expanded="true"] .disclosure-chevron {
+  transform: rotate(180deg);
+}
+
+.voice-profiles-drawer-card {
+  width: min(1080px, 95vw);
+  height: 100dvh;
+  max-height: 100dvh;
+  border-radius: 16px 0 0 16px;
+  border-right: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px 24px;
+  box-shadow: var(--shadow-float);
+}
+.voice-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--hairline);
+  flex-shrink: 0;
+}
+.voice-drawer-head h2 {
+  margin: 2px 0 0;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.voice-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+.voice-breadcrumb-sep {
+  opacity: 0.5;
+}
+.voice-breadcrumb-current {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+.voice-drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+@media (max-width: 780px) {
+  .voice-profiles-drawer-card {
+    width: 100vw;
+    border-radius: 0;
+    padding: 16px;
   }
 }
 

@@ -1,7 +1,7 @@
 import { state, $, escapeHtml, escapeAttr, hooks } from "./state.js";
 import { t, onLocaleChange } from "./i18n.js";
 import { apiJson, safeUrl } from "./api.js";
-import { showToast, confirmDialog } from "./modal.js";
+import { openModal, closeModal, showToast, confirmDialog } from "./modal.js";
 
 const EXPRESSIVENESS_PRESETS = {
   steady: { temp: 0.65, top_p: 0.9 },
@@ -300,15 +300,28 @@ function getCssColor(varName, fallback) {
 }
 
 function activateVoiceTab(tabName) {
+  if (tabName === "profiles") {
+    openVoiceProfilesDrawer();
+    return;
+  }
   $("voice-tabs")?.querySelectorAll(".seg-tab").forEach((x) => {
     x.classList.toggle("active", x.dataset.vtab === tabName);
   });
   document.querySelectorAll(".voice-pane").forEach((p) => {
     p.classList.toggle("active", p.id === `vtab-${tabName}`);
   });
-  if (tabName === "profiles") {
-    renderProfilesView();
+}
+
+export function openVoiceProfilesDrawer() {
+  openModal("voice-profiles-drawer", { focusEl: $("btn-voice-profiles-close") });
+  renderProfilesView();
+  if (!state.voices.length) {
+    refreshVoices().then(() => renderProfilesView());
   }
+}
+
+export function closeVoiceProfilesDrawer() {
+  closeModal("voice-profiles-drawer");
 }
 
 function dataUrlToFile(dataUrl, filename = "audio.wav") {
@@ -719,7 +732,7 @@ function getSelectedProfile() {
 
 function jumpToProfile(voiceId, { openEdit = false, focusCapture = true } = {}) {
   selectedProfileId = voiceId;
-  activateVoiceTab("profiles");
+  openVoiceProfilesDrawer();
   if (openEdit) {
     openProfileEditForm();
   } else {
@@ -738,6 +751,7 @@ function jumpToTtsWithVoice(voiceId, styleId = null) {
   }
   if (styleId) selectedTtsStyleId = styleId;
   syncTtsVoiceControls({ applyParams: true, syncLanguage: true });
+  closeVoiceProfilesDrawer();
   activateVoiceTab("tts");
 }
 
@@ -1855,6 +1869,16 @@ export function bindVoiceEvents() {
     const b = e.target.closest(".seg-tab");
     if (!b) return;
     activateVoiceTab(b.dataset.vtab);
+  });
+
+  $("btn-voice-manage-chars")?.addEventListener("click", () => {
+    openVoiceProfilesDrawer();
+  });
+  $("btn-voice-profiles-close")?.addEventListener("click", () => {
+    closeVoiceProfilesDrawer();
+  });
+  $("voice-profiles-drawer")?.addEventListener("click", (e) => {
+    if (e.target.id === "voice-profiles-drawer") closeVoiceProfilesDrawer();
   });
 
   // TTS voice selector & style pills & expressiveness & CustomVoice instruct

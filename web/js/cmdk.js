@@ -18,8 +18,25 @@ function buildCommandList() {
     { group: navGroup, label: t("nav.image", "生图"), sub: "⌘3", keywords: "image studio flux z-image", run: () => hooks.switchView("image") },
     { group: navGroup, label: t("nav.video", "生视频"), sub: "⌘4", keywords: "video wan minimax", run: () => hooks.switchView("video") },
     { group: navGroup, label: t("nav.music", "音乐"), sub: "⌘5", keywords: "music audio song", run: () => hooks.switchView("music") },
-    { group: navGroup, label: t("nav.voice", "语音"), sub: "⌘6", keywords: "voice tts asr clone", run: () => hooks.switchView("voice") },
-    { group: navGroup, label: t("nav.models", "算力与工作流"), sub: "⌘7", keywords: "models nodes workflows cache", run: () => hooks.switchView("models") },
+    { group: navGroup, label: t("nav.voice", "语音"), sub: "⌘6", keywords: "voice tts asr clone speak transcribe", run: () => hooks.switchView("voice") },
+    { group: navGroup, label: t("nav.models", "算力与模型"), sub: "⌘7", keywords: "models nodes compute cache", run: () => hooks.switchView("models") },
+    {
+      group: navGroup,
+      label: t("cmdk.voice_characters", "管理声音角色"),
+      sub: t("nav.voice", "语音"),
+      keywords: "voice characters profiles clone studio record style",
+      run: () => {
+        hooks.switchView("voice");
+        hooks.openVoiceProfilesDrawer();
+      },
+    },
+    {
+      group: navGroup,
+      label: t("cmdk.script_runner", "Python 脚本运行器"),
+      sub: "WSL Python",
+      keywords: "python script runner workflows wsl sandbox",
+      run: () => hooks.switchView("scripts"),
+    },
   ];
 
   // Dynamic local Splash models (Load / Release)
@@ -57,6 +74,13 @@ function buildCommandList() {
 
   // Compute actions
   cmds.push(
+    {
+      group: computeGroup,
+      label: t("cmdk.mac_energy", "Mac 能耗模式"),
+      sub: "100% / 75% / 50%",
+      keywords: "mac energy mode gpu share fan quiet balanced full power",
+      run: () => hooks.openSettingsPopover({ focusEnergy: true }),
+    },
     {
       group: computeGroup,
       label: t("cmdk.wsl_unload", "释放 WSL 显存"),

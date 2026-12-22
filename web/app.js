@@ -1,4 +1,4 @@
-import { state, $, VIEWS, escapeHtml, escapeAttr, formatVersionTag, hooks } from "./js/state.js";
+import { state, $, VIEWS, UTILITY_VIEWS, escapeHtml, escapeAttr, formatVersionTag, hooks } from "./js/state.js";
 import { t, loadLocale, onLocaleChange } from "./js/i18n.js";
 import { apiJson, safeUrl, buildAudioDownloadUrl } from "./js/api.js";
 import { initModalManager, openModal, closeModal, isModalOpen } from "./js/modal.js";
@@ -35,7 +35,13 @@ import {
   bindStudioMediaEvents,
 } from "./js/studio_media.js";
 import { bindMusicEvents } from "./js/music.js";
-import { refreshVoices, receiveDroppedAudio, bindVoiceEvents } from "./js/voice.js";
+import {
+  refreshVoices,
+  receiveDroppedAudio,
+  openVoiceProfilesDrawer,
+  closeVoiceProfilesDrawer,
+  bindVoiceEvents,
+} from "./js/voice.js";
 import {
   populateModelSelects,
   renderModelsTable,
@@ -48,6 +54,8 @@ import {
   refreshV1Models,
   refreshNodes,
   refreshWorkflows,
+  refreshGpuShare,
+  setGpuShare,
   openAddModelModal,
   openNodeModal,
   bindModelsNodesEvents,
@@ -94,10 +102,26 @@ function toggleMobileNav() {
   else openMobileNav();
 }
 
+function openSettingsPopover({ focusEnergy = false } = {}) {
+  const pop = $("settings-popover");
+  if (!pop) return;
+  pop.classList.remove("hidden");
+  $("btn-settings")?.setAttribute("aria-expanded", "true");
+  if (focusEnergy) {
+    requestAnimationFrame(() => {
+      const target =
+        pop.querySelector("#settings-energy-pills button.active") ||
+        pop.querySelector("#settings-energy-pills button[data-gpu-share]");
+      target?.focus();
+    });
+  }
+}
+
 function switchView(name) {
-  if (!VIEWS.includes(name)) return;
+  if (!VIEWS.includes(name) && !UTILITY_VIEWS.includes(name)) return;
   state.activeView = name;
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
+  $("btn-nav-scripts")?.classList.toggle("active", name === "scripts");
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
   document.querySelector(".canvas")?.classList.toggle("is-chat-view", name === "chat");
   syncMobileTopbarTitle();
@@ -109,6 +133,7 @@ function switchView(name) {
     refreshNodes();
     refreshModels();
     refreshCatalog(false);
+  } else if (name === "scripts") {
     refreshWorkflows();
   } else if (name === "voice" && state.voices.length === 0) {
     refreshVoices();
@@ -291,6 +316,11 @@ Object.assign(hooks, {
   refreshTaskDrawer,
   syncMobileTopbarTitle,
   closeMobileNav,
+  openVoiceProfilesDrawer,
+  closeVoiceProfilesDrawer,
+  openSettingsPopover,
+  refreshGpuShare,
+  setGpuShare,
 });
 
 /* --- Expose Mira.app WKWebView Bridge Globals --- */
@@ -366,6 +396,7 @@ function bindShellEvents() {
     const btn = e.target.closest(".nav-item");
     if (btn) switchView(btn.dataset.view);
   });
+  $("btn-nav-scripts")?.addEventListener("click", () => switchView("scripts"));
 
   $("btn-mobile-nav")?.addEventListener("click", toggleMobileNav);
   $("btn-mobile-nav-close")?.addEventListener("click", closeMobileNav);
@@ -550,6 +581,7 @@ onLocaleChange(() => {
 
   // Defer low-priority background metadata after initial paint (voices & catalog load lazily on view switch)
   setTimeout(() => {
+    refreshGpuShare();
     refreshNodes();
     loadVersionInfo();
   }, 80);

@@ -1,4 +1,5 @@
 export const VIEWS = ["overview", "chat", "image", "video", "music", "voice", "models"];
+export const UTILITY_VIEWS = ["scripts"];
 
 export const $ = (id) => document.getElementById(id);
 
@@ -107,6 +108,11 @@ export const hooks = {
   refreshTaskDrawer: () => Promise.resolve(),
   syncMobileTopbarTitle: () => {},
   closeMobileNav: () => {},
+  openVoiceProfilesDrawer: () => {},
+  closeVoiceProfilesDrawer: () => {},
+  openSettingsPopover: () => {},
+  refreshGpuShare: () => Promise.resolve(),
+  setGpuShare: () => Promise.resolve(),
 };
 
 export function escapeHtml(s) {

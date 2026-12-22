@@ -6,6 +6,8 @@ import { openModal, closeModal, showToast, confirmDialog } from "./modal.js";
 let pendingSelectRefresh = false;
 let currentGpuShare = 100;
 let gpuShareBusy = false;
+let lastWslCache = null;
+let wslCacheBusy = false;
 
 function normalizeGpuShare(raw) {
   const n = Number(raw);
@@ -21,16 +23,59 @@ function activeEnergyPreset(share) {
 }
 
 function syncGpuSharePills(share = currentGpuShare) {
-  const group = $("mac-energy-pills");
-  if (!group) return;
   const preset = activeEnergyPreset(share);
-  group.querySelectorAll("button[data-gpu-share]").forEach((btn) => {
-    const val = Number(btn.dataset.gpuShare);
-    const active = val === preset;
-    btn.classList.toggle("active", active);
-    btn.setAttribute("aria-pressed", active ? "true" : "false");
-    btn.disabled = gpuShareBusy;
+  document.querySelectorAll("[data-gpu-share-group]").forEach((group) => {
+    group.querySelectorAll("button[data-gpu-share]").forEach((btn) => {
+      const val = Number(btn.dataset.gpuShare);
+      const active = val === preset;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+      btn.disabled = gpuShareBusy;
+    });
   });
+}
+
+export async function refreshGpuShare() {
+  try {
+    const res = await apiJson("/api/llm/gpu-share");
+    if (res && res.gpu_share != null) {
+      currentGpuShare = normalizeGpuShare(res.gpu_share);
+      syncGpuSharePills(currentGpuShare);
+    }
+  } catch {
+    // Keep current default when backend is unreachable
+  }
+}
+
+export async function setGpuShare(rawTarget) {
+  if (gpuShareBusy) return;
+  const target = normalizeGpuShare(rawTarget);
+  if (target === activeEnergyPreset(currentGpuShare) && target === currentGpuShare) return;
+
+  const prev = currentGpuShare;
+  gpuShareBusy = true;
+  syncGpuSharePills(target);
+  try {
+    const res = await apiJson("/api/llm/gpu-share", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ gpu_share: target }),
+    });
+    currentGpuShare = normalizeGpuShare(res?.gpu_share ?? target);
+    showToast({
+      message: t("toast.gpu_share_updated", { pct: currentGpuShare }, `Mac 能耗模式已调整为 ${currentGpuShare}%`),
+      type: "ok",
+    });
+  } catch (err) {
+    currentGpuShare = prev;
+    showToast({
+      message: err?.message || t("toast.gpu_share_failed", "更新 Mac 能耗模式失败"),
+      type: "error",
+    });
+  } finally {
+    gpuShareBusy = false;
+    syncGpuSharePills(currentGpuShare);
+  }
 }
 
 /**
@@ -172,14 +217,12 @@ export function syncCatalogToolbarButtons() {
       ? ""
       : t("catalog.wsl_disabled_tip", "远端 WSL 节点未启用，请先在算力节点中配置并启用");
   }
-  for (const id of ["btn-cache-refresh", "btn-cache-prune"]) {
-    const b = $(id);
-    if (!b) continue;
-    b.disabled = !wslEnabled;
+  document.querySelectorAll("button[data-wsl-cache-refresh], button[data-wsl-cache-prune]").forEach((b) => {
+    b.disabled = !wslEnabled || wslCacheBusy;
     b.title = wslEnabled
       ? ""
       : t("catalog.wsl_disabled_tip", "远端 WSL 节点未启用，请先在算力节点中配置并启用");
-  }
+  });
   const colabBtn = $("btn-colab-prepare");
   if (colabBtn) {
     colabBtn.disabled = !colabEnabled;
@@ -410,8 +453,6 @@ export function renderModelsTable({ patchOnly = false } = {}) {
   renderCatalogCounts(items);
 
   const filter = state.catalogFilter || "all";
-  $("wsl-cache-inline")?.classList.toggle("hidden", filter !== "wsl_cuda");
-  $("mac-energy-inline")?.classList.toggle("hidden", filter !== "all" && filter !== "mac_local");
   syncCatalogToolbarButtons();
 
   // Skip offscreen table rebuild if patchOnly and Models view isn't visible
@@ -586,31 +627,46 @@ export async function refreshCatalog(refreshWsl = false) {
   }
 }
 
-export async function refreshWslCache(prune = false) {
-  const sumEl = $("wsl-cache-summary");
-  if (sumEl) {
-    sumEl.textContent = prune ? t("cache.pruning", "正在清理 WSL 缓存...") : t("cache.loading", "正在读取 WSL 缓存...");
-  }
-  try {
-    const res = await apiJson(prune ? "/api/wsl/cache" : "/api/wsl/cache?prune=false", {
-      method: prune ? "POST" : "GET",
+function syncWslCachePanels({ statusText = null } = {}) {
+  const wslEnabled = hasEnabledRemoteSshNode();
+  document.querySelectorAll("[data-wsl-cache-panel]").forEach((panel) => {
+    const sumEl = panel.querySelector("[data-wsl-cache-summary]");
+    const trackEl = panel.querySelector("[data-wsl-cache-track]");
+    const barEl = panel.querySelector("[data-wsl-cache-bar]");
+    const detailsEl = panel.querySelector("[data-wsl-cache-details]");
+    const listEl = panel.querySelector("[data-wsl-cache-list]");
+
+    panel.querySelectorAll("button[data-wsl-cache-refresh], button[data-wsl-cache-prune]").forEach((b) => {
+      b.disabled = !wslEnabled || wslCacheBusy;
     });
+
+    if (statusText != null) {
+      if (sumEl) sumEl.textContent = statusText;
+      return;
+    }
+    if (!lastWslCache) {
+      if (sumEl) sumEl.textContent = t("cache.hint", "点击刷新查看远端磁盘缓存占用");
+      trackEl?.classList.add("hidden");
+      detailsEl?.classList.add("hidden");
+      return;
+    }
+
+    const res = lastWslCache;
+    const entries = Array.isArray(res.entries) ? res.entries : [];
     const pct = res.max_gb > 0 ? Math.min(100, (res.total_gb / res.max_gb) * 100) : 0;
-    $("wsl-cache-track")?.classList.remove("hidden");
-    if ($("wsl-cache-bar")) $("wsl-cache-bar").style.width = `${pct.toFixed(1)}%`;
+    trackEl?.classList.remove("hidden");
+    if (barEl) barEl.style.width = `${pct.toFixed(1)}%`;
     if (sumEl) {
       sumEl.textContent = t(
         "cache.summary",
-        { used: res.total_gb, max: res.max_gb, count: res.entries.length },
-        `已用 ${res.total_gb} / ${res.max_gb} GB（共 ${res.entries.length} 个模型）`
+        { used: res.total_gb, max: res.max_gb, count: entries.length },
+        `已用 ${res.total_gb} / ${res.max_gb} GB · ${entries.length} 个模型`
       );
     }
-    const details = $("wsl-cache-details");
-    const listEl = $("wsl-cache-list");
-    if (details) details.classList.remove("hidden");
+    if (detailsEl) detailsEl.classList.remove("hidden");
     if (listEl) {
-      listEl.innerHTML = res.entries.length
-        ? res.entries
+      listEl.innerHTML = entries.length
+        ? entries
             .map(
               (e) =>
                 `<div class="cache-row"><span>${escapeHtml(
@@ -620,14 +676,32 @@ export async function refreshWslCache(prune = false) {
             .join("")
         : `<div class="empty-sub">${escapeHtml(t("cache.empty", "缓存为空"))}</div>`;
     }
+  });
+}
+
+export async function refreshWslCache(prune = false) {
+  if (wslCacheBusy) return;
+  wslCacheBusy = true;
+  syncWslCachePanels({
+    statusText: prune ? t("cache.pruning", "正在清理旧模型...") : t("cache.loading", "正在读取 WSL 缓存..."),
+  });
+  try {
+    const res = await apiJson(prune ? "/api/wsl/cache" : "/api/wsl/cache?prune=false", {
+      method: prune ? "POST" : "GET",
+    });
+    lastWslCache = res;
     if (prune) {
-      showToast({ message: t("toast.cache_pruned", "WSL LRU 缓存清理完成"), type: "ok" });
+      showToast({ message: t("toast.cache_pruned", "已清理 WSL 旧模型缓存"), type: "ok" });
       refreshCatalog(true);
     }
   } catch (err) {
-    if (sumEl) sumEl.textContent = err.message;
+    syncWslCachePanels({ statusText: err.message });
     showToast({ message: err.message, type: "error" });
+    return;
+  } finally {
+    wslCacheBusy = false;
   }
+  syncWslCachePanels();
 }
 
 function watchCatalogJob(jobId, opts = {}) {
@@ -1287,6 +1361,63 @@ function renderColabWorkbenchHtml(node) {
   </div>`;
 }
 
+function renderMacEnergyNodeSection() {
+  const preset = activeEnergyPreset(currentGpuShare);
+  return `<div class="node-energy-section">
+    <div class="node-energy-head">
+      <span class="node-energy-title">${escapeHtml(t("catalog.energy_label", "Mac 能耗模式"))}</span>
+      <span class="node-foot">${escapeHtml(t("catalog.energy_hint", "实时调节本地能耗与风扇噪音"))}</span>
+    </div>
+    <div class="seg-mini node-energy-pills" data-gpu-share-group="compute-node" role="radiogroup" aria-label="Mac Energy Mode">
+      <button type="button" class="seg-btn${preset === 100 ? " active" : ""}" data-gpu-share="100" aria-pressed="${preset === 100 ? "true" : "false"}"${gpuShareBusy ? " disabled" : ""}>${escapeHtml(t("catalog.energy_full", "全速 100%"))}</button>
+      <button type="button" class="seg-btn${preset === 75 ? " active" : ""}" data-gpu-share="75" aria-pressed="${preset === 75 ? "true" : "false"}"${gpuShareBusy ? " disabled" : ""}>${escapeHtml(t("catalog.energy_balanced", "均衡 75%"))}</button>
+      <button type="button" class="seg-btn${preset === 50 ? " active" : ""}" data-gpu-share="50" aria-pressed="${preset === 50 ? "true" : "false"}"${gpuShareBusy ? " disabled" : ""}>${escapeHtml(t("catalog.energy_quiet", "静音 50%"))}</button>
+    </div>
+  </div>`;
+}
+
+function renderWslCacheNodeSection(node) {
+  const disabled = node.enabled === false || wslCacheBusy;
+  const res = lastWslCache;
+  const entries = Array.isArray(res?.entries) ? res.entries : [];
+  const pct = res && res.max_gb > 0 ? Math.min(100, (res.total_gb / res.max_gb) * 100) : 0;
+  const summaryText = res
+    ? t(
+        "cache.summary",
+        { used: res.total_gb, max: res.max_gb, count: entries.length },
+        `已用 ${res.total_gb} / ${res.max_gb} GB · ${entries.length} 个模型`
+      )
+    : t("cache.hint", "点击刷新查看远端磁盘缓存占用");
+  const listHtml = entries.length
+    ? entries
+        .map(
+          (e) =>
+            `<div class="cache-row"><span>${escapeHtml(
+              e.name.replace("models--", "").replace(/--/g, "/")
+            )}</span><strong>${(e.size_mb / 1024).toFixed(2)} GB</strong></div>`
+        )
+        .join("")
+    : `<div class="empty-sub">${escapeHtml(t("cache.empty", "缓存为空"))}</div>`;
+
+  return `<div class="node-cache-section" data-wsl-cache-panel>
+    <div class="node-cache-head">
+      <strong class="node-cache-title">${escapeHtml(t("cache.title", "WSL 磁盘缓存"))}</strong>
+      <span class="node-foot" data-wsl-cache-summary>${escapeHtml(summaryText)}</span>
+    </div>
+    <div class="meter${res ? "" : " hidden"}" data-wsl-cache-track>
+      <div class="meter-bar amber" data-wsl-cache-bar style="width:${pct.toFixed(1)}%"></div>
+    </div>
+    <div class="node-cache-actions">
+      <button type="button" class="btn-soft" data-wsl-cache-refresh${disabled ? " disabled" : ""}>${escapeHtml(t("action.refresh", "刷新"))}</button>
+      <button type="button" class="btn-soft" data-wsl-cache-prune${disabled ? " disabled" : ""}>${escapeHtml(t("action.prune_cache", "清理旧模型"))}</button>
+    </div>
+    <details class="log-toggle${res ? "" : " hidden"}" data-wsl-cache-details>
+      <summary>${escapeHtml(t("cache.entries_toggle", "查看磁盘缓存条目"))}</summary>
+      <div class="cache-list" data-wsl-cache-list>${listHtml}</div>
+    </details>
+  </div>`;
+}
+
 export function renderComputeNodes() {
   const grid = $("compute-nodes-grid");
   if (!grid) return;
@@ -1304,6 +1435,11 @@ export function renderComputeNodes() {
     if (Boolean(b.builtin) !== Boolean(a.builtin)) return b.builtin ? 1 : -1;
     return String(a.id).localeCompare(String(b.id));
   });
+
+  const primaryWslId =
+    sorted.find((n) => String(n.id).toLowerCase() === "wsl_cuda")?.id ||
+    sorted.find((n) => canonicalNodeKind(n.kind) === "remote_ssh")?.id ||
+    null;
 
   grid.innerHTML = sorted
     .map((n) => {
@@ -1373,6 +1509,8 @@ export function renderComputeNodes() {
 
         ${caps.length ? `<div class="cap-row">${caps.map((c) => `<span class="cap-tag">${escapeHtml(c)}</span>`).join("")}</div>` : ""}
 
+        ${kind === "local_mac" ? renderMacEnergyNodeSection() : ""}
+        ${kind === "remote_ssh" && n.id === primaryWslId ? renderWslCacheNodeSection(n) : ""}
         ${kind === "colab_gate" ? renderColabWorkbenchHtml(n) : ""}
         ${probeHtml}
 
@@ -1386,6 +1524,7 @@ export function renderComputeNodes() {
       </article>`;
     })
     .join("");
+  syncGpuSharePills(currentGpuShare);
 }
 
 async function probeNodeById(nodeId, btn) {
@@ -1721,7 +1860,6 @@ export function bindModelsNodesEvents() {
       refreshModels();
       refreshCatalog(false);
     }
-    if (b.dataset.mtab === "flows") refreshWorkflows();
   });
 
   // Compute Nodes modal
@@ -1747,6 +1885,16 @@ export function bindModelsNodesEvents() {
   $("node-step-2")?.addEventListener("submit", saveNodeDraft);
 
   $("compute-nodes-grid")?.addEventListener("click", async (e) => {
+    const cacheRefreshBtn = e.target.closest("button[data-wsl-cache-refresh]");
+    if (cacheRefreshBtn) {
+      await refreshWslCache(false);
+      return;
+    }
+    const cachePruneBtn = e.target.closest("button[data-wsl-cache-prune]");
+    if (cachePruneBtn) {
+      await refreshWslCache(true);
+      return;
+    }
     const probeBtn = e.target.closest("button[data-node-probe]");
     if (probeBtn) {
       await probeNodeById(probeBtn.dataset.nodeProbe, probeBtn);
@@ -1873,39 +2021,12 @@ export function bindModelsNodesEvents() {
       b.setAttribute("aria-selected", isSelected ? "true" : "false");
     });
     renderModelsTable();
-    if (state.catalogFilter === "wsl_cuda" && hasEnabledRemoteSshNode()) refreshWslCache(false);
   });
 
-  $("mac-energy-pills")?.addEventListener("click", async (e) => {
-    const btn = e.target.closest("button[data-gpu-share]");
-    if (!btn || gpuShareBusy) return;
-    const target = normalizeGpuShare(btn.dataset.gpuShare);
-    if (target === activeEnergyPreset(currentGpuShare) && target === currentGpuShare) return;
-
-    const prev = currentGpuShare;
-    gpuShareBusy = true;
-    syncGpuSharePills(target);
-    try {
-      const res = await apiJson("/api/llm/gpu-share", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ gpu_share: target }),
-      });
-      currentGpuShare = normalizeGpuShare(res?.gpu_share ?? target);
-      showToast({
-        message: t("toast.gpu_share_updated", { pct: currentGpuShare }, `Splash GPU 占比已调整为 ${currentGpuShare}%`),
-        type: "ok",
-      });
-    } catch (err) {
-      currentGpuShare = prev;
-      showToast({
-        message: err?.message || t("toast.gpu_share_failed", "更新 GPU 占比失败"),
-        type: "error",
-      });
-    } finally {
-      gpuShareBusy = false;
-      syncGpuSharePills(currentGpuShare);
-    }
+  document.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-gpu-share-group] button[data-gpu-share]");
+    if (!btn) return;
+    setGpuShare(btn.dataset.gpuShare);
   });
 
   $("models-tbody")?.addEventListener("click", async (e) => {
@@ -1975,8 +2096,6 @@ export function bindModelsNodesEvents() {
     }
   });
 
-  $("btn-cache-refresh")?.addEventListener("click", () => refreshWslCache(false));
-  $("btn-cache-prune")?.addEventListener("click", () => refreshWslCache(true));
   $("btn-wf-run")?.addEventListener("click", runCustomWorkflow);
 
   $("workflows-tbody")?.addEventListener("click", (e) => {
