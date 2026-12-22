@@ -54,6 +54,22 @@ jobs:
         run: |
           command -v ffmpeg >/dev/null 2>&1 && command -v rsvg-convert >/dev/null 2>&1 || brew install ffmpeg librsvg
 
+      - name: Cache Python test virtualenv (numpy)
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mira-ci-venv
+          key: ${{ runner.os }}-${{ runner.arch }}-mira-py-numpy-2.x-v1
+
+      - name: Ensure Python test virtualenv with numpy
+        run: |
+          VENV="$HOME/.cache/mira-ci-venv"
+          if ! "$VENV/bin/python3" -c "import numpy" >/dev/null 2>&1; then
+            rm -rf "$VENV"
+            python3 -m venv "$VENV"
+            "$VENV/bin/python3" -m pip install --disable-pip-version-check --no-input "numpy>=1.26,<3"
+          fi
+          echo "$VENV/bin" >> "$GITHUB_PATH"
+
       - name: Run core verification gates and verify version parity
         env:
           INPUT_TAG: ${{ inputs.tag }}
@@ -65,6 +81,7 @@ jobs:
           sh -n scripts/package-release.sh
           sh -n scripts/sync-wiki.sh
           python3 -B -m py_compile scripts/*.py workers/*.py
+          python3 -B scripts/test-asr-worker.py -v
           python3 -B scripts/check-i18n.py
           python3 -B scripts/check-sanitized.py
           python3 -B scripts/check-release-readiness.py --self-test
