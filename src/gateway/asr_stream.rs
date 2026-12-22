@@ -702,11 +702,13 @@ async fn finalize_utterance(
     queued_msgs: &mut VecDeque<Message>,
 ) -> ControlFlow<()> {
     let pcm = rt.utterance.snapshot_bytes();
+    let inflight_partial = rt.inflight_partial.take();
     rt.reset_utterance_only();
     let final_epoch = rt.utterance_epoch;
     state.voice.cancel_asr_session(&rt.session_id, final_epoch);
 
     if pcm.is_empty() {
+        drop(inflight_partial);
         if send_json_frame(
             socket,
             serde_json::json!({
@@ -722,6 +724,46 @@ async fn finalize_utterance(
             return ControlFlow::Break(());
         }
         return ControlFlow::Continue(());
+    }
+
+    // Drain any in-flight partial before dispatching the final request so the
+    // upstream ASR worker strictly preserves single-flight concurrency (<= 1).
+    if let Some(mut inflight) = inflight_partial {
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut inflight.handle => {
+                    break;
+                }
+                incoming = socket.recv() => {
+                    match incoming {
+                        None | Some(Ok(Message::Close(_))) | Some(Err(_)) => {
+                            drop(inflight);
+                            return ControlFlow::Break(());
+                        }
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        Some(Ok(Message::Text(txt))) => {
+                            if matches!(parse_control_frame(txt.as_str()), Ok(ControlCommand::Reset)) {
+                                drop(inflight);
+                                rt.reset_all();
+                                state
+                                    .voice
+                                    .cancel_asr_session(&rt.session_id, rt.utterance_epoch);
+                                queued_msgs.clear();
+                                return ControlFlow::Continue(());
+                            } else if queued_msgs.len() < MAX_QUEUED_MSGS_DURING_FINAL {
+                                queued_msgs.push_back(Message::Text(txt));
+                            }
+                        }
+                        Some(Ok(other)) => {
+                            if queued_msgs.len() < MAX_QUEUED_MSGS_DURING_FINAL {
+                                queued_msgs.push_back(other);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let voice = Arc::clone(&state.voice);
