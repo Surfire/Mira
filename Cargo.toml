@@ -32,5 +32,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 
+[dev-dependencies]
+rusqlite = { version = "0.40", features = ["trace"] }
+
 [profile.release]
 lto = "thin"

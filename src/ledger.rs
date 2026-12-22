@@ -662,12 +662,13 @@ impl Ledger {
     }
 
     /// Single-lock aggregation for `/api/overview` returning summary, recent jobs, and
-    /// today's widget-aligned stats in one SQLite reader lock acquisition.
+    /// today's widget-aligned stats in one SQLite reader lock acquisition (2 SQL queries total).
     pub fn overview_bundle(&self, recent_limit: usize) -> Result<OverviewLedgerBundle> {
         let conn = self.read_conn.lock();
-        let summary = query_summary(&conn)?;
+        let cutoff_24h = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+        let today_start_utc = local_midnight_utc_rfc3339();
+        let (summary, today) = query_overview_aggregates(&conn, &cutoff_24h, &today_start_utc)?;
         let recent_jobs = query_list_jobs_filtered(&conn, recent_limit, None, None)?;
-        let today = query_today_stats(&conn)?;
         Ok(OverviewLedgerBundle {
             summary,
             recent_jobs,
@@ -876,40 +877,156 @@ fn local_midnight_utc_rfc3339() -> String {
         .unwrap_or_else(|| (Utc::now() - chrono::Duration::hours(24)).to_rfc3339())
 }
 
-fn query_media_counts(conn: &Connection, since_utc: Option<&str>) -> Result<WidgetMediaCounts> {
-    let mut media_counts = WidgetMediaCounts::default();
-    let mut accumulate = |modality: String, count: i64| match modality.as_str() {
-        "image" => media_counts.image += count,
-        "video" => media_counts.video += count,
-        "music" => media_counts.music += count,
-        "tts" | "asr" | "voice" => media_counts.voice += count,
+fn accumulate_media_count(counts: &mut WidgetMediaCounts, modality: &str, count: i64) {
+    match modality {
+        "image" => counts.image += count,
+        "video" => counts.video += count,
+        "music" => counts.music += count,
+        "tts" | "asr" | "voice" => counts.voice += count,
         _ => {}
-    };
-    if let Some(cutoff) = since_utc {
-        let mut stmt = conn.prepare_cached(
-            "SELECT modality, COUNT(*) FROM jobs
-             WHERE status = 'succeeded'
-               AND created_at >= ?1
-               AND modality IN ('image', 'video', 'music', 'tts', 'asr', 'voice')
-             GROUP BY modality",
-        )?;
-        let mut rows = stmt.query(params![cutoff])?;
-        while let Some(row) = rows.next()? {
-            accumulate(row.get(0)?, row.get(1)?);
-        }
-    } else {
-        let mut stmt = conn.prepare_cached(
-            "SELECT modality, COUNT(*) FROM jobs
-             WHERE status = 'succeeded'
-               AND modality IN ('image', 'video', 'music', 'tts', 'asr', 'voice')
-             GROUP BY modality",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            accumulate(row.get(0)?, row.get(1)?);
-        }
     }
-    Ok(media_counts)
+}
+
+fn query_overview_aggregates(
+    conn: &Connection,
+    cutoff_24h: &str,
+    today_start_utc: &str,
+) -> Result<(LedgerSummary, OverviewTodayStats)> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT
+             modality,
+             COUNT(*),
+             SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END),
+             COALESCE(SUM(duration_ms), 0),
+             COALESCE(SUM(CASE WHEN modality IN ('chat', 'vision') THEN completion_tokens ELSE 0 END), 0),
+             AVG(tok_per_sec),
+             COALESCE(SUM(gpu_seconds), 0.0),
+             COALESCE(SUM(CASE WHEN tok_per_sec > 0 THEN tok_per_sec ELSE 0.0 END), 0.0),
+             SUM(CASE WHEN tok_per_sec > 0 THEN 1 ELSE 0 END),
+             COALESCE(SUM(CASE WHEN ttft_ms > 0 THEN ttft_ms ELSE 0 END), 0),
+             SUM(CASE WHEN ttft_ms > 0 THEN 1 ELSE 0 END),
+             COALESCE(SUM(CASE WHEN modality IN ('tts', 'asr', 'voice') THEN COALESCE(output_chars, completion_tokens, 0) ELSE 0 END), 0),
+             SUM(CASE WHEN created_at >= ?1 THEN 1 ELSE 0 END),
+             COALESCE(SUM(CASE WHEN created_at >= ?1 AND modality IN ('chat', 'vision') THEN completion_tokens ELSE 0 END), 0),
+             SUM(CASE WHEN created_at >= ?1 AND status = 'succeeded' THEN 1 ELSE 0 END),
+             SUM(CASE WHEN created_at >= ?2 THEN 1 ELSE 0 END),
+             COALESCE(SUM(CASE WHEN created_at >= ?2 AND modality IN ('chat', 'vision') THEN completion_tokens ELSE 0 END), 0),
+             SUM(CASE WHEN created_at >= ?2 AND status = 'succeeded' THEN 1 ELSE 0 END),
+             COALESCE(SUM(CASE WHEN created_at >= ?2 AND modality IN ('tts', 'asr', 'voice') THEN COALESCE(output_chars, completion_tokens, 0) ELSE 0 END), 0)
+         FROM jobs
+         GROUP BY modality
+         ORDER BY COUNT(*) DESC",
+    )?;
+
+    let mut total_jobs: i64 = 0;
+    let mut last_24h_jobs: i64 = 0;
+    let mut total_gpu_seconds: f64 = 0.0;
+    let mut total_completion_tokens: i64 = 0;
+    let mut pos_tok_per_sec_sum: f64 = 0.0;
+    let mut pos_tok_per_sec_count: i64 = 0;
+    let mut pos_ttft_ms_sum: f64 = 0.0;
+    let mut pos_ttft_ms_count: i64 = 0;
+    let mut last_24h_tokens: i64 = 0;
+    let mut total_voice_chars: i64 = 0;
+    let mut today_voice_chars: i64 = 0;
+    let mut today_jobs: i64 = 0;
+    let mut today_tokens: i64 = 0;
+
+    let mut all_time_media_counts = WidgetMediaCounts::default();
+    let mut last_24h_media_counts = WidgetMediaCounts::default();
+    let mut today_media_counts = WidgetMediaCounts::default();
+    let mut by_modality = Vec::new();
+
+    let mut rows = stmt.query(params![cutoff_24h, today_start_utc])?;
+    while let Some(row) = rows.next()? {
+        let modality: String = row.get(0)?;
+        let mod_total_jobs: i64 = row.get(1)?;
+        let mod_succeeded_jobs: i64 = row.get(2)?;
+        let mod_total_duration_ms: i64 = row.get(3)?;
+        let mod_total_completion_tokens: i64 = row.get(4)?;
+        let mod_avg_tok_per_sec: Option<f64> = row.get(5)?;
+        let mod_total_gpu_seconds: f64 = row.get(6)?;
+        let mod_pos_tok_per_sec_sum: f64 = row.get(7)?;
+        let mod_pos_tok_per_sec_count: i64 = row.get(8)?;
+        let mod_pos_ttft_ms_sum: f64 = row.get(9)?;
+        let mod_pos_ttft_ms_count: i64 = row.get(10)?;
+        let mod_total_voice_chars: i64 = row.get(11)?;
+        let mod_last_24h_jobs: i64 = row.get(12)?;
+        let mod_last_24h_tokens: i64 = row.get(13)?;
+        let mod_last_24h_succeeded_jobs: i64 = row.get(14)?;
+        let mod_today_jobs: i64 = row.get(15)?;
+        let mod_today_tokens: i64 = row.get(16)?;
+        let mod_today_succeeded_jobs: i64 = row.get(17)?;
+        let mod_today_voice_chars: i64 = row.get(18)?;
+
+        total_jobs += mod_total_jobs;
+        total_gpu_seconds += mod_total_gpu_seconds;
+        total_completion_tokens += mod_total_completion_tokens;
+        pos_tok_per_sec_sum += mod_pos_tok_per_sec_sum;
+        pos_tok_per_sec_count += mod_pos_tok_per_sec_count;
+        pos_ttft_ms_sum += mod_pos_ttft_ms_sum;
+        pos_ttft_ms_count += mod_pos_ttft_ms_count;
+        total_voice_chars += mod_total_voice_chars;
+        last_24h_jobs += mod_last_24h_jobs;
+        last_24h_tokens += mod_last_24h_tokens;
+        today_jobs += mod_today_jobs;
+        today_tokens += mod_today_tokens;
+        today_voice_chars += mod_today_voice_chars;
+
+        accumulate_media_count(&mut all_time_media_counts, &modality, mod_succeeded_jobs);
+        accumulate_media_count(
+            &mut last_24h_media_counts,
+            &modality,
+            mod_last_24h_succeeded_jobs,
+        );
+        accumulate_media_count(&mut today_media_counts, &modality, mod_today_succeeded_jobs);
+
+        by_modality.push(ModalitySummary {
+            modality,
+            total_jobs: mod_total_jobs,
+            succeeded_jobs: mod_succeeded_jobs,
+            total_duration_ms: mod_total_duration_ms,
+            total_completion_tokens: mod_total_completion_tokens,
+            avg_tok_per_sec: mod_avg_tok_per_sec,
+            total_gpu_seconds: mod_total_gpu_seconds,
+        });
+    }
+
+    let avg_tok_per_sec = if pos_tok_per_sec_count > 0 {
+        Some(pos_tok_per_sec_sum / pos_tok_per_sec_count as f64)
+    } else {
+        None
+    };
+    let avg_ttft_ms = if pos_ttft_ms_count > 0 {
+        Some(pos_ttft_ms_sum / pos_ttft_ms_count as f64)
+    } else {
+        None
+    };
+
+    let summary = LedgerSummary {
+        total_jobs,
+        last_24h_jobs,
+        total_gpu_seconds,
+        total_completion_tokens,
+        avg_tok_per_sec,
+        avg_ttft_ms,
+        by_modality,
+        last_24h_tokens: Some(last_24h_tokens),
+        last_24h_media_counts: Some(last_24h_media_counts),
+        all_time_media_counts: Some(all_time_media_counts.clone()),
+        total_voice_chars: Some(total_voice_chars),
+        today_voice_chars: Some(today_voice_chars),
+    };
+
+    let today = OverviewTodayStats {
+        jobs: today_jobs,
+        tokens: today_tokens,
+        media_counts: today_media_counts,
+        all_time_media_counts: Some(all_time_media_counts),
+        window: Some("local_today".to_string()),
+    };
+
+    Ok((summary, today))
 }
 
 fn query_summary(conn: &Connection) -> Result<LedgerSummary> {
@@ -923,88 +1040,8 @@ fn query_summary_with_cutoffs(
     cutoff_24h: &str,
     today_start_utc: &str,
 ) -> Result<LedgerSummary> {
-    let mut agg_stmt = conn.prepare_cached(
-        "SELECT COUNT(*),
-         COALESCE(SUM(gpu_seconds), 0.0),
-         COALESCE(SUM(CASE WHEN modality IN ('chat', 'vision') THEN completion_tokens ELSE 0 END), 0),
-         AVG(CASE WHEN tok_per_sec > 0 THEN tok_per_sec END),
-         AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END),
-         COALESCE(SUM(CASE WHEN modality IN ('tts', 'asr', 'voice') THEN COALESCE(output_chars, completion_tokens, 0) ELSE 0 END), 0)
-         FROM jobs",
-    )?;
-    let (
-        total_jobs,
-        total_gpu_seconds,
-        total_completion_tokens,
-        avg_tok_per_sec,
-        avg_ttft_ms,
-        total_voice_chars,
-    ): (i64, f64, i64, Option<f64>, Option<f64>, i64) = agg_stmt.query_row([], |r| {
-        Ok((
-            r.get(0)?,
-            r.get(1)?,
-            r.get(2)?,
-            r.get(3)?,
-            r.get(4)?,
-            r.get(5)?,
-        ))
-    })?;
-
-    let mut recent_stmt = conn.prepare_cached(
-        "SELECT COUNT(*),
-         COALESCE(SUM(CASE WHEN modality IN ('chat', 'vision') THEN completion_tokens ELSE 0 END), 0)
-         FROM jobs WHERE created_at >= ?1",
-    )?;
-    let (last_24h_jobs, last_24h_tokens): (i64, i64) =
-        recent_stmt.query_row(params![cutoff_24h], |r| Ok((r.get(0)?, r.get(1)?)))?;
-
-    let mut today_voice_stmt = conn.prepare_cached(
-        "SELECT COALESCE(SUM(CASE WHEN modality IN ('tts', 'asr', 'voice') THEN COALESCE(output_chars, completion_tokens, 0) ELSE 0 END), 0)
-         FROM jobs WHERE created_at >= ?1",
-    )?;
-    let today_voice_chars: i64 =
-        today_voice_stmt.query_row(params![today_start_utc], |r| r.get(0))?;
-
-    let last_24h_media_counts = query_media_counts(conn, Some(cutoff_24h))?;
-    let all_time_media_counts = query_media_counts(conn, None)?;
-
-    let mut stmt = conn.prepare_cached(
-        "SELECT modality, COUNT(*), \
-         SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), \
-         COALESCE(SUM(duration_ms), 0), \
-         COALESCE(SUM(CASE WHEN modality IN ('chat', 'vision') THEN completion_tokens ELSE 0 END), 0), \
-         AVG(tok_per_sec), \
-         COALESCE(SUM(gpu_seconds), 0.0) \
-         FROM jobs GROUP BY modality ORDER BY COUNT(*) DESC",
-    )?;
-    let mut rows = stmt.query([])?;
-    let mut by_modality = Vec::new();
-    while let Some(row) = rows.next()? {
-        by_modality.push(ModalitySummary {
-            modality: row.get(0)?,
-            total_jobs: row.get(1)?,
-            succeeded_jobs: row.get(2)?,
-            total_duration_ms: row.get(3)?,
-            total_completion_tokens: row.get(4)?,
-            avg_tok_per_sec: row.get(5)?,
-            total_gpu_seconds: row.get(6)?,
-        });
-    }
-
-    Ok(LedgerSummary {
-        total_jobs,
-        last_24h_jobs,
-        total_gpu_seconds,
-        total_completion_tokens,
-        avg_tok_per_sec,
-        avg_ttft_ms,
-        by_modality,
-        last_24h_tokens: Some(last_24h_tokens),
-        last_24h_media_counts: Some(last_24h_media_counts),
-        all_time_media_counts: Some(all_time_media_counts),
-        total_voice_chars: Some(total_voice_chars),
-        today_voice_chars: Some(today_voice_chars),
-    })
+    let (summary, _today) = query_overview_aggregates(conn, cutoff_24h, today_start_utc)?;
+    Ok(summary)
 }
 
 fn query_today_stats(conn: &Connection) -> Result<OverviewTodayStats> {
@@ -1013,24 +1050,8 @@ fn query_today_stats(conn: &Connection) -> Result<OverviewTodayStats> {
 }
 
 fn query_today_stats_since(conn: &Connection, today_start_utc: &str) -> Result<OverviewTodayStats> {
-    let mut today_stmt = conn.prepare_cached(
-        "SELECT COUNT(*),
-         COALESCE(SUM(CASE WHEN modality IN ('chat', 'vision') THEN completion_tokens ELSE 0 END), 0)
-         FROM jobs WHERE created_at >= ?1",
-    )?;
-    let (jobs, tokens): (i64, i64) =
-        today_stmt.query_row(params![today_start_utc], |r| Ok((r.get(0)?, r.get(1)?)))?;
-
-    let media_counts = query_media_counts(conn, Some(today_start_utc))?;
-    let all_time_media_counts = query_media_counts(conn, None)?;
-
-    Ok(OverviewTodayStats {
-        jobs,
-        tokens,
-        media_counts,
-        all_time_media_counts: Some(all_time_media_counts),
-        window: Some("local_today".to_string()),
-    })
+    let (_summary, today) = query_overview_aggregates(conn, today_start_utc, today_start_utc)?;
+    Ok(today)
 }
 
 fn configure_sqlite_pragmas(conn: &Connection, is_writer: bool) -> Result<()> {
@@ -2734,5 +2755,540 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
         let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+    }
+
+    fn seed_synthetic_jobs(db_path: &Path, count: usize) {
+        let mut conn = Connection::open(db_path).expect("open db for seeding");
+        configure_sqlite_pragmas(&conn, true).expect("configure pragmas");
+        let tx = conn.transaction().expect("begin tx");
+        let modalities = [
+            "chat", "vision", "image", "video", "music", "tts", "asr", "workflow",
+        ];
+        let statuses = ["succeeded", "succeeded", "succeeded", "failed", "cancelled"];
+        let now = Utc::now();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO jobs (
+                        id, modality, node, model, status, created_at, finished_at, duration_ms,
+                        ttft_ms, prompt_tokens, completion_tokens, tok_per_sec, gpu_seconds, output_chars
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                )
+                .expect("prepare seed insert");
+            for i in 0..count {
+                let modality = modalities[i % modalities.len()];
+                let status = statuses[i % statuses.len()];
+                // Distribute timestamps across today (~10%), last 24h (~20%), and older (~70%)
+                let age_secs = match i % 10 {
+                    0 => (i % 3600) as i64,
+                    1 | 2 => 3600 + ((i % 72_000) as i64),
+                    _ => 90_000 + ((i % 2_000_000) as i64),
+                };
+                let ts = (now - chrono::Duration::seconds(age_secs)).to_rfc3339();
+                let is_llm = matches!(modality, "chat" | "vision");
+                let is_voice = matches!(modality, "tts" | "asr");
+                let completion_tokens: Option<i64> = if is_llm {
+                    Some(((i % 512) + 16) as i64)
+                } else if is_voice && i % 4 == 0 {
+                    Some(((i % 120) + 10) as i64)
+                } else {
+                    None
+                };
+                let output_chars: Option<i64> = if is_voice && i % 4 != 0 {
+                    Some(((i % 200) + 20) as i64)
+                } else {
+                    None
+                };
+                let tok_per_sec: Option<f64> = if is_llm {
+                    if i % 17 == 0 {
+                        Some(0.0)
+                    } else {
+                        Some(40.0 + (i % 180) as f64)
+                    }
+                } else {
+                    None
+                };
+                let ttft_ms: Option<i64> = if is_llm {
+                    if i % 19 == 0 {
+                        Some(0)
+                    } else {
+                        Some(80 + (i % 400) as i64)
+                    }
+                } else {
+                    None
+                };
+                stmt.execute(params![
+                    format!("bench-job-{i:06}"),
+                    modality,
+                    if i % 3 == 0 { "wsl_cuda" } else { "mac_local" },
+                    "bench-model",
+                    status,
+                    ts,
+                    ts,
+                    (100 + (i % 4000)) as i64,
+                    ttft_ms,
+                    if is_llm { Some(64i64) } else { None },
+                    completion_tokens,
+                    tok_per_sec,
+                    0.5 + (i % 10) as f64 * 0.25,
+                    output_chars,
+                ])
+                .expect("insert synthetic job");
+            }
+        }
+        tx.commit().expect("commit synthetic jobs");
+    }
+
+    #[tokio::test]
+    async fn overview_bundle_summary_and_widget_stats_parity_edge_cases() {
+        let tmp =
+            std::env::temp_dir().join(format!("mira-overview-parity-{}.db", uuid::Uuid::new_v4()));
+        let ledger = Ledger::open(&tmp).unwrap();
+
+        let assert_opt_f64 = |a: Option<f64>, b: Option<f64>, label: &str| match (a, b) {
+            (Some(x), Some(y)) => assert!((x - y).abs() < 1e-9, "{label}: {x} != {y}"),
+            (None, None) => {}
+            _ => panic!("{label}: {a:?} != {b:?}"),
+        };
+
+        // 1. Empty table parity
+        let empty_bundle = ledger.overview_bundle(15).unwrap();
+        let empty_summary = ledger.summary().unwrap();
+        let empty_widget = ledger.widget_stats().unwrap();
+
+        assert_eq!(empty_bundle.summary.total_jobs, 0);
+        assert_eq!(empty_bundle.summary.last_24h_jobs, 0);
+        assert_eq!(empty_bundle.summary.total_gpu_seconds, 0.0);
+        assert_eq!(empty_bundle.summary.total_completion_tokens, 0);
+        assert_eq!(empty_bundle.summary.avg_tok_per_sec, None);
+        assert_eq!(empty_bundle.summary.avg_ttft_ms, None);
+        assert!(empty_bundle.summary.by_modality.is_empty());
+        assert_eq!(empty_bundle.summary.last_24h_tokens, Some(0));
+        assert_eq!(
+            empty_bundle.summary.last_24h_media_counts,
+            Some(WidgetMediaCounts::default())
+        );
+        assert_eq!(
+            empty_bundle.summary.all_time_media_counts,
+            Some(WidgetMediaCounts::default())
+        );
+        assert_eq!(empty_bundle.summary.total_voice_chars, Some(0));
+        assert_eq!(empty_bundle.summary.today_voice_chars, Some(0));
+        assert!(empty_bundle.recent_jobs.is_empty());
+        assert_eq!(empty_bundle.today.jobs, 0);
+        assert_eq!(empty_bundle.today.tokens, 0);
+        assert_eq!(
+            empty_bundle.today.media_counts,
+            WidgetMediaCounts::default()
+        );
+        assert_eq!(
+            empty_bundle.today.all_time_media_counts,
+            Some(WidgetMediaCounts::default())
+        );
+        assert_eq!(empty_bundle.today.window.as_deref(), Some("local_today"));
+
+        assert_eq!(empty_summary.total_jobs, empty_bundle.summary.total_jobs);
+        assert_eq!(
+            empty_summary.avg_tok_per_sec,
+            empty_bundle.summary.avg_tok_per_sec
+        );
+        assert_eq!(empty_summary.avg_ttft_ms, empty_bundle.summary.avg_ttft_ms);
+        assert!(empty_summary.by_modality.is_empty());
+        assert_eq!(empty_widget.today_jobs, empty_bundle.today.jobs);
+        assert_eq!(empty_widget.today_tokens, empty_bundle.today.tokens);
+        assert_eq!(empty_widget.media_counts, empty_bundle.today.media_counts);
+        assert_eq!(
+            empty_widget.all_time_media_counts,
+            empty_bundle.today.all_time_media_counts
+        );
+
+        // 2. Null metrics, zero tok_per_sec/ttft_ms rows, and mixed timestamps
+        let now = Utc::now();
+        let today_ts = now.to_rfc3339();
+        let old_ts = (now - chrono::Duration::hours(72)).to_rfc3339();
+
+        let mk = |id: &str,
+                  modality: &str,
+                  status: &str,
+                  ts: &str,
+                  duration_ms: Option<i64>,
+                  ttft_ms: Option<i64>,
+                  completion_tokens: Option<i64>,
+                  tok_per_sec: Option<f64>,
+                  gpu_seconds: Option<f64>,
+                  output_chars: Option<i64>| JobRecord {
+            id: id.into(),
+            modality: modality.into(),
+            node: "mac_local".into(),
+            model: "m".into(),
+            status: status.into(),
+            created_at: ts.into(),
+            finished_at: Some(ts.into()),
+            duration_ms,
+            ttft_ms,
+            prompt_tokens: None,
+            completion_tokens,
+            tok_per_sec,
+            rtf: None,
+            peak_vram_mb: None,
+            avg_power_w: None,
+            gpu_seconds,
+            estimated_cu: None,
+            artifact_path: None,
+            summary: None,
+            error: None,
+            delivery_state: None,
+            remote_handle: None,
+            request_mode: None,
+            queue_load_ms: None,
+            first_visible_ms: None,
+            output_chars,
+        };
+
+        // 3 chat rows: one with tok_per_sec = 0.0 and ttft_ms = 0, one with positive values, one with all NULL metrics
+        // 2 image rows: one succeeded today, one failed old
+        // 1 voice (tts) row today with output_chars
+        for rec in [
+            mk(
+                "chat-zero",
+                "chat",
+                "succeeded",
+                &today_ts,
+                Some(500),
+                Some(0),
+                Some(40),
+                Some(0.0),
+                Some(0.5),
+                None,
+            ),
+            mk(
+                "chat-pos",
+                "chat",
+                "succeeded",
+                &today_ts,
+                Some(1500),
+                Some(120),
+                Some(200),
+                Some(90.0),
+                Some(1.5),
+                None,
+            ),
+            mk(
+                "chat-null",
+                "chat",
+                "failed",
+                &old_ts,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            mk(
+                "img-today",
+                "image",
+                "succeeded",
+                &today_ts,
+                Some(800),
+                None,
+                None,
+                None,
+                Some(1.0),
+                None,
+            ),
+            mk(
+                "img-old-fail",
+                "image",
+                "failed",
+                &old_ts,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            mk(
+                "tts-today",
+                "tts",
+                "succeeded",
+                &today_ts,
+                Some(300),
+                None,
+                None,
+                None,
+                Some(0.3),
+                Some(75),
+            ),
+        ] {
+            ledger.record_job_commit(rec).await.unwrap();
+        }
+        ledger.shutdown().await;
+
+        let bundle = ledger.overview_bundle(15).unwrap();
+        let summary = ledger.summary().unwrap();
+        let widget = ledger.widget_stats().unwrap();
+
+        // Global avg_tok_per_sec excludes 0.0 (only 90.0 counts), whereas per-modality AVG(tok_per_sec) includes 0.0 -> (0.0 + 90.0) / 2 = 45.0
+        assert_opt_f64(
+            bundle.summary.avg_tok_per_sec,
+            Some(90.0),
+            "global avg_tok_per_sec",
+        );
+        assert_opt_f64(
+            bundle.summary.avg_ttft_ms,
+            Some(120.0),
+            "global avg_ttft_ms",
+        );
+
+        // Verify by_modality ordering is total_jobs DESC: chat(3), image(2), tts(1)
+        let mod_order: Vec<(&str, i64)> = bundle
+            .summary
+            .by_modality
+            .iter()
+            .map(|m| (m.modality.as_str(), m.total_jobs))
+            .collect();
+        assert_eq!(mod_order, vec![("chat", 3), ("image", 2), ("tts", 1)]);
+        assert_opt_f64(
+            bundle.summary.by_modality[0].avg_tok_per_sec,
+            Some(45.0),
+            "chat modality avg_tok_per_sec preserves AVG(tok_per_sec)",
+        );
+        assert_eq!(bundle.summary.by_modality[1].avg_tok_per_sec, None);
+
+        // Exact field parity between overview_bundle.summary and summary()
+        assert_eq!(bundle.summary.total_jobs, summary.total_jobs);
+        assert_eq!(bundle.summary.last_24h_jobs, summary.last_24h_jobs);
+        assert!((bundle.summary.total_gpu_seconds - summary.total_gpu_seconds).abs() < 1e-9);
+        assert_eq!(
+            bundle.summary.total_completion_tokens,
+            summary.total_completion_tokens
+        );
+        assert_opt_f64(
+            bundle.summary.avg_tok_per_sec,
+            summary.avg_tok_per_sec,
+            "summary avg_tok_per_sec parity",
+        );
+        assert_opt_f64(
+            bundle.summary.avg_ttft_ms,
+            summary.avg_ttft_ms,
+            "summary avg_ttft_ms parity",
+        );
+        assert_eq!(bundle.summary.last_24h_tokens, summary.last_24h_tokens);
+        assert_eq!(
+            bundle.summary.last_24h_media_counts,
+            summary.last_24h_media_counts
+        );
+        assert_eq!(
+            bundle.summary.all_time_media_counts,
+            summary.all_time_media_counts
+        );
+        assert_eq!(bundle.summary.total_voice_chars, summary.total_voice_chars);
+        assert_eq!(bundle.summary.today_voice_chars, summary.today_voice_chars);
+        assert_eq!(bundle.summary.by_modality.len(), summary.by_modality.len());
+        for (a, b) in bundle
+            .summary
+            .by_modality
+            .iter()
+            .zip(summary.by_modality.iter())
+        {
+            assert_eq!(a.modality, b.modality);
+            assert_eq!(a.total_jobs, b.total_jobs);
+            assert_eq!(a.succeeded_jobs, b.succeeded_jobs);
+            assert_eq!(a.total_duration_ms, b.total_duration_ms);
+            assert_eq!(a.total_completion_tokens, b.total_completion_tokens);
+            assert_opt_f64(
+                a.avg_tok_per_sec,
+                b.avg_tok_per_sec,
+                "modality avg_tok_per_sec",
+            );
+            assert!((a.total_gpu_seconds - b.total_gpu_seconds).abs() < 1e-9);
+        }
+
+        // Exact field parity between overview_bundle.today and widget_stats()
+        assert_eq!(bundle.today.jobs, widget.today_jobs);
+        assert_eq!(bundle.today.tokens, widget.today_tokens);
+        assert_eq!(bundle.today.media_counts, widget.media_counts);
+        assert_eq!(
+            bundle.today.all_time_media_counts,
+            widget.all_time_media_counts
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn overview_bundle_executes_at_most_two_sql_queries() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::Cell;
+
+        thread_local! {
+            static SQL_QUERY_COUNT: Cell<usize> = const { Cell::new(0) };
+        }
+        fn count_queries(event: TraceEvent<'_>) {
+            if matches!(event, TraceEvent::Profile(_, _)) {
+                SQL_QUERY_COUNT.with(|c| c.set(c.get() + 1));
+            }
+        }
+
+        let tmp =
+            std::env::temp_dir().join(format!("mira-query-count-{}.db", uuid::Uuid::new_v4()));
+        let ledger = Ledger::open(&tmp).unwrap();
+        seed_synthetic_jobs(&tmp, 50);
+
+        {
+            let conn = ledger.read_conn.lock();
+            conn.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(count_queries));
+        }
+
+        SQL_QUERY_COUNT.with(|c| c.set(0));
+        let bundle = ledger.overview_bundle(15).unwrap();
+        let overview_queries = SQL_QUERY_COUNT.with(Cell::get);
+        assert_eq!(bundle.summary.total_jobs, 50);
+        assert_eq!(bundle.recent_jobs.len(), 15);
+        assert!(
+            overview_queries <= 2,
+            "overview_bundle must execute at most 2 SQL queries, executed {overview_queries}"
+        );
+        assert_eq!(overview_queries, 2);
+
+        SQL_QUERY_COUNT.with(|c| c.set(0));
+        let _summary = ledger.summary().unwrap();
+        let summary_queries = SQL_QUERY_COUNT.with(Cell::get);
+        assert_eq!(
+            summary_queries, 1,
+            "summary must execute 1 SQL query, executed {summary_queries}"
+        );
+
+        SQL_QUERY_COUNT.with(|c| c.set(0));
+        let _widget = ledger.widget_stats().unwrap();
+        let widget_queries = SQL_QUERY_COUNT.with(Cell::get);
+        assert_eq!(
+            widget_queries, 2,
+            "widget_stats must execute 2 SQL queries, executed {widget_queries}"
+        );
+
+        {
+            let conn = ledger.read_conn.lock();
+            conn.trace_v2(TraceEventCodes::empty(), None);
+        }
+
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+    }
+
+    #[test]
+    #[ignore = "repeatable performance benchmark for 10k and 50k synthetic jobs"]
+    fn bench_overview_bundle_10k_and_50k_rows() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::cell::Cell;
+        use std::time::Instant;
+
+        thread_local! {
+            static BENCH_SQL_COUNT: Cell<usize> = const { Cell::new(0) };
+            static BENCH_SQL_TIME_NS: Cell<u128> = const { Cell::new(0) };
+        }
+        fn bench_trace(event: TraceEvent<'_>) {
+            if let TraceEvent::Profile(_, dur) = event {
+                BENCH_SQL_COUNT.with(|c| c.set(c.get() + 1));
+                BENCH_SQL_TIME_NS.with(|t| t.set(t.get() + dur.as_nanos()));
+            }
+        }
+
+        const ITERATIONS: usize = 25;
+        for row_count in [10_000usize, 50_000usize] {
+            let tmp = std::env::temp_dir().join(format!(
+                "mira-bench-overview-{row_count}-{}.db",
+                uuid::Uuid::new_v4()
+            ));
+            let ledger = Ledger::open(&tmp).expect("open ledger");
+            seed_synthetic_jobs(&tmp, row_count);
+
+            // Warm up prepared statement cache and SQLite page cache
+            let warm = ledger.overview_bundle(15).expect("warmup overview_bundle");
+            assert_eq!(warm.summary.total_jobs, row_count as i64);
+            assert_eq!(warm.recent_jobs.len(), 15);
+
+            ledger
+                .read_conn
+                .lock()
+                .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(bench_trace));
+
+            let mut wall_us = Vec::with_capacity(ITERATIONS);
+            let mut sql_us = Vec::with_capacity(ITERATIONS);
+            let mut lock_hold_us = Vec::with_capacity(ITERATIONS);
+            let mut last_query_count = 0usize;
+
+            for _ in 0..ITERATIONS {
+                BENCH_SQL_COUNT.with(|c| c.set(0));
+                BENCH_SQL_TIME_NS.with(|t| t.set(0));
+
+                let start = Instant::now();
+                let bundle = ledger.overview_bundle(15).expect("overview_bundle");
+                let elapsed = start.elapsed();
+
+                assert_eq!(bundle.summary.total_jobs, row_count as i64);
+                assert_eq!(bundle.recent_jobs.len(), 15);
+
+                last_query_count = BENCH_SQL_COUNT.with(Cell::get);
+                let sql_ns = BENCH_SQL_TIME_NS.with(Cell::get);
+
+                wall_us.push(elapsed.as_secs_f64() * 1_000.0);
+                sql_us.push(sql_ns as f64 / 1_000_000.0);
+
+                // Measure read_conn lock hold time by racing a contending reader thread
+                let ledger_for_waiter = Arc::clone(&ledger);
+                let (started_tx, started_rx) = std::sync::mpsc::channel();
+                let waiter = std::thread::spawn(move || {
+                    let _ = started_rx.recv();
+                    let wait_start = Instant::now();
+                    let _guard = ledger_for_waiter.read_conn.lock();
+                    wait_start.elapsed().as_secs_f64() * 1_000.0
+                });
+                let hold_start = Instant::now();
+                let _ = started_tx.send(());
+                let _ = ledger
+                    .overview_bundle(15)
+                    .expect("overview_bundle lock probe");
+                let hold_ms = hold_start.elapsed().as_secs_f64() * 1_000.0;
+                let _waiter_ms = waiter.join().expect("waiter join");
+                lock_hold_us.push(hold_ms);
+            }
+
+            ledger
+                .read_conn
+                .lock()
+                .trace_v2(TraceEventCodes::empty(), None);
+
+            wall_us.sort_by(|a, b| a.total_cmp(b));
+            sql_us.sort_by(|a, b| a.total_cmp(b));
+            lock_hold_us.sort_by(|a, b| a.total_cmp(b));
+
+            let median = |v: &[f64]| v[v.len() / 2];
+            let p95 = |v: &[f64]| v[(v.len() * 95) / 100];
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+
+            println!(
+                "[overview_bundle(15)] rows={row_count} queries={last_query_count} \
+                 wall_ms(median={:.3}, mean={:.3}, p95={:.3}) \
+                 sql_ms(median={:.3}, p95={:.3}) \
+                 read_conn_hold_ms(median={:.3}, p95={:.3})",
+                median(&wall_us),
+                mean(&wall_us),
+                p95(&wall_us),
+                median(&sql_us),
+                p95(&sql_us),
+                median(&lock_hold_us),
+                p95(&lock_hold_us),
+            );
+
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+            let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+        }
     }
 }
