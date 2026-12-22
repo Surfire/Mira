@@ -225,8 +225,22 @@ pub(crate) async fn api_catalog_delete_item(
         Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     };
 
-    let removed_custom = match state.catalog.remove_custom(&node, &id) {
-        Ok(r) => r,
+    let catalog_for_remove = Arc::clone(&state.catalog);
+    let node_for_remove = node.clone();
+    let id_for_remove = id.clone();
+    let removed_custom = match tokio::task::spawn_blocking(move || {
+        catalog_for_remove.remove_custom(&node_for_remove, &id_for_remove)
+    })
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            return json_error(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to update models.json: {err}"),
+            );
+        }
         Err(err) => {
             return json_error(
                 &headers,
@@ -243,10 +257,27 @@ pub(crate) async fn api_catalog_delete_item(
             .get(&node)
             .and_then(|n| crate::nodes::canonical_node_kind(&n.kind));
         match node.as_str() {
-            "mac_local" => match state.catalog.delete_mac_mlx_files(&id) {
-                Ok(d) => deleted_files = d,
-                Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
-            },
+            "mac_local" => {
+                let catalog_for_delete = Arc::clone(&state.catalog);
+                let id_for_delete = id.clone();
+                match tokio::task::spawn_blocking(move || {
+                    catalog_for_delete.delete_mac_mlx_files(&id_for_delete)
+                })
+                .await
+                {
+                    Ok(Ok(d)) => deleted_files = d,
+                    Ok(Err(err)) => {
+                        return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
+                    }
+                    Err(err) => {
+                        return json_error(
+                            &headers,
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("mac_local cache delete task failed: {err}"),
+                        );
+                    }
+                }
+            }
             "wsl_cuda" => match state.wsl.delete_cached_model(&id).await {
                 Ok(d) => deleted_files = d,
                 Err(err) => return json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),

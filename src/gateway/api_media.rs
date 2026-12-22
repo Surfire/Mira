@@ -979,10 +979,9 @@ pub(crate) async fn api_list_voices(
     headers: HeaderMap,
 ) -> Response {
     let cfg_snap = state.cfg_snapshot();
-    let voices = state.voice.list_voices();
-    json_with_cors(
-        &headers,
-        StatusCode::OK,
+    let voice_mgr = Arc::clone(&state.voice);
+    let payload = match tokio::task::spawn_blocking(move || {
+        let voices = voice_mgr.list_voices();
         serde_json::json!({
             "tts_enabled": cfg_snap.voice.tts.enabled,
             "asr_enabled": cfg_snap.voice.asr.enabled,
@@ -991,8 +990,20 @@ pub(crate) async fn api_list_voices(
             "default_temperature": cfg_snap.voice.tts.default_temperature,
             "voices": voices,
             "prompt_cards": voice_prompt_cards(),
-        }),
-    )
+        })
+    })
+    .await
+    {
+        Ok(payload) => payload,
+        Err(err) => {
+            return json_error(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("voice list task failed: {err}"),
+            );
+        }
+    };
+    json_with_cors(&headers, StatusCode::OK, payload)
 }
 
 pub(crate) async fn api_create_voice(

@@ -83,7 +83,7 @@ pub(crate) async fn api_overview(
         .into_iter()
         .filter(|j| crate::jobs::is_active_status(&j.status))
         .collect();
-    let voices = state.voice.list_voices();
+    let voices_count = state.voice.count_voices_async().await.unwrap_or(0);
 
     json_with_cors(
         &headers,
@@ -99,7 +99,7 @@ pub(crate) async fn api_overview(
             "today": today,
             "active_jobs": active_jobs,
             "recent_jobs": recent_jobs,
-            "voices_count": voices.len(),
+            "voices_count": voices_count,
         }),
     )
 }
