@@ -770,18 +770,13 @@ pub fn validate_case_response(
             // Tokenize by delimiters that separate orderings (newlines, commas, spaces, semicolons, etc.)
             // Also normalize internal separators like A-C-B-D or A->C->B->D.
             for line in upper.split(['\n', ',', '，', '、', ';', '；', '/', '|']) {
-                let letters: String = line
-                    .chars()
-                    .filter(|c| matches!(c, 'A' | 'B' | 'C' | 'D'))
-                    .collect();
+                let letters: String = line.chars().filter(|c| matches!(c, 'A'..='D')).collect();
                 if letters.len() == 4 {
                     found.insert(letters);
                 } else {
                     for word in line.split_whitespace() {
-                        let wletters: String = word
-                            .chars()
-                            .filter(|c| matches!(c, 'A' | 'B' | 'C' | 'D'))
-                            .collect();
+                        let wletters: String =
+                            word.chars().filter(|c| matches!(c, 'A'..='D')).collect();
                         if wletters.len() == 4 {
                             found.insert(wletters);
                         }

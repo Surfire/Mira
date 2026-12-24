@@ -1,6 +1,19 @@
 import { escapeHtml, escapeAttr } from "./state.js";
 import { t } from "./i18n.js";
 
+export function recoveryHint(status, detail) {
+  if (status === 401) return t("error.auth_desc", { status });
+  if (status === 413) return t("error.request_limit");
+  if (detail?.code === "model_not_found") return t("error.model_hint");
+  if (detail?.code === "service_unavailable" || detail?.code === "bad_gateway") return t("error.engine_hint");
+  return typeof detail?.hint === "string" ? detail.hint.trim() : "";
+}
+
+export function submissionError(err) {
+  const hint = recoveryHint(err.status, err.data?.error);
+  return [err.message, hint].filter(Boolean).join(" ");
+}
+
 /**
  * Classify errors thrown by `apiJson` or `fetch` into:
  * - `auth`: HTTP 401 or 403 (missing/invalid Bearer Token or insufficient permissions)
@@ -30,6 +43,9 @@ function defaultTitleFor(errInfo, titleKey, titleFallback) {
   }
   if (titleKey) {
     return t(titleKey, titleFallback || titleKey);
+  }
+  if (titleFallback) {
+    return titleFallback;
   }
   if (errInfo.kind === "network") {
     return t("error.network_title", "无法连接到 Mira 网关");
@@ -105,6 +121,7 @@ export function renderInlineErrorHtml(err, options = {}) {
   const {
     resource = "",
     variant = "panel",
+    title = "",
     titleKey = "",
     titleFallback = "",
     descKey = "",
@@ -147,7 +164,7 @@ export function renderInlineErrorHtml(err, options = {}) {
     </div>`;
   }
 
-  const title = defaultTitleFor(errInfo, titleKey, titleFallback);
+  const resolvedTitle = defaultTitleFor(errInfo, titleKey, title || titleFallback);
   const desc = defaultDescFor(errInfo, { descKey, descFallback, cached });
 
   if (variant === "banner") {
@@ -155,7 +172,7 @@ export function renderInlineErrorHtml(err, options = {}) {
       ? `<button type="button" class="btn-soft inline-error-settings-btn" data-open-settings="1">${escapeHtml(settingsText)}</button>`
       : "";
     return `<div class="inline-error-copy">
-      <div class="inline-error-title">${escapeHtml(title)}</div>
+      <div class="inline-error-title">${escapeHtml(resolvedTitle)}</div>
       <div class="inline-error-desc">${escapeHtml(desc)}</div>
     </div>
     <div class="inline-error-actions">
@@ -170,7 +187,7 @@ export function renderInlineErrorHtml(err, options = {}) {
       : "";
     return `<div class="inline-error-notice${isAuth ? " is-auth" : ""}">
       <div class="inline-error-copy">
-        <div class="inline-error-notice-title">${escapeHtml(title)}</div>
+        <div class="inline-error-notice-title">${escapeHtml(resolvedTitle)}</div>
         <div class="inline-error-desc">${escapeHtml(desc)}</div>
       </div>
       <div class="inline-error-actions">
@@ -188,11 +205,25 @@ export function renderInlineErrorHtml(err, options = {}) {
     <svg class="inline-error-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M12 9v3.5m0 3.5h.01M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
     </svg>
-    <div class="inline-error-title">${escapeHtml(title)}</div>
+    <div class="inline-error-title">${escapeHtml(resolvedTitle)}</div>
     <div class="inline-error-desc">${escapeHtml(desc)}</div>
     <div class="inline-error-actions">
       <button type="button" class="btn-cta"${retryAttr}>${escapeHtml(retryText)}</button>
       ${settingsBtn}
     </div>
   </div>`;
+}
+
+const renderedNotices = new WeakMap();
+
+export function renderLoadNotice(container, error, options = {}) {
+  if (!container) return;
+  const html = error
+    ? renderInlineErrorHtml(error, { ...options, variant: options.variant || "notice" })
+    : "";
+  if (renderedNotices.get(container) !== html) {
+    container.innerHTML = html;
+    renderedNotices.set(container, html);
+  }
+  container.classList.toggle("hidden", !error);
 }

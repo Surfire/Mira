@@ -1,4 +1,4 @@
-"""Read a cache snapshot, or apply a previously confirmed snapshot on the SSH host."""
+"""Inspect the SSH model cache, enforce its LRU limit or apply a confirmed deletion."""
 
 import hashlib
 import json
@@ -44,22 +44,143 @@ def inspect(path):
     raise SystemExit("unsupported file type in model cache")
 
 
-def check_shared_links(directory, selected):
-    # Another cached model may link to this directory or one of its weight files.
-    for entry in os.scandir(directory):
-        path = Path(entry.path)
-        if path in selected:
+def walk(directory, skip=()):
+    # scandir propagates unreadable directory errors, unlike Path.rglob.
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            path = Path(entry.path)
+            if path in skip:
+                continue
+            info = entry.stat(follow_symlinks=False)
+            yield path, info
+            if stat.S_ISDIR(info.st_mode):
+                yield from walk(path, skip)
+
+
+def check_shared_links(symlinks, selected):
+    for path, source in symlinks:
+        # Protect both a referenced wrapper and its resolved weights.
+        direct = Path(os.path.abspath(path.parent / os.readlink(path)))
+        for dst in (direct, path.resolve()):
+            for parent in (dst, *dst.parents):
+                if parent in selected and selected[parent] != source:
+                    raise SystemExit(f"model cache is still referenced by {path}")
+
+
+def check_directory(path):
+    if path.resolve() != path:
+        raise SystemExit("model cache parent is a symlink")
+
+
+def inspect_cache(root, max_gb, prune):
+    entries = {}
+    symlinks = []
+    hardlinks = {}
+    counted = set()
+    hub = root / "hf/hub"
+    ms = root / "modelscope/models"
+    for base in (hub, ms):
+        check_directory(base)
+        try:
+            base.stat()
+        except FileNotFoundError:
             continue
-        if entry.is_symlink():
-            dst = path.resolve()
-            if dst in selected or selected.intersection(dst.parents):
-                raise SystemExit(f"model cache is still referenced by {path}")
-        elif entry.is_dir():
-            check_shared_links(path, selected)
+        for path, info in walk(base):
+            parts = path.relative_to(base).parts
+            label = None
+            mirror = False
+            if base == hub and parts[0].startswith("models--"):
+                label = parts[0]
+                directory = hub / label
+            elif base == ms and not parts[0].startswith("."):
+                if "--" in parts[0]:
+                    label = "modelscope/" + parts[0].replace("--", "/", 1)
+                    directory = ms / parts[0]
+                    mirror = True
+                elif len(parts) >= 2 and not parts[1].startswith("."):
+                    label = f"modelscope/{parts[0]}/{parts[1]}"
+                    directory = ms / parts[0] / parts[1]
+
+            if stat.S_ISLNK(info.st_mode):
+                if prune:
+                    if (label and path == directory) or (base == ms and len(parts) == 1):
+                        raise SystemExit("refusing symlinked model cache directory")
+                    symlinks.append((path, label))
+                continue
+            if not label:
+                continue
+            entry = entries.setdefault(label, dict(name=label, size_bytes=0, mtime=0, paths=[]))
+            if path == directory:
+                if not stat.S_ISDIR(info.st_mode):
+                    continue
+                entry["paths"].append((path, info))
+                if not mirror:
+                    entry["path"] = str(path)
+                    entry["mtime"] = max(entry["mtime"], int(info.st_mtime))
+            elif stat.S_ISREG(info.st_mode):
+                key = (info.st_dev, info.st_ino)
+                if prune and info.st_nlink > 1:
+                    _, owners = hardlinks.setdefault(key, (info.st_nlink, []))
+                    owners.append(label)
+                # ModelScope's flat mirror is removed with its primary, not
+                # charged separately against the configured LRU limit.
+                if not mirror:
+                    entry["mtime"] = max(entry["mtime"], int(info.st_mtime))
+                    if key not in counted:
+                        counted.add(key)
+                        entry["size_bytes"] += info.st_size
+            elif prune and not stat.S_ISDIR(info.st_mode):
+                raise SystemExit("unsupported file type in model cache")
+
+    ordered = sorted((e for e in entries.values() if "path" in e), key=lambda e: e["mtime"])
+    total = sum(e["size_bytes"] for e in ordered)
+    count = 0
+    selected = {}
+    if prune:
+        for entry in ordered:
+            if total <= max_gb * (1024**3):
+                break
+            for path, _ in entry["paths"]:
+                selected[path] = entry["name"]
+            total -= entry["size_bytes"]
+            count += 1
+
+    if selected:
+        check_shared_links(symlinks, selected)
+        removing = set(selected.values())
+        for nlink, owners in hardlinks.values():
+            if removing.intersection(owners) and (len(owners) != nlink or len(set(owners)) > 1):
+                raise SystemExit("model cache contains shared hard links")
+        for entry in ordered[:count]:
+            for path, before in entry["paths"]:
+                check_directory(path.parent)
+                current = path.lstat()
+                if not os.path.samestat(before, current) or before.st_ctime_ns != current.st_ctime_ns:
+                    raise SystemExit("model cache changed during pruning")
+                shutil.rmtree(path)
+
+    remaining = sorted(ordered[count:], key=lambda e: e["size_bytes"], reverse=True)
+    usage = shutil.disk_usage(root if root.exists() else Path.home())
+    return dict(
+        cache_dir=str(root), max_gb=max_gb, total_gb=round(total / (1024**3), 2),
+        disk_free_gb=round(usage.free / (1024**3), 2),
+        disk_total_gb=round(usage.total / (1024**3), 2),
+        entries=[dict(name=e["name"], path=e["path"], size_bytes=e["size_bytes"],
+                      size_mb=round(e["size_bytes"] / (1024**2), 1), mtime=e["mtime"])
+                 for e in remaining],
+        pruned=[e["name"] for e in ordered[:count]],
+    )
 
 
 req = json.load(sys.stdin)
-root = Path(req["cache_dir"]).expanduser().resolve()
+root = Path(req["cache_dir"]).expanduser()
+if req.get("prune") and root.is_symlink():
+    raise SystemExit("refusing symlinked cache root")
+root = root.resolve()
+if "prune" in req:
+    print(json.dumps(inspect_cache(root, req["max_gb"], req["prune"])))
+    sys.exit(0)
+
 permanent = req["permanent"]
 snapshot = hashlib.sha256(json.dumps([
     req["node"], req["host"], str(root), req["target"], permanent,
@@ -67,8 +188,7 @@ snapshot = hashlib.sha256(json.dumps([
 targets = []
 links = {}
 for path in candidates(root, req["target"]):
-    if path.parent.resolve() != path.parent:
-        raise SystemExit("model cache parent is a symlink")
+    check_directory(path.parent)
     try:
         path.lstat()
     except FileNotFoundError:
@@ -79,10 +199,11 @@ for path in candidates(root, req["target"]):
     ))
 
 if targets:
-    selected = {Path(item["path"]) for item in targets}
+    selected = {Path(item["path"]): req["target"] for item in targets}
     for directory in [root / "hf/hub", root / "modelscope/models"]:
         if directory.is_dir() and directory.resolve() == directory:
-            check_shared_links(directory, selected)
+            check_shared_links(((path, None) for path, info in walk(directory, selected)
+                                if stat.S_ISLNK(info.st_mode)), selected)
 
 digest = snapshot.hexdigest()
 total = sum(item["size_bytes"] for item in targets)

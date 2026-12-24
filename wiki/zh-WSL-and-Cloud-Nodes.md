@@ -43,23 +43,25 @@ mira nodes probe wsl_cuda
 mira status
 ```
 
+当远端计算完成但产物取回失败（`fetch_failed`）时，先恢复本地写入权限或网络连接。在远端文件仍可用时，执行 `mira jobs fetch <job-id>`，或从工作台的任务抽屉选择「重新取回」。成功后，工作流历史会随任务状态更新，无需重新运行脚本。
+
 ---
 
 ## 三、零常驻 Idle-TTL ComfyUI-GGUF 与 MiniMax-H3
 
 Mira 通过隔离的 **Idle-TTL 临时 ComfyUI-GGUF 运行时**在 16 GB+ 显存的 WSL 显卡上原生运行 `MiniMax-H3` 系列，并严格守住**零常驻显存**边界：
 
-| 模型 ID | 适用任务 | 默认参数与特性 | RTX 4070 Ti SUPER (16 GB) 实测 |
-| :--- | :--- | :--- | :--- |
-| **`wsl/minimax-h3-image`** | 文生图 / 单图与多图人物一致性编辑 | 6 步 `1024×1024`，`Q4_K_M` + SageAttention + Plato's Key，支持 `<Picture 1..9>` 参考标签 | 热态 **~27–30s**（冷启动 **~70–85s**） |
-| **`wsl/minimax-h3-video`** | 音画同步 T2V / I2V / 镜头衔接 | 8 步 Turbo，`832×480` 24fps 3 秒，**原生 32 kHz 立体声**，支持 `--from-last-frame` | 热态 **~81–100s** |
-| **`wsl/minimax-h3-ref2v`** | 多角色参考一致视频 | 4 步 Turbo，`<Picture 1..9>` 多图输入 + 可选 `--ref-audio` 声线锚定 | 热态 **~60–75s** |
-| **`Tongyi-MAI/Z-Image-Turbo`** | 极速文生图 | 8 步 `uv` Diffusers 轻量管线 | 单张 **~8–12s** |
-| **`Wan-AI/Wan2.2-TI2V-5B-Diffusers`** | 720P 精品视频 | 40 步 Diffusers，自动注入高质量负向提示词 | 按分辨率与帧数自适应 |
+| 模型 ID | 适用任务 | 默认参数与特性 |
+| :--- | :--- | :--- |
+| **`wsl/minimax-h3-image`** | 文生图 / 单图与多图人物一致性编辑 | 6 步 `1024×1024`，`Q4_K_M` + SageAttention + Plato's Key，支持 `<Picture 1..9>` 参考标签 |
+| **`wsl/minimax-h3-video`** | 音画同步 T2V / I2V / 镜头衔接 | 8 步 Turbo，`832×480` 24fps 3 秒，**原生 32 kHz 立体声**，支持 `--from-last-frame` |
+| **`wsl/minimax-h3-ref2v`** | 多角色参考一致视频 | 4 步 Turbo，`<Picture 1..9>` 多图输入 + 可选 `--ref-audio` 声线锚定 |
+| **`Tongyi-MAI/Z-Image-Turbo`** | 极速文生图 | 8 步 `uv` Diffusers 轻量管线 |
+| **`Wan-AI/Wan2.2-TI2V-5B-Diffusers`** | 720P 精品视频 | 40 步 Diffusers，自动注入高质量负向提示词 |
 
 ### 显存回收与 LRU 磁盘缓存
-- **进程组级自动回收**：所有排队任务执行完毕并静默超过 `idle_ttl`（默认 `3m`），或点击总览页「释放」按钮后，Mira 会终止临时推理进程组并复探 `nvidia-smi`——RTX 4070 Ti SUPER 显存自动回落至 **298 MiB** 空闲基线。
-- **受控 LRU 缓存**：所有下载权重集中保存在远端 `model_cache_dir`，超过 `model_cache_max_gb` 时可一键清理最久未用模型：
+- **进程组级自动回收**：所有排队任务执行完毕并静默超过 `idle_ttl`（默认 `3m`），或点击总览页「释放」按钮后，Mira 会终止临时推理进程组并复探 `nvidia-smi`，确认节点显存状态。
+- 按配置的远端节点查看其 `model_cache_dir` 占用。清理以该节点的 `model_cache_max_gb` 为准，保护活跃任务使用的权重及共享文件。
   ```sh
   mira cache           # 查看远端缓存占用明细
   mira cache --prune   # 按 LRU 裁剪至上限以内

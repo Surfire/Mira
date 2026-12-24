@@ -135,7 +135,7 @@
           <span class="version-pill-left">
             <span class="version-dot hidden" id="sidebar-update-dot"></span>
             <svg class="version-pill-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></svg>
-            <span class="mono-input" id="sidebar-version-text">v0.2.1</span>
+            <span class="mono-input" id="sidebar-version-text">—</span>
           </span>
           <span class="version-pill-about" data-i18n="about.trigger">关于</span>
         </button>
@@ -743,7 +743,7 @@
                 <button type="button" class="chip-btn" id="btn-tts-opts" aria-expanded="false" aria-controls="tts-opts-drawer" data-i18n="action.advanced">参数</button>
               </div>
               <div class="inline-actions">
-                <span class="node-foot" id="tts-status"></span>
+                <span class="node-foot" id="tts-status" role="status"></span>
                 <button type="button" class="btn-cta" id="btn-tts-run" data-i18n="action.synthesize">合成配音</button>
               </div>
             </div>
@@ -778,7 +778,7 @@
               </div>
             </div>
             <div class="composer-bar">
-              <span class="node-foot" id="asr-status"></span>
+              <span class="node-foot" id="asr-status" role="status"></span>
               <button type="button" class="btn-cta" id="btn-asr-run" data-i18n="action.transcribe">开始转写</button>
             </div>
             <textarea id="asr-output" rows="7" readonly data-i18n-placeholder="voice.asr_placeholder" placeholder="转写文本将显示在此处..."></textarea>
@@ -1022,7 +1022,7 @@
                     </div>
 
                     <div class="composer-bar">
-                      <span class="node-foot" id="voice-save-status"></span>
+                      <span class="node-foot" id="voice-save-status" role="status"></span>
                       <button type="submit" class="btn-cta" id="btn-voice-save-style" data-i18n="voice.save_style">保存风格样本</button>
                     </div>
                   </form>
@@ -1062,6 +1062,7 @@
               <button type="button" class="btn-cta" id="btn-add-node" data-i18n="nodes.add">+ 添加算力节点</button>
             </div>
           </div>
+          <div id="nodes-error-banner" class="hidden" role="alert"></div>
           <div class="compute-nodes-grid" id="compute-nodes-grid"></div>
         </div>
 
@@ -1134,9 +1135,9 @@
             <div class="mac-energy-inline hidden" id="mac-energy-inline">
               <div class="mac-energy-meta">
                 <strong class="mac-energy-label" data-i18n="catalog.energy_label">Splash GPU 占比</strong>
-                <span class="node-foot" data-i18n="catalog.energy_hint">实时调节本地能耗与风扇噪音</span>
+                <span class="node-foot" id="mac-energy-hint" data-i18n="catalog.energy_hint">实时调节本地能耗与风扇噪音</span>
               </div>
-              <div class="seg-mini" id="mac-energy-pills" role="radiogroup" data-i18n-aria-label="catalog.energy_label" aria-label="Splash GPU 占比">
+              <div class="seg-mini" id="mac-energy-pills" role="group" data-i18n-aria-label="catalog.energy_label" aria-label="Splash GPU 占比">
                 <button type="button" class="seg-btn active" data-gpu-share="100" aria-pressed="true" data-i18n="catalog.energy_full">全速 100%</button>
                 <button type="button" class="seg-btn" data-gpu-share="75" aria-pressed="false" data-i18n="catalog.energy_balanced">均衡 75%</button>
                 <button type="button" class="seg-btn" data-gpu-share="50" aria-pressed="false" data-i18n="catalog.energy_quiet">静音 50%</button>
@@ -1480,7 +1481,7 @@ print("GPU:", gpu)
           </div>
         </details>
 
-        <div class="probe-banner hidden" id="node-probe-banner"></div>
+        <div class="probe-banner hidden" id="node-probe-banner" role="status"></div>
 
         <div class="composer-bar" style="margin-top:4px">
           <button type="button" class="btn-soft" id="btn-node-back" data-i18n="nodes.wizard.back">上一步</button>
@@ -1508,7 +1509,7 @@ print("GPU:", gpu)
         <div class="about-hero-copy">
           <div class="about-name-row">
             <span class="brand-name about-brand-name">Mira</span>
-            <span class="pill pill-amber mono-input" id="about-version-badge">v0.2.1</span>
+            <span class="pill pill-amber mono-input" id="about-version-badge">—</span>
           </div>
           <div class="about-slogan" id="about-slogan" data-i18n="about.slogan">用爱与 Gemini 打造</div>
           <div class="about-meta-row">

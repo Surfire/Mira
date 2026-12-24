@@ -15,35 +15,35 @@ mira chat --image ./ui-layout.png "Review spacing and alignment in this layout"
 mira chat --model incoai/Qwen3.8-27B-Splash --temperature 0.3 "Audit this SQL index plan"
 ```
 
-### 2. Image Generation & Multi-Reference Editing (Defaults to WSL MiniMax-H3)
+### 2. Image Generation & Multi-Reference Editing (WSL MiniMax-H3)
 ```sh
 # Text-to-image (6-step 1024x1024)
-mira image "warm editorial ceramic vase in morning sunlight, 35mm film" -o ./vase.png
+mira image --node wsl_cuda --model wsl/minimax-h3-image "warm editorial ceramic vase in morning sunlight, 35mm film" -o ./vase.png
 
 # Single-reference high-fidelity portrait edit
-mira image "change outfit to navy denim jacket on a rainy Tokyo street, keep face identical" \
+mira image --node wsl_cuda --model wsl/minimax-h3-image "change outfit to navy denim jacket on a rainy Tokyo street, keep face identical" \
   --ref ./portrait.jpg -o ./edited.png
 
 # Multi-reference two-person scene (<Picture 1>, <Picture 2> tags)
-mira image "<Picture 1> man and <Picture 2> woman talking in a sunlit cafe, shallow depth of field" \
+mira image --node wsl_cuda --model wsl/minimax-h3-image "<Picture 1> man and <Picture 2> woman talking in a sunlit cafe, shallow depth of field" \
   --ref ./person_a.jpg --ref ./person_b.jpg -o ./cafe_scene.png
 ```
 
 ### 3. Synced Audio+Video Generation, Shot Continuation & Ref2V
 ```sh
 # 8-step Turbo with native 32 kHz stereo audio
-mira video "raindrops on neon window at night, gentle thunder and distant traffic" -o ./shot1.mp4
+mira video --node wsl_cuda --model wsl/minimax-h3-video "raindrops on neon window at night, gentle thunder and distant traffic" -o ./shot1.mp4
 
 # Image-to-video opening frame (I2V)
-mira video "gentle breeze through hair, natural smile, evening harbor ambience" \
+mira video --node wsl_cuda --model wsl/minimax-h3-video "gentle breeze through hair, natural smile, evening harbor ambience" \
   --ref ./keyframe.png -o ./shot_i2v.mp4
 
 # Seamless shot continuation (auto-extracts last frame via ffmpeg)
-mira video "camera pulls back slowly as character walks down the wet neon alley, footsteps and rain" \
+mira video --node wsl_cuda --model wsl/minimax-h3-video "camera pulls back slowly as character walks down the wet neon alley, footsteps and rain" \
   --from-last-frame ./shot1.mp4 -o ./shot2.mp4
 
 # 4-step character-consistent Ref2V (optional --ref-audio voice anchor)
-mira video "<Picture 1> woman and <Picture 2> man strolling along a sunlit river, laughter and breeze" \
+mira video --node wsl_cuda --model wsl/minimax-h3-video "<Picture 1> woman and <Picture 2> man strolling along a sunlit river, laughter and breeze" \
   --model wsl/minimax-h3-ref2v --ref ./char1.png --ref ./char2.png -o ./ref2v.mp4
 ```
 
@@ -75,6 +75,10 @@ mira models list
 mira models download --node mac_local --modality music mlx-community/MiniMax-Music3-4bit
 mira models download --node mac_local --modality music mlx-community/MiniMax-Music3-4bit --yes
 ```
+
+Model registration leaves weights untouched. Preview with `mira models download-preview` or run `mira models download` without `--yes`. When confirming, specify the reviewed source, revision and filenames with `--source`, `--revision` and repeated `--file`. To delete weights, run `mira models delete-plan <ID> --delete-files` and review the plan. Then run `mira models delete <ID> --delete-files --plan-token <TOKEN> --yes` using the token from that plan. Omitting `--yes` previews the deletion. To unregister only, run `mira models delete <ID> --yes` without a token.
+
+Use `mira models test <model-id> --suite scenario --scenario reading` for a single scenario or `mira models compare <id-a> <id-b> --node mac_local` for a same-node comparison. Run history is indexed by node and model. The suite does not execute generated code. ASR checks connectivity only. Cloud wake requires `--allow-cloud-wake`.
 
 ---
 
@@ -115,17 +119,22 @@ Default base URL: `http://127.0.0.1:8003`. All `/v1/*` routes require `Authoriza
 | `POST /v1/videos/generations` | Async video generation (T2V, I2V, Ref2V) |
 | `POST /v1/audio/speech` | OpenAI-compatible speech synthesis (`verify_asr`, `loudnorm`) |
 | `POST /v1/audio/transcriptions` | Multipart audio/video transcription with SRT export |
+| `WS /v1/audio/transcriptions/stream` | Streaming PCM transcription with partial and final results |
 | `POST /v1/audio/music` | Local Apple Silicon MLX music synthesis |
 | `POST /v1/workflows/run` | Submit PEP 723 Python CUDA workflows |
 | `GET /api/overview` / `/api/overview/charts` | Live multi-node telemetry and chart series |
-| `GET/POST /api/llm/gpu-share` | Get or live-update Splash Energy Mode GPU share (`50..=100`) with atomic persistence |
-| `GET/POST/DELETE /api/catalog` | Unified model catalog inspection, registration, and safe deletion |
+| `GET/POST /api/llm/gpu-share` | Inspect the target and any observable running share, or set a target from `50..=100` |
+| `GET/POST /api/catalog`, `DELETE /api/catalog/item` | Inspect, register or unregister models |
+| `POST /api/catalog/download-preview` → `POST /api/catalog/download` | Review files, then confirm with `confirm=true`, the selected files and the preview's `manifest_digest` |
+| `POST /api/catalog/delete-plan` → `POST /api/catalog/delete-execute` | Review a deletion plan, then submit its `plan_token` and `confirm=true` |
+| `POST /api/eval/run`, `GET /api/eval/runs`, `POST /api/eval/compare` | Start a run, inspect history or compare models |
+| `GET /api/version`, `GET /api/gallery?compact=true` | Build fingerprint and the optional lightweight gallery |
 
 ---
 
 ## 4. Native `mira mcp` Server & One-Click Agent Skill
 
-Mira ships a zero-dependency stdio **MCP (2024-11-05)** server exposing **14 multimodal tools** (`mira_status`, `mira_models`, `mira_nodes`, `mira_chat`, `mira_enhance`, `mira_image`, `mira_characters`, `mira_video`, `mira_music`, `mira_tts`, `mira_asr`, `mira_colab_control`, `mira_run_workflow`, and `mira_jobs`) directly to Claude Desktop, Cursor, Codex, and Antigravity:
+Mira's stdio **MCP (2024-11-05)** server exposes **20 tools** to agents and editors. The available tools are `mira_status`, `mira_models`, `mira_model_import`, `mira_model_delete_plan`, `mira_model_delete`, `mira_model_download_preview`, `mira_model_test`, `mira_eval_results`, `mira_nodes`, `mira_chat`, `mira_enhance`, `mira_image`, `mira_characters`, `mira_video`, `mira_music`, `mira_tts`, `mira_asr`, `mira_colab_control`, `mira_run_workflow`, `mira_jobs`.
 
 ```sh
 mira mcp                           # Start stdio MCP JSON-RPC server
@@ -133,7 +142,7 @@ mira skill install --target auto   # Auto-detects Pi, Agents, Claude Code, and C
 mira skill show                    # Print embedded SKILL.md to stdout
 ```
 
-Once installed, agents can orchestrate end-to-end multimodal pipelines—scripting, reference keyframes, chained video shots, verified voiceovers, and lossless soundtracks—strictly on your local hardware.
+Once installed, agents can orchestrate end-to-end multimodal pipelines—scripting, reference keyframes, chained video shots, verified voiceovers, and lossless soundtracks—on the configured Mac and WSL nodes. Cloud execution requires explicit opt-in.
 
 ---
 

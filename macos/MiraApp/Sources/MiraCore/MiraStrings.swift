@@ -141,6 +141,8 @@ public struct MiraStrings: Sendable, Equatable {
         case settingsEnergyBalanced
         case settingsEnergyQuiet
         case settingsEnergyOfflineHint
+        case settingsEnergyApplyFailed
+        case settingsEnergySaveFailed
         case settingsOpenConfig
         case settingsReloadConfig
         case settingsFooterHint
@@ -294,8 +296,18 @@ public struct MiraStrings: Sendable, Equatable {
         isEnglish ? "Failed to update pin: \(detail)" : "更新常驻状态失败: \(detail)"
     }
 
+    public func settingsEnergyStatus(target: Int, effective: Int?, mixed: Bool) -> String {
+        if mixed {
+            return isEnglish ? "Engines differ · Target \(target)%" : "引擎运行值不一致 · 目标 \(target)%"
+        }
+        if let effective {
+            return isEnglish ? "Running \(effective)% · Target \(target)%" : "运行 \(effective)% · 目标 \(target)%"
+        }
+        return isEnglish ? "Running share unavailable · Target \(target)%" : "运行值不可用 · 目标 \(target)%"
+    }
+
     public func bannerGpuShareUpdated(_ pct: Int) -> String {
-        isEnglish ? "Splash GPU share set to \(pct)%" : "Splash GPU 占比已调整为 \(pct)%"
+        isEnglish ? "Saved Splash GPU share target of \(pct)%" : "已保存 Splash GPU 目标占比 \(pct)%"
     }
 
     public func bannerGpuShareFailed(_ detail: String) -> String {
@@ -500,6 +512,8 @@ public struct MiraStrings: Sendable, Equatable {
         .settingsEnergyBalanced: "均衡 75%",
         .settingsEnergyQuiet: "静音 50%",
         .settingsEnergyOfflineHint: "网关离线或版本不支持，恢复在线后可实时调节",
+        .settingsEnergyApplyFailed: "部分引擎未应用目标占比。",
+        .settingsEnergySaveFailed: "目标占比未能保存。",
         .settingsOpenConfig: "打开配置文件",
         .settingsReloadConfig: "重新加载配置",
         .settingsFooterHint: "提示：关闭工坊窗口后 30 秒内可零延迟热恢复，超时自动销毁 WebView 回收内存；退出客户端不会停止后台网关 mira serve。",
@@ -658,6 +672,8 @@ public struct MiraStrings: Sendable, Equatable {
         .settingsEnergyBalanced: "Balanced 75%",
         .settingsEnergyQuiet: "Quiet 50%",
         .settingsEnergyOfflineHint: "Gateway offline or unsupported; available when online",
+        .settingsEnergyApplyFailed: "Some engines could not apply the target share.",
+        .settingsEnergySaveFailed: "The target share could not be saved.",
         .settingsOpenConfig: "Open Config",
         .settingsReloadConfig: "Reload Config",
         .settingsFooterHint: "Tip: Studio stays warm for 30s after closing for instant reopen, then destroys WebView to keep idle RAM minimal. Quitting Mira leaves mira serve running.",
