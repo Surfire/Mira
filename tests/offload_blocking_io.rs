@@ -210,6 +210,11 @@ async fn overview_voices_and_catalog_delete_preserve_exact_response_and_symlink_
             default_steps: None,
             default_guidance: None,
             added_at: "2026-01-01T00:00:00Z".to_string(),
+            source: None,
+            managed_path: None,
+            endpoint_url: None,
+            format: None,
+            quantization: None,
         })
         .unwrap();
     let model_dir = seed_large_mlx_cache(
