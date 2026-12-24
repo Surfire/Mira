@@ -23,14 +23,16 @@ hf_cache = "~/.cache/huggingface/hub"
 max_hot = 2
 idle_release = "10m"
 pinned_models = []
-# Optional Splash 1.8+ overrides (leave commented for hardware- & Splash-adaptive defaults):
-#   - Auto on Splash 1.8.2+ / 1.9.0: Qwen4-35B-A3B uses nvfp4 KV; Apple M5+ enables --activations auto; >=96 GB Macs use 8 decode lanes.
-#   - Splash 1.9.0 supports up to 64 concurrent requests, --decode-gap, and inline video_url multimodal input (detected via `splash serve --help`).
+# Optional Splash 1.8+ / 1.9.1 overrides (leave commented for hardware- & Splash-adaptive defaults):
+#   - Auto on Splash 1.8.2+ / 1.9.1: Qwen4-35B-A3B uses nvfp4 KV; Muse-Glimmer-1.5-30B keeps int8 KV (opt-in q4_gs32_zpf16 on 1.9.1+ for ultra-long context); Apple M5+ enables --activations auto; >=96 GB Macs use 8 decode lanes.
+#   - Splash 1.9.0+ supports native GGUF (--model-dir <gguf> / --mmproj), up to 64 concurrent requests, --decode-gap, and inline video_url multimodal input (detected via `splash serve --help`).
 #   - Older Macs (M1-M4, <96 GB) and Splash 1.7.x automatically stay on safe defaults; set any key below to override explicitly.
-# kv_format = "auto"             # "auto" (adaptive) | "int8" | "bf16" | "nvfp4" (nvfp4 applies to Qwen4-35B-A3B only)
+# kv_format = "auto"             # "auto" (adaptive) | "int8" | "bf16" | "nvfp4" (Qwen4 only) | "q4_gs32_zpf16" (Muse Glimmer + Splash 1.9.1+ only)
 # activations = "adaptive"       # "adaptive" (M5+ -> auto; M1-M4 -> Splash default) | "auto" | "bf16"
 # gpu_share = 100                # Energy Mode GPU share percent: 50..100 (100 = full speed)
 # max_concurrent_requests = 4    # Active Splash decode lanes: 1..8 on Splash 1.8.x, 1..64 on Splash 1.9.0+ (adaptive: 8 on >=96 GB Macs, 4 otherwise)
+# max_memory = "44G"             # Optional Splash memory budget override (adaptive to host unified memory when omitted)
+# max_context = "auto"           # Optional Splash context limit override (defaults to model native context window)
 
 # Optional: local MLX Qwen3-TTS voice synthesis / cloning.
 # To enable, set enabled = true and configure python_bin and local model directories.

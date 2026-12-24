@@ -433,12 +433,17 @@ pub(crate) fn build_prefill_upstream_body(
     canonical_model: &str,
     needs_model_rewrite: bool,
     has_reasoning_effort: bool,
+    default_reasoning_effort: &str,
     capacity_hint: usize,
 ) -> Result<Vec<u8>, serde_json::Error> {
     static MAX_TOKENS_ONE: OnceLock<Box<RawValue>> = OnceLock::new();
     static STREAM_FALSE: OnceLock<Box<RawValue>> = OnceLock::new();
     static TEMP_ZERO: OnceLock<Box<RawValue>> = OnceLock::new();
     static REASONING_NONE: OnceLock<Box<RawValue>> = OnceLock::new();
+    static REASONING_LOW: OnceLock<Box<RawValue>> = OnceLock::new();
+    static REASONING_MEDIUM: OnceLock<Box<RawValue>> = OnceLock::new();
+    static REASONING_HIGH: OnceLock<Box<RawValue>> = OnceLock::new();
+    static REASONING_XHIGH: OnceLock<Box<RawValue>> = OnceLock::new();
 
     fields.remove("max_completion_tokens");
     fields.remove("stream_options");
@@ -455,9 +460,34 @@ pub(crate) fn build_prefill_upstream_body(
     fields.insert(Cow::Borrowed("temperature"), temp_zero_raw.as_ref());
 
     if !has_reasoning_effort {
-        let reasoning_raw = REASONING_NONE
-            .get_or_init(|| RawValue::from_string("\"none\"".to_string()).expect("valid raw JSON"));
-        fields.insert(Cow::Borrowed("reasoning_effort"), reasoning_raw.as_ref());
+        let raw: &'static RawValue = match default_reasoning_effort {
+            "low" => REASONING_LOW
+                .get_or_init(|| {
+                    RawValue::from_string("\"low\"".to_string()).expect("valid raw JSON")
+                })
+                .as_ref(),
+            "medium" => REASONING_MEDIUM
+                .get_or_init(|| {
+                    RawValue::from_string("\"medium\"".to_string()).expect("valid raw JSON")
+                })
+                .as_ref(),
+            "high" => REASONING_HIGH
+                .get_or_init(|| {
+                    RawValue::from_string("\"high\"".to_string()).expect("valid raw JSON")
+                })
+                .as_ref(),
+            "xhigh" => REASONING_XHIGH
+                .get_or_init(|| {
+                    RawValue::from_string("\"xhigh\"".to_string()).expect("valid raw JSON")
+                })
+                .as_ref(),
+            _ => REASONING_NONE
+                .get_or_init(|| {
+                    RawValue::from_string("\"none\"".to_string()).expect("valid raw JSON")
+                })
+                .as_ref(),
+        };
+        fields.insert(Cow::Borrowed("reasoning_effort"), raw);
     }
 
     let mut out = Vec::with_capacity(capacity_hint);
@@ -961,6 +991,7 @@ mod tests {
             "Qwen/Qwen3.5-35B-A3B",
             true,
             false,
+            "none",
             raw_in.len() + 96,
         )
         .expect("build prefill body");
@@ -998,6 +1029,7 @@ mod tests {
             "Qwen/Qwen3.5-35B-A3B",
             false,
             true,
+            "none",
             raw_low.len() + 96,
         )
         .expect("build prefill body with explicit reasoning_effort");
@@ -1021,6 +1053,7 @@ mod tests {
             "Qwen/Qwen3-8B",
             true,
             false,
+            "none",
             raw_no_model.len() + 96,
         )
         .expect("build prefill body without input model");
@@ -1029,6 +1062,22 @@ mod tests {
         assert_eq!(parsed_no_model["model"], "Qwen/Qwen3-8B");
         assert_eq!(parsed_no_model["reasoning_effort"], "none");
         assert_eq!(parsed_no_model["max_tokens"], 1);
+
+        // Case 4: Muse Glimmer default_reasoning_effort="low" injects "low" when omitted
+        let mut fields_glimmer: BTreeMap<Cow<'_, str>, &RawValue> =
+            serde_json::from_slice(raw_no_model).expect("parse raw_no_model");
+        let out_glimmer = build_prefill_upstream_body(
+            &mut fields_glimmer,
+            "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K",
+            true,
+            false,
+            "low",
+            raw_no_model.len() + 96,
+        )
+        .expect("build prefill body for Muse Glimmer");
+        let parsed_glimmer: serde_json::Value =
+            serde_json::from_slice(&out_glimmer).expect("valid json");
+        assert_eq!(parsed_glimmer["reasoning_effort"], "low");
     }
 
     #[test]

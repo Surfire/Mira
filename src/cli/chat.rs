@@ -30,6 +30,9 @@ pub struct ChatArgs {
     /// Maximum output tokens
     #[arg(long)]
     pub max_tokens: Option<u32>,
+    /// Reasoning effort tier (e.g. low, medium, high, xhigh; or none for Qwen)
+    #[arg(long)]
+    pub reasoning_effort: Option<String>,
     /// Disable incremental SSE token streaming and wait for the complete response
     #[arg(long)]
     pub no_stream: bool,
@@ -71,6 +74,7 @@ fn build_chat_request_body(
     image: Option<PathBuf>,
     temperature: Option<f32>,
     max_tokens: Option<u32>,
+    reasoning_effort: Option<String>,
     stream: bool,
 ) -> Result<(serde_json::Value, Duration)> {
     let chosen_model = model
@@ -110,6 +114,12 @@ fn build_chat_request_body(
     if let Some(mt) = max_tokens {
         body["max_tokens"] = serde_json::json!(mt);
     }
+    if let Some(re) = reasoning_effort
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        body["reasoning_effort"] = serde_json::json!(re);
+    }
     let timeout_secs = if chosen_model.starts_with("colab/") {
         1200
     } else {
@@ -118,6 +128,7 @@ fn build_chat_request_body(
     Ok((body, Duration::from_secs(timeout_secs)))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_chat(
     client: &DaemonClient,
     text_prompt: String,
@@ -126,6 +137,7 @@ pub async fn execute_chat(
     image: Option<PathBuf>,
     temperature: Option<f32>,
     max_tokens: Option<u32>,
+    reasoning_effort: Option<String>,
 ) -> Result<serde_json::Value> {
     let (body, timeout) = build_chat_request_body(
         client,
@@ -135,6 +147,7 @@ pub async fn execute_chat(
         image,
         temperature,
         max_tokens,
+        reasoning_effort,
         false,
     )?;
     client
@@ -231,6 +244,7 @@ pub async fn execute_chat_stream(
     image: Option<PathBuf>,
     temperature: Option<f32>,
     max_tokens: Option<u32>,
+    reasoning_effort: Option<String>,
     mut on_delta: impl FnMut(&str) -> Result<()>,
 ) -> Result<ChatStreamSummary> {
     let (body, timeout) = build_chat_request_body(
@@ -241,6 +255,7 @@ pub async fn execute_chat_stream(
         image,
         temperature,
         max_tokens,
+        reasoning_effort,
         true,
     )?;
 
@@ -392,6 +407,7 @@ pub async fn run_chat(ctx: &CliContext, args: ChatArgs) -> Result<()> {
             args.image,
             args.temperature,
             args.max_tokens,
+            args.reasoning_effort,
             |delta| {
                 stdout.write_all(delta.as_bytes())?;
                 stdout.flush()?;
@@ -421,6 +437,7 @@ pub async fn run_chat(ctx: &CliContext, args: ChatArgs) -> Result<()> {
         args.image,
         args.temperature,
         args.max_tokens,
+        args.reasoning_effort,
     )
     .await?;
 
@@ -564,6 +581,7 @@ mod tests {
             None,
             Some(0.2),
             Some(64),
+            Some("low".into()),
             |d| {
                 deltas.push(d.to_string());
                 Ok(())
@@ -583,6 +601,7 @@ mod tests {
         assert_eq!(sent["stream"], true);
         assert_eq!(sent["stream_options"]["include_usage"], true);
         assert_eq!(sent["model"], "local-qwen");
+        assert_eq!(sent["reasoning_effort"], "low");
 
         server.abort();
     }
@@ -620,7 +639,7 @@ mod tests {
         )
         .unwrap();
 
-        let data = execute_chat(&client, "hi".into(), None, None, None, None, None)
+        let data = execute_chat(&client, "hi".into(), None, None, None, None, None, None)
             .await
             .unwrap();
         assert_eq!(
