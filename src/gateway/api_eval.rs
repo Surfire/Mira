@@ -27,7 +27,7 @@ use crate::eval::{
     validate_video_bytes, validate_wav_bytes, verify_model_match,
 };
 use crate::jobs::{JobTaskGuard, is_active_status};
-use crate::ledger::JobRecord;
+use crate::ledger::{JobRecord, Ledger};
 use crate::mac_mlx::MusicGenRequest;
 use crate::nodes::{
     KIND_COLAB_GATE, KIND_OPENAI_PROVIDER, KIND_REMOTE_SSH, MAC_LOCAL_ID, canonical_node_kind,
@@ -1631,7 +1631,6 @@ async fn run_eval_target_lifecycle(
     mut run: EvalRun,
 ) {
     let started = Instant::now();
-    let created_at = run.created_at.clone();
     let mut guard = JobTaskGuard::new(
         Arc::clone(&state.jobs),
         Arc::clone(&state.ledger),
@@ -1639,7 +1638,7 @@ async fn run_eval_target_lifecycle(
         "eval".to_string(),
         target.node.clone(),
         target.model_id.clone(),
-        created_at.clone(),
+        run.created_at.clone(),
         started,
     );
 
@@ -1651,6 +1650,7 @@ async fn run_eval_target_lifecycle(
         format!("preparing eval ({})", target.suite),
     );
     let _ = save_eval_run(&data_dir, &run);
+    state.ledger.record_job(eval_job_record(&run)).await;
 
     // Track whether a Splash local model was already loaded or pinned BEFORE eval started
     let mut splash_was_pinned = false;
@@ -1977,6 +1977,19 @@ async fn run_eval_target_lifecycle(
     finalize_eval_run(&mut run, total_duration_ms, cancelled, fatal_error);
     let _ = save_eval_run(&data_dir, &run);
 
+    if let Err(err) = state.ledger.record_job_commit(eval_job_record(&run)).await {
+        tracing::warn!(%err, %run_id, "failed to commit evaluation outcome");
+    }
+    state.jobs.finish_job(
+        &run_id,
+        &run.status,
+        vec![format!("/api/eval/runs/{}", run.id)],
+        run.error.clone(),
+    );
+    guard.disarm();
+}
+
+fn eval_job_record(run: &EvalRun) -> JobRecord {
     let summary_text = format!(
         "eval {} {}/{} passed{}",
         run.suite,
@@ -1984,21 +1997,18 @@ async fn run_eval_target_lifecycle(
         run.total_cases,
         if run.contended { " [contended]" } else { "" }
     );
-    state.jobs.finish_job(
-        &run_id,
-        &run.status,
-        vec![format!("/api/eval/runs/{}", run.id)],
-        run.error.clone(),
-    );
-    state.ledger.record_job_async(JobRecord {
+    JobRecord {
         id: run.id.clone(),
         modality: "eval".to_string(),
         node: run.node.clone(),
         model: run.model_id.clone(),
         status: run.status.clone(),
-        created_at,
+        created_at: run.created_at.clone(),
         finished_at: run.finished_at.clone(),
-        duration_ms: Some(run.total_duration_ms as i64),
+        duration_ms: run
+            .finished_at
+            .as_ref()
+            .map(|_| run.total_duration_ms as i64),
         ttft_ms: run.median_ttft_ms.map(|v| v as i64),
         prompt_tokens: None,
         completion_tokens: Some((run.total_reasoning_tokens + run.total_content_tokens) as i64),
@@ -2009,7 +2019,7 @@ async fn run_eval_target_lifecycle(
         gpu_seconds: None,
         estimated_cu: None,
         artifact_path: Some(format!("/api/eval/runs/{}", run.id)),
-        summary: Some(summary_text),
+        summary: run.finished_at.as_ref().map(|_| summary_text),
         error: run.error.clone(),
         delivery_state: None,
         remote_handle: None,
@@ -2017,8 +2027,101 @@ async fn run_eval_target_lifecycle(
         queue_load_ms: run.cold_load_ms.map(|v| v as i64),
         first_visible_ms: run.median_first_visible_ms.map(|v| v as i64),
         output_chars: None,
-    });
-    guard.disarm();
+    }
+}
+
+// A disconnected submitter must not strand a persisted batch without an owner.
+// Both the single-run and comparison endpoints acknowledge only durable jobs.
+async fn start_evals(
+    state: Arc<AppState>,
+    targets: Vec<ResolvedEvalTarget>,
+    runs: Vec<EvalRun>,
+    queue_message: String,
+) -> anyhow::Result<()> {
+    tokio::spawn(async move {
+        let data_dir = data_dir_from_state(&state);
+        for (i, run) in runs.iter().enumerate() {
+            if let Err(err) = state.ledger.record_job_commit(eval_job_record(run)).await {
+                for saved in &runs[..i] {
+                    state.ledger.delete_job(&saved.id).await;
+                }
+                return Err(err);
+            }
+        }
+        if let Err(err) = save_initial_eval_batch(&data_dir, &runs) {
+            for saved in &runs {
+                state.ledger.delete_job(&saved.id).await;
+            }
+            return Err(err);
+        }
+        let mut queued = Vec::with_capacity(runs.len());
+        for (target, run) in targets.into_iter().zip(runs) {
+            let cancel_rx = state.jobs.create_job(
+                run.id.clone(),
+                "eval".to_string(),
+                target.node.clone(),
+                target.model_id.clone(),
+            );
+            state
+                .jobs
+                .set_status(&run.id, "queued", queue_message.clone());
+            queued.push((target, run, cancel_rx));
+        }
+        // Comparisons run serially within a batch, independently of other requests.
+        tokio::spawn(async move {
+            for (target, run, cancel_rx) in queued {
+                run_eval_target_lifecycle(
+                    Arc::clone(&state),
+                    run.id.clone(),
+                    target,
+                    cancel_rx,
+                    run,
+                )
+                .await;
+            }
+        });
+        Ok(())
+    })
+    .await?
+}
+
+pub(super) async fn reconcile_eval_reports(
+    ledger: &Ledger,
+    data_dir: &std::path::Path,
+    interrupted: Vec<JobRecord>,
+) -> anyhow::Result<()> {
+    for job in interrupted {
+        let run = match load_eval_run(data_dir, &job.id) {
+            Ok(Some(run)) => run,
+            Ok(None) => continue,
+            Err(err) => {
+                tracing::warn!(%err, "could not read interrupted evaluation report");
+                continue;
+            }
+        };
+        // Distinct gateways may share the reports directory but not the ledger.
+        if run.id != job.id
+            || run.job_id != job.id
+            || run.created_at != job.created_at
+            || run.node != job.node
+            || run.model_id != job.model
+        {
+            continue;
+        }
+        if is_active_status(&run.status) {
+            let mut run = run;
+            run.status = job.status;
+            run.error = job.error;
+            run.finished_at = job.finished_at;
+            if let Err(err) = crate::eval::replace_eval_report(data_dir, &run) {
+                tracing::warn!(%err, "could not update interrupted evaluation report");
+            }
+        } else if crate::jobs::is_terminal_status(&run.status) {
+            // The process may have exited after saving the final report but before committing it.
+            ledger.record_job_commit(eval_job_record(&run)).await?;
+        }
+    }
+    Ok(())
 }
 
 // --- HTTP Handlers ---
@@ -2037,32 +2140,10 @@ pub(crate) async fn api_eval_run(
         Err(err) => return err.into_response_with_cors(&headers),
     };
 
-    let run_id = format!("eval-{}", &Uuid::new_v4().to_string()[..8]);
+    let run_id = format!("eval-{}", Uuid::new_v4().simple());
     let initial_contended =
         detect_contention(&state, &run_id, &target.node, &target.model_id, false);
-    let cancel_rx = state.jobs.create_job(
-        run_id.clone(),
-        "eval".to_string(),
-        target.node.clone(),
-        target.model_id.clone(),
-    );
-    state
-        .jobs
-        .set_status(&run_id, "queued", format!("queued eval ({})", target.suite));
-
     let initial_run = build_initial_eval_run(&run_id, &target, initial_contended);
-    let data_dir = data_dir_from_state(&state);
-    if let Err(err) = save_eval_run(&data_dir, &initial_run) {
-        state
-            .jobs
-            .finish_job(&run_id, "failed", Vec::new(), Some(err.to_string()));
-        return json_error(
-            &headers,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to persist initial eval run: {err}"),
-        );
-    }
-
     let resp_payload = serde_json::json!({
         "ok": true,
         "run_id": run_id,
@@ -2075,12 +2156,14 @@ pub(crate) async fn api_eval_run(
         "contended": initial_contended,
     });
 
-    let state_bg = Arc::clone(&state);
-    let run_id_bg = run_id.clone();
-    tokio::spawn(async move {
-        run_eval_target_lifecycle(state_bg, run_id_bg, target, cancel_rx, initial_run).await;
-    });
-
+    let message = format!("queued eval ({})", target.suite);
+    if let Err(err) = start_evals(state, vec![target], vec![initial_run], message).await {
+        return json_error(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to persist initial eval run: {err}"),
+        );
+    }
     json_with_cors(&headers, StatusCode::ACCEPTED, resp_payload)
 }
 
@@ -2280,7 +2363,6 @@ pub(crate) async fn api_eval_compare(
     }
 
     let batch_id = format!("cmp-{}", &Uuid::new_v4().to_string()[..8]);
-    let data_dir = data_dir_from_state(&state);
     let initial_runs: Vec<_> = resolved_targets
         .iter()
         .map(|target| {
@@ -2288,47 +2370,15 @@ pub(crate) async fn api_eval_compare(
             build_initial_eval_run(&run_id, target, false)
         })
         .collect();
-    if let Err(err) = save_initial_eval_batch(&data_dir, &initial_runs) {
+    let run_ids: Vec<_> = initial_runs.iter().map(|run| run.id.clone()).collect();
+    let message = format!("queued in sequential compare batch {batch_id}");
+    if let Err(err) = start_evals(state, resolved_targets, initial_runs, message).await {
         return json_error(
             &headers,
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed to persist queued comparison: {err}"),
         );
     }
-
-    let mut queued_items = Vec::with_capacity(resolved_targets.len());
-    let mut run_ids = Vec::with_capacity(resolved_targets.len());
-    for (target, initial_run) in resolved_targets.into_iter().zip(initial_runs) {
-        let run_id = initial_run.id.clone();
-        let cancel_rx = state.jobs.create_job(
-            run_id.clone(),
-            "eval".to_string(),
-            target.node.clone(),
-            target.model_id.clone(),
-        );
-        state.jobs.set_status(
-            &run_id,
-            "queued",
-            format!("queued in sequential compare batch {batch_id}"),
-        );
-        run_ids.push(run_id.clone());
-        queued_items.push((run_id, target, cancel_rx, initial_run));
-    }
-
-    // This batch runs serially. Other batches and foreground requests may overlap.
-    let state_bg = Arc::clone(&state);
-    tokio::spawn(async move {
-        for (run_id, target, cancel_rx, initial_run) in queued_items {
-            run_eval_target_lifecycle(
-                Arc::clone(&state_bg),
-                run_id,
-                target,
-                cancel_rx,
-                initial_run,
-            )
-            .await;
-        }
-    });
 
     json_with_cors(
         &headers,

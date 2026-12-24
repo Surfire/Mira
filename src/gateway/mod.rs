@@ -370,7 +370,14 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     cfg.ensure_storage_dirs()?;
     let outputs_dir = expand_tilde(&cfg.storage.outputs_dir);
-    let ledger = Ledger::open(expand_tilde(&cfg.storage.ledger_db))?;
+    let (ledger, interrupted_evals) =
+        Ledger::open_with_recovery(expand_tilde(&cfg.storage.ledger_db))?;
+    api_eval::reconcile_eval_reports(
+        &ledger,
+        &expand_tilde(&cfg.storage.data_dir),
+        interrupted_evals,
+    )
+    .await?;
     let arbiter = Arbiter::new(cfg.llm.clone());
     arbiter.set_logs_dir(expand_tilde(&cfg.storage.data_dir).join("logs"));
     let wsl_enabled = nodes::has_enabled_remote_ssh(&cfg);

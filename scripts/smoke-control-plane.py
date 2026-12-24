@@ -544,19 +544,49 @@ def main() -> int:
     base_url = f"http://127.0.0.1:{port}"
     tmp_dir = Path(tempfile.mkdtemp(prefix="mira-smoke-cp-"))
     proc: subprocess.Popen[bytes] | None = None
+    provider = socket.socket()
     try:
         cfg_path, env, seeded = seed_isolated_env(tmp_dir, port, token)
-        proc = subprocess.Popen(
-            [str(mira_bin), "--config", str(cfg_path), "--port", str(port), "serve"],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        if args.studio:
+            script = Path(__file__).with_name("smoke-studio-reconnect.swift")
+            subprocess.run(["swift", script, mira_bin.resolve(), cfg_path, base_url], env=env, check=True)
+
+
+        def launch() -> subprocess.Popen[bytes]:
+            return subprocess.Popen(
+                [str(mira_bin), "--config", str(cfg_path), "--port", str(port), "serve"],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            )
+
+        proc = launch()
         wait_for_health(base_url, proc)
         passed = run_checks(base_url, token, seeded=seeded)
+        if args.studio:
+            passed.append("Studio reconnect (WebKit)")
         if os.name == "posix":
+            # Keep the first evaluation in an HTTP request without loading a model.
+            provider.bind(("127.0.0.1", 0))
+            provider.listen(1)
+            provider.settimeout(5.0)
+            code, node = req_json(
+                base_url, "POST", "/api/nodes", token=token,
+                payload={"id": "smoke", "kind": "openai_provider", "enabled": True,
+                         "base_url": f"http://127.0.0.1:{provider.getsockname()[1]}/v1"},
+            )
+            assert code == 200, node
+            code, batch = req_json(
+                base_url, "POST", "/api/eval/compare", token=token,
+                payload={"node": "smoke", "model_ids": ["first", "second"]},
+            )
+            assert code == 202, batch
+            ids = batch["run_ids"]
+            assert len(ids) == 2
+            upstream, _ = provider.accept()
             # The app and Studio both keep a telemetry subscription open across daemon restarts.
-            with telemetry_subscription(base_url, token) as app, telemetry_subscription(base_url, token) as studio:
+            with upstream, telemetry_subscription(base_url, token) as app, telemetry_subscription(base_url, token) as studio:
+                for job_id, status in zip(ids, ("running", "queued")):
+                    code, detail = req_json(base_url, "GET", f"/api/jobs/{job_id}", token=token)
+                    assert code == 200 and detail["status"] == status, detail
                 proc.terminate()
                 code = proc.wait(timeout=5.0)
                 assert code == 0, f"daemon exited with code {code} after SIGTERM"
@@ -564,13 +594,20 @@ def main() -> int:
                 app.read()
                 studio.read()
             passed.append("SIGTERM(telemetry EOF)")
-        if args.studio:
-            script = Path(__file__).with_name("smoke-studio-reconnect.swift")
-            subprocess.run(["swift", script, mira_bin, cfg_path, base_url], env=env, check=True)
-            passed.append("Studio reconnect (WebKit)")
+            proc = launch()
+            wait_for_health(base_url, proc)
+            for job_id in ids:
+                for path in ("/api/jobs", "/api/eval/runs"):
+                    code, detail = req_json(base_url, "GET", f"{path}/{job_id}", token=token)
+                    assert code == 200 and detail["status"] == "cancelled", detail
+                    assert detail["error"] == "interrupted by daemon restart", detail
+                _, kind, event = check_late_job_sse(base_url, token, job_id)
+                assert kind == "error" and event["data"]["status"] == "cancelled", event
+            passed.append("eval(restart running + queued)")
         print(f"CONTROL-PLANE SMOKE PASSED [isolated:{port}] ({len(passed)} checks): " + ", ".join(passed))
         return 0
     finally:
+        provider.close()
         if proc is not None and proc.poll() is None:
             proc.terminate()
             try:
