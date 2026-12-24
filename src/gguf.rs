@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
@@ -629,7 +629,7 @@ impl<R: Read + Seek> BoundedReader<R> {
         self.advance_check(n)?;
         let delta = i64::try_from(n).map_err(|_| "GGUF skip overflow".to_string())?;
         self.inner
-            .seek(SeekFrom::Current(delta))
+            .seek_relative(delta)
             .map_err(|_| "truncated GGUF metadata".to_string())?;
         Ok(())
     }
@@ -820,6 +820,40 @@ pub(crate) mod test_util {
 mod tests {
     use super::test_util::{TestGgufVal, write_test_gguf};
     use super::*;
+
+    #[test]
+    fn skips_token_strings_without_discarding_buffer_or_exceeding_bounds() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&8u32.to_le_bytes()); // string array
+        bytes.extend_from_slice(&2u64.to_le_bytes());
+        for token in ["one", "two"] {
+            bytes.extend_from_slice(&(token.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(token.as_bytes());
+        }
+        bytes.push(42);
+        let len = bytes.len() as u64;
+        let make_reader = |capacity, file_len| {
+            BoundedReader::new(
+                BufReader::with_capacity(capacity, std::io::Cursor::new(&bytes)),
+                file_len,
+            )
+        };
+
+        let mut buffered = make_reader(64, len);
+        buffered.skip_value(9).unwrap();
+        assert_eq!(buffered.inner.buffer(), &[42]);
+        assert_eq!(buffered.read_u8().unwrap(), 42);
+
+        let mut crossing = make_reader(10, len);
+        crossing.skip_value(9).unwrap();
+        assert_eq!(crossing.read_u8().unwrap(), 42);
+
+        let mut truncated = make_reader(64, len - 2);
+        assert_eq!(
+            truncated.skip_value(9).unwrap_err(),
+            "truncated GGUF metadata"
+        );
+    }
 
     #[test]
     fn parses_muse_glimmer_mmproj_and_dflash_headers_by_architecture() {
