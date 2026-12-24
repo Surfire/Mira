@@ -689,6 +689,11 @@ impl SessionRuntime {
     }
 }
 
+enum FinalizeOutcome {
+    Finished,
+    Reset,
+}
+
 async fn finalize_utterance(
     pcm: Vec<u8>,
     socket: &mut WebSocket,
@@ -696,7 +701,7 @@ async fn finalize_utterance(
     cfg: &StreamSessionConfig,
     rt: &mut SessionRuntime,
     queued_msgs: &mut VecDeque<Message>,
-) -> ControlFlow<()> {
+) -> ControlFlow<(), FinalizeOutcome> {
     rt.reset_partials();
     let final_epoch = rt.utterance_epoch;
     state.voice.cancel_asr_session(&rt.session_id, final_epoch);
@@ -716,7 +721,7 @@ async fn finalize_utterance(
         {
             return ControlFlow::Break(());
         }
-        return ControlFlow::Continue(());
+        return ControlFlow::Continue(FinalizeOutcome::Finished);
     }
 
     let voice = Arc::clone(&state.voice);
@@ -741,11 +746,11 @@ async fn finalize_utterance(
             .await
     });
 
-    let outcome = loop {
+    let join_res = loop {
         tokio::select! {
             biased;
             res = &mut final_handle => {
-                break Some(res);
+                break res;
             }
             incoming = socket.recv(), if queued_msgs.len() < MAX_QUEUED_MSGS_DURING_FINAL => {
                 match incoming {
@@ -762,7 +767,7 @@ async fn finalize_utterance(
                                 .voice
                                 .cancel_asr_session(&rt.session_id, rt.utterance_epoch);
                             queued_msgs.clear();
-                            break None;
+                            return ControlFlow::Continue(FinalizeOutcome::Reset);
                         } else {
                             queued_msgs.push_back(Message::Text(txt));
                         }
@@ -773,15 +778,12 @@ async fn finalize_utterance(
         }
     };
 
-    let Some(join_res) = outcome else {
-        return ControlFlow::Continue(());
-    };
     rt.utterance_epoch = rt.utterance_epoch.wrapping_add(1);
 
     match join_res {
         Ok(Ok(res)) => {
             if res.cancelled {
-                return ControlFlow::Continue(());
+                return ControlFlow::Continue(FinalizeOutcome::Finished);
             }
             if send_json_frame(
                 socket,
@@ -817,7 +819,7 @@ async fn finalize_utterance(
         Err(_) => {}
     }
 
-    ControlFlow::Continue(())
+    ControlFlow::Continue(FinalizeOutcome::Finished)
 }
 
 async fn reject_long_utterance(socket: &mut WebSocket) -> ControlFlow<()> {
@@ -866,9 +868,14 @@ async fn process_inbound_message(
                     VadTransition::SegmentFull => {}
                 }
                 if auto_eos {
-                    actions.push(StepAction::FinalizeAutoEos {
-                        pcm: utt.take_pcm(),
-                    });
+                    // A pause spanning the limit can leave a tail containing only silence.
+                    if utt.active_speech_samples == 0 {
+                        utt.clear();
+                    } else {
+                        actions.push(StepAction::FinalizeAutoEos {
+                            pcm: utt.take_pcm(),
+                        });
+                    }
                 }
             });
             if utterance.overflowed() {
@@ -896,7 +903,12 @@ async fn process_inbound_message(
                         }
                     }
                     StepAction::FinalizeAutoEos { pcm } => {
-                        finalize_utterance(pcm, socket, state, cfg, rt, queued_msgs).await?;
+                        if let FinalizeOutcome::Reset =
+                            finalize_utterance(pcm, socket, state, cfg, rt, queued_msgs).await?
+                        {
+                            // Other actions parsed from this message predate the reset.
+                            return ControlFlow::Continue(());
+                        }
                     }
                 }
             }
@@ -911,7 +923,8 @@ async fn process_inbound_message(
                     return reject_long_utterance(socket).await;
                 }
                 finalize_utterance(rt.utterance.take_pcm(), socket, state, cfg, rt, queued_msgs)
-                    .await
+                    .await?;
+                ControlFlow::Continue(())
             }
             Ok(ControlCommand::Reset) => {
                 rt.reset_all();
@@ -1762,6 +1775,10 @@ mod tests {
             .route(
                 "/transcribe_pcm",
                 post(|AxumQuery(q): AxumQuery<MockPcmQuery>, body: Bytes| async move {
+                    if q.partial != "true" && body.first() == Some(&0x51) {
+                        // Hold the first segment until the client resets this message.
+                        std::future::pending::<()>().await;
+                    }
                     let audio_ms = ((body.len() / 2) as u64) * 1000 / 16_000;
                     let label = if q.partial == "true" {
                         "Hello world"
@@ -1885,19 +1902,38 @@ mod tests {
         let mut auto = auto.unwrap();
         auto.send_binary(&speech).await.unwrap();
         auto.send_text(r#"{"type":"eos"}"#).await.unwrap();
-        for expected_ms in [60_000, 1_000] {
+        async fn final_ms(ws: &mut TestWsClient) -> u64 {
             loop {
-                let ev = tokio::time::timeout(Duration::from_secs(2), auto.recv_json())
+                let ev = tokio::time::timeout(Duration::from_secs(2), ws.recv_json())
                     .await
                     .unwrap()
                     .unwrap();
                 assert_ne!(ev["type"], "error", "{ev}");
                 if ev["type"] == "final" {
-                    assert_eq!(ev["audio_ms"], expected_ms);
-                    break;
+                    return ev["audio_ms"].as_u64().unwrap();
                 }
             }
         }
+        assert_eq!(final_ms(&mut auto).await, 60_000);
+        assert_eq!(final_ms(&mut auto).await, 1_000);
+
+        // Reset must discard other completed utterances from the same binary message.
+        let mut two = vec![0x51; 32000];
+        two.extend(vec![0; 32000]);
+        two.extend(vec![0x21; 32000]);
+        two.extend(vec![0; 32000]);
+        auto.send_binary(&two).await.unwrap();
+        auto.send_text(r#"{"type":"reset"}"#).await.unwrap();
+        auto.send_text(r#"{"type":"eos"}"#).await.unwrap();
+        assert_eq!(final_ms(&mut auto).await, 0);
+
+        // A pause spanning the segment boundary must not become a transcript of silence.
+        let mut at_limit = speech[..59_900 * 32].to_vec();
+        at_limit.extend(vec![0; 32000]);
+        auto.send_binary(&at_limit).await.unwrap();
+        auto.send_text(r#"{"type":"eos"}"#).await.unwrap();
+        assert_eq!(final_ms(&mut auto).await, 60_000);
+        assert_eq!(final_ms(&mut auto).await, 0);
 
         ws.send_binary(&speech).await.unwrap();
         loop {
