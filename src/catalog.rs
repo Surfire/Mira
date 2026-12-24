@@ -19,6 +19,10 @@ use uuid::Uuid;
 use crate::arbiter::{Arbiter, ResidencyState};
 use crate::colab::ColabClient;
 use crate::config::{MiraConfig, expand_tilde};
+pub use crate::downloader::{
+    DownloadExecuteRequest, DownloadExecuteResponse, DownloadPreviewFile, DownloadPreviewRequest,
+    DownloadPreviewResponse,
+};
 use crate::jobs::{JobRegistry, is_active_status};
 use crate::ledger::{JobRecord, Ledger};
 pub use crate::model_assets::ImportInspection;
@@ -3153,6 +3157,29 @@ pub async fn execute_catalog_delete_plan(
         remaining_refs,
         trash_dir: trash_dir_out,
     })
+}
+
+/// Read-only unified download preview (HF Hub / ModelScope / direct HTTPS HEAD).
+pub async fn preview_catalog_download(
+    req: &DownloadPreviewRequest,
+    cfg: &MiraConfig,
+) -> Result<DownloadPreviewResponse> {
+    crate::downloader::preview_download(req, cfg).await
+}
+
+/// Start a unified download on `mac_local` (`models_root/<owner>/<repo>`, idempotent reuse,
+/// Rayburst auto-detect + native HTTP resume) or remote SSH/WSL nodes.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_catalog_download(
+    req: DownloadExecuteRequest,
+    cfg: MiraConfig,
+    catalog: Arc<CatalogStore>,
+    arbiter: Arc<Arbiter>,
+    wsl: Arc<WslRunner>,
+    jobs: Arc<JobRegistry>,
+    ledger: Arc<Ledger>,
+) -> Result<DownloadExecuteResponse> {
+    crate::downloader::start_unified_download(req, cfg, catalog, arbiter, wsl, jobs, ledger).await
 }
 
 /// Spawn a tracked background model download job on the local Mac (`~/.cache/mira/mac-mlx`),
