@@ -157,6 +157,7 @@ function renderAboutModal() {
     const buildTime = cleanVal(info.build_time);
     const parts = [];
     if (commit) parts.push(`commit ${commit.slice(0, 8)}`);
+    if (info.git_dirty === true) parts.push(t("about.git_dirty", "源码有本地修改"));
     if (webHash) parts.push(`web ${webHash.slice(0, 8)}`);
     fpEl.textContent = parts.join(" · ");
     fpEl.title = buildTime ? `${t("about.build_time", "构建时间")}: ${buildTime}` : "";

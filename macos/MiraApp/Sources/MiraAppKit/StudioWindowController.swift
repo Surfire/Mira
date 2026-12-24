@@ -388,25 +388,27 @@ public final class AppWindowManager: NSObject {
             return
         }
 
+        let window = Self.makeSettingsWindow(store: store)
+        window.delegate = self
+        window.center()
+        settingsWindow = window
+        promoteToRegularAndActivate(window)
+    }
+
+    static func makeSettingsWindow(store: MiraStore) -> NSWindow {
         let hosting = NSHostingController(rootView: SettingsView(store: store))
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 396),
-            styleMask: [.titled, .closable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
+        hosting.sizingOptions = .preferredContentSize
+        let window = NSWindow(contentViewController: hosting)
+        window.styleMask = [.titled, .closable]
         window.title = store.strings.text(.settingsTitle)
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
         window.backgroundColor = MiraPalette.dynamicWindowNSColor()
-        window.contentViewController = hosting
-        window.delegate = self
-        window.center()
-
-        settingsWindow = window
-        promoteToRegularAndActivate(window)
+        hosting.view.layoutSubtreeIfNeeded()
+        window.setContentSize(hosting.view.fittingSize)
+        return window
     }
 
     // MARK: - Testable Navigation & Teardown Hooks

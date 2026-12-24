@@ -71,6 +71,14 @@ function evalSuiteLabel(run) {
 }
 
 function syncCompareSelectedButton() {
+  const toggle = $("catalog-select-all");
+  if (toggle) {
+    const rows = document.querySelectorAll("#models-tbody input[data-select-model-id]");
+    const checked = Array.from(rows).filter((cb) => cb.checked).length;
+    toggle.disabled = !rows.length;
+    toggle.checked = checked > 0 && checked === rows.length;
+    toggle.indeterminate = checked > 0 && checked < rows.length;
+  }
   const btn = $("btn-compare-selected");
   if (!btn) return;
   const count = selectedCompareModels.size;
@@ -583,7 +591,7 @@ function buildModelRowCells(m, splashById) {
   const isSplash = Boolean(splash) || (nMeta.filterKey === "mac_local" && m.source === "discovered" && m.modality === "chat");
   const status = normalizeStatusKey(splash ? splash.state : m.runtime_state || m.status || "stopped");
   const isPinned = splash ? Boolean(splash.pinned) : Boolean(m.pinned);
-  const isDefault = Boolean(m.is_default || splash?.is_default);
+  const isDefault = Boolean(splash?.is_default ?? m.is_default);
   const displayName = m.name || m.id || m.repo_or_url || "--";
   const repoLine = m.repo_or_url && m.repo_or_url !== displayName ? m.repo_or_url : "";
 
@@ -789,6 +797,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
 
   const filter = state.catalogFilter || "all";
   const empty = !items.length;
+  tbody.closest("table")?.tHead?.classList.toggle("hidden", empty);
   $("catalog-filter-pills")?.classList.toggle("hidden", empty);
   $("catalog-search-bar")?.classList.toggle("hidden", empty);
   $("btn-refresh-models")?.classList.toggle("hidden", empty);
@@ -837,6 +846,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
         </div>
       </td></tr>`;
     }
+    syncCompareSelectedButton();
     return;
   }
 
@@ -854,6 +864,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
           tr.dataset.rowHash = nextHtml;
         }
       }
+      syncCompareSelectedButton();
       return;
     }
   }
@@ -864,6 +875,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
       return `<tr data-mid="${escapeAttr(m.id)}" data-node="${escapeAttr(m.node || "mac_local")}">${cells}</tr>`;
     })
     .join("");
+  syncCompareSelectedButton();
 }
 
 export function renderCustomStudioChips() {
@@ -1007,6 +1019,16 @@ export async function refreshCatalog(refreshWsl = false) {
     if (!Array.isArray(data?.models)) throw new Error("Invalid model catalog");
     if (!finish()) return;
     state.catalog = data.models;
+    if (selectedCompareModels.size) {
+      const present = new Set();
+      for (const m of data.models) {
+        present.add(evalKey(m.node, m.id));
+        if (m.repo_or_url) present.add(evalKey(m.node, m.repo_or_url));
+      }
+      for (const key of selectedCompareModels.keys()) {
+        if (!present.has(key)) selectedCompareModels.delete(key);
+      }
+    }
     state.catalogSummary = data.summary || null;
     state.catalogLoaded = true;
     renderModelsTable();
