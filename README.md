@@ -44,7 +44,9 @@
   </picture>
 </p>
 
-> **Mira v0.3.1** 改进工作台错误提示，补充[密钥轮换](wiki/zh-Getting-Started.md)与[重启后性能对比](wiki/zh-Mac-Splash-and-Models.md)指南。排查构建差异时，请记录「关于 Mira」中的版本、提交、Web 摘要和本地修改标记。[查看更新日志](CHANGELOG.md#v031)
+> **Mira v0.3.2** 网关重启后，已打开的本机 Studio 自动恢复实时连接，保留当前视图和草稿，无需手动重载页面，也不会重发原请求。升级旧版时请先保存草稿，再重新打开工作台。手动轮换密钥后请更新显式配置的凭据，自动续期仅限本机回环地址。[查看更新日志](CHANGELOG.md#v032)
+
+排查构建差异时，请记录「关于 Mira」中的版本、提交、Web 摘要和本地修改标记。[密钥轮换](wiki/zh-Getting-Started.md) · [重启后性能对比](wiki/zh-Mac-Splash-and-Models.md)
 
 ---
 
@@ -166,6 +168,8 @@ mira update [--json]                                     # 检查 GitHub Release
 
 ### 对话与识图工作台（Warm-Dark 深色主题）
 
+在对话栏中打开、搜索和置顶会话，在输入框旁选择模型。Studio 从网关的 SQLite 账本读取已有会话并保存新对话。能访问该网关的用户也能读取历史，请谨慎分享 API 密钥。升级前请保存草稿，在停止旧网关后备份配置与账本。
+
 <p align="center">
   <img src="assets/readme/studio-chat-dark.png" width="96%" alt="Mira Studio 对话与识图：本机 Splash 实时速率、TTFT 与 KV Cache 复用率展示">
 </p>
@@ -213,6 +217,8 @@ flowchart LR
 
 ## 实测性能表现
 
+0.3.1 实测提交 `5a485b6` 的 Splash 流式对话长测持续 30 分钟，8 路并发完成 6,916 条请求，聚合吞吐 368.57 tok/s，首段非空文本延迟 p50 为 48.55 ms、p95 为 111.39 ms。另有 1 条外部请求未计入。
+
 以下数据来自 0.3.0 候选阶段的 Apple M5 Max（128 GB 统一内存）和 WSL2 RTX 4070 Ti SUPER 验收。Splash 使用 1.9.1，观测 GPU 占比 75%，模型已预热。ASR 使用两条中英文公开短样本。
 
 | 路径 | 同一轮测试的结果 |
@@ -258,7 +264,9 @@ cargo test --locked
 python3 -B scripts/test-asr-worker.py -v  # 需要 NumPy
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
-python3 -B scripts/check-release-readiness.py --version 0.3.1
+python3 -B scripts/check-release-readiness.py --version 0.3.2
+cargo build --release --locked
+python3 -B scripts/smoke-control-plane.py --isolated --studio --bin target/release/mira  # macOS / WebKit
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```
 

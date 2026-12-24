@@ -44,7 +44,9 @@
   </picture>
 </p>
 
-> **Mira v0.3.1** improves Studio error recovery and explains how to [rotate API keys](wiki/en-Getting-Started.md) and [compare performance after a restart](wiki/en-Mac-Splash-and-Models.md). For build reports, include the version, commit, Web digest, and local changes indicator from About Mira. [Changelog](CHANGELOG.md#v031)
+> **Mira v0.3.2** reconnects open local Studio pages after a gateway restart. The current view and draft stay in place. You can leave the page open, and reconnecting does not replay the original request. Save drafts before upgrading from an older version, then reopen Studio. Update any explicit credentials after manual API key rotation. Automatic session renewal requires a loopback address. [Changelog](CHANGELOG.md#v032)
+
+For build reports, include the version, commit, Web digest, and local changes indicator from About Mira. [Rotate API keys](wiki/en-Getting-Started.md) · [Compare performance after a restart](wiki/en-Mac-Splash-and-Models.md)
 
 ---
 
@@ -167,6 +169,8 @@ To remove model weights, preview with `mira models delete-plan <ID> --delete-fil
 
 ### Chat & Vision Workbench (Warm-Dark Theme)
 
+Open, search, and pin conversations in the sidebar, and choose a model next to the message composer. Studio reads existing conversations from the gateway's SQLite ledger and saves new ones there. Anyone authorized to access the gateway can read its chat history, so share the API key carefully. Save your drafts, stop the old gateway, and back up the configuration and ledger before upgrading.
+
 <p align="center">
   <img src="assets/readme/studio-chat-dark.png" width="96%" alt="Mira Studio Chat & Vision showing local Splash throughput, TTFT, and KV cache reuse badges">
 </p>
@@ -214,6 +218,8 @@ flowchart LR
 
 ## Measured Benchmarks
 
+The 30-minute Splash streaming chat run on 0.3.1 commit `5a485b6` completed 6,916 requests across 8 concurrent clients at 368.57 aggregate tok/s. Time to first nonempty text was 48.55 ms at p50 and 111.39 ms at p95. The counts exclude one extra external request.
+
 These measurements come from 0.3.0 candidate testing on an Apple M5 Max with 128 GB unified memory and a WSL2 RTX 4070 Ti SUPER. The warmed Splash 1.9.1 engine reported a 75% GPU share. ASR used two short public recordings, one in Chinese and one in English.
 
 | Path | Measured result |
@@ -259,7 +265,9 @@ cargo test --locked
 python3 -B scripts/test-asr-worker.py -v  # Requires NumPy
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
-python3 -B scripts/check-release-readiness.py --version 0.3.1
+python3 -B scripts/check-release-readiness.py --version 0.3.2
+cargo build --release --locked
+python3 -B scripts/smoke-control-plane.py --isolated --studio --bin target/release/mira  # macOS / WebKit
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```
 
