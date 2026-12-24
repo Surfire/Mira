@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::{Multipart, Path, Query, State};
+use axum::extract::{Extension, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -12,6 +12,7 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::colab::ColabViewFetchError;
@@ -2315,6 +2316,7 @@ enum JobSseState {
 
 pub(crate) async fn api_job_events(
     State(state): State<Arc<AppState>>,
+    Extension(stop): Extension<CancellationToken>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
@@ -2425,7 +2427,7 @@ pub(crate) async fn api_job_events(
                     }
                 },
             );
-            return Sse::new(stream)
+            return Sse::new(stream.take_until(stop.cancelled_owned()))
                 .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
                 .into_response();
         }
