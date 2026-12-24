@@ -270,7 +270,6 @@ pub(crate) async fn api_catalog_add(
     )
 }
 
-#[allow(dead_code)] // Wired into src/gateway/mod.rs on PR-B merge
 pub(crate) async fn api_catalog_download_preview(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -290,7 +289,6 @@ pub(crate) async fn api_catalog_download_preview(
     }
 }
 
-#[allow(dead_code)] // Wired into src/gateway/mod.rs on PR-B merge
 pub(crate) async fn api_catalog_download(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -327,7 +325,6 @@ pub(crate) async fn api_catalog_download(
     }
 }
 
-#[allow(dead_code)] // Wired into src/gateway/mod.rs on PR-B merge
 pub(crate) async fn api_catalog_download_pause(
     State(state): State<Arc<AppState>>,
     Path(job_id): Path<String>,
@@ -365,7 +362,6 @@ pub(crate) async fn api_catalog_download_pause(
     }
 }
 
-#[allow(dead_code)] // Wired into src/gateway/mod.rs on PR-B merge
 pub(crate) async fn api_catalog_download_resume(
     State(state): State<Arc<AppState>>,
     Path(job_id): Path<String>,
@@ -403,7 +399,6 @@ pub(crate) async fn api_catalog_download_resume(
     }
 }
 
-#[allow(dead_code)] // Wired into src/gateway/mod.rs on PR-B merge
 pub(crate) async fn api_catalog_download_retry(
     State(state): State<Arc<AppState>>,
     Path(job_id): Path<String>,
