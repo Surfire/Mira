@@ -285,6 +285,22 @@ struct StoredVoiceProfile {
     styles: Vec<StoredVoiceStyle>,
 }
 
+fn builtin_profile(speaker: &str) -> VoiceProfile {
+    VoiceProfile {
+        id: speaker.to_string(),
+        name: format!("{speaker} (CustomVoice)"),
+        mode: "custom".to_string(),
+        language: "chinese".to_string(),
+        ref_audio: None,
+        ref_text: None,
+        description: None,
+        default_style: None,
+        default_temperature: None,
+        ready: Some(true),
+        styles: Vec::new(),
+    }
+}
+
 pub fn is_builtin_custom_voice(id: &str) -> bool {
     let trimmed = id.trim();
     CUSTOM_VOICES
@@ -698,35 +714,38 @@ impl VoiceManager {
         expand_tilde(&self.cfg_snapshot().storage.voices_dir)
     }
 
-    /// Discover cloned voice profiles under `~/.local/share/mira/voices/<id>/` plus built-in CustomVoice presets.
-    /// Strictly read-only: NEVER modifies legacy `ref.wav` directories on disk.
-    pub fn list_voices(&self) -> Vec<VoiceProfile> {
-        let voices_dir = self.voices_dir();
-        list_voices_in_dir(&voices_dir)
-    }
-
-    /// Async wrapper for [`Self::list_voices`] that runs the directory scan off Tokio worker threads.
-    pub async fn list_voices_async(&self) -> Result<Vec<VoiceProfile>> {
-        let voices_dir = self.voices_dir();
-        tokio::task::spawn_blocking(move || list_voices_in_dir(&voices_dir))
-            .await
-            .map_err(|err| anyhow!("voice list task failed: {err}"))
+    /// Profile discovery reads directories, JSON and style files. Keep it off the API executor.
+    pub async fn list_voices(&self) -> Result<Vec<VoiceProfile>> {
+        let root = self.voices_dir();
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for (id, dir) in voice_directories(&root)? {
+                if let Some(profile) = load_voice_profile_readonly(&id, &dir) {
+                    out.push(profile);
+                }
+            }
+            out.sort_by(|a, b| a.id.cmp(&b.id));
+            out.extend(CUSTOM_VOICES.iter().map(|speaker| builtin_profile(speaker)));
+            Ok(out)
+        })
+        .await?
     }
 
     /// Lightweight count of valid voice profiles plus built-in CustomVoice presets.
-    /// Returns the exact same count as `self.list_voices().len()` while skipping per-style
-    /// audio file checks for multi-style profiles.
-    pub fn count_voices(&self) -> usize {
-        let voices_dir = self.voices_dir();
-        count_voices_in_dir(&voices_dir)
-    }
-
-    /// Async wrapper for [`Self::count_voices`] that runs off Tokio worker threads.
-    pub async fn count_voices_async(&self) -> Result<usize> {
-        let voices_dir = self.voices_dir();
-        tokio::task::spawn_blocking(move || count_voices_in_dir(&voices_dir))
-            .await
-            .map_err(|err| anyhow!("voice count task failed: {err}"))
+    /// Returns the exact same count as `self.list_voices().await?.len()` while skipping per-style
+    /// audio file checks for multi-style profiles and avoiding profile string allocations.
+    pub(crate) async fn voice_count(&self) -> Result<usize> {
+        let root = self.voices_dir();
+        tokio::task::spawn_blocking(move || {
+            let mut count = CUSTOM_VOICES.len();
+            for (_id, dir) in voice_directories(&root)? {
+                if is_valid_voice_dir_for_count(&dir) {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        })
+        .await?
     }
 
     pub fn create_voice(
@@ -1481,24 +1500,30 @@ impl VoiceManager {
         if text.is_empty() {
             return Err(anyhow!("input text cannot be empty"));
         }
-        let voices = self.list_voices_async().await?;
-        let profile = voices
+        let profile = if let Some(speaker) = CUSTOM_VOICES
             .iter()
-            .find(|v| v.id.eq_ignore_ascii_case(&req.voice))
-            .cloned()
-            .unwrap_or_else(|| VoiceProfile {
-                id: req.voice.clone(),
-                name: req.voice.clone(),
-                mode: "custom".to_string(),
-                language: req.language.clone(),
-                ref_audio: None,
-                ref_text: None,
-                description: None,
-                default_style: None,
-                default_temperature: None,
-                ready: Some(true),
-                styles: Vec::new(),
-            });
+            .find(|v| v.eq_ignore_ascii_case(req.voice.trim()))
+        {
+            builtin_profile(speaker)
+        } else {
+            self.list_voices()
+                .await?
+                .into_iter()
+                .find(|v| v.id.eq_ignore_ascii_case(&req.voice))
+                .unwrap_or_else(|| VoiceProfile {
+                    id: req.voice.clone(),
+                    name: req.voice.clone(),
+                    mode: "custom".to_string(),
+                    language: req.language.clone(),
+                    ref_audio: None,
+                    ref_text: None,
+                    description: None,
+                    default_style: None,
+                    default_temperature: None,
+                    ready: Some(true),
+                    styles: Vec::new(),
+                })
+        };
 
         let cfg = self.cfg_snapshot();
         let (effective_model, use_moss) =
@@ -2292,77 +2317,6 @@ struct ReadonlyProfileFile {
     styles: Option<Vec<StoredVoiceStyle>>,
 }
 
-fn list_voices_in_dir(voices_dir: &Path) -> Vec<VoiceProfile> {
-    let mut out = Vec::new();
-    if voices_dir.is_dir()
-        && let Ok(entries) = fs::read_dir(voices_dir)
-    {
-        let mut dirs: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_dir())
-            .collect();
-        dirs.sort();
-        for dir in dirs {
-            let Some(id) = dir.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if id.starts_with('.')
-                || validate_voice_slug(id).is_err()
-                || is_builtin_custom_voice(id)
-            {
-                continue;
-            }
-            if let Some(profile) = load_voice_profile_readonly(id, &dir) {
-                out.push(profile);
-            }
-        }
-    }
-
-    for speaker in CUSTOM_VOICES {
-        out.push(VoiceProfile {
-            id: (*speaker).to_string(),
-            name: format!("{speaker} (CustomVoice)"),
-            mode: "custom".to_string(),
-            language: "chinese".to_string(),
-            ref_audio: None,
-            ref_text: None,
-            description: None,
-            default_style: None,
-            default_temperature: None,
-            ready: Some(true),
-            styles: Vec::new(),
-        });
-    }
-    out
-}
-
-fn count_voices_in_dir(voices_dir: &Path) -> usize {
-    let mut count = 0usize;
-    if voices_dir.is_dir()
-        && let Ok(entries) = fs::read_dir(voices_dir)
-    {
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            if !dir.is_dir() {
-                continue;
-            }
-            let Some(id) = dir.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if id.starts_with('.')
-                || validate_voice_slug(id).is_err()
-                || is_builtin_custom_voice(id)
-            {
-                continue;
-            }
-            if is_valid_voice_dir_for_count(&dir) {
-                count += 1;
-            }
-        }
-    }
-    count + CUSTOM_VOICES.len()
-}
-
 #[derive(Debug, Deserialize)]
 struct CountVoiceStyle<'a> {
     #[serde(borrow, rename = "id")]
@@ -2474,6 +2428,29 @@ fn resolve_style_audio_path_in_dir(
     Err(VoiceOpError::NotFound(format!(
         "style '{sid}' audio not found on voice '{voice_id}'"
     )))
+}
+
+fn voice_directories(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Ok(id) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !id.starts_with('.')
+            && validate_voice_slug(&id).is_ok()
+            && !is_builtin_custom_voice(&id)
+            && entry.path().is_dir()
+        {
+            dirs.push((id, entry.path()));
+        }
+    }
+    Ok(dirs)
 }
 
 fn load_voice_profile_readonly(id: &str, dir: &Path) -> Option<VoiceProfile> {
@@ -4376,7 +4353,10 @@ mod tests {
             .unwrap();
         assert_eq!(res1.style.as_deref(), Some("enthusiastic"));
 
-        // 4) Synthesize CustomVoice with instruct + explicit overrides
+        // 4) Built-ins remain available if the clone library is unavailable.
+        fs::rename(dir.join("voices"), dir.join("moved-voices")).unwrap();
+        fs::write(dir.join("voices"), "not a directory").unwrap();
+        assert!(vm.list_voices().await.is_err());
         let res2 = vm
             .synthesize(SpeechRequest {
                 input: "晚上好各位听众".into(),
@@ -4938,15 +4918,11 @@ mod tests {
         let ledger = Ledger::open(dir.join("mira.db")).unwrap();
         let vm = VoiceManager::new(Arc::new(RwLock::new(cfg)), ledger);
 
-        let listed = vm.list_voices();
-        let listed_async = vm.list_voices_async().await.unwrap();
-        let count_sync = vm.count_voices();
-        let count_async = vm.count_voices_async().await.unwrap();
+        let listed = vm.list_voices().await.unwrap();
+        let count_async = vm.voice_count().await.unwrap();
 
         // Expected: 7 valid custom dirs + CUSTOM_VOICES.len()
         assert_eq!(listed.len(), 7 + CUSTOM_VOICES.len());
-        assert_eq!(listed_async.len(), listed.len());
-        assert_eq!(count_sync, listed.len());
         assert_eq!(count_async, listed.len());
 
         // Verify legacy ref.wav-only profile fields are preserved

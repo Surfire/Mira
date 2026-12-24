@@ -13,6 +13,7 @@ Verifies control-plane endpoints without requiring GPUs, real user assets, or to
   - /api/jobs/{id}/fetch (auth 401, invalid id 400, missing id 404)
   - /api/telemetry/stream (first live SSE frame)
   - /api/gallery + ?thumb=1 (HTTP 200 JPEG) + Range 206 on original
+  - /api/eval/{run,compare} (request compatibility and validation without inference)
 """
 
 from __future__ import annotations
@@ -71,13 +72,14 @@ def req_raw(
     token: str | None = None,
     extra_headers: dict[str, str] | None = None,
     timeout: float = 10.0,
+    data: bytes | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     headers: dict[str, str] = {}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if extra_headers:
         headers.update(extra_headers)
-    req = urllib.request.Request(f"{base_url}{path}", headers=headers, method=method)
+    req = urllib.request.Request(f"{base_url}{path}", headers=headers, method=method, data=data)
     try:
         with OPENER.open(req, timeout=timeout) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
@@ -93,8 +95,17 @@ def req_json(
     path: str,
     token: str | None = None,
     timeout: float = 10.0,
+    payload: dict[str, Any] | None = None,
 ) -> tuple[int, Any]:
-    code, _, body = req_raw(base_url, method, path, token=token, timeout=timeout)
+    code, _, body = req_raw(
+        base_url,
+        method,
+        path,
+        token=token,
+        timeout=timeout,
+        extra_headers={"Content-Type": "application/json"} if payload is not None else None,
+        data=json.dumps(payload).encode("utf-8") if payload is not None else None,
+    )
     text = body.decode("utf-8", errors="replace")
     try:
         return code, json.loads(text)
@@ -454,6 +465,25 @@ def run_checks(base_url: str, token: str, seeded: dict[str, str] | None) -> list
         passed.append("gallery(thumb=200-jpeg,range=206)")
     else:
         passed.append("gallery(empty)")
+
+    # 12. Eval requests reach model resolution without starting inference or waking cloud nodes.
+    missing_model = "mira-smoke-missing-llm"
+    eval_checks = (
+        ("run", {"model_id": missing_model, "suite": "quick"}, 404, "model_not_found"),
+        ("run", {"model_id": missing_model, "suite": "standard", "scenarios": None}, 404, "model_not_found"),
+        ("run", {"model_id": missing_model, "suite": "quick", "scenarios": []}, 404, "model_not_found"),
+        ("run", {"model_id": missing_model, "suite": "scenario", "scenarios": ["reading", "arithmetic", "logic"]}, 404, "model_not_found"),
+        ("run", {"model_id": missing_model, "suite": "scenario", "scenarios": []}, 400, "invalid_eval_scenarios"),
+        ("run", {"model_id": missing_model, "suite": "scenario", "scenarios": ["unknown"]}, 400, "invalid_eval_scenarios"),
+        ("compare", {"model_ids": [missing_model, f"{missing_model}-2"], "scenarios": None}, 404, "model_not_found"),
+        ("run", {"node": "colab", "model_id": f"colab/{missing_model}"}, 403, "cloud_wake_blocked"),
+    )
+    for endpoint, payload, expected_status, expected_code in eval_checks:
+        code, response = req_json(base_url, "POST", f"/api/eval/{endpoint}", token=token, payload=payload)
+        assert code == expected_status and response.get("error", {}).get("code") == expected_code, (
+            f"/api/eval/{endpoint} {payload} expected {expected_status}/{expected_code}, got {code}: {response}"
+        )
+    passed.append("eval(request-contract)")
 
     return passed
 

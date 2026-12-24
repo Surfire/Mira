@@ -321,6 +321,53 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "mira_model_download_preview",
+            "description": "Preview repository files, target directory, free disk space, license/gated status, custom-code warnings, and recommended default weight files before downloading a model.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["repo_or_url"],
+                "properties": {
+                    "repo_or_url": { "type": "string", "description": "HuggingFace/ModelScope owner/repo or direct URL" },
+                    "node": { "type": "string", "description": "Target compute node (default: mac_local)" },
+                    "revision": { "type": "string", "description": "Optional git branch or commit revision" },
+                    "source": { "type": "string", "description": "Optional source override: huggingface or modelscope" },
+                    "modality": { "type": "string", "description": "Optional modality hint (chat, image, video, music, voice)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_model_test",
+            "description": "Start a real end-to-end model evaluation suite (quick, scenario, or standard) against a target model on its node. Defaults allow_cloud_wake=false so cloud GPUs are never woken unexpectedly.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["model_id"],
+                "properties": {
+                    "model_id": { "type": "string", "description": "Target model ID to test" },
+                    "node": { "type": "string", "description": "Target compute node (default: mac_local)" },
+                    "suite": { "type": "string", "enum": ["quick", "scenario", "standard"], "description": "Evaluation suite (default: quick)" },
+                    "scenarios": { "type": "array", "items": { "type": "string" }, "description": "Non-empty list for the scenario suite. Use reading, chinese, translation, json, arithmetic, logic, long_context, throughput, tool_calls, image_url, video_url, asr, tts, image_gen, video_gen, or music_gen." },
+                    "reasoning_effort": { "type": "string", "description": "Optional reasoning effort tier (none, low, medium, high, xhigh)" },
+                    "allow_cloud_wake": { "type": "boolean", "description": "Allow waking a sleeping cloud node (default: false)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_eval_results",
+            "description": "Inspect model evaluation results: list recent runs and latest_by_model summaries, fetch full per-case metrics for a specific run_id, or run a side-by-side comparison across run_ids or model_ids.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string", "description": "Specific evaluation run ID to fetch full per-case results for" },
+                    "model_id": { "type": "string", "description": "Optional model ID filter when listing recent runs" },
+                    "limit": { "type": "integer", "description": "Maximum runs to return when listing (default: 20)" },
+                    "compare_run_ids": { "type": "array", "items": { "type": "string" }, "description": "Compare specific evaluation run IDs side-by-side" },
+                    "compare_model_ids": { "type": "array", "items": { "type": "string" }, "description": "Compare 2+ models side-by-side on a node" },
+                    "node": { "type": "string", "description": "Target node for compare_model_ids (default: mac_local)" },
+                    "suite": { "type": "string", "enum": ["quick", "standard"], "description": "Optional suite for compare_model_ids" }
+                }
+            }
+        }),
+        json!({
             "name": "mira_nodes",
             "description": "List configured Mira compute nodes or probe a specific node's hardware readiness.",
             "inputSchema": {
@@ -572,6 +619,9 @@ fn is_known_tool(name: &str) -> bool {
             | "mira_model_import"
             | "mira_model_delete_plan"
             | "mira_model_delete"
+            | "mira_model_download_preview"
+            | "mira_model_test"
+            | "mira_eval_results"
             | "mira_nodes"
             | "mira_chat"
             | "mira_enhance"
@@ -701,6 +751,88 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                     Duration::from_secs(60),
                 )
                 .await
+        }
+        "mira_model_download_preview" => {
+            let repo_or_url = req_str(args, "repo_or_url")?;
+            let node = opt_str(args, "node").unwrap_or_else(|| "mac_local".to_string());
+            let body = json!({
+                "repo_or_url": repo_or_url,
+                "node": node,
+                "revision": opt_str(args, "revision"),
+                "source": opt_str(args, "source"),
+                "modality": opt_str(args, "modality"),
+            });
+            client
+                .post_json(
+                    "/api/catalog/download-preview",
+                    Some(&body),
+                    Duration::from_secs(45),
+                )
+                .await
+        }
+        "mira_model_test" => {
+            let model_id = req_str(args, "model_id")?;
+            let node = opt_str(args, "node").unwrap_or_else(|| "mac_local".to_string());
+            let suite = opt_str(args, "suite").unwrap_or_else(|| "quick".to_string());
+            let scenarios = args
+                .get("scenarios")
+                .map(|value| serde_json::from_value::<Option<Vec<String>>>(value.clone()))
+                .transpose()
+                .map_err(|_| CliError::Usage("'scenarios' must be an array of strings".into()))?
+                .flatten()
+                .unwrap_or_default();
+            super::nodes::run_model_eval(
+                client,
+                &node,
+                model_id,
+                &suite,
+                &scenarios,
+                opt_str(args, "reasoning_effort").as_deref(),
+                opt_bool(args, "allow_cloud_wake", false),
+            )
+            .await
+        }
+        "mira_eval_results" => {
+            if let Some(run_id) = opt_str(args, "run_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                return client
+                    .get_json(&format!("/api/eval/runs/{run_id}"), Duration::from_secs(20))
+                    .await;
+            }
+            let compare_run_ids = opt_str_list(args, "compare_run_ids");
+            let compare_model_ids = opt_str_list(args, "compare_model_ids");
+            if !compare_run_ids.is_empty() || !compare_model_ids.is_empty() {
+                let mut body = serde_json::Map::new();
+                if !compare_run_ids.is_empty() {
+                    body.insert("run_ids".to_string(), json!(compare_run_ids));
+                }
+                if !compare_model_ids.is_empty() {
+                    body.insert("model_ids".to_string(), json!(compare_model_ids));
+                    body.insert(
+                        "node".to_string(),
+                        json!(opt_str(args, "node").unwrap_or_else(|| "mac_local".to_string())),
+                    );
+                    if let Some(suite) = opt_str(args, "suite") {
+                        body.insert("suite".to_string(), json!(suite));
+                    }
+                }
+                let payload = Value::Object(body);
+                return client
+                    .post_json("/api/eval/compare", Some(&payload), Duration::from_secs(60))
+                    .await;
+            }
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20);
+            let mut path = format!("/api/eval/runs?limit={limit}");
+            if let Some(mid) = opt_str(args, "model_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                let encoded = mid.replace(' ', "%20").replace('/', "%2F");
+                path.push_str(&format!("&model_id={encoded}"));
+            }
+            client.get_json(&path, Duration::from_secs(20)).await
         }
         "mira_nodes" => {
             let action = opt_str(args, "action").unwrap_or_else(|| "list".to_string());
@@ -1417,10 +1549,10 @@ mod tests {
         assert_eq!(responses[1]["id"], 2);
         assert_eq!(responses[1]["result"], json!({}));
 
-        // 3. tools/list has all 17 tools
+        // 3. tools/list has all 20 tools
         assert_eq!(responses[2]["id"], 3);
         let tools = responses[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 20);
         let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
             "mira_status",
@@ -1428,6 +1560,9 @@ mod tests {
             "mira_model_import",
             "mira_model_delete_plan",
             "mira_model_delete",
+            "mira_model_download_preview",
+            "mira_model_test",
+            "mira_eval_results",
             "mira_nodes",
             "mira_chat",
             "mira_enhance",
@@ -2264,6 +2399,208 @@ mod tests {
         .unwrap();
         assert_eq!(ok["result"]["isError"], false);
         assert_eq!(execute_calls.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_download_preview_model_test_and_eval_results_work() {
+        use axum::{
+            Json, Router,
+            extract::Path as AxumPath,
+            routing::{get, post},
+        };
+
+        let app = Router::new()
+            .route(
+                "/api/catalog/download-preview",
+                post(|Json(body): Json<Value>| async move {
+                    Json(json!({
+                        "ok": true,
+                        "repo_or_url": body["repo_or_url"],
+                        "node": body["node"],
+                        "target_dir": "/tmp/models/owner/repo",
+                        "files": [{ "rfilename": "model-Q4_K.gguf", "selected_default": true }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/eval/run",
+                post(|Json(body): Json<mira::gateway::EvalRunRequest>| async move {
+                    assert_eq!(body.allow_cloud_wake, Some(false));
+                    assert_eq!(body.scenarios, ["reading", "arithmetic", "logic"]);
+                    Json(json!({
+                        "ok": true,
+                        "run_id": "run-42",
+                        "job_id": "job-42",
+                        "model_id": body.model_id,
+                        "suite": body.suite
+                    }))
+                }),
+            )
+            .route(
+                "/api/eval/runs",
+                get(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "runs": [{ "id": "run-42", "model_id": "demo-model", "passed_cases": 9, "total_cases": 9 }],
+                        "latest_by_model": {
+                            "demo-model": { "id": "run-42", "passed_cases": 9, "total_cases": 9 }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/eval/runs/{id}",
+                get(|AxumPath(id): AxumPath<String>| async move {
+                    Json(json!({
+                        "ok": true,
+                        "id": id,
+                        "cases": [{ "name": "json_schema", "passed": true, "ttft_ms": 48.0, "decode_tok_per_sec": 180.0 }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/eval/compare",
+                post(|Json(body): Json<Value>| async move {
+                    Json(json!({
+                        "ok": true,
+                        "compared": body["model_ids"]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = DaemonClient::new(
+            format!("http://{addr}"),
+            "test-key".into(),
+            MiraConfig::default(),
+        )
+        .unwrap();
+
+        // 1. mira_model_download_preview
+        let prev = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_model_download_preview",
+                    "arguments": { "repo_or_url": "owner/repo", "node": "mac_local" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(prev["result"]["isError"], false);
+        assert!(
+            prev["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("model-Q4_K.gguf")
+        );
+
+        // 2. mira_model_test
+        let tst = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_model_test",
+                    "arguments": {
+                        "model_id": "demo-model",
+                        "suite": "scenario",
+                        "scenarios": ["reading", "arithmetic", "logic"]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tst["result"]["isError"], false);
+        assert!(
+            tst["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("run-42")
+        );
+
+        // 3. mira_eval_results (list)
+        let list_res = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_eval_results",
+                    "arguments": { "model_id": "demo-model" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(list_res["result"]["isError"], false);
+        assert!(
+            list_res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("latest_by_model")
+        );
+
+        // 4. mira_eval_results (run_id)
+        let run_res = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_eval_results",
+                    "arguments": { "run_id": "run-42" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(run_res["result"]["isError"], false);
+        assert!(
+            run_res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("json_schema")
+        );
+
+        // 5. mira_eval_results (compare)
+        let cmp_res = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 105,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_eval_results",
+                    "arguments": { "compare_model_ids": ["m1", "m2"], "suite": "quick" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cmp_res["result"]["isError"], false);
+        assert!(
+            cmp_res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("compared")
+        );
 
         server.abort();
     }

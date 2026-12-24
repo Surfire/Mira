@@ -157,7 +157,10 @@
             <h1 data-i18n="overview.title">算力总览</h1>
             <p data-i18n="overview.desc">Mac 统一内存、WSL 按需独显与 Colab 弹性算力实时状态及消耗账本。</p>
           </div>
-          <button type="button" class="btn-soft" id="btn-refresh-overview" data-i18n="action.refresh">刷新</button>
+          <div class="inline-actions">
+            <time class="node-foot" id="overview-sampled-at"></time>
+            <button type="button" class="btn-soft" id="btn-refresh-overview" data-i18n="action.refresh">刷新</button>
+          </div>
         </header>
 
         <section class="surface onboarding-banner hidden" id="overview-onboarding-banner">
@@ -167,6 +170,8 @@
           </div>
           <button type="button" class="btn-cta" id="btn-overview-configure-models" data-i18n="chat.configure_models">配置模型</button>
         </section>
+
+        <div class="hidden" id="overview-error-banner" role="alert"></div>
 
         <div class="nodes-grid" id="overview-nodes-grid" data-visible-count="3">
           <article class="surface node-card" id="node-card-mac">
@@ -340,13 +345,13 @@
           </div>
           <div class="chat-controls-bar">
             <div class="chat-primary-controls">
-              <select class="pill-select" id="chat-model-a" aria-label="Primary model"><option value="" disabled selected data-empty-placeholder="1" data-i18n="chat.no_models_option">暂无可用对话模型</option></select>
+              <select class="pill-select" id="chat-model-a" data-i18n-aria-label="chat.primary_model_label" aria-label="主模型"><option value="" disabled selected data-empty-placeholder="1" data-i18n="chat.no_models_option">暂无可用对话模型</option></select>
               <button type="button" class="btn-soft" id="btn-chat-new-session" data-i18n="chat.new_session">新对话</button>
               <button type="button" class="btn-soft chat-mobile-more-btn" id="btn-chat-mobile-controls" aria-expanded="false" aria-controls="chat-secondary-controls" data-i18n-aria-label="chat.more_controls" aria-label="更多对话选项">⋯</button>
             </div>
             <div class="chat-secondary-controls" id="chat-secondary-controls">
-              <select class="pill-select subtle" id="chat-session-select" aria-label="Chat session"></select>
-              <select class="pill-select subtle" id="chat-model-b" aria-label="Compare model"><option value="" data-i18n="chat.single_model">单模型</option></select>
+              <select class="pill-select subtle" id="chat-session-select" data-i18n-aria-label="chat.session_label" aria-label="对话会话"></select>
+              <select class="pill-select subtle" id="chat-model-b" data-i18n-aria-label="chat.compare_model_label" aria-label="对比模型"><option value="" data-i18n="chat.single_model">单模型</option></select>
               <button type="button" class="btn-soft" id="btn-chat-clear" data-i18n="action.clear">清空</button>
             </div>
           </div>
@@ -364,16 +369,13 @@
 
         <div id="chat-image-preview" class="attach-bar hidden"></div>
 
-        <div id="chat-empty-model-notice" class="chat-inline-notice hidden" role="alert" aria-live="polite">
-          <div class="chat-inline-notice-body">
-            <svg class="chat-inline-notice-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r="0.8" fill="currentColor"/></svg>
-            <span id="chat-empty-model-notice-text" data-i18n="chat.no_model_notice">当前暂无可用对话模型，暂时无法发送消息。请先前往模型中心加载或添加模型。</span>
-          </div>
+        <div id="chat-empty-model-notice" class="chat-inline-notice hidden" role="status">
+          <span data-i18n="chat.no_model_notice">配置对话模型后即可发送。草稿会保留。</span>
           <button type="button" class="btn-soft chat-notice-cta" id="btn-chat-configure-models" data-i18n="chat.configure_models">配置模型</button>
         </div>
 
         <form class="composer-shell" id="chat-form" novalidate>
-          <textarea id="chat-input" rows="2" data-i18n-placeholder="chat.input_placeholder" placeholder="输入问题、粘贴 (⌘V) 或拖入图片... (Enter 发送，Shift+Enter 换行)"></textarea>
+          <textarea id="chat-input" rows="2" data-i18n-aria-label="chat.input_label" aria-label="消息草稿" data-i18n-placeholder="chat.input_placeholder" placeholder="输入问题、粘贴 (⌘V) 或拖入图片... (Enter 发送，Shift+Enter 换行)"></textarea>
           <div class="composer-bar">
             <div class="composer-tools">
               <label class="chip-btn">
@@ -381,16 +383,16 @@
                 <span data-i18n="chat.attach_image">图片</span>
                 <input type="file" id="chat-image-file" accept="image/*" hidden />
               </label>
-              <select class="chip-select" id="chat-reasoning" data-i18n-title="chat.reasoning_title" title="思考深度">
+              <select class="chip-select" id="chat-reasoning" data-i18n-aria-label="chat.reasoning_title" aria-label="思考深度" disabled data-i18n-title="chat.reasoning_title" title="思考深度">
                 <option value="none" data-i18n="chat.reasoning_none">快速直出</option>
                 <option value="low" data-i18n="chat.reasoning_low">轻度思考</option>
-                <option value="medium" data-i18n="chat.reasoning_medium">深度思考</option>
+                <option value="medium" data-i18n="chat.reasoning_medium">中度思考</option>
               </select>
               <button type="button" class="chip-btn" id="btn-chat-opts" aria-expanded="false" aria-controls="chat-opts-drawer" data-i18n="action.advanced">参数</button>
             </div>
             <div class="inline-actions">
               <button type="button" class="btn-soft hidden" id="btn-chat-stop" data-i18n="chat.stop">停止生成</button>
-              <button class="btn-cta" type="submit" id="btn-chat-send" data-i18n="action.send">发送</button>
+              <button class="btn-cta" type="submit" id="btn-chat-send" disabled data-i18n="action.send">发送</button>
             </div>
           </div>
           <div class="inline-drawer hidden" id="chat-opts-drawer">
@@ -467,6 +469,7 @@
           </div>
         </div>
 
+        <div class="hidden" id="image-gallery-error" role="alert"></div>
         <div class="gallery-stage surface" id="img-preview">
           <div class="empty-canvas">
             <div class="empty-title" data-i18n="image.gallery_title">作品画廊</div>
@@ -548,6 +551,7 @@
           </div>
         </div>
 
+        <div class="hidden" id="video-gallery-error" role="alert"></div>
         <div class="gallery-stage surface" id="vid-preview">
           <div class="empty-canvas">
             <div class="empty-title" data-i18n="video.gallery_title">视频放映台</div>
@@ -653,11 +657,14 @@
             </div>
           </div>
 
-          <div class="surface music-stage" id="music-preview">
-            <div class="empty-canvas">
-              <div class="vinyl-icon" aria-hidden="true">♪</div>
-              <div class="empty-title" data-i18n="music.stage_title">MiniMax-Music3 44.1kHz 立体声试听</div>
-              <div class="empty-sub" data-i18n="music.stage_sub">首次运行会自动从 ModelScope 国内直连缓存 13.2 GB 8-bit 权重（零代理流量）。</div>
+          <div class="stack">
+            <div class="hidden" id="music-gallery-error" role="alert"></div>
+            <div class="surface music-stage" id="music-preview">
+              <div class="empty-canvas">
+                <div class="vinyl-icon" aria-hidden="true">♪</div>
+                <div class="empty-title" data-i18n="music.stage_title">MiniMax-Music3 44.1kHz 立体声试听</div>
+                <div class="empty-sub" data-i18n="music.stage_sub">首次运行会自动从 ModelScope 国内直连缓存 13.2 GB 8-bit 权重（零代理流量）。</div>
+              </div>
             </div>
           </div>
         </div>
@@ -681,6 +688,7 @@
           </div>
         </header>
 
+        <div class="hidden" id="voice-error" role="alert"></div>
         <div class="voice-pane active" id="vtab-tts">
           <div class="surface stack">
             <div class="inline-row">
@@ -1061,7 +1069,7 @@
             <div class="catalog-storage-strip hidden" id="catalog-storage-strip"></div>
 
             <div class="catalog-toolbar">
-              <div class="catalog-filter-pills" id="catalog-filter-pills" role="tablist">
+              <div class="catalog-filter-pills hidden" id="catalog-filter-pills" role="tablist" data-i18n-aria-label="col.node" aria-label="节点">
                 <button type="button" class="chip active" role="tab" aria-selected="true" data-catalog-filter="all">
                   <span data-i18n="catalog.filter_all">全部</span>
                   <span class="filter-count" id="catalog-count-all">0</span>
@@ -1080,17 +1088,18 @@
                 </button>
               </div>
               <div class="inline-actions">
-                <button type="button" class="btn-soft" id="btn-catalog-refresh-wsl" data-i18n="catalog.refresh_wsl">刷新 WSL 缓存</button>
-                <button type="button" class="btn-soft" id="btn-colab-prepare" data-i18n="catalog.sync_gdrive">同步 GDrive 权重</button>
-                <button type="button" class="btn-soft" id="btn-refresh-models" data-i18n="action.refresh">刷新</button>
+                <button type="button" class="btn-soft hidden" id="btn-compare-selected" data-i18n="catalog.compare_selected">对比已选模型</button>
+                <button type="button" class="btn-soft hidden" id="btn-catalog-refresh-wsl" disabled data-i18n="catalog.refresh_wsl">刷新 WSL 缓存</button>
+                <button type="button" class="btn-soft hidden" id="btn-colab-prepare" disabled data-i18n="catalog.sync_gdrive">同步 GDrive 权重</button>
+                <button type="button" class="btn-soft hidden" id="btn-refresh-models" data-i18n="action.refresh">刷新</button>
                 <button type="button" class="btn-cta" id="btn-add-model" data-i18n="catalog.add_model">+ 添加新模型</button>
               </div>
             </div>
 
             <!-- Modality, State & Instant Search Bar -->
-            <div class="catalog-search-bar" id="catalog-search-bar">
+            <div class="catalog-search-bar hidden" id="catalog-search-bar">
               <div class="catalog-search-filters">
-                <select id="catalog-modality-filter" class="catalog-filter-select" aria-label="Modality">
+                <select id="catalog-modality-filter" class="catalog-filter-select" data-i18n-aria-label="col.modality" aria-label="模态">
                   <option value="all" data-i18n="catalog.filter_modality_all">全部模态</option>
                   <option value="chat" data-i18n="catalog.filter_modality_chat">对话</option>
                   <option value="vision" data-i18n="catalog.filter_modality_vision">视觉</option>
@@ -1099,7 +1108,7 @@
                   <option value="video" data-i18n="catalog.filter_modality_video">生视频</option>
                   <option value="music" data-i18n="catalog.filter_modality_music">音乐</option>
                 </select>
-                <select id="catalog-state-filter" class="catalog-filter-select" aria-label="State">
+                <select id="catalog-state-filter" class="catalog-filter-select" data-i18n-aria-label="col.status" aria-label="状态">
                   <option value="all" data-i18n="catalog.filter_state_all">全部状态</option>
                   <option value="installed" data-i18n="catalog.filter_state_installed">已安装</option>
                   <option value="running" data-i18n="catalog.filter_state_running">运行中</option>
@@ -1110,6 +1119,8 @@
               <input
                 type="search"
                 id="catalog-search-input"
+                data-i18n-aria-label="catalog.search_label"
+                aria-label="搜索模型"
                 class="catalog-search-input"
                 data-i18n-placeholder="catalog.search_placeholder"
                 placeholder="搜索模型名称、仓库、格式或量化..."
@@ -1118,12 +1129,12 @@
             </div>
 
             <!-- Integrated Mac Splash Energy Mode strip (visible on all / mac_local filter) -->
-            <div class="mac-energy-inline" id="mac-energy-inline">
+            <div class="mac-energy-inline hidden" id="mac-energy-inline">
               <div class="mac-energy-meta">
                 <strong class="mac-energy-label" data-i18n="catalog.energy_label">Splash GPU 占比</strong>
                 <span class="node-foot" data-i18n="catalog.energy_hint">实时调节本地能耗与风扇噪音</span>
               </div>
-              <div class="seg-mini" id="mac-energy-pills" role="radiogroup" aria-label="Energy Mode">
+              <div class="seg-mini" id="mac-energy-pills" role="radiogroup" data-i18n-aria-label="catalog.energy_label" aria-label="Splash GPU 占比">
                 <button type="button" class="seg-btn active" data-gpu-share="100" aria-pressed="true" data-i18n="catalog.energy_full">全速 100%</button>
                 <button type="button" class="seg-btn" data-gpu-share="75" aria-pressed="false" data-i18n="catalog.energy_balanced">均衡 75%</button>
                 <button type="button" class="seg-btn" data-gpu-share="50" aria-pressed="false" data-i18n="catalog.energy_quiet">静音 50%</button>
@@ -1151,17 +1162,29 @@
 
             <div class="job-strip hidden" id="catalog-job-monitor">
               <div class="node-foot-row">
-                <span id="catalog-job-step" data-i18n="status.preparing">准备中...</span>
-                <button type="button" class="link-btn hidden" id="btn-catalog-job-cancel" data-i18n="action.cancel">取消</button>
+                <div class="inline-actions">
+                  <span class="pill hidden" id="catalog-job-phase"></span>
+                  <span id="catalog-job-step" data-i18n="status.preparing">准备中...</span>
+                </div>
+                <div class="dl-progress-controls">
+                  <button type="button" class="link-btn hidden" id="btn-catalog-job-pause" data-i18n="catalog.dl_pause">暂停</button>
+                  <button type="button" class="link-btn hidden" id="btn-catalog-job-resume" data-i18n="catalog.dl_resume">继续</button>
+                  <button type="button" class="link-btn hidden" id="btn-catalog-job-retry" data-i18n="catalog.dl_retry">重试</button>
+                  <button type="button" class="link-btn hidden" id="btn-catalog-job-cancel" data-i18n="action.cancel">取消</button>
+                </div>
               </div>
+              <div class="dl-progress-meta hidden" id="catalog-job-metrics"></div>
               <div class="meter"><div class="meter-bar amber" id="catalog-job-bar" style="width:0%"></div></div>
               <details class="log-toggle" open><summary data-i18n="studio.runtime_logs">运行日志</summary><pre class="log-box" id="catalog-job-logs"></pre></details>
             </div>
+
+            <div class="hidden" id="models-error-banner" role="alert"></div>
 
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
+                    <th class="catalog-select-col"><input type="checkbox" id="catalog-select-all" class="catalog-row-check" data-i18n-aria-label="catalog.select_for_comparison" aria-label="选择要对比的模型" /></th>
                     <th data-i18n="catalog.col_model">模型 / 仓库</th>
                     <th data-i18n="catalog.col_node">节点</th>
                     <th data-i18n="catalog.col_modality">模态</th>
@@ -1203,6 +1226,7 @@ print("GPU:", gpu)
 
             <section class="surface">
               <div class="section-head"><h2 data-i18n="flows.history_title">历史工作流（可回放）</h2></div>
+              <div class="hidden" id="workflows-error-banner" role="alert"></div>
               <div class="table-wrap">
                 <table>
                   <thead>
@@ -1509,7 +1533,7 @@ print("GPU:", gpu)
       <div class="section-head" style="margin-bottom:8px">
         <div>
           <h2 id="add-model-title" data-i18n="catalog.add_title">添加 / 拉取新模型</h2>
-          <div class="node-foot" data-i18n="catalog.add_sub">将 ModelScope、HuggingFace 或直链模型注册到 Mira，并可选立即后台拉取权重。</div>
+          <div class="node-foot" data-i18n="catalog.add_sub">可仅登记模型，或预览文件后确认下载。</div>
         </div>
         <button type="button" class="btn-soft" id="btn-add-model-close" data-i18n="action.close">关闭</button>
       </div>
@@ -1558,9 +1582,40 @@ print("GPU:", gpu)
         <div class="mini-field" id="add-model-repo-group">
           <label for="add-model-repo" data-i18n="catalog.add_repo_label">3. ModelScope / HuggingFace 仓库 ID 或直链 URL</label>
           <input id="add-model-repo" type="text" class="mono-input" placeholder="e.g. mlx-community/MiniMax-Music3-4bit" />
+          <div class="node-form-grid" id="add-model-source-fields" style="margin-top:8px">
+            <div class="mini-field">
+              <label for="add-model-source" data-i18n="catalog.dl_source_label">下载源（可选）</label>
+              <select id="add-model-source">
+                <option value="" data-i18n="catalog.dl_source_auto">自动选择（按节点策略）</option>
+                <option value="huggingface">HuggingFace</option>
+                <option value="modelscope">ModelScope</option>
+              </select>
+            </div>
+            <div class="mini-field">
+              <label for="add-model-revision" data-i18n="catalog.dl_revision_label">分支 / Revision（可选）</label>
+              <input id="add-model-revision" type="text" class="mono-input" data-i18n-placeholder="catalog.dl_revision_placeholder" placeholder="留空默认 main" />
+            </div>
+          </div>
           <div class="add-model-examples">
             <span class="add-examples-label" data-i18n="catalog.add_examples_label">示例（点击填入）：</span>
             <div class="add-examples-chips" id="add-model-examples"></div>
+          </div>
+        </div>
+
+        <!-- Step 2: Download Preview Panel (populated by POST /api/catalog/download-preview) -->
+        <div class="dl-preview-panel hidden" id="download-preview-panel">
+          <div class="dl-preview-head">
+            <strong style="font-size:13px" data-i18n="catalog.dl_preview_title">下载前文件与空间预览</strong>
+            <div class="dl-preview-badges" id="download-preview-badges"></div>
+          </div>
+          <div class="detail-alert is-danger hidden" id="download-preview-custom-code"></div>
+          <div class="dl-preview-meta" id="download-preview-meta"></div>
+          <div class="stack" style="gap:6px">
+            <div class="node-foot" data-i18n="catalog.dl_files_heading">勾选要下载的文件（默认仅选推荐权重，不盲下全量量化）</div>
+            <div class="dl-preview-file-list" id="download-preview-files"></div>
+          </div>
+          <div class="composer-bar">
+            <span class="node-foot" id="download-preview-selected-summary"></span>
           </div>
         </div>
 
@@ -1586,23 +1641,32 @@ print("GPU:", gpu)
 
         <label class="check-pill" id="add-model-download-wrap">
           <input type="checkbox" id="add-model-download" checked />
-          <span data-i18n="catalog.add_download_now">立即后台拉取权重（优先国内 ModelScope 镜像）</span>
+          <span data-i18n="catalog.add_download_now">下载模型文件</span>
         </label>
 
         <div class="probe-banner hidden" id="add-model-feedback"></div>
 
         <div class="job-strip hidden" id="add-model-job-monitor">
           <div class="node-foot-row">
-            <span id="add-model-job-step" data-i18n="status.preparing">准备中...</span>
-            <button type="button" class="link-btn hidden" id="btn-add-model-job-cancel" data-i18n="action.cancel">取消</button>
+            <div class="inline-actions">
+              <span class="pill hidden" id="add-model-job-phase"></span>
+              <span id="add-model-job-step" data-i18n="status.preparing">准备中...</span>
+            </div>
+            <div class="dl-progress-controls">
+              <button type="button" class="link-btn hidden" id="btn-add-model-job-pause" data-i18n="catalog.dl_pause">暂停</button>
+              <button type="button" class="link-btn hidden" id="btn-add-model-job-resume" data-i18n="catalog.dl_resume">继续</button>
+              <button type="button" class="link-btn hidden" id="btn-add-model-job-retry" data-i18n="catalog.dl_retry">重试</button>
+              <button type="button" class="link-btn hidden" id="btn-add-model-job-cancel" data-i18n="action.cancel">取消</button>
+            </div>
           </div>
+          <div class="dl-progress-meta hidden" id="add-model-job-metrics"></div>
           <div class="meter"><div class="meter-bar amber" id="add-model-job-bar" style="width:0%"></div></div>
           <details class="log-toggle" open><summary data-i18n="studio.runtime_logs">运行日志</summary><pre class="log-box" id="add-model-job-logs"></pre></details>
         </div>
 
-        <div class="composer-bar" style="margin-top:4px">
+        <div class="composer-bar add-model-actions">
           <button type="button" class="btn-soft" id="btn-add-model-cancel" data-i18n="action.cancel">取消</button>
-          <button type="submit" class="btn-cta" id="btn-add-model-submit" data-i18n="catalog.add_submit">添加模型</button>
+          <button type="submit" class="btn-cta" id="btn-add-model-submit">预览文件</button>
         </div>
       </form>
     </div>
@@ -1650,6 +1714,118 @@ print("GPU:", gpu)
       <div class="composer-bar" style="margin-top:12px">
         <button type="button" class="btn-soft" id="btn-delete-plan-cancel" data-i18n="action.cancel">取消</button>
         <button type="button" class="btn-danger" id="btn-delete-plan-confirm" disabled data-i18n="catalog.delete_confirm_btn">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Model Test Center & Side-by-Side Comparison Modal -->
+  <div class="modal-backdrop hidden" id="eval-center-modal">
+    <div class="modal-card eval-modal-card surface stack" role="dialog" aria-modal="true" aria-labelledby="eval-center-title">
+      <div class="section-head" style="margin-bottom:4px">
+        <div>
+          <h2 id="eval-center-title" data-i18n="eval.title">模型测试与对比中心</h2>
+          <div class="node-foot" id="eval-center-subtitle"></div>
+        </div>
+        <button type="button" class="btn-soft" id="btn-eval-center-close" data-i18n="action.close">关闭</button>
+      </div>
+
+      <div class="seg-mini add-mode-switch" id="eval-mode-switch" role="tablist">
+        <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-eval-mode="single" data-i18n="eval.tab_single">单模型实测</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-eval-mode="compare" data-i18n="eval.tab_compare">多模型对比</button>
+      </div>
+
+      <!-- Single Model Eval Pane -->
+      <div id="eval-pane-single" class="stack">
+        <div class="eval-controls-grid">
+          <div class="mini-field">
+            <label for="eval-suite-select" data-i18n="eval.suite_label">测试套件</label>
+            <select id="eval-suite-select">
+              <option value="quick" data-i18n="eval.suite_quick">快速验证</option>
+              <option value="scenario" data-i18n="eval.suite_scenario">指定场景</option>
+              <option value="standard" data-i18n="eval.suite_standard">标准基准</option>
+            </select>
+          </div>
+          <div class="mini-field">
+            <label for="eval-reasoning-select" data-i18n="eval.reasoning_label">思考档位（可选）</label>
+            <select id="eval-reasoning-select">
+              <option value="" data-i18n="eval.reasoning_auto">模型默认</option>
+              <option value="none">none</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+            </select>
+          </div>
+          <div class="mini-field" style="justify-content:flex-end">
+            <div class="inline-actions" style="justify-content:flex-end">
+              <button type="button" class="btn-soft hidden" id="btn-eval-cancel" data-i18n="action.cancel">取消</button>
+              <button type="button" class="btn-cta" id="btn-eval-run" data-i18n="eval.run_btn">开始测试</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="stack hidden" id="eval-scenarios-wrap" style="gap:6px">
+          <label style="font-size:12px;color:var(--text-secondary)" data-i18n="eval.scenarios_label">选择验证场景</label>
+          <div class="eval-scenario-grid" id="eval-scenarios-grid">
+            <label class="check-pill"><input type="checkbox" value="reading" checked /><span data-i18n="eval.scenario_reading">阅读理解</span></label>
+            <label class="check-pill"><input type="checkbox" value="chinese" checked /><span data-i18n="eval.scenario_chinese">中文写作</span></label>
+            <label class="check-pill"><input type="checkbox" value="translation" /><span data-i18n="eval.scenario_translation">翻译</span></label>
+            <label class="check-pill"><input type="checkbox" value="json" checked /><span data-i18n="eval.scenario_json">JSON 结构</span></label>
+            <label class="check-pill"><input type="checkbox" value="arithmetic" /><span data-i18n="eval.scenario_arithmetic">算术</span></label>
+            <label class="check-pill"><input type="checkbox" value="logic" /><span data-i18n="eval.scenario_logic">逻辑推理</span></label>
+            <label class="check-pill"><input type="checkbox" value="long_context" /><span data-i18n="eval.scenario_long_context">长上下文</span></label>
+            <label class="check-pill"><input type="checkbox" value="tool_calls" checked /><span data-i18n="eval.scenario_tool_calls">工具调用</span></label>
+            <label class="check-pill"><input type="checkbox" value="image_url" /><span data-i18n="eval.scenario_image_url">图像理解</span></label>
+          </div>
+        </div>
+
+        <div class="job-strip hidden" id="eval-job-monitor">
+          <div class="node-foot-row">
+            <span id="eval-job-step" data-i18n="eval.running">测试运行中...</span>
+          </div>
+          <div class="meter"><div class="meter-bar amber" id="eval-job-bar" style="width:0%"></div></div>
+          <details class="log-toggle"><summary data-i18n="studio.runtime_logs">运行日志</summary><pre class="log-box" id="eval-job-logs"></pre></details>
+        </div>
+
+        <div class="detail-alert hidden" id="eval-contended-banner" data-i18n="eval.contended_warn">检测到 GPU 并发争用（contended=true），该次延迟与速率样本不宜与独占基准直接混比。</div>
+        <div class="eval-summary-strip hidden" id="eval-summary-strip"></div>
+
+        <div class="eval-cases-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="eval.col_case">用例</th>
+                <th data-i18n="eval.col_status">结果</th>
+                <th data-i18n="eval.col_ttft">TTFT</th>
+                <th data-i18n="eval.col_decode">解码速率</th>
+                <th data-i18n="eval.col_tokens">推理 / 正文 Tokens</th>
+                <th data-i18n="eval.col_duration">耗时</th>
+                <th data-i18n="eval.col_detail">详情 / 失败原因</th>
+              </tr>
+            </thead>
+            <tbody id="eval-cases-tbody">
+              <tr><td colspan="7" class="empty-row" data-i18n="eval.empty_cases">点击「开始测试」运行真实节点端到端验证，结果将展示在此处。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Side-by-Side Comparison Pane -->
+      <div id="eval-pane-compare" class="stack hidden">
+        <div class="composer-bar" style="flex-wrap:wrap;gap:8px">
+          <div class="eval-compare-chips" id="eval-compare-chips"></div>
+          <div class="inline-actions">
+            <select id="eval-compare-suite" class="catalog-filter-select" aria-label="Compare Suite">
+              <option value="quick" data-i18n="eval.suite_quick">快速验证</option>
+              <option value="standard" data-i18n="eval.suite_standard">标准基准</option>
+            </select>
+            <button type="button" class="btn-cta" id="btn-eval-compare-run" data-i18n="eval.compare_run_btn">生成对比报告</button>
+          </div>
+        </div>
+        <div class="probe-banner hidden" id="eval-compare-feedback"></div>
+        <div class="eval-cases-wrap" id="eval-compare-table-wrap">
+          <div class="empty-row" style="padding:18px" data-i18n="eval.compare_empty">请勾选 2 个及以上模型并点击「生成对比报告」。</div>
+        </div>
       </div>
     </div>
   </div>

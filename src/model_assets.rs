@@ -139,7 +139,7 @@ pub struct MacDeleteContext {
     pub inflight_counts: HashMap<String, usize>,
     /// Currently loaded model IDs in memory (blocks physical deletion until released).
     pub loaded_models: HashSet<String>,
-    /// Model IDs referenced by currently active jobs (blocks deletion when matched).
+    /// Model IDs referenced by active jobs or jobs whose cleanup is unconfirmed.
     pub active_job_models: HashSet<String>,
 }
 
@@ -801,7 +801,7 @@ pub fn build_mac_delete_plan(
         );
     }
     if ctx.active_job_models.contains(id) {
-        block_reasons.push("model is referenced by an active background job".to_string());
+        block_reasons.push("model has an active job or unconfirmed job cleanup".to_string());
     }
 
     let canon_roots = canonicalize_authorized_roots(&ctx.authorized_roots);

@@ -303,10 +303,25 @@ async fn overview_voices_and_catalog_delete_preserve_exact_response_and_symlink_
         "new voice directory on disk must be reflected immediately without stale cache"
     );
 
-    // 3) DELETE /api/catalog/item deletes both custom entry and mac_local cache directory
-    let del_ok = client
+    // 3) DELETE /api/catalog/item rejects delete_files=true with 400 and preserves files on disk
+    let del_physical = client
         .delete(format!(
             "{base}/api/catalog/item?node=mac_local&id=mlx-community/Parity-Model&delete_files=true"
+        ))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_physical.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(
+        model_dir.exists(),
+        "mac_local cache dir must not be deleted by legacy DELETE /api/catalog/item"
+    );
+
+    // 4) DELETE /api/catalog/item unregisters custom entry without deleting physical files
+    let del_ok = client
+        .delete(format!(
+            "{base}/api/catalog/item?node=mac_local&id=mlx-community/Parity-Model"
         ))
         .bearer_auth(key)
         .send()
@@ -315,10 +330,13 @@ async fn overview_voices_and_catalog_delete_preserve_exact_response_and_symlink_
     assert_eq!(del_ok.status(), reqwest::StatusCode::OK);
     let del_body: Value = del_ok.json().await.unwrap();
     assert_eq!(del_body["removed_custom"], Value::Bool(true));
-    assert_eq!(del_body["deleted_files"], Value::Bool(true));
-    assert!(!model_dir.exists(), "mac_local cache dir must be deleted");
+    assert_eq!(del_body["deleted_files"], Value::Bool(false));
+    assert!(
+        model_dir.exists(),
+        "unregistering via DELETE /api/catalog/item must preserve physical cache dir"
+    );
 
-    // 4) DELETE /api/catalog/item rejects symlink escape with 400 and preserves external files
+    // 5) DELETE /api/catalog/item rejects symlink escape / delete_files=true with 400 and preserves external files
     #[cfg(unix)]
     {
         let del_symlink = client
@@ -336,10 +354,10 @@ async fn overview_voices_and_catalog_delete_preserve_exact_response_and_symlink_
         );
     }
 
-    // 5) DELETE /api/catalog/item rejects path traversal id with 400
+    // 6) DELETE /api/catalog/item rejects path traversal id with 400
     let del_traversal = client
         .delete(format!(
-            "{base}/api/catalog/item?node=mac_local&id=../../outside-secret&delete_files=true"
+            "{base}/api/catalog/item?node=mac_local&id=../../outside-secret"
         ))
         .bearer_auth(key)
         .send()
@@ -360,12 +378,24 @@ async fn bounded_runtime_timer_stays_responsive_during_cache_delete_and_overview
     let state = make_test_state(guard.path(), cfg.clone(), cfg_path);
     let _ = state.telemetry.collect_once().await;
 
-    let jitter_model_dir = seed_large_mlx_cache(
-        state.catalog.mac_mlx_cache_dir(),
-        "mlx-community/Jitter-Model",
-        3_000,
-    );
-    assert!(jitter_model_dir.exists());
+    state
+        .catalog
+        .upsert_custom(CustomModelEntry {
+            id: "mlx-community/Jitter-Model".to_string(),
+            name: "Jitter Model".to_string(),
+            node: "mac_local".to_string(),
+            modality: "llm".to_string(),
+            repo_or_url: "mlx-community/Jitter-Model".to_string(),
+            default_steps: None,
+            default_guidance: None,
+            added_at: "2026-01-01T00:00:00Z".to_string(),
+            source: None,
+            managed_path: None,
+            endpoint_url: None,
+            format: None,
+            quantization: None,
+        })
+        .unwrap();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -402,7 +432,7 @@ async fn bounded_runtime_timer_stays_responsive_during_cache_delete_and_overview
     let key = cfg.server.api_key.clone();
 
     let mut handles = Vec::new();
-    // Delete a 3,000-file MLX cache directory concurrently with overview + voice list requests
+    // Unregister a custom catalog entry concurrently with overview + voice list requests
     {
         let c = client.clone();
         let b = base.clone();
@@ -410,7 +440,7 @@ async fn bounded_runtime_timer_stays_responsive_during_cache_delete_and_overview
         handles.push(tokio::spawn(async move {
             let resp = c
                 .delete(format!(
-                    "{b}/api/catalog/item?node=mac_local&id=mlx-community/Jitter-Model&delete_files=true"
+                    "{b}/api/catalog/item?node=mac_local&id=mlx-community/Jitter-Model"
                 ))
                 .bearer_auth(&k)
                 .send()
@@ -418,7 +448,8 @@ async fn bounded_runtime_timer_stays_responsive_during_cache_delete_and_overview
                 .unwrap();
             assert_eq!(resp.status(), reqwest::StatusCode::OK);
             let body: Value = resp.json().await.unwrap();
-            assert_eq!(body["deleted_files"], Value::Bool(true));
+            assert_eq!(body["removed_custom"], Value::Bool(true));
+            assert_eq!(body["deleted_files"], Value::Bool(false));
         }));
     }
     for _ in 0..3 {
@@ -452,10 +483,6 @@ async fn bounded_runtime_timer_stays_responsive_during_cache_delete_and_overview
     timer.await.unwrap();
     server.abort();
 
-    assert!(
-        !jitter_model_dir.exists(),
-        "3,000-file synthetic MLX cache directory must be deleted"
-    );
     let max_lag_ms = max_lag_us.load(Ordering::Relaxed) as f64 / 1000.0;
     assert!(
         ticks.load(Ordering::Relaxed) >= 1,
