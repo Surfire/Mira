@@ -138,13 +138,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/nodes/{id}/probe", post(api_nodes::api_probe_saved_node))
         .route("/models", get(api_models::api_list_models))
+        .route("/models/default", post(api_models::api_set_default_model))
         .route("/models/{*id_action}", post(api_models::api_model_action))
         .route(
             "/llm/gpu-share",
             get(api_models::api_get_gpu_share).post(api_models::api_set_gpu_share),
         )
-        .route("/catalog", get(api_catalog::api_catalog))
+        .route(
+            "/catalog",
+            get(api_catalog::api_catalog).post(api_catalog::api_catalog_add),
+        )
         .route("/catalog/add", post(api_catalog::api_catalog_add))
+        .route("/catalog/import", post(api_catalog::api_catalog_import))
+        .route(
+            "/catalog/delete-plan",
+            post(api_catalog::api_catalog_delete_plan),
+        )
+        .route(
+            "/catalog/delete-execute",
+            post(api_catalog::api_catalog_delete_execute),
+        )
         .route(
             "/catalog/item",
             delete(api_catalog::api_catalog_delete_item),
@@ -352,10 +365,12 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         Arc::clone(&ledger),
         outputs_dir.clone(),
     );
-    let catalog = CatalogStore::new(
-        catalog::default_custom_models_path(),
-        catalog::default_mac_mlx_cache_dir(),
-    );
+    let custom_models_path = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("models.json"))
+        .unwrap_or_else(catalog::default_custom_models_path);
+    let catalog = CatalogStore::new(custom_models_path, catalog::default_mac_mlx_cache_dir());
 
     telemetry.spawn_background();
 
@@ -6502,6 +6517,7 @@ mod tests {
             max_memory: "52G".to_string(),
             extra_args: Vec::new(),
             weight_key: "/models/qwen4/model.safetensors".to_string(),
+            ..Default::default()
         };
         let mut specs = BTreeMap::new();
         specs.insert(spec.model_id.clone(), spec.clone());

@@ -1,20 +1,20 @@
 ---
 name: mira
 description: >-
-  Orchestrate local Apple Silicon LLM/VLM/TTS/ASR/Music models (Splash 1.8.2+ / 1.9.0 & MLX), ephemeral
+  Orchestrate local Apple Silicon LLM/VLM/TTS/ASR/Music models (Splash 1.9.0 / 1.9.1 & MLX), ephemeral
   remote SSH/WSL CUDA workflows, and elastic Colab GPU/VLM gateways through the Mira personal AI
   hub (http://127.0.0.1:8003).
 ---
 
 # Mira Agent Skill
 
-Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Music inference (`Splash 1.8.2+ / 1.9.0` + `MLX`), ephemeral remote SSH/WSL CUDA image/video/Python workflows, and explicit-only Colab GPU & VLM routing.
+Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Music inference (`Splash 1.9.0 / 1.9.1` + `MLX`), ephemeral remote SSH/WSL CUDA image/video/Python workflows, and explicit-only Colab GPU & VLM routing.
 
 **Always prefer the `mira` CLI or native `mira mcp` stdio server first** (progress and structured errors print to `stderr`; final artifact path or global `--json` prints to `stdout`). Global flags `--json`, `--host`, `--port`, and `--config` work before or after any subcommand, with semantic exit codes (`1` general/API, `2` usage/validation, `3` daemon unreachable, `4` auth failed). Fall back to direct HTTP calls on `http://127.0.0.1:8003` only for custom raw endpoints.
 
 ## Native MCP Server (`mira mcp`), Daemon & Diagnostics
 
-- **Native stdio MCP (2024-11-05, 14 multimodal tools)**: Exposes `mira_status`, `mira_models`, `mira_nodes`, `mira_chat`, `mira_enhance`, `mira_image`, `mira_characters`, `mira_video`, `mira_music`, `mira_tts`, `mira_asr`, `mira_colab_control`, `mira_run_workflow`, and `mira_jobs` directly to Claude Desktop, Cursor, Codex, or Antigravity:
+- **Native stdio MCP (2024-11-05, 17 multimodal tools)**: Exposes `mira_status`, `mira_models`, `mira_model_import`, `mira_model_delete_plan`, `mira_model_delete`, `mira_nodes`, `mira_chat`, `mira_enhance`, `mira_image`, `mira_characters`, `mira_video`, `mira_music`, `mira_tts`, `mira_asr`, `mira_colab_control`, `mira_run_workflow`, and `mira_jobs` directly to Claude Desktop, Cursor, Codex, or Antigravity:
   ```json
   {
     "mcpServers": {
@@ -43,8 +43,8 @@ Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Musi
   - Character-consistent multi-ref video: **`wsl/minimax-h3-ref2v`** (4-step Turbo, `<Picture 1..9>` + optional `--ref-audio <wav>`, **native 32 kHz stereo audio**, ~60–75s).
   - Custom community HuggingFace / ModelScope checkpoints and acceleration LoRAs are supported via `--model` and `--lora`.
 - **NEVER wake or route to Colab (`--node colab`, `--model colab/...`, or `mira colab wake`) unless the user explicitly asks for Colab.** Colab GPU capacity is often contended; always use WSL by default.
-- **LLM/VLM chat, Music (`MiniMax-Music3`), Voice Cloning TTS (`Qwen3-TTS`), and ASR (`Qwen3-ASR` + optional `Sherpa-ONNX SenseVoice` CPU streaming) default to local Apple Silicon Mac** (`Splash 1.8.2+ / 1.9.0` + `MLX`):
-  - Splash 1.8.2+ / 1.9.0 automatically pairs official `incoai/Qwen4-35B-A3B-DFlash2` (falling back to `RadixArk`), adapts `--kv-format nvfp4` (Qwen4-only), M5+ `--activations auto`, and high-RAM (`>=96 GB`) `--max-concurrent-requests 8` via hardware + `splash serve --help` probing (while keeping M1–M4, `<96 GB` Macs, and Splash 1.7.x on safe defaults, all overridable in `[llm]`), and supports live Energy Mode throttling (`mira gpu-share 100|75|50`). **Splash 1.9.0** additionally supports up to **64 concurrent requests** (`--max-concurrent-requests 1..=64`), `--decode-gap`, and inline `video_url` multimodal input.
+- **LLM/VLM chat, Music (`MiniMax-Music3`), Voice Cloning TTS (`Qwen3-TTS`), and ASR (`Qwen3-ASR` + optional `Sherpa-ONNX SenseVoice` CPU streaming) default to local Apple Silicon Mac** (`Splash 1.9.0 / 1.9.1` + `MLX`):
+  - Supports both **MLX** and **native GGUF v3** models (including **`Muse-Glimmer-1.5-30B`** official QAT `INT4-Q4_K` + `mmproj` + BF16 DFlash2 draft, community abliterated/quantized GGUF, and all Qwen/Flint/Inkling families). Splash 1.9.1 adapts `--kv-format nvfp4` (Qwen4-only), opt-in `--kv-format q4_gs32_zpf16` (Muse Glimmer + Splash 1.9.1+ only; default stays `int8`), M5+ `--activations auto`, adaptive `--max-memory`, up to **64 concurrent requests**, inline `image_url`/`video_url`, and live Energy Mode (`mira gpu-share 100|75|50`). Omitted `reasoning_effort` defaults to `"none"` on Qwen and `"low"` on Muse Glimmer 1.5 (`low`/`medium`/`high`/`xhigh`).
   - `[voice.asr]` supports optional zero-GPU-contention Phase B streaming (`streaming_backend = "auto" | "sherpa-onnx" | "qwen3-asr"`, `streaming_model_dir`, `streaming_threads = 1..=16`): when `sherpa-onnx` + SenseVoice-Small int8 are configured, `WS /v1/audio/transcriptions/stream` runs partials & finals on a dedicated CPU executor with cooperative session/epoch cancellation while batch `POST /v1/audio/transcriptions` stays on MLX `Qwen3-ASR`.
 
 ## One-Line Multimodal CLI (Preferred for Agents)
@@ -148,9 +148,9 @@ All `/v1/*` routes require `Authorization: Bearer <api_key>` (in `~/.config/mira
 mira --json status                                       # Live multi-node telemetry + model residency
 mira diagnose [--fix] [--network] [--json]               # Toolchain, API key, daemon, node readiness & self-healing
 mira daemon [install|uninstall|status|logs [-f]]         # Manage macOS LaunchAgent (local.mira.gateway)
-mira mcp                                                 # Native stdio MCP JSON-RPC 2.0 server (14 multimodal tools)
+mira mcp                                                 # Native stdio MCP JSON-RPC 2.0 server (17 multimodal tools)
 mira completions <zsh|bash|fish>                         # Lightweight shell completions
-mira chat ["<prompt>"|-] [--model ...] [--image FILE]    # Local Splash or Colab LLM/VLM chat (supports piped stdin)
+mira chat ["<prompt>"|-] [--model ...] [--image FILE] [--reasoning-effort low|medium|high|xhigh|none] # Local Splash or Colab LLM/VLM chat (supports piped stdin)
 mira gpu-share [50..100] [--json]                        # Show or set live Splash Energy Mode GPU share percent
 mira char [list|show|save|anchor|delete]                 # Manage local character profiles & 1024x1024 head anchors
 mira image "<prompt>" [--char ID] [--pose-ref FILE] [-o] # Generate or edit an image (SSE progress stream)
@@ -160,7 +160,7 @@ mira tts ["<text>"|-] [--voice ...] [--style ...] [-o]   # Local Qwen3-TTS voice
 mira asr <file> [--srt] [-o OUT]                         # Local Qwen3-ASR audio/video transcription
 mira jobs [list|get|wait|cancel|fetch]                   # Manage async media/workflow jobs & recover artifacts
 mira nodes [list|probe <id>]                             # List or probe compute nodes
-mira models [list|add|delete]                            # Unified model catalog CRUD & background pulls
+mira models [list|add|import|delete-plan|delete|default] # Unified model catalog CRUD, in-place import & safe two-phase delete
 mira colab [status|wake|stop|vlm <action>|prepare]       # Elastic Colab GPU, VLM & 0-CU cache sync
 mira enhance ["<prompt>"|-] [--modality image|video]     # Enrich image/video prompts via warm local LLM
 mira run --node wsl [--input FILE] my_pipeline.py        # Run PEP 723 CUDA workflow with live SSE logs
