@@ -525,7 +525,10 @@ def main() -> int:
         help="Launch a temporary isolated mira daemon on an ephemeral localhost port and tear it down on exit",
     )
     parser.add_argument("--bin", dest="mira_bin", default=None, help="Path to mira binary (used with --isolated)")
+    parser.add_argument("--studio", action="store_true", help="Also verify local Studio reconnect in WebKit (macOS, requires --isolated)")
     args = parser.parse_args()
+    if args.studio and (not args.isolated or sys.platform != "darwin"):
+        parser.error("--studio requires --isolated on macOS")
 
     if not args.isolated:
         if not args.token:
@@ -561,6 +564,10 @@ def main() -> int:
                 app.read()
                 studio.read()
             passed.append("SIGTERM(telemetry EOF)")
+        if args.studio:
+            script = Path(__file__).with_name("smoke-studio-reconnect.swift")
+            subprocess.run(["swift", script, mira_bin, cfg_path, base_url], env=env, check=True)
+            passed.append("Studio reconnect (WebKit)")
         print(f"CONTROL-PLANE SMOKE PASSED [isolated:{port}] ({len(passed)} checks): " + ", ".join(passed))
         return 0
     finally:

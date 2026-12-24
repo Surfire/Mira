@@ -662,6 +662,7 @@ async function retryTelemetry() {
     // A new gateway process issues a new HttpOnly session on the Studio entry route.
     try {
       const response = await fetch("/", {
+        method: "HEAD", // Renew without downloading the entire Studio document.
         mode: "same-origin",
         credentials: "same-origin",
         redirect: "error",
