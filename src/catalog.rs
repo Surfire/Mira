@@ -1707,11 +1707,11 @@ fn build_mac_delete_context(
     jobs: &JobRegistry,
     cfg: &MiraConfig,
     id: &str,
-    extra_managed_path: Option<&str>,
+    custom: Option<&CustomModelEntry>,
     loaded_models: HashSet<String>,
 ) -> crate::model_assets::MacDeleteContext {
     let mut extra_roots = vec![store.mac_mlx_cache_dir().to_path_buf()];
-    if let Some(managed) = extra_managed_path {
+    if let Some(managed) = custom.and_then(|entry| entry.managed_path.as_deref()) {
         let mp = PathBuf::from(managed);
         if let Some(parent) = mp.parent()
             && let Ok(c) = fs::canonicalize(parent)
@@ -1731,6 +1731,7 @@ fn build_mac_delete_context(
         .collect();
     crate::model_assets::MacDeleteContext {
         authorized_roots: arbiter.authorized_roots(&extra_roots),
+        imported_in_place: custom.is_some_and(|entry| entry.source.as_deref() == Some("imported")),
         data_dir: expand_tilde(&cfg.storage.data_dir),
         default_model: arbiter.default_model_cached(),
         pinned_models: arbiter.pinned_models().into_iter().collect(),
@@ -2733,7 +2734,7 @@ pub async fn build_catalog_delete_plan(
                 jobs,
                 cfg,
                 &id,
-                extra_managed,
+                custom_match,
                 loaded_models,
             );
             let id_clone = id.clone();
@@ -2946,7 +2947,7 @@ pub async fn execute_catalog_delete_plan(
             jobs,
             cfg,
             &clean_id,
-            extra_managed,
+            custom_match,
             loaded_models,
         );
         let expected_token = req.plan_token.trim().to_string();

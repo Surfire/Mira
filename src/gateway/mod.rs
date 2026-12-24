@@ -4796,6 +4796,7 @@ mod tests {
             crate::router::RouteModality::Video,
             Some("wsl_cuda"),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4813,6 +4814,7 @@ mod tests {
             &state,
             crate::router::RouteModality::Video,
             Some("wsl_cuda"),
+            None,
             None,
         )
         .await
