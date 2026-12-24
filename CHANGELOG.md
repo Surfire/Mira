@@ -4,6 +4,15 @@
 
 ---
 
+## v0.3.2
+
+- 网关重启后，已打开的本机 Studio 自动恢复实时连接，保留当前视图和草稿，无需手动重载页面。连接恢复不会重发原请求。
+- 手动轮换 API 密钥后请更新显式配置的凭据，远端会话失效后请重新登录。从旧版升级前先保存草稿，切换后重新打开工作台。
+- Open local Studio pages reconnect automatically after a gateway restart. The current view and draft stay in place, and reconnecting does not replay the original request.
+- Update credentials after manual API key rotation or sign in again when a remote session expires. Save drafts before upgrading from an older version, then reopen Studio.
+
+---
+
 ## v0.3.1
 
 - 修复 Mira.app 和 Studio 保持实时订阅时，网关重启可能一直等不到旧连接结束的问题。收到停止信号后，网关会结束被动订阅，已有 HTTP 请求可继续完成，随后清理引擎并写回账本。

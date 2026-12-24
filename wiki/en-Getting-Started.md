@@ -2,7 +2,7 @@
 
 # Installation & Quick Start
 
-This guide covers **Mira v0.3.1** on Apple Silicon macOS.
+This guide covers **Mira v0.3.2** on Apple Silicon macOS.
 
 ---
 
@@ -44,7 +44,7 @@ Ideal for terminal-first workflows or headless API serving:
 ```sh
 git clone https://github.com/Surfire/Mira.git
 cd Mira
-git switch --detach v0.3.1
+git switch --detach v0.3.2
 cargo build --release --locked
 # Optional: build native SwiftUI MenuBar app & WidgetKit bundle
 MIRA_EMBED_DAEMON=1 bash scripts/build-macos-app.sh
@@ -87,7 +87,13 @@ Open `Mira.app` and start the gateway from the menu-bar workbench. With a DMG in
 
 To add a widget, right-click the desktop, choose **Edit Widgets**, and search for **Mira**. Widgets read a local telemetry snapshot.
 
+### Reconnect Local Studio After a Gateway Restart
+
+Leave the local Studio page open. When the gateway becomes available again, Studio reconnects automatically and keeps the current view and draft in place. Reconnecting does not replay the original request. If a restart interrupted an operation, check the conversation or job history before resubmitting. If a remote session expires, follow the prompt to sign in again.
+
 ### Upgrade an Existing Installation
+
+Save drafts from the old Studio page before upgrading. Reopen Studio after switching versions to load the new page.
 
 1. Let active requests and jobs finish and quit Mira.app. Stop a foreground gateway in its terminal. For a background service, identify the service label, executable, and listening process before stopping it. Confirm the port is free.
 2. Replace the app or CLI through its original installation channel. Keep your `mira.toml`, model paths, and data directory. If you use `local.mira.gateway`, reinstall it with the new CLI using `mira daemon install --bin /Applications/Mira.app/Contents/Helpers/mira`. Keep the original label of a custom LaunchAgent and point it at the new executable.
