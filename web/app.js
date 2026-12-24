@@ -20,7 +20,7 @@ import {
 } from "./js/overview.js";
 import {
   bindChatEvents,
-  hasActiveStream,
+  hasPendingChatWork,
   setAttachedImage,
   renderSessionSelect,
   refreshChatLocale,
@@ -362,7 +362,7 @@ Object.assign(hooks, {
 });
 
 /* --- Expose Mira.app WKWebView Bridge Globals --- */
-window.__miraHasActiveStream = () => hasActiveStream();
+window.__miraHasActiveStream = hasPendingChatWork;
 window.__miraSwitchView = (tab) => switchView(tab);
 window.__miraOpenJob = (jobId) => openJobById(jobId);
 function normalizeDroppedItems(dataUrlOrList, defaultFilename) {

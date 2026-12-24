@@ -29,6 +29,12 @@ export function hasActiveStream() {
   return activeControllers.length > 0;
 }
 
+// The Mac app may discard a hidden WebView when this returns false.
+export function hasPendingChatWork() {
+  return hasActiveStream() || Boolean(draftSession?._saving) ||
+    state.chatSessions.some((session) => session._saving || session._saveError);
+}
+
 function makeSessionId() {
   return `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
