@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -24,8 +24,8 @@ use crate::catalog::{
 };
 use crate::config::{MiraConfig, NodeConfig, expand_tilde};
 use crate::gguf::{
-    extract_quant_from_filename, gguf_target_stem, is_draft_filename, is_other_companion_filename,
-    is_projector_filename, mmproj_precision_priority, weight_file_incomplete_reason,
+    check_weight_file, extract_quant_from_filename, gguf_target_stem, is_draft_filename,
+    is_other_companion_filename, is_projector_filename, mmproj_precision_priority,
 };
 use crate::jobs::{DownloadProgressUpdate, JobRegistry, JobTaskGuard};
 use crate::ledger::{JobRecord, Ledger};
@@ -84,6 +84,8 @@ pub struct DownloadPreviewFile {
     pub rfilename: String,
     pub size_bytes: Option<u64>,
     pub sha256: Option<String>,
+    #[serde(skip)]
+    git_blob: Option<String>,
     pub role: String, // "target" | "mmproj" | "draft" | "config" | "tokenizer" | "other"
     pub quant_tag: Option<String>,
     pub selected_default: bool,
@@ -131,6 +133,8 @@ pub struct DownloadExecuteRequest {
     pub default_guidance: Option<f32>,
     #[serde(default)]
     pub confirm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -593,17 +597,12 @@ fn is_valid_sha256_hex(s: &str) -> bool {
 }
 
 pub fn compute_file_sha256(path: &Path) -> Result<String> {
-    let mut file =
-        File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
+    std::io::copy(
+        &mut std::io::BufReader::with_capacity(1024 * 1024, file),
+        &mut hasher,
+    )?;
     Ok(format!("{:x}", hasher.finalize()))
 }
 
@@ -618,10 +617,21 @@ pub fn verify_file_complete(
     expected_sha256: Option<&str>,
     skip_hash: bool,
 ) -> Result<(), String> {
-    if !path.is_file() {
-        return Err("file missing".to_string());
-    }
-    if let Some(reason) = weight_file_incomplete_reason(path) {
+    verify_download_file(
+        path,
+        expected_size,
+        expected_sha256.filter(|_| !skip_hash),
+        false,
+    )
+}
+
+fn verify_download_file(
+    path: &Path,
+    expected_size: Option<u64>,
+    expected_hash: Option<&str>,
+    staged: bool,
+) -> Result<(), String> {
+    if let Some(reason) = check_weight_file(path, staged) {
         return Err(reason);
     }
     let meta = fs::metadata(path).map_err(|e| format!("cannot stat file: {e}"))?;
@@ -633,15 +643,19 @@ pub fn verify_file_complete(
             "size mismatch (expected {exp} bytes, got {actual_size} bytes)"
         ));
     }
-    if !skip_hash
-        && let Some(exp_hash) = expected_sha256
-        && is_valid_sha256_hex(exp_hash)
-    {
-        let actual_hash =
-            compute_file_sha256(path).map_err(|e| format!("sha256 verification error: {e}"))?;
+    if let Some(exp_hash) = expected_hash {
+        let actual_hash = if exp_hash.len() == 40 {
+            let mut file = File::open(path).map_err(|e| e.to_string())?;
+            let mut git = sha1::Sha1::new();
+            git.update(format!("blob {actual_size}\0"));
+            std::io::copy(&mut file, &mut git).map_err(|e| e.to_string())?;
+            format!("{:x}", git.finalize())
+        } else {
+            compute_file_sha256(path).map_err(|e| format!("sha256 verification error: {e}"))?
+        };
         if !actual_hash.eq_ignore_ascii_case(exp_hash) {
             return Err(format!(
-                "sha256 mismatch (expected {}, got {})",
+                "file digest mismatch (expected {}, got {})",
                 exp_hash.to_ascii_lowercase(),
                 actual_hash
             ));
@@ -659,7 +673,8 @@ fn check_preview_already_present(
         || fs::metadata(path)
             .map(|m| m.len() > PREVIEW_HASH_MAX_BYTES)
             .unwrap_or(false);
-    verify_file_complete(path, expected_size, expected_sha256, skip_hash).is_ok()
+    expected_sha256.is_some()
+        && verify_file_complete(path, expected_size, expected_sha256, skip_hash).is_ok()
 }
 
 /// Classify a repository file into `"target" | "mmproj" | "draft" | "config" | "tokenizer" | "other"`.
@@ -812,6 +827,7 @@ struct RawRemoteFile {
     rfilename: String,
     size_bytes: Option<u64>,
     sha256: Option<String>,
+    git_blob: Option<String>,
 }
 
 /// Apply role classification, quant extraction, smart multi-quant selection, and local presence check.
@@ -835,13 +851,14 @@ fn finalize_preview_files(
             check_preview_already_present(
                 &dir.join(&clean_name),
                 rf.size_bytes,
-                rf.sha256.as_deref(),
+                rf.sha256.as_deref().or(rf.git_blob.as_deref()),
             )
         });
         files.push(DownloadPreviewFile {
             rfilename: clean_name,
             size_bytes: rf.size_bytes,
             sha256: rf.sha256,
+            git_blob: rf.git_blob,
             role,
             quant_tag,
             selected_default: false,
@@ -1022,7 +1039,7 @@ async fn fetch_hf_metadata(
                         let Some(rfilename) = s.get("rfilename").and_then(|v| v.as_str()) else {
                             continue;
                         };
-                        let lfs = s.get("lfs");
+                        let lfs = s.get("lfs").filter(|value| !value.is_null());
                         let size_bytes = lfs
                             .and_then(|l| l.get("size"))
                             .and_then(|v| v.as_u64())
@@ -1033,8 +1050,19 @@ async fn fetch_hf_metadata(
                             .or_else(|| s.get("sha256").and_then(|v| v.as_str()))
                             .filter(|h| is_valid_sha256_hex(h))
                             .map(|h| h.to_ascii_lowercase());
+                        // LFS blob IDs identify the pointer, not the downloaded bytes.
+                        let git_blob = s
+                            .get("blobId")
+                            .and_then(|v| v.as_str())
+                            .filter(|h| {
+                                lfs.is_none()
+                                    && h.len() == 40
+                                    && h.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                            .map(str::to_ascii_lowercase);
                         files.push(RawRemoteFile {
                             rfilename: rfilename.to_string(),
+                            git_blob,
                             size_bytes,
                             sha256,
                         });
@@ -1152,6 +1180,7 @@ async fn fetch_modelscope_metadata(
                 .map(|h| h.to_ascii_lowercase());
             files.push(RawRemoteFile {
                 rfilename: path.to_string(),
+                git_blob: None,
                 size_bytes,
                 sha256,
             });
@@ -1235,6 +1264,7 @@ async fn fetch_url_head_metadata(
         has_auto_map: false,
         files: vec![RawRemoteFile {
             rfilename: fname,
+            git_blob: None,
             size_bytes,
             sha256,
         }],
@@ -1624,7 +1654,23 @@ struct PlannedDownloadFile {
     dest_path: PathBuf,
     urls: Vec<String>,
     expected_size: Option<u64>,
-    expected_sha256: Option<String>,
+    expected_hash: Option<String>,
+}
+
+impl PlannedDownloadFile {
+    // The URLs include the source repo and resolved revision. Never mix HTTP's
+    // contiguous prefix with aria2's potentially sparse pieces.
+    fn partial_identity(&self, rayburst: bool) -> Result<String> {
+        let key = serde_json::to_vec(&(
+            &self.source,
+            &self.urls,
+            &self.rfilename,
+            self.expected_size,
+            &self.expected_hash,
+            rayburst,
+        ))?;
+        Ok(format!("{:x}", Sha256::digest(key)))
+    }
 }
 
 fn build_file_urls(
@@ -1775,7 +1821,26 @@ pub async fn start_unified_download_with_runtime(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let identities: Vec<_> = files
+        .iter()
+        .map(|f| (&f.rfilename, f.size_bytes, &f.sha256, &f.git_blob))
+        .collect();
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(
+            &preview.source,
+            &repo_or_url,
+            &preview.revision,
+            identities,
+        ))?)
+    );
+    if req.manifest_digest.as_ref().is_some_and(|d| d != &digest) {
+        return Err(anyhow!(
+            "download manifest changed since the previous attempt; preview again"
+        ));
+    }
     let req = DownloadExecuteRequest {
+        manifest_digest: Some(digest),
         node,
         repo_or_url,
         modality: Some(modality),
@@ -1824,46 +1889,46 @@ async fn start_mac_local_download(
             &meta.rfilename,
             &runtime.preview,
         );
+        if urls.is_empty() {
+            return Err(anyhow!("no download source for '{}'", meta.rfilename));
+        }
         planned.push(PlannedDownloadFile {
             source: req.source.clone().expect("resolved source"),
             dest_path: target_dir.join(&meta.rfilename),
             rfilename: meta.rfilename,
             urls,
             expected_size: meta.size_bytes,
-            expected_sha256: meta.sha256,
+            expected_hash: meta.sha256.or(meta.git_blob),
         });
     }
 
-    // Idempotent pre-check on disk (SEEK_HOLE + expected size + SHA256 when available)
-    let planned_for_check = planned.clone();
+    // A matching name and size cannot prove that an existing file is ours.
     let (reused_files, pending_files, reused_bytes): (Vec<String>, Vec<PlannedDownloadFile>, u64) =
         tokio::task::spawn_blocking(move || {
             let mut reused = Vec::new();
             let mut pending = Vec::new();
             let mut reused_bytes = 0u64;
-            for item in planned_for_check {
-                if verify_file_complete(
-                    &item.dest_path,
-                    item.expected_size,
-                    item.expected_sha256.as_deref(),
-                    false,
-                )
-                .is_ok()
-                {
-                    reused_bytes = reused_bytes.saturating_add(
-                        item.expected_size
-                            .or_else(|| fs::metadata(&item.dest_path).ok().map(|m| m.len()))
-                            .unwrap_or(0),
-                    );
-                    reused.push(item.rfilename);
-                } else {
+            for item in planned {
+                if !item.dest_path.try_exists()? && !item.dest_path.is_symlink()
+                    && !item.dest_path.with_added_extension("aria2").try_exists()? {
                     pending.push(item);
+                    continue;
                 }
+                if item.expected_hash.is_none() || verify_file_complete(
+                    &item.dest_path, item.expected_size, item.expected_hash.as_deref(), false,
+                ).is_err() {
+                    return Err(anyhow!(
+                        "cannot verify existing '{}'; choose a different target_subdir to keep the original",
+                        item.rfilename
+                    ));
+                }
+                reused_bytes = reused_bytes.saturating_add(fs::metadata(&item.dest_path)?.len());
+                reused.push(item.rfilename);
             }
-            (reused, pending, reused_bytes)
+            Ok((reused, pending, reused_bytes))
         })
         .await
-        .context("idempotent verification task failed")?;
+        .context("idempotent verification task failed")??;
 
     if pending_files.is_empty() {
         register_completed_mac_download(&catalog, &arbiter, &req, &target_dir).await;
@@ -2081,7 +2146,7 @@ async fn run_mac_download_batch(
     let mut completed_paths: Vec<String> = Vec::with_capacity(pending_files.len());
     let total_files = pending_files.len();
 
-    for (idx, file) in pending_files.into_iter().enumerate() {
+    for (idx, mut file) in pending_files.into_iter().enumerate() {
         if *cancel_rx.borrow() {
             return Ok(BatchOutcome::Cancelled);
         }
@@ -2100,6 +2165,56 @@ async fn run_mac_download_batch(
             ),
         );
 
+        let final_path = file.dest_path.clone();
+        file.dest_path = final_path.with_added_extension("part");
+        let marker = file.dest_path.with_added_extension("mira");
+        let control = file.dest_path.with_added_extension("aria2");
+        if file.dest_path.is_symlink() || marker.is_symlink() || control.is_symlink() {
+            return Err(anyhow!(
+                "refusing symlink at partial download for '{}'",
+                file.rfilename
+            ));
+        }
+        let identity = file.partial_identity(rayburst.is_some())?;
+        let saved = if marker.try_exists()? {
+            let text = fs::read_to_string(&marker)?;
+            if !is_valid_sha256_hex(&text) {
+                return Err(anyhow!(
+                    "unrecognized download marker for '{}'",
+                    file.rfilename
+                ));
+            }
+            Some(text)
+        } else {
+            None
+        };
+        if file.expected_hash.is_none() || saved.as_ref() != Some(&identity) {
+            if control.try_exists()? {
+                let Some(rb) = &rayburst else {
+                    return Err(anyhow!(
+                        "check the existing Rayburst download for '{}'",
+                        file.rfilename
+                    ));
+                };
+                if rb
+                    .has_active_or_waiting_task_for_path(&file.dest_path)
+                    .await?
+                {
+                    return Err(anyhow!(
+                        "Rayburst is already downloading '{}'",
+                        file.rfilename
+                    ));
+                }
+                fs::remove_file(&control)?;
+            }
+            if file.dest_path.try_exists()? {
+                fs::remove_file(&file.dest_path)?;
+            }
+            if saved.is_some() {
+                fs::remove_file(&marker)?;
+            }
+            File::create_new(&marker)?.write_all(identity.as_bytes())?;
+        }
         let file_outcome = if let Some(ref rb) = rayburst {
             download_file_via_rayburst(
                 job_id,
@@ -2145,9 +2260,9 @@ async fn run_mac_download_batch(
                 );
                 let dest_verify = file.dest_path.clone();
                 let exp_size = file.expected_size;
-                let exp_sha = file.expected_sha256.clone();
+                let expected_hash = file.expected_hash;
                 let verify_res = tokio::task::spawn_blocking(move || {
-                    verify_file_complete(&dest_verify, exp_size, exp_sha.as_deref(), false)
+                    verify_download_file(&dest_verify, exp_size, expected_hash.as_deref(), true)
                 })
                 .await
                 .context("file verification task panicked")?;
@@ -2155,13 +2270,25 @@ async fn run_mac_download_batch(
                     return Ok(BatchOutcome::Cancelled);
                 }
                 if let Err(reason) = verify_res {
+                    // A complete but corrupt prefix cannot be used on the next retry.
+                    let _ = fs::remove_file(&marker);
                     return Err(anyhow!(
                         "integrity verification failed for '{}': {reason}",
                         file.rfilename
                     ));
                 }
+                // Publish only verified data. hard_link, unlike rename, never replaces
+                // an existing file if a user installed it while this transfer ran.
+                fs::hard_link(&file.dest_path, &final_path).with_context(|| {
+                    format!(
+                        "cannot install '{}' without overwriting an existing file",
+                        file.rfilename
+                    )
+                })?;
+                fs::remove_file(&file.dest_path)?;
+                let _ = fs::remove_file(marker);
                 completed_prior_bytes = completed_prior_bytes.saturating_add(actual_bytes);
-                completed_paths.push(file.dest_path.to_string_lossy().into_owned());
+                completed_paths.push(final_path.to_string_lossy().into_owned());
                 jobs.push_log(job_id, format!("[mira-dl] verified {}", file.rfilename));
             }
         }
@@ -2196,7 +2323,13 @@ async fn download_file_via_rayburst(
         .and_then(|s| s.to_str())
         .ok_or_else(|| anyhow!("invalid output filename for {}", file.rfilename))?;
 
-    let gid = rb.add_uri(&file.urls, dir, out_name).await?;
+    // Multiple mirrors may only contribute pieces when we can verify their content.
+    let urls = if file.expected_hash.is_some() {
+        &file.urls[..]
+    } else {
+        &file.urls[..1]
+    };
+    let gid = rb.add_uri(urls, dir, out_name).await?;
     jobs.push_log(
         job_id,
         format!("[mira-dl] Rayburst queued gid={gid} -> {out_name}"),
@@ -2339,7 +2472,7 @@ async fn download_file_via_http(
         .build()
         .context("failed to build native HTTP download client")?;
 
-    let part_path = PathBuf::from(format!("{}.part", file.dest_path.to_string_lossy()));
+    let part_path = &file.dest_path;
 
     let mut url_idx = 0usize;
     loop {
@@ -2351,18 +2484,12 @@ async fn download_file_via_http(
             .get(url_idx)
             .ok_or_else(|| anyhow!("all download URLs failed for '{}'", file.rfilename))?;
 
-        let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-        if let Some(exp) = file.expected_size
-            && existing_len == exp
-            && exp > 0
-        {
-            fs::rename(&part_path, &file.dest_path).with_context(|| {
-                format!(
-                    "failed to move completed partial file {} -> {}",
-                    part_path.display(),
-                    file.dest_path.display()
-                )
-            })?;
+        let existing_len = if file.expected_hash.is_some() {
+            fs::metadata(part_path).map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        if existing_len > 0 && file.expected_size == Some(existing_len) {
             return Ok(FileTransferOutcome::Finished(existing_len));
         }
 
@@ -2392,65 +2519,64 @@ async fn download_file_via_http(
         };
 
         let status = resp.status();
-        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-            if let Some(exp) = file.expected_size
-                && existing_len == exp
-            {
-                fs::rename(&part_path, &file.dest_path)?;
-                return Ok(FileTransferOutcome::Finished(existing_len));
-            }
-            // Stale oversized .part file: restart cleanly from byte 0
-            let _ = fs::remove_file(&part_path);
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 {
+            fs::remove_file(part_path)?;
             continue;
         }
-        if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
-            if url_idx + 1 < file.urls.len() {
+        let (start_offset, resp_total) = match status {
+            reqwest::StatusCode::OK => (0, resp.content_length().or(file.expected_size)),
+            reqwest::StatusCode::PARTIAL_CONTENT if existing_len > 0 => {
+                let total = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|value| {
+                        let (range, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+                        let (start, end) = range.split_once('-')?;
+                        let total = total.parse::<u64>().ok()?;
+                        (start.parse::<u64>().ok()? == existing_len
+                            && end.parse::<u64>().ok()?.checked_add(1)? == total
+                            && total > existing_len
+                            && resp
+                                .content_length()
+                                .is_none_or(|len| len == total - existing_len))
+                        .then_some(total)
+                    })
+                    .context("invalid Content-Range for requested download offset")?;
+                (existing_len, Some(total))
+            }
+            _ if url_idx + 1 < file.urls.len() => {
                 url_idx += 1;
                 continue;
             }
+            _ => {
+                return Err(anyhow!(
+                    "HTTP download for '{}' returned unexpected status {status}",
+                    file.rfilename
+                ));
+            }
+        };
+        if let (Some(actual), Some(expected)) = (resp_total, file.expected_size)
+            && actual != expected
+        {
             return Err(anyhow!(
-                "HTTP download for '{}' returned status {status}",
+                "download size changed since preview for '{}'",
                 file.rfilename
             ));
         }
-
-        let is_partial = status == reqwest::StatusCode::PARTIAL_CONTENT;
-        let start_offset = if is_partial { existing_len } else { 0 };
-        let resp_total = resp
-            .headers()
-            .get(reqwest::header::CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|cr| cr.rsplit('/').next())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .or_else(|| {
-                resp.content_length()
-                    .map(|cl| start_offset.saturating_add(cl))
-            })
-            .or(file.expected_size)
-            .unwrap_or(0);
-
+        let resp_total = resp_total.unwrap_or(0);
         if *total_expected_bytes < completed_prior_bytes.saturating_add(resp_total) {
             *total_expected_bytes = completed_prior_bytes.saturating_add(resp_total);
         }
 
-        let mut out_file = if is_partial {
-            let mut f = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&part_path)
-                .await
-                .with_context(|| format!("failed to open {} for resume", part_path.display()))?;
-            f.flush().await?;
-            f
-        } else {
-            tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&part_path)
-                .await
-                .with_context(|| format!("failed to create {}", part_path.display()))?
-        };
+        let mut out_file = tokio::fs::OpenOptions::new()
+            .create(start_offset == 0)
+            .write(true)
+            .truncate(start_offset == 0)
+            .append(start_offset > 0)
+            .open(part_path)
+            .await
+            .with_context(|| format!("failed to open {}", part_path.display()))?;
 
         let mut written = start_offset;
         let mut window_bytes: u64 = 0;
@@ -2475,6 +2601,9 @@ async fn download_file_via_http(
                 chunk_opt = stream.next() => {
                     match chunk_opt {
                         Some(Ok(chunk)) => {
+                            if resp_total > 0 && written.saturating_add(chunk.len() as u64) > resp_total {
+                                return Err(anyhow!("response exceeds the expected size for '{}'", file.rfilename));
+                            }
                             out_file.write_all(&chunk).await.with_context(|| {
                                 format!("write failed for {}", part_path.display())
                             })?;
@@ -2551,13 +2680,12 @@ async fn download_file_via_http(
         }
 
         drop(out_file);
-        fs::rename(&part_path, &file.dest_path).with_context(|| {
-            format!(
-                "failed to finalize downloaded file {} -> {}",
-                part_path.display(),
-                file.dest_path.display()
-            )
-        })?;
+        if resp_total > 0 && written != resp_total {
+            return Err(anyhow!(
+                "downloaded byte count does not match the response for '{}'",
+                file.rfilename
+            ));
+        }
         return Ok(FileTransferOutcome::Finished(written));
     }
 }
@@ -3157,6 +3285,8 @@ mod tests {
         let dest = target_dir.join("Tiny-Q4_K_M.gguf");
         fs::write(&dest, &payload).unwrap();
 
+        let config = target_dir.join("config.json");
+        fs::write(&config, b"{}\n").unwrap();
         let expected_sha_srv = expected_sha.clone();
         let payload_len = payload.len() as u64;
         let download_hits = Arc::new(AtomicUsize::new(0));
@@ -3172,7 +3302,8 @@ mod tests {
                             "id": "acme/Tiny-GGUF",
                             "sha": "rev001",
                             "siblings": [
-                                { "rfilename": "Tiny-Q4_K_M.gguf", "lfs": { "size": payload_len, "sha256": sha } }
+                                { "rfilename": "Tiny-Q4_K_M.gguf", "lfs": { "size": payload_len, "sha256": sha } },
+                                { "rfilename": "config.json", "size": 3, "blobId": "0967ef424bce6791893e9a57bb952f80fd536e93" }
                             ]
                         }))
                     }
@@ -3264,7 +3395,33 @@ mod tests {
         assert_eq!(entry.default_steps, Some(12));
         assert_eq!(entry.default_guidance, Some(2.5));
         assert!(res.job_id.is_none());
-        assert_eq!(res.files_reused, vec!["Tiny-Q4_K_M.gguf"]);
+        assert_eq!(res.files_reused, vec!["Tiny-Q4_K_M.gguf", "config.json"]);
+        fs::write(&config, b"[]\n").unwrap();
+        let changed = start_unified_download_with_runtime(
+            DownloadExecuteRequest {
+                node: "mac_local".into(),
+                repo_or_url: "acme/Tiny-GGUF".into(),
+                source: Some("hf".into()),
+                confirm: true,
+                ..Default::default()
+            },
+            cfg.clone(),
+            runtime.clone(),
+            Arc::clone(&catalog),
+            Arc::clone(&arbiter),
+            Arc::clone(&wsl),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            changed
+                .to_string()
+                .contains("cannot verify existing 'config.json'")
+        );
+        assert_eq!(fs::read(&config).unwrap(), b"[]\n");
+        assert!(jobs.list_summaries().is_empty());
         assert_eq!(download_hits.load(Ordering::SeqCst), 0);
 
         // 2) Replace file with a sparse preallocated file of the EXACT same logical size!
@@ -3735,7 +3892,7 @@ mod tests {
             dest_path: dir.join("file"),
             urls: vec![format!("http://{addr}/file")],
             expected_size: Some(LEN as u64),
-            expected_sha256: None,
+            expected_hash: Some(format!("{:x}", Sha256::digest(vec![7u8; LEN]))),
         };
         let jobs = JobRegistry::new();
         let mut cancel = jobs.create_job(
@@ -3799,7 +3956,7 @@ mod tests {
         if let Some(client) = rayburst {
             assert!(
                 !client
-                    .has_active_or_waiting_task_for_path(&dir.join("file"))
+                    .has_active_or_waiting_task_for_path(&dir.join("file.part"))
                     .await
                     .unwrap()
             );
@@ -3830,16 +3987,22 @@ mod tests {
         let part_path = target_dir.join("Fallback-Q4_K_M.gguf.part");
         fs::write(&part_path, &full_payload[..65536]).unwrap();
 
-        let saw_range_header = Arc::new(AtomicBool::new(false));
+        let changed = Arc::new(AtomicBool::new(false));
+        let manifest_changed = Arc::clone(&changed);
+        let saw_range_header = Arc::new(AtomicUsize::new(0));
         let range_flag = Arc::clone(&saw_range_header);
         let payload_srv = full_payload.clone();
         let sha_srv = full_sha.clone();
 
         let mock_hf = Router::new()
             .route(
-                "/api/models/acme/Fallback-GGUF",
+                "/api/models/acme/{*repo}",
                 get(move || {
-                    let sha = sha_srv.clone();
+                    let sha = if manifest_changed.load(Ordering::SeqCst) {
+                        "1".repeat(64)
+                    } else {
+                        sha_srv.clone()
+                    };
                     async move {
                         axum::Json(serde_json::json!({
                             "id": "acme/Fallback-GGUF",
@@ -3857,6 +4020,7 @@ mod tests {
                     let data = payload_srv.clone();
                     let flag = Arc::clone(&range_flag);
                     async move {
+                        assert!(!headers.contains_key("authorization"));
                         if let Some(r) = headers.get("range").and_then(|v| v.to_str().ok())
                             && let Some(start_str) = r
                                 .strip_prefix("bytes=")
@@ -3864,12 +4028,12 @@ mod tests {
                             && let Ok(start) = start_str.parse::<usize>()
                             && start < data.len()
                         {
-                            flag.store(true, Ordering::SeqCst);
+                            let reported = if flag.fetch_add(1, Ordering::SeqCst) == 0 {0} else {start};
                             let slice = data[start..].to_vec();
                             let total = data.len();
                             return Response::builder()
                                 .status(StatusCode::PARTIAL_CONTENT)
-                                .header("content-range", format!("bytes {start}-{}/{total}", total - 1))
+                                .header("content-range", format!("bytes {reported}-{}/{total}", total - 1))
                                 .header("content-length", slice.len().to_string())
                                 .body(Body::from(slice))
                                 .unwrap();
@@ -3900,7 +4064,7 @@ mod tests {
             preview: PreviewConfig {
                 hf_endpoints: vec![format!("http://{addr}")],
                 modelscope_base: format!("http://{addr}"),
-                hf_token: None,
+                hf_token: Some(RedactedSecret::new("test-only")),
                 timeout: Duration::from_secs(5),
                 allow_http_urls: true,
                 no_proxy: true,
@@ -3915,24 +4079,107 @@ mod tests {
         let ledger = Ledger::open(dir.join("mira.db")).unwrap();
         let wsl = make_test_wsl(&cfg, &arbiter, &jobs, &ledger);
 
-        let started = start_unified_download_with_runtime(
-            DownloadExecuteRequest {
-                node: "mac_local".to_string(),
-                repo_or_url: "acme/Fallback-GGUF".to_string(),
-                source: Some("hf".to_string()),
-                confirm: true,
-                ..Default::default()
-            },
-            cfg.clone(),
-            runtime,
-            Arc::clone(&catalog),
-            Arc::clone(&arbiter),
-            Arc::clone(&wsl),
-            Arc::clone(&jobs),
-            Arc::clone(&ledger),
-        )
+        let staged = PlannedDownloadFile {
+            source: "hf".into(),
+            rfilename: "Fallback-Q4_K_M.gguf".into(),
+            dest_path: part_path.clone(),
+            urls: vec![format!(
+                "http://{addr}/acme/Fallback-GGUF/resolve/rev-http-1/Fallback-Q4_K_M.gguf"
+            )],
+            expected_size: Some(full_len),
+            expected_hash: Some(full_sha),
+        };
+        // A different URL or a missing digest invalidates a same-size partial.
+        let marker = part_path.with_added_extension("mira");
+        for (job_id, hash) in [
+            ("changed", staged.expected_hash.clone()),
+            ("unverified", None),
+        ] {
+            let mut new_file = staged.clone();
+            new_file.dest_path = target_dir.join(job_id);
+            new_file.expected_hash = hash;
+            let part = new_file.dest_path.with_added_extension("part");
+            fs::write(&part, vec![0u8; full_len as usize]).unwrap();
+            let mut previous = new_file.clone();
+            if job_id == "changed" {
+                previous.urls = vec!["https://previous.invalid/file".into()];
+            }
+            fs::write(
+                part.with_added_extension("mira"),
+                previous.partial_identity(false).unwrap(),
+            )
+            .unwrap();
+            let isolated = JobRegistry::new();
+            let mut cancel = isolated.create_job(
+                job_id.into(),
+                "download".into(),
+                "mac_local".into(),
+                "test".into(),
+            );
+            let result = run_mac_download_batch(
+                job_id,
+                &target_dir,
+                vec![new_file],
+                0,
+                full_len,
+                None,
+                &runtime,
+                &isolated,
+                &mut cancel,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, BatchOutcome::Completed(_)));
+            assert_eq!(fs::read(target_dir.join(job_id)).unwrap(), full_payload);
+        }
+        assert_eq!(saw_range_header.load(Ordering::SeqCst), 0);
+        fs::write(&marker, staged.partial_identity(false).unwrap()).unwrap();
+        let start = |req| {
+            start_unified_download_with_runtime(
+                req,
+                cfg.clone(),
+                runtime.clone(),
+                Arc::clone(&catalog),
+                Arc::clone(&arbiter),
+                Arc::clone(&wsl),
+                Arc::clone(&jobs),
+                Arc::clone(&ledger),
+            )
+        };
+        let first = start(DownloadExecuteRequest {
+            node: "mac_local".to_string(),
+            repo_or_url: "acme/Fallback-GGUF".to_string(),
+            source: Some("hf".to_string()),
+            confirm: true,
+            ..Default::default()
+        })
         .await
         .unwrap();
+        let failed_id = first.job_id.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !crate::jobs::is_terminal_status(&jobs.get(&failed_id).unwrap().status) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let failed = jobs.get(&failed_id).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.error.unwrap().contains("Content-Range"));
+        assert_eq!(fs::read(&part_path).unwrap(), &full_payload[..65536]);
+        let retry: DownloadExecuteRequest =
+            serde_json::from_value(jobs.get_retry_spec(&failed_id).unwrap()).unwrap();
+        changed.store(true, Ordering::SeqCst);
+        assert!(
+            start(retry.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("manifest changed")
+        );
+        assert_eq!(jobs.list_summaries().len(), 1);
+        changed.store(false, Ordering::SeqCst);
+        let started = start(retry).await.unwrap();
         assert_eq!(started.backend.as_deref(), Some("http"));
         let job_id = started.job_id.unwrap();
 
@@ -3947,10 +4194,8 @@ mod tests {
         let done = jobs.get(&job_id).unwrap();
         assert_eq!(done.status, "succeeded", "error: {:?}", done.error);
         assert_eq!(done.phase.as_deref(), Some("installed"));
-        assert!(
-            saw_range_header.load(Ordering::SeqCst),
-            "native HTTP fallback must send Range header to resume .part file"
-        );
+        assert_eq!(saw_range_header.load(Ordering::SeqCst), 2);
+        assert!(!marker.exists());
         let final_file = target_dir.join("Fallback-Q4_K_M.gguf");
         assert!(final_file.is_file());
         assert!(!part_path.exists());
