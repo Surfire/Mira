@@ -1945,6 +1945,7 @@ input[type="file"]::file-selector-button {
 }
 .msg-error-banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -1958,6 +1959,7 @@ input[type="file"]::file-selector-button {
   line-height: 1.45;
 }
 .msg-error-text {
+  flex: 1 1 180px;
   min-width: 0;
   word-break: break-word;
 }
@@ -2586,7 +2588,7 @@ th { font-size: 11px; color: var(--text-tertiary); font-weight: 600; }
 .node-meta-k { font-size: 10.5px; color: var(--text-tertiary); }
 .node-meta-v { color: var(--text-primary); font-weight: 500; word-break: break-word; overflow-wrap: anywhere; }
 .node-meta-tokens { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
-.meta-token { white-space: nowrap; display: inline-block; }
+.meta-token { min-width: 0; }
 .meta-sep { color: var(--text-tertiary); }
 .colab-workbench-foot { justify-content: flex-end; padding-top: 2px; }
 .cap-row { display: flex; gap: 6px; flex-wrap: wrap; }

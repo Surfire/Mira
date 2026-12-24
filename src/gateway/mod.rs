@@ -19,10 +19,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware;
 use axum::routing::{delete, get, patch, post, put};
+use axum::{Extension, Router};
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 use uuid::Uuid;
 
@@ -125,6 +126,13 @@ impl AppState {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    build_router_with_shutdown(state, CancellationToken::new())
+}
+
+fn build_router_with_shutdown(
+    state: Arc<AppState>,
+    stop_subscriptions: CancellationToken,
+) -> Router {
     let api_router = Router::new()
         .route("/overview", get(api_system::api_overview))
         .route("/overview/charts", get(api_system::api_overview_charts))
@@ -219,7 +227,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/jobs/{id}",
             get(api_media::api_get_job).delete(api_media::api_delete_job),
         )
-        .route("/jobs/{id}/events", get(api_media::api_job_events))
+        .route(
+            "/jobs/{id}/events",
+            get(api_media::api_job_events).layer(Extension(stop_subscriptions.clone())),
+        )
         .route("/jobs/{id}/cancel", post(api_media::api_cancel_job))
         .route("/jobs/{id}/fetch", post(api_media::api_fetch_job))
         .route("/gallery", get(api_media::api_gallery))
@@ -257,7 +268,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/wsl/cache",
             get(api_nodes::api_wsl_cache).post(api_nodes::api_wsl_cache_prune),
         )
-        .route("/telemetry/stream", get(api_system::api_telemetry_stream))
+        .route(
+            "/telemetry/stream",
+            get(api_system::api_telemetry_stream).layer(Extension(stop_subscriptions)),
+        )
         .route("/ledger/summary", get(api_system::api_ledger_summary))
         .route(
             "/chats",
@@ -373,6 +387,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result<()> {
+    // Claim the port before Ledger::open reconciles interrupted jobs on restart.
+    let addr = format!("{}:{}", cfg.server.host, cfg.server.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
     cfg.ensure_storage_dirs()?;
     let outputs_dir = expand_tilde(&cfg.storage.outputs_dir);
     let ledger = Ledger::open(expand_tilde(&cfg.storage.ledger_db))?;
@@ -480,9 +497,8 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         priority_gate: Arc::new(priority_gate::InteractivePriorityGate::new()),
     });
 
-    let app = build_router(state);
-    let addr = format!("{}:{}", cfg.server.host, cfg.server.port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let stop_subscriptions = CancellationToken::new();
+    let app = build_router_with_shutdown(state, stop_subscriptions.clone());
     let (specs, _) = arbiter.current_specs();
     info!(
         bind = %addr,
@@ -492,20 +508,20 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         "Mira server ready"
     );
 
-    let shutdown_arbiter = Arc::clone(&arbiter);
-    let shutdown_voice = Arc::clone(&voice);
-    let shutdown_mac_mlx = Arc::clone(&mac_mlx);
-    let shutdown_ledger = Arc::clone(&ledger);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             wait_for_shutdown_signal().await;
             info!("shutting down Mira daemon cleanly");
-            shutdown_mac_mlx.shutdown().await;
-            shutdown_voice.shutdown().await;
-            shutdown_arbiter.shutdown_managed_children().await;
-            shutdown_ledger.shutdown().await;
+            // Passive SSE subscriptions have no natural EOF for Axum to drain.
+            stop_subscriptions.cancel();
         })
         .await?;
+
+    // Keep engines and the ledger available until in-flight HTTP requests finish.
+    mac_mlx.shutdown().await;
+    voice.shutdown().await;
+    arbiter.shutdown_managed_children().await;
+    ledger.shutdown().await;
     Ok(())
 }
 
@@ -558,6 +574,42 @@ mod tests {
     use super::*;
     use crate::config::NodeConfig;
     use crate::nodes::{KIND_COLAB_GATE, MAC_LOCAL_ID};
+
+    #[tokio::test]
+    async fn occupied_port_preserves_running_job_in_live_ledger() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let dir = std::env::temp_dir().join(format!("mira-bind-{}", Uuid::new_v4()));
+        let mut cfg = MiraConfig::default();
+        cfg.server.host = addr.ip().to_string();
+        cfg.server.port = addr.port();
+        cfg.storage.data_dir = dir.display().to_string();
+        cfg.storage.outputs_dir = dir.join("outputs").display().to_string();
+        cfg.storage.voices_dir = dir.join("voices").display().to_string();
+        cfg.storage.characters_dir = dir.join("characters").display().to_string();
+        cfg.storage.ledger_db = dir.join("mira.db").display().to_string();
+        cfg.llm.models_root = dir.join("models").display().to_string();
+        cfg.llm.hf_cache = dir.join("hf").display().to_string();
+
+        let ledger = Ledger::open(&cfg.storage.ledger_db)?;
+        let job = serde_json::from_value(serde_json::json!({
+            "id": "live", "modality": "image", "node": MAC_LOCAL_ID, "model": "test",
+            "status": "running", "created_at": Utc::now().to_rfc3339()
+        }))?;
+        ledger.record_job_commit(job).await?;
+
+        let err = run_server(cfg, dir.join("mira.toml")).await.unwrap_err();
+        let job = ledger.get_job("live")?.unwrap();
+        drop(ledger);
+        std::fs::remove_dir_all(dir)?;
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        assert_eq!(job.status, "running");
+        assert!(job.finished_at.is_none() && job.error.is_none());
+        Ok(())
+    }
 
     pub(super) fn make_test_state(
         dir: &StdPath,
@@ -2433,7 +2485,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, build_router(state)).await;
+            // Exercise the real multipart handlers without allocating a 160 MiB upload.
+            let limited = Router::new()
+                .route("/asr", post(api_media::api_voice_transcribe))
+                .route("/style/{id}", post(api_media::api_upsert_voice_style))
+                .layer(DefaultBodyLimit::max(128))
+                .with_state(state.clone());
+            let _ = axum::serve(listener, build_router(state).merge(limited)).await;
         });
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -2465,6 +2523,24 @@ mod tests {
             StatusCode::PAYLOAD_TOO_LARGE,
             "media route must allow >16MB up to 160MB"
         );
+
+        for path in ["asr", "style/sample"] {
+            let body = format!(
+                "--clip\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\n\r\n{}\r\n--clip--\r\n",
+                "a".repeat(256)
+            );
+            let resp = client
+                .post(format!("{base}/{path}"))
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=clip")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            let err = resp.json::<serde_json::Value>().await.unwrap();
+            assert_eq!(err["error"]["code"], "payload_too_large");
+            assert_eq!(err["error"]["retryable"], false);
+        }
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -4560,6 +4636,10 @@ mod tests {
         assert_eq!(fetch1_resp.status(), StatusCode::OK);
         let fetch1_json: serde_json::Value = fetch1_resp.json().await.unwrap();
         assert_eq!(fetch1_json["status"], "succeeded");
+        assert_eq!(fetch1_json["modality"], "image");
+        assert_eq!(fetch1_json["node"], "colab");
+        assert_eq!(fetch1_json["model"], db_rec.model);
+        assert_eq!(fetch1_json["created_at"], db_rec.created_at);
         assert_eq!(fetch1_json["delivery_state"], "local");
         assert_eq!(
             fetch1_json["artifact_path"],
@@ -4777,6 +4857,7 @@ mod tests {
             crate::router::RouteModality::Video,
             Some("wsl_cuda"),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4794,6 +4875,7 @@ mod tests {
             &state,
             crate::router::RouteModality::Video,
             Some("wsl_cuda"),
+            None,
             None,
         )
         .await
@@ -5254,8 +5336,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
+        let stop_subscriptions = CancellationToken::new();
+        let app = build_router_with_shutdown(state, stop_subscriptions.clone());
         let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, build_router(state)).await;
+            let _ = axum::serve(listener, app).await;
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
@@ -5592,6 +5676,23 @@ mod tests {
             );
             assert_eq!(items[0]["job_id"].as_str(), Some("job-evicted-ok"));
         }
+
+        // Shutting down the subscription must neither wait for nor cancel the live job.
+        let mut events = client
+            .get(format!("{base}/api/jobs/vid-act-1/events"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(events.chunk().await.unwrap().is_some());
+        stop_subscriptions.cancel();
+        tokio::time::timeout(Duration::from_secs(2), events.bytes())
+            .await
+            .expect("job subscription must reach EOF on shutdown")
+            .unwrap();
+        assert_eq!(jobs_ref.get("vid-act-1").unwrap().status, "running");
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -6643,23 +6744,40 @@ mod tests {
         cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
         cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
 
+        cfg.llm.splash_bin = dir.join("no-splash").to_string_lossy().into_owned();
+        let status = Arc::new(parking_lot::Mutex::new(serde_json::json!({
+            "ready": true, "gpu_share": {"percent": 75}
+        })));
+        let status_srv = Arc::clone(&status);
+        let status_post = Arc::clone(&status);
         // Mock Splash 1.8.2 backend accepting strictly {"percent": N}
         let splash_seen = Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
         let splash_seen_srv = Arc::clone(&splash_seen);
-        let splash_app = Router::new().route(
-            "/v1/gpu-share",
-            post(move |Json(body): Json<serde_json::Value>| {
-                let log = Arc::clone(&splash_seen_srv);
-                async move {
-                    log.lock().push(body.clone());
-                    let pct = body.get("percent").and_then(|v| v.as_u64()).unwrap_or(0);
-                    (
-                        StatusCode::OK,
-                        Json(serde_json::json!({ "gpu_share": { "percent": pct } })),
-                    )
-                }
-            }),
-        );
+        let splash_app = Router::new()
+            .route(
+                "/status",
+                get(move || {
+                    let body = status_srv.lock().clone();
+                    async move { Json(body) }
+                }),
+            )
+            .route(
+                "/v1/gpu-share",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let log = Arc::clone(&splash_seen_srv);
+                    let status = Arc::clone(&status_post);
+                    async move {
+                        log.lock().push(body.clone());
+                        // The observed value can change without matching the accepted target.
+                        status.lock()["gpu_share"]["percent"] = serde_json::json!(60);
+                        let pct = body.get("percent").and_then(|v| v.as_u64()).unwrap_or(0);
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({ "gpu_share": { "percent": pct } })),
+                        )
+                    }
+                }),
+            );
         let splash_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let splash_port = splash_listener.local_addr().unwrap().port();
         let splash_srv = tokio::spawn(async move {
@@ -6727,6 +6845,29 @@ mod tests {
             assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "body={bad_body}");
         }
 
+        let read = async |path: &str| {
+            client
+                .get(format!("{base}{path}"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+        // A running engine can have a different share from Mira's target.
+        let before = read("/api/models").await;
+        assert_eq!(before["gpu_share"], 100);
+        assert_eq!(before["effective_gpu_share"], 75);
+        assert_eq!(before["gpu_share_mixed"], false);
+        assert_eq!(before["models"][0]["effective_gpu_share"], 75);
+        assert_eq!(read("/api/llm/gpu-share").await["effective_gpu_share"], 75);
+        assert_eq!(state_ref.telemetry.collection_count(), 1);
+        assert!(splash_seen.lock().is_empty());
+
         // 3) Valid POST applies live to mock Splash, updates in-memory config, and persists to TOML.
         let ok_resp = client
             .post(format!("{base}/api/llm/gpu-share"))
@@ -6752,28 +6893,80 @@ mod tests {
         );
         assert_eq!(state_ref.cfg_snapshot().llm.gpu_share, Some(65));
 
-        // 4) GET /api/llm/gpu-share and GET /api/models both reflect 65; mira.toml persisted 65.
-        let get_json: serde_json::Value = client
-            .get(format!("{base}/api/llm/gpu-share"))
-            .bearer_auth(&cfg.server.api_key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(get_json, serde_json::json!({ "ok": true, "gpu_share": 65 }));
+        for path in ["/api/llm/gpu-share", "/api/models"] {
+            let after = read(path).await;
+            assert_eq!(after["gpu_share"], 65);
+            assert_eq!(after["effective_gpu_share"], 60);
+            assert_eq!(after["gpu_share_mixed"], false);
+        }
+        assert_eq!(state_ref.telemetry.collection_count(), 2);
 
-        let models_json: serde_json::Value = client
-            .get(format!("{base}/api/models"))
-            .bearer_auth(&cfg.server.api_key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(models_json["gpu_share"], 65);
+        for bad in [
+            serde_json::json!({"ready": false, "gpu_share": {"percent": 75}}),
+            serde_json::json!({"ready": true}),
+            serde_json::json!({"ready": true, "gpu_share": {"percent": 49}}),
+            serde_json::json!({"ready": true, "gpu_share": {"percent": 101}}),
+            serde_json::json!({"ready": true, "gpu_share": {"percent": 331}}),
+            serde_json::json!({"ready": true, "gpu_share": {"percent": 75.5}}),
+            serde_json::json!({"ready": true, "gpu_share": {"percent": "75"}}),
+        ] {
+            *status.lock() = bad;
+            let unavailable = read("/api/llm/gpu-share?refresh=true").await;
+            assert_eq!(
+                unavailable.get("effective_gpu_share"),
+                Some(&serde_json::Value::Null)
+            );
+            assert_eq!(unavailable["gpu_share_mixed"], false);
+        }
+
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = ModelSpec {
+            model_id: "test/other".into(),
+            port: other.local_addr().unwrap().port(),
+            ..spec.clone()
+        };
+        let other_srv = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/status",
+                get(|| async {
+                    Json(serde_json::json!({"ready": true, "gpu_share": {"percent": 50}}))
+                }),
+            );
+            let _ = axum::serve(other, app).await;
+        });
+        state_ref.arbiter.set_test_catalog(
+            BTreeMap::from([
+                (spec.model_id.clone(), spec.clone()),
+                (second.model_id.clone(), second.clone()),
+            ]),
+            vec![spec.model_id, second.model_id],
+        );
+        // An invalid reading is not a conflicting observation.
+        let partial = read("/api/models?refresh=true").await;
+        assert_eq!(partial["effective_gpu_share"], 50);
+        assert_eq!(partial["gpu_share_mixed"], false);
+        assert_eq!(
+            partial["models"][0].get("effective_gpu_share"),
+            Some(&serde_json::Value::Null)
+        );
+        *status.lock() = serde_json::json!({"ready": true, "gpu_share": {"percent": 100}});
+        let mixed = read("/api/models?refresh=true").await;
+        assert_eq!(mixed["models"][0]["effective_gpu_share"], 100);
+        assert_eq!(mixed["models"][1]["effective_gpu_share"], 50);
+        for view in [mixed, read("/api/llm/gpu-share").await] {
+            assert_eq!(view["gpu_share"], 65);
+            assert_eq!(view["gpu_share_mixed"], true);
+            assert_eq!(
+                view.get("effective_gpu_share"),
+                Some(&serde_json::Value::Null)
+            );
+        }
+        status.lock()["gpu_share"]["percent"] = serde_json::json!(50);
+        let unified = read("/api/llm/gpu-share?refresh=true").await;
+        assert_eq!(unified["effective_gpu_share"], 50);
+        assert_eq!(unified["gpu_share_mixed"], false);
+        assert_eq!(splash_seen.lock().len(), 1);
+        other_srv.abort();
 
         let reloaded = MiraConfig::load_or_default(&cfg_path).unwrap();
         assert_eq!(reloaded.llm.gpu_share, Some(65));

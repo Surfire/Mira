@@ -15,9 +15,26 @@ impl ColabClient {
         &self,
     ) -> Result<(String, tokio::sync::OwnedRwLockReadGuard<()>)> {
         let (active_id, _) = self.resolve_node(None)?;
-        let lease = self.gpu_lease_for(&active_id).read_owned().await;
-        self.ensure_vlm_ready().await?;
+        let (_, lease) = self.acquire_vlm_lease_for(&active_id).await?;
         Ok((active_id, lease))
+    }
+
+    pub(crate) async fn acquire_vlm_lease_for(
+        &self,
+        expected_id: &str,
+    ) -> Result<(String, tokio::sync::OwnedRwLockReadGuard<()>)> {
+        let lease = self.gpu_lease_for(expected_id).read_owned().await;
+        // The active gate can change while the lease is queued. Verify before any I/O
+        // and use the same endpoint for readiness and the evaluation request.
+        let (active_id, node_cfg) = self.resolve_node(None)?;
+        if !active_id.eq_ignore_ascii_case(expected_id) {
+            return Err(anyhow!(
+                "Colab VLM requires the primary gate; expected '{expected_id}', found '{active_id}'"
+            ));
+        }
+        let base = Self::base_url_from_node(&node_cfg);
+        self.ensure_vlm_ready_on(active_id, node_cfg).await?;
+        Ok((base, lease))
     }
 
     /// Zero-I/O lookup for `GET /v1/models`. Whenever the Colab gate node is enabled,
@@ -134,6 +151,14 @@ impl ColabClient {
     /// Serialized by `wake_lock` so concurrent requests share a single cold boot + VLM load.
     pub async fn ensure_vlm_ready(&self) -> Result<()> {
         let (active_id, node_cfg) = self.resolve_node(None)?;
+        self.ensure_vlm_ready_on(active_id, node_cfg).await
+    }
+
+    async fn ensure_vlm_ready_on(
+        &self,
+        active_id: String,
+        node_cfg: crate::config::NodeConfig,
+    ) -> Result<()> {
         let base = Self::base_url_from_node(&node_cfg);
         let state_dir = Self::state_dir_for_node(&node_cfg);
         let is_ready = |data: &serde_json::Value| -> bool {

@@ -1,7 +1,7 @@
 import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, getLoadState, beginLoad } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson, isActiveJobStatus, authHeaders, safeUrl, buildAudioDownloadUrl, watchJobEvents } from "./api.js";
-import { renderLoadNotice } from "./errors.js";
+import { renderLoadNotice, submissionError } from "./errors.js";
 import { openModal, closeModal, isModalOpen, showToast } from "./modal.js";
 import { renderMusicStage } from "./music.js";
 import { findNodeRecord, getNodeReadiness, watchCatalogJob } from "./models_nodes.js";
@@ -858,6 +858,8 @@ export async function retryFetchJob(jobId) {
     const mod = String(updated?.modality || "").toLowerCase();
     if (["image", "video", "music"].includes(mod)) {
       await refreshGallery(mod);
+    } else if (mod === "workflow" && state.activeView === "models") {
+      await hooks.refreshWorkflows();
     }
     hooks.markOverviewDirty();
     if (isModalOpen("job-detail-modal") && state.currentJobDetailId === jobId) {
@@ -1201,7 +1203,7 @@ async function enhancePrompt(modality) {
     metaEl.textContent = [shortChat, sec].filter(Boolean).join(" · ");
     metaEl.classList.toggle("hidden", !metaEl.textContent);
   } catch (err) {
-    metaEl.textContent = err.message;
+    metaEl.textContent = submissionError(err);
     metaEl.classList.remove("hidden");
     metaEl.classList.add("is-error");
   } finally {
@@ -1373,7 +1375,7 @@ async function runImageGen() {
     );
   } catch (err) {
     $("btn-img-gen").disabled = false;
-    showToast({ message: err.message, type: "error" });
+    showToast({ message: submissionError(err), type: "error" });
   }
 }
 
@@ -1464,7 +1466,7 @@ async function runVideoGen() {
     );
   } catch (err) {
     $("btn-vid-gen").disabled = false;
-    showToast({ message: err.message, type: "error" });
+    showToast({ message: submissionError(err), type: "error" });
   }
 }
 

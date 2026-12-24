@@ -35,7 +35,7 @@ done
 
 VERSION="${MIRA_VERSION:-$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' "$ROOT/Cargo.toml" 2>/dev/null || true)}"
 if [[ -z "$VERSION" ]]; then
-  VERSION="0.2.3"
+  VERSION="0.3.1"
 fi
 
 compute_bundle_version() {
@@ -132,6 +132,12 @@ if [[ "$EMBED_DAEMON" != "0" && -x "$DAEMON_BIN" ]]; then
 fi
 
 ditto "$WIDGET_APPEX" "$APP_DIR/Contents/PlugIns/MiraWidgets.appex"
+
+if [[ -n "${MIRA_BUILD_APP_DIR:-}" ]]; then
+  # Remove Mach-O debug maps only from the staged copies, before signing.
+  xcrun strip -S -no_code_signature_warning "$APP_DIR/Contents/MacOS/Mira" \
+    "$APP_DIR/Contents/PlugIns/MiraWidgets.appex/Contents/MacOS/MiraWidgets"
+fi
 
 if [[ ! -f "$BRAND_DIR/Mira.icns" ]]; then
   echo "error: missing app icon at $BRAND_DIR/Mira.icns" >&2

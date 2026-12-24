@@ -157,6 +157,7 @@ function renderAboutModal() {
     const buildTime = cleanVal(info.build_time);
     const parts = [];
     if (commit) parts.push(`commit ${commit.slice(0, 8)}`);
+    if (info.git_dirty === true) parts.push(t("about.git_dirty", "源码有本地修改"));
     if (webHash) parts.push(`web ${webHash.slice(0, 8)}`);
     fpEl.textContent = parts.join(" · ");
     fpEl.title = buildTime ? `${t("about.build_time", "构建时间")}: ${buildTime}` : "";
@@ -281,6 +282,9 @@ async function retryResource(resource) {
       break;
     case "charts":
       await refreshOverviewCharts();
+      break;
+    case "nodes":
+      await refreshNodes();
       break;
     case "models":
       await Promise.all([refreshModels(), refreshCatalog(false)]);
@@ -574,8 +578,8 @@ onLocaleChange(() => {
     renderWorkflowsTable();
   }
   if (state.catalog.length) renderCustomStudioChips();
+  if (getLoadState("nodes").error || getLoadState("nodes").hasValue) renderComputeNodes();
   if (state.nodes.length) {
-    renderComputeNodes();
     syncStudioNodeSelects();
   } else {
     syncStudioCapabilities();

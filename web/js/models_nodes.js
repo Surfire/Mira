@@ -1,11 +1,11 @@
 import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, applyModelSnapshot, getLoadState, beginLoad } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson, safeUrl, watchJobEvents } from "./api.js";
-import { renderLoadNotice } from "./errors.js";
+import { renderLoadNotice, submissionError } from "./errors.js";
 import { openModal, closeModal, showToast, confirmDialog } from "./modal.js";
 
 let pendingSelectRefresh = false;
-let currentGpuShare = 100;
+let gpuShare = { target: 100, actual: null, mixed: false };
 let gpuShareBusy = false;
 let catalogModalityFilter = "all";
 let catalogStateFilter = "all";
@@ -71,6 +71,14 @@ function evalSuiteLabel(run) {
 }
 
 function syncCompareSelectedButton() {
+  const toggle = $("catalog-select-all");
+  if (toggle) {
+    const rows = document.querySelectorAll("#models-tbody input[data-select-model-id]");
+    const checked = Array.from(rows).filter((cb) => cb.checked).length;
+    toggle.disabled = !rows.length;
+    toggle.checked = checked > 0 && checked === rows.length;
+    toggle.indeterminate = checked > 0 && checked < rows.length;
+  }
   const btn = $("btn-compare-selected");
   if (!btn) return;
   const count = selectedCompareModels.size;
@@ -117,17 +125,18 @@ function normalizeGpuShare(raw) {
   return Math.max(50, Math.min(100, Math.round(n)));
 }
 
-function activeEnergyPreset(share) {
-  const v = normalizeGpuShare(share);
-  if (v >= 88) return 100;
-  if (v >= 63) return 75;
-  return 50;
-}
-
-function syncGpuSharePills(share = currentGpuShare) {
+function syncGpuSharePills() {
   const group = $("mac-energy-pills");
   if (!group) return;
-  const preset = activeEnergyPreset(share);
+  const { target, actual, mixed } = gpuShare;
+  const preset = mixed ? null : actual;
+  const hint = $("mac-energy-hint");
+  if (hint) {
+    if (mixed) hint.textContent = t("catalog.energy_mixed", { target });
+    else if (actual != null && actual !== target) hint.textContent = t("catalog.energy_live", { actual, target });
+    else if (actual == null || ![50, 75, 100].includes(actual)) hint.textContent = t("catalog.energy_target", { target });
+    else hint.textContent = t("catalog.energy_hint");
+  }
   group.querySelectorAll("button[data-gpu-share]").forEach((btn) => {
     const val = Number(btn.dataset.gpuShare);
     const active = val === preset;
@@ -583,7 +592,7 @@ function buildModelRowCells(m, splashById) {
   const isSplash = Boolean(splash) || (nMeta.filterKey === "mac_local" && m.source === "discovered" && m.modality === "chat");
   const status = normalizeStatusKey(splash ? splash.state : m.runtime_state || m.status || "stopped");
   const isPinned = splash ? Boolean(splash.pinned) : Boolean(m.pinned);
-  const isDefault = Boolean(m.is_default || splash?.is_default);
+  const isDefault = Boolean(splash?.is_default ?? m.is_default);
   const displayName = m.name || m.id || m.repo_or_url || "--";
   const repoLine = m.repo_or_url && m.repo_or_url !== displayName ? m.repo_or_url : "";
 
@@ -789,12 +798,14 @@ export function renderModelsTable({ patchOnly = false } = {}) {
 
   const filter = state.catalogFilter || "all";
   const empty = !items.length;
+  tbody.closest("table")?.tHead?.classList.toggle("hidden", empty);
   $("catalog-filter-pills")?.classList.toggle("hidden", empty);
   $("catalog-search-bar")?.classList.toggle("hidden", empty);
   $("btn-refresh-models")?.classList.toggle("hidden", empty);
   $("wsl-cache-inline")?.classList.toggle("hidden", empty || filter !== "wsl_cuda" || !hasEnabledRemoteSshNode());
   $("mac-energy-inline")?.classList.toggle("hidden", empty || (filter !== "all" && filter !== "mac_local"));
   syncCatalogToolbarButtons();
+  syncGpuSharePills();
 
   // Skip offscreen table rebuild if patchOnly and Models view isn't visible
   if (patchOnly && state.activeView !== "models") return;
@@ -837,6 +848,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
         </div>
       </td></tr>`;
     }
+    syncCompareSelectedButton();
     return;
   }
 
@@ -854,6 +866,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
           tr.dataset.rowHash = nextHtml;
         }
       }
+      syncCompareSelectedButton();
       return;
     }
   }
@@ -864,6 +877,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
       return `<tr data-mid="${escapeAttr(m.id)}" data-node="${escapeAttr(m.node || "mac_local")}">${cells}</tr>`;
     })
     .join("");
+  syncCompareSelectedButton();
 }
 
 export function renderCustomStudioChips() {
@@ -954,8 +968,13 @@ export async function refreshModels({ force = false } = {}) {
     if (!Array.isArray(data?.models)) throw new Error("Invalid model list");
     if (!finish()) return false;
     applyModelSnapshot(data.models, data.sampled_at);
-    currentGpuShare = normalizeGpuShare(data.gpu_share ?? 100);
-    syncGpuSharePills(currentGpuShare);
+    if (!gpuShareBusy) {
+      gpuShare = {
+        target: normalizeGpuShare(data.gpu_share),
+        actual: "effective_gpu_share" in data ? data.effective_gpu_share : normalizeGpuShare(data.gpu_share),
+        mixed: data.gpu_share_mixed === true,
+      };
+    }
     populateModelSelects();
     renderModelsTable();
     hooks.syncOverviewOnboarding?.();
@@ -1007,6 +1026,16 @@ export async function refreshCatalog(refreshWsl = false) {
     if (!Array.isArray(data?.models)) throw new Error("Invalid model catalog");
     if (!finish()) return;
     state.catalog = data.models;
+    if (selectedCompareModels.size) {
+      const present = new Set();
+      for (const m of data.models) {
+        present.add(evalKey(m.node, m.id));
+        if (m.repo_or_url) present.add(evalKey(m.node, m.repo_or_url));
+      }
+      for (const key of selectedCompareModels.keys()) {
+        if (!present.has(key)) selectedCompareModels.delete(key);
+      }
+    }
     state.catalogSummary = data.summary || null;
     state.catalogLoaded = true;
     renderModelsTable();
@@ -1508,7 +1537,13 @@ function renderDeletePlanBody() {
   }
 
   if (activeDeleteTarget.error) {
-    bodyEl.innerHTML = `<div class="detail-alert is-danger">${escapeHtml(activeDeleteTarget.error)}</div>`;
+    const err = activeDeleteTarget.error;
+    const stale = err.status === 409 && Array.isArray(err.data?.block_reasons) && err.data.block_reasons.includes("stale_plan_token");
+    bodyEl.innerHTML = `<div role="alert" tabindex="-1" class="detail-alert is-danger">${escapeHtml(stale ? t("catalog.delete_stale") : err.message)}</div>
+      <button type="button" class="btn-soft">${escapeHtml(t("catalog.delete_preview_again"))}</button>`;
+    const preview = bodyEl.querySelector("button");
+    preview.addEventListener("click", fetchDeletePlan);
+    bodyEl.querySelector("[role=alert]").focus();
     if (confirmBtn) confirmBtn.disabled = true;
     return;
   }
@@ -1573,34 +1608,30 @@ async function fetchDeletePlan() {
   if (!activeDeleteTarget) return;
   const deleteFiles = Boolean($("delete-plan-files")?.checked);
   const permEl = $("delete-plan-permanent");
-  if (permEl) {
-    permEl.disabled = !deleteFiles;
-    if (!deleteFiles) permEl.checked = false;
-  }
-  const permanent = deleteFiles && Boolean(permEl?.checked);
+  permEl.disabled = !deleteFiles;
+  if (!deleteFiles) permEl.checked = false;
+  const permanent = permEl.checked;
 
-  activeDeleteTarget.loading = true;
-  activeDeleteTarget.error = null;
-  activeDeleteTarget.plan = null;
+  const { node, id } = activeDeleteTarget.request;
+  const request = { node, id, delete_files: deleteFiles, permanent };
+  // Changing options or reopening creates a new preview. Late replies cannot replace it.
+  const target = { request, loading: true };
+  activeDeleteTarget = target;
   renderDeletePlanBody();
-
   try {
-    const plan = await apiJson("/api/catalog/delete-plan", {
+    target.plan = await apiJson("/api/catalog/delete-plan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        node: activeDeleteTarget.node,
-        id: activeDeleteTarget.id,
-        delete_files: deleteFiles,
-        permanent,
-      }),
+      body: JSON.stringify(request),
     });
-    activeDeleteTarget.plan = plan;
   } catch (err) {
-    activeDeleteTarget.error = err?.message || String(err);
+    target.error = err;
   } finally {
-    activeDeleteTarget.loading = false;
-    renderDeletePlanBody();
+    target.loading = false;
+    if (activeDeleteTarget === target) {
+      renderDeletePlanBody();
+      if (target.plan && document.activeElement === document.body) $("delete-plan-files").focus();
+    }
   }
 }
 
@@ -1610,51 +1641,34 @@ async function openDeletePlanModal(node, id) {
   const defaultDeleteFiles = Boolean(
     m?.can_delete_files === true || m?.source === "cached" || (Array.isArray(m?.assets) && m.assets.length > 0)
   );
-  activeDeleteTarget = {
-    node,
-    id,
-    name: m?.name || id,
-    plan: null,
-    loading: true,
-    error: null,
-  };
-  if ($("delete-plan-subtitle")) {
-    $("delete-plan-subtitle").textContent = `${activeDeleteTarget.name} (${id}) · ${nMeta.label}`;
-  }
-  if ($("delete-plan-files")) $("delete-plan-files").checked = defaultDeleteFiles;
-  if ($("delete-plan-permanent")) {
-    $("delete-plan-permanent").checked = false;
-    $("delete-plan-permanent").disabled = !defaultDeleteFiles;
-  }
-  openModal("delete-plan-modal");
+  activeDeleteTarget = { request: { node, id } };
+  $("delete-plan-subtitle").textContent = `${m?.name || id} (${id}) · ${nMeta.label}`;
+  $("btn-delete-plan-confirm").textContent = t("catalog.delete_confirm_btn");
+  $("delete-plan-files").disabled = false;
+  $("delete-plan-files").checked = defaultDeleteFiles;
+  $("delete-plan-permanent").checked = false;
+  openModal("delete-plan-modal", { onClose: () => { activeDeleteTarget = null; } });
   await fetchDeletePlan();
 }
 
 async function executeDeletePlan() {
-  if (!activeDeleteTarget?.plan || activeDeleteTarget.plan.blocked || !activeDeleteTarget.plan.plan_token) return;
+  const target = activeDeleteTarget;
+  if (!target?.plan?.plan_token || target.plan.blocked) return;
   const btn = $("btn-delete-plan-confirm");
-  const orig = btn?.textContent || "";
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = t("catalog.delete_executing", "正在执行...");
-  }
-  const deleteFiles = Boolean($("delete-plan-files")?.checked);
-  const permanent = deleteFiles && Boolean($("delete-plan-permanent")?.checked);
+  const plan = target.plan;
+  target.plan = null;
+  btn.disabled = true;
+  btn.textContent = t("catalog.delete_executing", "正在执行...");
+  $("delete-plan-files").disabled = true;
+  $("delete-plan-permanent").disabled = true;
   try {
     const res = await apiJson("/api/catalog/delete-execute", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        plan_token: activeDeleteTarget.plan.plan_token,
-        node: activeDeleteTarget.node,
-        id: activeDeleteTarget.id,
-        delete_files: deleteFiles,
-        permanent,
-        confirm: true,
-      }),
+      body: JSON.stringify({ ...target.request, plan_token: plan.plan_token, confirm: true }),
     });
-    closeModal("delete-plan-modal");
-    if (activeDetailTarget && activeDetailTarget.id === activeDeleteTarget.id && activeDetailTarget.node === activeDeleteTarget.node) {
+    if (activeDeleteTarget === target) closeModal("delete-plan-modal");
+    if (activeDetailTarget?.id === target.request.id && activeDetailTarget.node === target.request.node) {
       closeModal("model-detail-modal");
     }
     const deletedCount = Array.isArray(res?.deleted_files) ? res.deleted_files.length : 0;
@@ -1665,12 +1679,15 @@ async function executeDeletePlan() {
     });
     await rescanModels();
   } catch (err) {
-    showToast({ message: err?.message || String(err), type: "error" });
-    await fetchDeletePlan();
-  } finally {
-    if (btn) {
-      btn.textContent = orig;
+    if (activeDeleteTarget !== target) {
+      showToast({ message: err.message, type: "error" });
+      return;
     }
+    $("delete-plan-files").disabled = false;
+    $("delete-plan-permanent").disabled = !target.request.delete_files;
+    btn.textContent = t("catalog.delete_confirm_btn");
+    target.error = err;
+    renderDeletePlanBody();
   }
 }
 
@@ -2600,11 +2617,12 @@ async function refreshColabWorkbench() {
 }
 
 export async function refreshNodes() {
-  const grid = $("compute-nodes-grid");
-  if (!grid) return;
+  const finish = beginLoad("nodes");
   try {
     const data = await apiJson("/api/nodes");
-    state.nodes = data.nodes || [];
+    if (!Array.isArray(data?.nodes)) throw new Error("Invalid node list");
+    if (!finish()) return;
+    state.nodes = data.nodes;
     const hasColab = state.nodes.some((n) => canonicalNodeKind(n.kind) === "colab_gate" && n.enabled !== false);
     if (hasColab && state.activeView === "models") {
       await refreshColabWorkbench();
@@ -2619,9 +2637,7 @@ export async function refreshNodes() {
       renderCustomStudioChips();
     }
   } catch (e) {
-    grid.innerHTML = `<div class="surface empty-canvas"><div class="empty-title">${escapeHtml(
-      t("nodes.empty", "暂未配置算力节点")
-    )}</div><div class="empty-sub">${escapeHtml(e.message)}</div></div>`;
+    if (finish(e)) renderComputeNodes();
   }
 }
 
@@ -2890,6 +2906,13 @@ function renderColabWorkbenchHtml(node) {
 export function renderComputeNodes() {
   const grid = $("compute-nodes-grid");
   if (!grid) return;
+  const load = getLoadState("nodes");
+  renderLoadNotice($("nodes-error-banner"), load.error, {
+    resource: "nodes",
+    title: t("error.nodes_title"),
+    cached: load.hasValue,
+  });
+  if (!load.hasValue) return;
   if (!state.nodes.length) {
     grid.innerHTML = `<div class="surface empty-canvas"><div class="empty-title">${escapeHtml(
       t("nodes.empty", "暂未配置算力节点")
@@ -3190,17 +3213,31 @@ function renderModalProbeBanner(res) {
     ${details ? `<div class="node-foot">${escapeHtml(details)}</div>` : ""}`;
 }
 
+function validatedNodeDraft() {
+  const draft = collectNodeDraft();
+  const ssh = draft.kind === "remote_ssh";
+  if ((ssh && !draft.ssh_host) || (draft.kind === "colab_gate" && !draft.base_url)) {
+    const field = ssh ? t("nodes.wizard.ssh_host") : t("nodes.wizard.base_url");
+    renderModalProbeBanner({ reachable: false, summary: t("nodes.required", { field }) });
+    $(ssh ? "node-ssh-host" : "node-base-url").focus();
+    return null;
+  }
+  return draft;
+}
+
 async function testNodeDraft() {
+  const draft = validatedNodeDraft();
+  if (!draft) return;
   const btn = $("btn-node-test");
   btn.disabled = true;
   btn.textContent = t("nodes.action.testing", "探测中...");
   try {
-    const draft = collectNodeDraft();
     const res = await apiJson("/api/nodes/probe", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(draft),
     });
+    if (res.reachable === false) res.summary = `${res.summary || ""} ${t("nodes.probe_hint")}`;
     renderModalProbeBanner(res);
   } catch (err) {
     renderModalProbeBanner({ reachable: false, summary: err.message });
@@ -3212,18 +3249,8 @@ async function testNodeDraft() {
 
 async function saveNodeDraft(e) {
   e.preventDefault();
-  const draft = collectNodeDraft();
-  if (!draft.id) return;
-  if (draft.kind === "remote_ssh" && !draft.ssh_host) {
-    renderModalProbeBanner({ reachable: false, summary: `${t("nodes.wizard.ssh_host", "SSH 主机别名")} required` });
-    $("node-ssh-host").focus();
-    return;
-  }
-  if (draft.kind === "colab_gate" && !draft.base_url) {
-    renderModalProbeBanner({ reachable: false, summary: `${t("nodes.wizard.base_url", "网关 Base URL")} required` });
-    $("node-base-url").focus();
-    return;
-  }
+  const draft = validatedNodeDraft();
+  if (!draft?.id || $("btn-node-save").disabled) return;
   const btn = $("btn-node-save");
   btn.disabled = true;
   btn.textContent = t("nodes.action.saving", "保存中...");
@@ -3323,8 +3350,8 @@ async function runCustomWorkflow() {
     });
   } catch (err) {
     $("btn-wf-run").disabled = false;
-    $("wf-status").textContent = err.message;
-    showToast({ message: err.message, type: "error" });
+    $("wf-status").textContent = submissionError(err);
+    showToast({ message: $("wf-status").textContent, type: "error" });
   }
 }
 
@@ -3632,31 +3659,26 @@ export function bindModelsNodesEvents() {
     const btn = e.target.closest("button[data-gpu-share]");
     if (!btn || gpuShareBusy) return;
     const target = normalizeGpuShare(btn.dataset.gpuShare);
-    if (target === activeEnergyPreset(currentGpuShare) && target === currentGpuShare) return;
-
-    const prev = currentGpuShare;
     gpuShareBusy = true;
-    syncGpuSharePills(target);
+    syncGpuSharePills();
     try {
       const res = await apiJson("/api/llm/gpu-share", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ gpu_share: target }),
       });
-      currentGpuShare = normalizeGpuShare(res?.gpu_share ?? target);
-      showToast({
-        message: t("toast.gpu_share_updated", { pct: currentGpuShare }, `Splash GPU 占比已调整为 ${currentGpuShare}%`),
-        type: "ok",
-      });
+      if (res.failed?.length || res.persisted === false) {
+        showToast({ message: t("toast.gpu_share_incomplete"), type: "error" });
+      } else {
+        gpuShare = { target, actual: null, mixed: false };
+        showToast({ message: t("toast.gpu_share_saved", { target }), type: "ok" });
+      }
     } catch (err) {
-      currentGpuShare = prev;
-      showToast({
-        message: err?.message || t("toast.gpu_share_failed", "更新 GPU 占比失败"),
-        type: "error",
-      });
+      showToast({ message: err?.message || t("toast.gpu_share_failed"), type: "error" });
     } finally {
       gpuShareBusy = false;
-      syncGpuSharePills(currentGpuShare);
+      syncGpuSharePills();
+      await refreshModels();
     }
   });
 

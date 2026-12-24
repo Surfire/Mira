@@ -1,6 +1,7 @@
 import { state, $, escapeHtml, escapeAttr, hooks } from "./state.js";
 import { t } from "./i18n.js";
-import { apiJson, authHeaders } from "./api.js";
+import { apiJson, authHeaders, apiError, responseError } from "./api.js";
+import { recoveryHint } from "./errors.js";
 import { renderMarkdown, createMarkdownStreamRenderer } from "./markdown.js";
 import { showToast, confirmDialog } from "./modal.js";
 
@@ -267,6 +268,21 @@ async function createLightThumbnail(dataUrl, maxDim = 640, quality = 0.78) {
   });
 }
 
+function chatErrorFields(val) {
+  if (!val?.error) return {};
+  return {
+    error: true,
+    errorMessage: String(val.errorMessage || "").slice(0, 500),
+    errorStatus: Number(val.errorStatus) || undefined,
+    errorDetail: {
+      code: String(val.errorDetail?.code || "").slice(0, 64),
+      retryable:
+        typeof val.errorDetail?.retryable === "boolean" ? val.errorDetail.retryable : undefined,
+      hint: String(val.errorDetail?.hint || "").slice(0, 500),
+    },
+  };
+}
+
 function parseJsonSafe(raw) {
   if (!raw) return null;
   if (typeof raw === "object") return raw;
@@ -283,10 +299,17 @@ function nodeCompare(node) {
 
 function nodeError(node) {
   if (node?.error === true) {
-    return { error: true, message: node.errorMessage || "" };
+    return chatErrorFields(node);
   }
   const parsed = parseJsonSafe(node?.error_json);
-  if (parsed && parsed.error) return parsed;
+  if (parsed && parsed.error) {
+    return chatErrorFields({
+      error: true,
+      errorMessage: parsed.errorMessage ?? parsed.message ?? "",
+      errorStatus: parsed.errorStatus,
+      errorDetail: parsed.errorDetail,
+    });
+  }
   return null;
 }
 
@@ -787,21 +810,31 @@ export function refreshChatLocale() {
 
 function clearCardErrorBanner(card) {
   card.box.classList.remove("is-error");
+  card.actionsEl?.classList.remove("hidden");
   card.box.querySelector(".msg-error-banner")?.remove();
 }
 
-function renderCardErrorBanner(
-  card,
-  errorMessage,
-  { retryAction = "regen", compareSide = null } = {}
-) {
+function renderCardErrorBanner(card, failure, { retryAction = "regen", compareSide = null } = {}) {
   clearCardErrorBanner(card);
   card.box.classList.add("is-error");
+  card.actionsEl?.classList.toggle("hidden", !card.box.dataset.rawText);
+  const { errorMessage, errorStatus, errorDetail } =
+    typeof failure === "string" ? { errorMessage: failure } : failure || {};
+  const missingModel = errorStatus === 404 || errorDetail?.code === "model_not_found";
+  const hint = missingModel ? t("error.model_hint") : recoveryHint(errorStatus, errorDetail);
   const banner = document.createElement("div");
   banner.className = "msg-error-banner";
   banner.setAttribute("role", "alert");
   const sideAttr = compareSide ? ` data-compare-side="${escapeAttr(compareSide)}"` : "";
-  banner.innerHTML = `<span class="msg-error-text">${escapeHtml(errorMessage || t("status.failed", "失败"))}</span><button type="button" class="msg-action-btn is-retry" data-chat-retry="${escapeAttr(retryAction)}"${sideAttr}>${escapeHtml(t("chat.retry", "重试"))}</button>`;
+  let action = "";
+  if (errorStatus === 401) {
+    action = `<button type="button" class="btn-soft" data-open-settings>${escapeHtml(t("action.update_token"))}</button>`;
+  } else if (missingModel) {
+    action = `<button type="button" class="btn-soft" data-chat-configure>${escapeHtml(t("chat.configure_models"))}</button>`;
+  } else if (errorDetail?.retryable ?? (!errorStatus || errorStatus >= 500 || errorStatus === 429 || errorStatus === 408)) {
+    action = `<button type="button" class="msg-action-btn is-retry" data-chat-retry="${escapeAttr(retryAction)}"${sideAttr}>${escapeHtml(t("chat.retry"))}</button>`;
+  }
+  banner.innerHTML = `<span class="inline-error-copy msg-error-text">${escapeHtml(errorMessage || t("status.failed"))}<span>${escapeHtml(hint)}</span></span>${action}`;
   if (card.actionsEl && card.actionsEl.parentNode === card.box) {
     card.box.insertBefore(banner, card.actionsEl);
   } else {
@@ -823,7 +856,7 @@ function populateAssistantCard(card, val, { retryAction = "regen", compareSide =
   card.box.dataset.rawText = text;
   const errObj = nodeError(val);
   if (errObj) {
-    renderCardErrorBanner(card, errObj.message || t("status.failed", "失败"), {
+    renderCardErrorBanner(card, errObj, {
       retryAction,
       compareSide,
     });
@@ -1031,6 +1064,11 @@ function renderActiveSessionFeed() {
 
     if (node.role === "user") {
       feed.appendChild(createUserMessageCard(node, siblings));
+      for (const [model, failure] of node.failedDraft || []) {
+        const card = createAssistantMessageCard(model, { parentId: node.id });
+        populateAssistantCard(card, failure);
+        feed.appendChild(card.box);
+      }
       continue;
     }
 
@@ -1219,21 +1257,7 @@ export async function streamCompletion(
       headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(reqPayload),
     });
-    if (!resp.ok) {
-      failed = true;
-      const errTxt = await resp.text();
-      const errorMessage = `Error (${resp.status}): ${errTxt || resp.statusText || "Request failed"}`;
-      card.metricsEl.textContent = `HTTP ${resp.status}`;
-      renderCardErrorBanner(card, errorMessage, { retryAction, compareSide });
-      return {
-        content: "",
-        reasoning: "",
-        metrics: `HTTP ${resp.status}`,
-        error: true,
-        errorMessage,
-        partial: false,
-      };
-    }
+    if (!resp.ok) throw await responseError(resp);
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
@@ -1250,13 +1274,7 @@ export async function streamCompletion(
       } catch {
         return;
       }
-      if (chunk?.error) {
-        const errMsg =
-          typeof chunk.error === "string"
-            ? chunk.error
-            : chunk.error.message || JSON.stringify(chunk.error);
-        throw new Error(errMsg);
-      }
+      if (chunk?.error) throw apiError(chunk);
       if (chunk.usage?.completion_tokens) {
         usageTokens = chunk.usage.completion_tokens;
         dirty = true;
@@ -1304,7 +1322,12 @@ export async function streamCompletion(
       aborted = true;
     } else {
       failed = true;
-      const errorMessage = err?.message || "Stream error";
+      const failure = chatErrorFields({
+        error: true,
+        errorMessage: err.message || t("status.failed"),
+        errorStatus: err.status,
+        errorDetail: err.data?.error,
+      });
       const hasPartial = content.length > 0;
       if (hasPartial || reasoning.length > 0) {
         if (reasoning) {
@@ -1317,15 +1340,14 @@ export async function streamCompletion(
           ? `${formatMetrics()} · ${t("chat.stream_interrupted", "输出中断")}`
           : t("status.failed", "失败");
       } else {
-        card.metricsEl.textContent = t("status.failed", "失败");
+        card.metricsEl.textContent = err.status ? `HTTP ${err.status}` : t("status.failed");
       }
-      renderCardErrorBanner(card, errorMessage, { retryAction, compareSide });
+      renderCardErrorBanner(card, failure, { retryAction, compareSide });
       return {
         content,
         reasoning,
         metrics: card.metricsEl.textContent,
-        error: true,
-        errorMessage,
+        ...failure,
         partial: hasPartial,
       };
     }
@@ -1406,6 +1428,8 @@ async function streamAssistantReplyForUserNode(userNode, { fullImage = null } = 
   if (feed.querySelector(".empty-canvas")) feed.innerHTML = "";
 
   const messages = buildPromptMessagesForUserNode(userNode, fullImage);
+  const ctrlA = new AbortController();
+  activeControllers = [ctrlA];
   setStreamingUi(true);
   scrollFeedToBottom(true);
 
@@ -1430,7 +1454,6 @@ async function streamAssistantReplyForUserNode(userNode, { fullImage = null } = 
       feed.appendChild(wrap);
       scrollFeedToBottom(true);
 
-      const ctrlA = new AbortController();
       const ctrlB = new AbortController();
       activeControllers = [ctrlA, ctrlB];
 
@@ -1468,12 +1491,12 @@ async function streamAssistantReplyForUserNode(userNode, { fullImage = null } = 
 
       const bothEmptyFailed = Boolean(valA.error && !valA.content && valB.error && !valB.content);
       if (bothEmptyFailed) {
-        renderCardErrorBanner(cardA, valA.errorMessage || t("status.failed", "失败"), {
-          retryAction: "regen",
-        });
-        renderCardErrorBanner(cardB, valB.errorMessage || t("status.failed", "失败"), {
-          retryAction: "regen",
-        });
+        userNode.failedDraft = [
+          [modelA, valA],
+          [modelB, valB],
+        ];
+        renderCardErrorBanner(cardA, valA, { retryAction: "regen" });
+        renderCardErrorBanner(cardB, valB, { retryAction: "regen" });
       } else {
         const compare = {
           modelA,
@@ -1481,14 +1504,14 @@ async function streamAssistantReplyForUserNode(userNode, { fullImage = null } = 
             content: valA.content || "",
             reasoning: valA.reasoning || "",
             metrics: valA.metrics || "",
-            ...(valA.error ? { error: true, errorMessage: valA.errorMessage || "" } : {}),
+            ...chatErrorFields(valA),
           },
           modelB,
           valB: {
             content: valB.content || "",
             reasoning: valB.reasoning || "",
             metrics: valB.metrics || "",
-            ...(valB.error ? { error: true, errorMessage: valB.errorMessage || "" } : {}),
+            ...chatErrorFields(valB),
           },
           picked: null,
         };
@@ -1531,12 +1554,11 @@ async function streamAssistantReplyForUserNode(userNode, { fullImage = null } = 
       feed.appendChild(card.box);
       scrollFeedToBottom(true);
 
-      const ctrl = new AbortController();
-      activeControllers = [ctrl];
-      const res = await streamCompletion(modelA, messages, card, ctrl.signal, {
+      const res = await streamCompletion(modelA, messages, card, ctrlA.signal, {
         retryAction: "regen",
       });
       if (res.error && !res.content) {
+        userNode.failedDraft = [[modelA, res]];
         // Failed before any tokens arrived: do not store broken empty assistant turn
       } else {
         const appended = await apiJson(
@@ -1551,9 +1573,7 @@ async function streamAssistantReplyForUserNode(userNode, { fullImage = null } = 
               reasoning: res.reasoning || null,
               model: modelA,
               metrics: res.metrics || null,
-              error_json: res.error
-                ? JSON.stringify({ error: true, message: res.errorMessage || "" })
-                : null,
+              error_json: res.error ? JSON.stringify(chatErrorFields(res)) : null,
               set_active_leaf: true,
             }),
           }
@@ -1564,6 +1584,18 @@ async function streamAssistantReplyForUserNode(userNode, { fullImage = null } = 
       }
     }
 
+    // Keep newer edits intact if the user started another draft during the request.
+    const input = $("chat-input");
+    if (
+      userNode.failedDraft &&
+      session.id === state.activeChatSessionId &&
+      input &&
+      !input.value &&
+      !state.attachedImageDataUrl
+    ) {
+      input.value = userNode.content || "";
+      if (fullImage) setAttachedImage(fullImage);
+    }
     await refreshChatSessions();
     hooks.markOverviewDirty();
     return true;
@@ -1633,10 +1665,19 @@ async function regenerateUnderUserNode(userNodeId) {
     return;
   }
 
+  if (userNode.failedDraft) {
+    delete userNode.failedDraft;
+    const input = $("chat-input");
+    if (input && input.value === (userNode.content || "") && state.attachedImageDataUrl === (userNode.fullImage || null)) {
+      input.value = "";
+      clearAttachedImage();
+    }
+  }
+
   // Temporarily set active leaf to userNode so feed shows the exact ancestor path up to userNode
   activeSessionData.session.active_leaf_id = userNode.id;
   renderActiveSessionFeed();
-  await streamAssistantReplyForUserNode(userNode);
+  await streamAssistantReplyForUserNode(userNode, { fullImage: userNode.fullImage || null });
 }
 
 async function retryCompareSide(msgId, side, cardBox) {
@@ -1686,7 +1727,7 @@ async function retryCompareSide(msgId, side, cardBox) {
       content: res.content || "",
       reasoning: res.reasoning || "",
       metrics: res.metrics || "",
-      ...(res.error ? { error: true, errorMessage: res.errorMessage || "" } : {}),
+      ...chatErrorFields(res),
     };
     if (side === "B") cmp.valB = nextVal;
     else cmp.valA = nextVal;
@@ -1887,6 +1928,13 @@ async function handleChatSubmit(e) {
     return;
   }
 
+  const activeLeaf = activeSessionData.messages.find(
+    (m) => m.id === activeSessionData.session?.active_leaf_id
+  );
+  if (activeLeaf?.failedDraft) {
+    delete activeLeaf.failedDraft;
+    renderActiveSessionFeed();
+  }
   input.value = "";
   clearAttachedImage();
   await runChatTurn(text, imgData);
@@ -2323,6 +2371,10 @@ export function bindChatEvents() {
       return;
     }
 
+    if (e.target.closest("button[data-chat-configure]")) {
+      openModelCatalogFromChat();
+      return;
+    }
     const retryBtn = e.target.closest("button[data-chat-retry]");
     if (retryBtn) {
       const cardBox = retryBtn.closest(".msg");
