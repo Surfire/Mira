@@ -16,6 +16,13 @@ fn main() {
         .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=MIRA_GIT_SHA={git_sha}");
 
+    let git_dirty = match detect_git_dirty() {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    };
+    println!("cargo:rustc-env=MIRA_GIT_DIRTY={git_dirty}");
+
     let build_time = std::env::var("MIRA_BUILD_TIME")
         .ok()
         .map(|s| s.trim().to_string())
@@ -54,6 +61,11 @@ fn watch_git_head(dot_git: &Path) {
     } else {
         return;
     };
+
+    let index = git_dir.join("index");
+    if index.is_file() {
+        println!("cargo:rerun-if-changed={}", index.display());
+    }
 
     let head_path = git_dir.join("HEAD");
     if !head_path.exists() {
@@ -127,6 +139,45 @@ fn detect_git_short_sha() -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+// Track the paths belonging to HEAD and the index. This catches edits, removals
+// and staging changes without watching generated outputs or local untracked files.
+fn detect_git_dirty() -> Option<bool> {
+    if !Path::new(".git").exists() {
+        return None;
+    }
+
+    let files = Command::new("git")
+        .args(["ls-tree", "-r", "--name-only", "-z", "HEAD"])
+        .output()
+        .ok()?;
+    if !files.status.success() {
+        return None;
+    }
+    for entry in files
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let path = std::str::from_utf8(entry).ok()?;
+        if path.contains(['\n', '\r']) {
+            return None;
+        }
+        println!("cargo:rerun-if-changed={path}");
+    }
+
+    let out = Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=no",
+            "--ignore-submodules=all",
+        ])
+        .output()
+        .ok()?;
+    out.status.success().then_some(!out.stdout.is_empty())
 }
 
 /// Pure-Rust UTC RFC3339 timestamp (Howard Hinnant's civil-from-days algorithm) so

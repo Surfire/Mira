@@ -33,7 +33,7 @@ Mira 对齐 [Lumen](https://github.com/Surfire/Lumen) 的双轨标准化发布�
   - 涉及 Splash / 语音 / 媒体引擎或 API 改动时，对真实本地 Splash、TTS/ASR 连续请求及新端点完成实机验证，确认无新增崩溃报告（`~/Library/Logs/DiagnosticReports/`）与测试日志泄漏（`~/.local/share/mira/logs/`）。
 
 ### 阶段 2：Agent Skill、CLI/MCP 契约与双语文档同步（GA 正式版必做）
-- [ ] **[`CHANGELOG.md`](../CHANGELOG.md)**：顶部补齐 `## v<X.Y.Z>` 完整中文更新记录（RC 与 GA 均须更新）。
+- [ ] **[`CHANGELOG.md`](../CHANGELOG.md)**：开发阶段允许顶部保留 `## Unreleased / 未发布`，无参数预检仍核对其下首个版本。RC 与 GA 均须将未发布内容整理到顶部 `## v<X.Y.Z>`，显式 `--version` 和发布后预检要求该版本排在首位。
 - [ ] **[`skills/mira/SKILL.md`](../skills/mira/SKILL.md)**：核对所有 `mira` CLI 子命令、全部 MCP 工具清单与数量（`src/cli/mcp.rs`）、核心路由红线及排障日志路径，保持高信噪比精简；在构建二进制前完成更新以确保 `include_str!` 内嵌最新 Skill。
 - [ ] **[`README.md`](../README.md) & [`README.en.md`](../README.en.md)**：同步版本亮点、Splash / MLX / WSL 实测指标、CLI 速查表与构建验证命令。
 - [ ] **双语 Wiki [`wiki/*.md`](../wiki/Home.md)**：同步更新 `Home.md`、`_Footer.md`、`{zh,en}-Getting-Started.md` 及对应功能指南（确保版本号、默认参数与 CLI 示例全部与当前版本一致，不留旧版本号）。

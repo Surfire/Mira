@@ -9,6 +9,7 @@ use chrono::Utc;
 use serde::Deserialize;
 
 use super::AppState;
+use super::api_system::RefreshQuery;
 use super::auth::{check_access, json_error, json_with_cors};
 use super::error::MiraError;
 
@@ -27,26 +28,15 @@ struct DefaultModelBody {
     model_id: String,
 }
 
-#[derive(Deserialize, Default)]
-pub(crate) struct ModelsQuery {
-    #[serde(default)]
-    refresh: Option<String>,
-}
-
-fn is_truthy_query(raw: Option<&str>) -> bool {
-    raw.map(str::trim)
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-}
-
 pub(crate) async fn v1_models(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<ModelsQuery>,
+    Query(q): Query<RefreshQuery>,
     headers: HeaderMap,
 ) -> Response {
     if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
     }
-    let force = is_truthy_query(q.refresh.as_deref());
+    let force = q.force();
     let (_, ordered_ids) = state.arbiter.refresh_models_async(force).await;
     let created = Utc::now().timestamp();
     let mut data: Vec<serde_json::Value> = ordered_ids
@@ -88,7 +78,7 @@ pub(crate) async fn v1_models(
 pub(crate) async fn v1_get_model(
     State(state): State<Arc<AppState>>,
     Path(raw_id): Path<String>,
-    Query(q): Query<ModelsQuery>,
+    Query(q): Query<RefreshQuery>,
     headers: HeaderMap,
 ) -> Response {
     if !check_access(&state, &headers) {
@@ -101,7 +91,7 @@ pub(crate) async fn v1_get_model(
             .into_response_with_cors(&headers);
     }
     let created = Utc::now().timestamp();
-    let force = is_truthy_query(q.refresh.as_deref());
+    let force = q.force();
 
     // Check local Splash discovered models (TTL-cached coalesced async scan; ?refresh=true forces rescan)
     let _ = state.arbiter.refresh_models_async(force).await;
@@ -163,16 +153,16 @@ pub(crate) async fn v1_get_model(
 
 pub(crate) async fn api_list_models(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<ModelsQuery>,
+    Query(q): Query<RefreshQuery>,
     headers: HeaderMap,
 ) -> Response {
     if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let force = is_truthy_query(q.refresh.as_deref());
-    let models = state.arbiter.model_snapshots_async(force).await;
+    let force = q.force();
+    let snapshot = state.telemetry.display_snapshot(force).await;
     let max_hot = state.cfg_snapshot().llm.max_hot;
-    let default_model = state.arbiter.default_model_cached();
+    let default_model = state.arbiter.lookup_default_cached();
     json_with_cors(
         &headers,
         StatusCode::OK,
@@ -180,7 +170,8 @@ pub(crate) async fn api_list_models(
             "default_model": default_model,
             "max_hot": max_hot,
             "gpu_share": state.arbiter.gpu_share(),
-            "models": models,
+            "models": snapshot.models,
+            "sampled_at": snapshot.ts,
         }),
     )
 }

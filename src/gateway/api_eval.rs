@@ -10,7 +10,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use chrono::Utc;
 use futures_util::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -18,13 +18,13 @@ use crate::arbiter::{ResidencyState, SplashInflightLease};
 use crate::config::expand_tilde;
 use crate::discovery::ModelSpec;
 use crate::eval::{
-    EVAL_SUITE_VERSION, EvalCaseResult, EvalCaseSpec, EvalParams, EvalRun, ToolCallEntry,
-    build_suite_cases, compare_eval_runs, compute_prompt_hash, finalize_eval_run,
-    generate_synthetic_red_blue_png, generate_synthetic_sine_wav, generate_synthetic_video_mp4,
-    latest_eval_by_model_filtered, list_eval_runs, load_eval_run, normalize_suite_name,
-    run_python_merge_ranges_unit_tests, save_eval_run, truncate_preview, validate_case_response,
-    validate_image_bytes, validate_safe_run_id, validate_video_bytes, validate_wav_bytes,
-    verify_model_match,
+    EVAL_SUITE_VERSION, EvalCaseResult, EvalCaseSpec, EvalParams, EvalRun, EvalSummary,
+    MAX_PERSISTED_EVAL_RUNS, ToolCallEntry, build_scenario_cases, build_suite_cases,
+    compare_eval_runs, compute_prompt_hash, finalize_eval_run, generate_synthetic_red_blue_png,
+    generate_synthetic_sine_wav, generate_synthetic_video_mp4, latest_eval_summaries,
+    list_eval_runs, load_eval_run, normalize_suite_name, save_eval_run, save_initial_eval_batch,
+    truncate_preview, validate_case_response, validate_image_bytes, validate_safe_run_id,
+    validate_video_bytes, validate_wav_bytes, verify_model_match,
 };
 use crate::jobs::{JobTaskGuard, is_active_status};
 use crate::ledger::JobRecord;
@@ -40,24 +40,28 @@ use super::api_media::{dispatch_image_job, dispatch_video_job, encode_base64_sta
 use super::auth::{check_access, json_error, json_with_cors};
 use super::error::MiraError;
 
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct EvalRunRequest {
-    #[serde(default)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EvalRunRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     pub model_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suite: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_eval_scenarios",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub scenarios: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modality: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_cloud_wake: Option<bool>,
 }
 
@@ -71,7 +75,7 @@ pub(crate) struct EvalCompareRequest {
     pub model_ids: Vec<String>,
     #[serde(default)]
     pub suite: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_eval_scenarios")]
     pub scenarios: Vec<String>,
     #[serde(default)]
     pub modality: Option<String>,
@@ -83,6 +87,12 @@ pub(crate) struct EvalCompareRequest {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub allow_cloud_wake: Option<bool>,
+}
+
+fn deserialize_eval_scenarios<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -161,16 +171,14 @@ fn normalize_modality(raw: &str) -> &'static str {
 }
 
 fn is_colab_target(state: &AppState, node: Option<&str>, model_id: &str) -> bool {
-    let cfg = state.cfg_snapshot();
     if let Some(n) = node.map(str::trim).filter(|s| !s.is_empty()) {
         if n.eq_ignore_ascii_case("colab") || n.eq_ignore_ascii_case("colab_gate") {
             return true;
         }
-        if let Some((_, ncfg)) = cfg.nodes.iter().find(|(id, _)| id.eq_ignore_ascii_case(n))
-            && canonical_node_kind(&ncfg.kind) == Some(KIND_COLAB_GATE)
-        {
-            return true;
-        }
+        // An explicit node wins over a same-named model advertised by Colab.
+        return state.cfg_snapshot().nodes.iter().any(|(id, cfg)| {
+            id.eq_ignore_ascii_case(n) && canonical_node_kind(&cfg.kind) == Some(KIND_COLAB_GATE)
+        });
     }
     let low = model_id.trim().to_ascii_lowercase();
     low.starts_with("colab/") || state.colab.matches_unprefixed_vlm_model(model_id.trim())
@@ -189,6 +197,25 @@ async fn resolve_eval_target(
 
     let suite = normalize_suite_name(req.suite.as_deref())
         .map_err(|e| MiraError::bad_request(e.to_string()).with_code("invalid_eval_suite"))?;
+    if req
+        .scenarios
+        .iter()
+        .any(|name| name.trim().eq_ignore_ascii_case("coding"))
+    {
+        return Err(MiraError::bad_request(
+            "The 'coding' scenario is unavailable because Mira does not execute model-generated code on the host.",
+        )
+        .with_code("invalid_eval_scenarios"));
+    }
+    let max_tokens = req.max_tokens.unwrap_or(1024).clamp(64, 4096);
+    let invalid_scenarios = |e: anyhow::Error| {
+        MiraError::bad_request(e.to_string()).with_code("invalid_eval_scenarios")
+    };
+    let requested_cases = if suite == "scenario" {
+        Some(build_scenario_cases(&req.scenarios, max_tokens).map_err(invalid_scenarios)?)
+    } else {
+        None
+    };
     let allow_cloud_wake = req.allow_cloud_wake.unwrap_or(false);
     let requested_node = req
         .node
@@ -198,7 +225,14 @@ async fn resolve_eval_target(
         .map(ToString::to_string);
 
     // STRICT SAFETY BOUNDARY: NEVER auto-wake Colab unless `allow_cloud_wake: true` is explicitly passed!
-    if is_colab_target(state, requested_node.as_deref(), raw_model_id) && !allow_cloud_wake {
+    let colab_target = is_colab_target(state, requested_node.as_deref(), raw_model_id);
+    if !colab_target && raw_model_id.to_ascii_lowercase().starts_with("colab/") {
+        return Err(
+            MiraError::bad_request("the colab/ model prefix requires a Colab node")
+                .with_code("invalid_eval_request"),
+        );
+    }
+    if colab_target && !allow_cloud_wake {
         let node_label = requested_node.as_deref().unwrap_or("colab");
         return Err(MiraError::from_status(
             StatusCode::FORBIDDEN,
@@ -222,7 +256,7 @@ async fn resolve_eval_target(
 
     // Determine node + endpoint
     let (node, canonical_model_id, mut modality, mut supports_vision, supports_video, endpoint) =
-        if is_colab_target(state, requested_node.as_deref(), raw_model_id) {
+        if colab_target {
             let n = requested_node.unwrap_or_else(|| "colab".to_string());
             let inferred = req
                 .modality
@@ -401,7 +435,6 @@ async fn resolve_eval_target(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .or(default_reasoning);
-    let max_tokens = req.max_tokens.unwrap_or(1024).clamp(64, 4096);
     let temperature = req.temperature.unwrap_or(0.0).clamp(0.0, 2.0);
     let params = EvalParams {
         temperature,
@@ -410,15 +443,37 @@ async fn resolve_eval_target(
         allow_cloud_wake,
     };
 
-    let cases = build_suite_cases(
-        suite,
-        &modality,
-        supports_vision,
-        supports_video,
-        &req.scenarios,
-        max_tokens,
-    )
-    .map_err(|e| MiraError::bad_request(e.to_string()).with_code("invalid_eval_scenarios"))?;
+    let cases = match requested_cases {
+        Some(cases) => cases,
+        None => build_suite_cases(
+            suite,
+            &modality,
+            supports_vision,
+            supports_video,
+            &[],
+            max_tokens,
+        )
+        .map_err(invalid_scenarios)?,
+    };
+
+    // VoiceManager transcribes locally, without selecting a requested ASR model.
+    if matches!(endpoint, EvalEndpoint::VoiceAsr) && !node.eq_ignore_ascii_case(MAC_LOCAL_ID) {
+        return Err(
+            MiraError::bad_request("ASR connectivity checks run only on mac_local")
+                .with_code("unsupported_eval_modality"),
+        );
+    }
+    if cases.iter().any(|case| match endpoint {
+        EvalEndpoint::SplashLocal(_)
+        | EvalEndpoint::OpenAiProvider { .. }
+        | EvalEndpoint::ColabVlm => !matches!(case.modality.as_str(), "llm" | "vlm"),
+        _ => case.modality != modality,
+    }) {
+        return Err(MiraError::bad_request(format!(
+            "requested scenarios do not match the {modality} evaluation target"
+        ))
+        .with_code("invalid_eval_scenarios"));
+    }
 
     let prompt_hash = compute_prompt_hash(suite, &cases);
 
@@ -1164,7 +1219,7 @@ async fn execute_media_case(
                         passed: ok,
                         skipped: false,
                         duration_ms: started.elapsed().as_millis() as u64,
-                        actual_model_returned: Some(target.model_id.clone()),
+                        actual_model_returned: None,
                         error: (!ok).then(|| {
                             format!(
                                 "ASR reported invalid decoded duration {:.3}s (< 0.2s)",
@@ -1172,7 +1227,7 @@ async fn execute_media_case(
                             )
                         }),
                         preview: Some(format!(
-                            "decoded {:.2}s audio (rtf={:.2}, text='{}')",
+                            "ASR connectivity only, model unknown. Decoded {:.2}s audio (rtf={:.2}, text='{}')",
                             res.duration_sec,
                             res.rtf,
                             truncate_preview(&res.text, 80)
@@ -1185,7 +1240,7 @@ async fn execute_media_case(
                     modality: "asr".to_string(),
                     passed: false,
                     duration_ms: started.elapsed().as_millis() as u64,
-                    error: Some(format!("ASR eval failed: {err}")),
+                    error: Some(format!("ASR connectivity check failed: {err}")),
                     ..Default::default()
                 },
             }
@@ -1732,29 +1787,20 @@ async fn run_eval_target_lifecycle(
                                 if let Some(rate) = out.draft_acceptance_rate {
                                     draft_rates.push(rate);
                                 }
-                                let model_check = verify_model_match(
+                                let validation = verify_model_match(
                                     &target.model_id,
                                     out.actual_model.as_deref(),
-                                );
-                                let (passed, err_msg, detail_preview) = match model_check {
-                                    Err(mismatch) => (false, Some(mismatch.to_string()), None),
-                                    Ok(()) => {
-                                        let validation = if case.name == "coding" {
-                                            run_python_merge_ranges_unit_tests(&out.content).await
-                                        } else {
-                                            validate_case_response(
-                                                &case.name,
-                                                &out.content,
-                                                &out.tool_calls,
-                                            )
-                                        };
-                                        match validation {
-                                            Ok(summary) => (true, None, Some(summary)),
-                                            Err(val_err) => {
-                                                (false, Some(val_err.to_string()), None)
-                                            }
-                                        }
-                                    }
+                                )
+                                .and_then(|()| {
+                                    validate_case_response(
+                                        &case.name,
+                                        &out.content,
+                                        &out.tool_calls,
+                                    )
+                                });
+                                let (passed, err_msg, detail_preview) = match validation {
+                                    Ok(summary) => (true, None, Some(summary)),
+                                    Err(err) => (false, Some(err.to_string()), None),
                                 };
                                 let raw_snippet = if !out.content.trim().is_empty() {
                                     truncate_preview(&out.content, 400)
@@ -1863,6 +1909,15 @@ async fn run_eval_target_lifecycle(
     if !draft_rates.is_empty() {
         run.draft_acceptance_rate = crate::eval::median_f64_dp(&draft_rates, 4);
     }
+
+    // A second batch can start during the last case, after the pre-case check.
+    run.contended |= detect_contention(
+        &state,
+        &run_id,
+        &target.node,
+        &target.model_id,
+        splash_lease.is_some(),
+    );
 
     // Release our inflight lease FIRST before considering post-run weight release.
     if let Some(mut lease) = splash_lease.take() {
@@ -2011,24 +2066,42 @@ pub(crate) async fn api_eval_runs(
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let data_dir = data_dir_from_state(&state);
-    let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    let model_id = q.model_id.clone();
-    let node = q.node.clone();
+    let limit = q.limit.unwrap_or(50).clamp(1, MAX_PERSISTED_EVAL_RUNS);
+    let model_id = q.model_id;
+    let node = q.node;
     let result = tokio::task::spawn_blocking(move || {
-        let runs = list_eval_runs(&data_dir, model_id.as_deref(), node.as_deref(), limit);
-        let latest_by_model = latest_eval_by_model_filtered(&data_dir, node.as_deref());
-        (runs, latest_by_model)
+        // Derive both indexes before applying page limits and the optional model filter.
+        let mut runs = list_eval_runs(&data_dir, None, node.as_deref(), MAX_PERSISTED_EVAL_RUNS);
+        let latest_by_model = latest_eval_summaries(&runs);
+        let mut latest_by_node = BTreeMap::<String, BTreeMap<String, EvalSummary>>::new();
+        for run in &runs {
+            latest_by_node
+                .entry(run.node.clone())
+                .or_default()
+                .entry(run.model_id.clone())
+                .or_insert_with(|| EvalSummary::from(run));
+        }
+        if let Some(id) = model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            runs.retain(|run| run.model_id.eq_ignore_ascii_case(id));
+        }
+        runs.truncate(limit);
+        (runs, latest_by_model, latest_by_node)
     })
     .await;
 
     match result {
-        Ok((runs, latest_by_model)) => json_with_cors(
+        Ok((runs, latest_by_model, latest_by_node)) => json_with_cors(
             &headers,
             StatusCode::OK,
             serde_json::json!({
                 "ok": true,
                 "runs": runs,
                 "latest_by_model": latest_by_model,
+                "latest_by_node": latest_by_node,
             }),
         ),
         Err(err) => json_error(
@@ -2165,14 +2238,41 @@ pub(crate) async fn api_eval_compare(
         }
     }
 
+    let resp_node = resolved_targets[0].node.clone();
+    let resp_suite = resolved_targets[0].suite.clone();
+    if let Some(other) = resolved_targets
+        .iter()
+        .find(|t| !t.node.eq_ignore_ascii_case(&resp_node))
+    {
+        return MiraError::bad_request(format!(
+            "run comparisons on one node at a time. Selected nodes: {resp_node}, {}",
+            other.node
+        ))
+        .with_code("mixed_eval_nodes")
+        .into_response_with_cors(&headers);
+    }
+
     let batch_id = format!("cmp-{}", &Uuid::new_v4().to_string()[..8]);
     let data_dir = data_dir_from_state(&state);
+    let initial_runs: Vec<_> = resolved_targets
+        .iter()
+        .map(|target| {
+            let run_id = format!("eval-{}", Uuid::new_v4().simple());
+            build_initial_eval_run(&run_id, target, false)
+        })
+        .collect();
+    if let Err(err) = save_initial_eval_batch(&data_dir, &initial_runs) {
+        return json_error(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to persist queued comparison: {err}"),
+        );
+    }
+
     let mut queued_items = Vec::with_capacity(resolved_targets.len());
     let mut run_ids = Vec::with_capacity(resolved_targets.len());
-    let mut job_ids = Vec::with_capacity(resolved_targets.len());
-
-    for target in resolved_targets {
-        let run_id = format!("eval-{}", &Uuid::new_v4().to_string()[..8]);
+    for (target, initial_run) in resolved_targets.into_iter().zip(initial_runs) {
+        let run_id = initial_run.id.clone();
         let cancel_rx = state.jobs.create_job(
             run_id.clone(),
             "eval".to_string(),
@@ -2184,34 +2284,11 @@ pub(crate) async fn api_eval_compare(
             "queued",
             format!("queued in sequential compare batch {batch_id}"),
         );
-        let initial_run = build_initial_eval_run(&run_id, &target, false);
-        if let Err(err) = save_eval_run(&data_dir, &initial_run) {
-            state
-                .jobs
-                .finish_job(&run_id, "failed", Vec::new(), Some(err.to_string()));
-            return json_error(
-                &headers,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to persist queued compare run: {err}"),
-            );
-        }
         run_ids.push(run_id.clone());
-        job_ids.push(run_id.clone());
         queued_items.push((run_id, target, cancel_rx, initial_run));
     }
 
-    let resp_node = req.node.clone().unwrap_or_else(|| {
-        queued_items
-            .first()
-            .map(|(_, t, _, _)| t.node.clone())
-            .unwrap_or_else(|| MAC_LOCAL_ID.to_string())
-    });
-    let resp_suite = queued_items
-        .first()
-        .map(|(_, t, _, _)| t.suite.clone())
-        .unwrap_or_else(|| "quick".to_string());
-
-    // Single sequential worker guarantees models NEVER contend on the same GPU!
+    // This batch runs serially. Other batches and foreground requests may overlap.
     let state_bg = Arc::clone(&state);
     tokio::spawn(async move {
         for (run_id, target, cancel_rx, initial_run) in queued_items {
@@ -2235,7 +2312,7 @@ pub(crate) async fn api_eval_compare(
             "batch_id": batch_id,
             "node": resp_node,
             "suite": resp_suite,
-            "job_ids": job_ids,
+            "job_ids": run_ids,
             "run_ids": run_ids,
         }),
     )
@@ -2264,10 +2341,28 @@ mod tests {
     use crate::gateway::{build_router, tests::make_test_state};
     use crate::nodes::KIND_COLAB_GATE;
 
+    #[test]
+    fn eval_request_accepts_legacy_null_scenarios_and_rejects_non_strings() {
+        let body = serde_json::json!({
+            "model_id": "test-model",
+            "model_ids": ["test-model", "second-test-model"],
+            "scenarios": null
+        });
+        let single: super::EvalRunRequest = serde_json::from_value(body.clone()).unwrap();
+        let compare: super::EvalCompareRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(single.scenarios.is_empty());
+        assert!(compare.scenarios.is_empty());
+
+        let mut malformed = body;
+        malformed["scenarios"] = serde_json::json!(["reading", 123]);
+        assert!(serde_json::from_value::<super::EvalRunRequest>(malformed.clone()).is_err());
+        assert!(serde_json::from_value::<super::EvalCompareRequest>(malformed).is_err());
+    }
+
     #[derive(Clone)]
     struct MockUpstreamState {
         return_wrong_model: Arc<AtomicBool>,
-        buggy_coding: Arc<AtomicBool>,
+        overlap: Arc<std::sync::OnceLock<tokio::sync::Barrier>>,
         release_hits: Arc<AtomicUsize>,
     }
 
@@ -2289,6 +2384,9 @@ mod tests {
         AxumState(st): AxumState<MockUpstreamState>,
         axum::Json(body): axum::Json<Value>,
     ) -> Response {
+        if let Some(gate) = st.overlap.get() {
+            gate.wait().await;
+        }
         let req_model = body["model"].as_str().unwrap_or("unknown").to_string();
         let resp_model = if st.return_wrong_model.load(Ordering::SeqCst) {
             "meta-models/Base-Fallback-Model".to_string()
@@ -2321,18 +2419,6 @@ mod tests {
                 r#"{"city":"武汉","rooms":3,"date":"2027-01-04"}"#.to_string(),
                 None,
             )
-        } else if prompt.contains("merge_ranges") {
-            if st.buggy_coding.load(Ordering::SeqCst) {
-                (
-                    "```python\ndef merge_ranges(intervals: list[list[int]]) -> list[list[int]]:\n    if not intervals:\n        return []\n    s = sorted([list(x) for x in intervals])\n    out = [s[0]]\n    for a, b in s[1:]:\n        if a <= out[-1][1] + 1:\n            out[-1][1] = max(out[-1][1], b)\n        else:\n            out.append([a, b])\n    return out\n```".to_string(),
-                    None,
-                )
-            } else {
-                (
-                    "```python\ndef merge_ranges(intervals: list[list[int]]) -> list[list[int]]:\n    if not intervals:\n        return []\n    s = sorted([list(x) for x in intervals])\n    out = [s[0]]\n    for a, b in s[1:]:\n        if a <= out[-1][1]:\n            out[-1][1] = max(out[-1][1], b)\n        else:\n            out.append([a, b])\n    return out\n```".to_string(),
-                    None,
-                )
-            }
         } else if prompt.contains("左半边和右半边") {
             ("左半边是红色，右半边是蓝色".to_string(), None)
         } else {
@@ -2422,7 +2508,7 @@ mod tests {
     async fn eval_e2e_sse_run_mismatch_detection_contention_colab_guard_and_compare() {
         let mock_state = MockUpstreamState {
             return_wrong_model: Arc::new(AtomicBool::new(false)),
-            buggy_coding: Arc::new(AtomicBool::new(false)),
+            overlap: Arc::default(),
             release_hits: Arc::new(AtomicUsize::new(0)),
         };
         let (mock_port, mock_handle) = spawn_mock_splash(mock_state.clone()).await;
@@ -2485,6 +2571,7 @@ mod tests {
             .arbiter
             .set_test_model_state("incoai/Qwen4-35B-A3B-Splash", ResidencyState::Loaded);
 
+        let jobs = Arc::clone(&state.jobs);
         let arbiter_ref = Arc::clone(&state.arbiter);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2512,6 +2599,77 @@ mod tests {
         let cb_json: Value = colab_blocked.json().await.unwrap();
         assert_eq!(cb_json["error"]["code"], "cloud_wake_blocked");
 
+        // Reject the whole request before creating any job or history, including mixed batches.
+        for (endpoint, request) in [
+            (
+                "run",
+                serde_json::json!({
+                    "model_id": "incoai/Qwen4-35B-A3B-Splash",
+                    "suite": "scenario", "scenarios": ["coding"]
+                }),
+            ),
+            (
+                "run",
+                serde_json::json!({
+                    "model_id": "missing-model",
+                    "suite": "standard", "scenarios": ["coding"]
+                }),
+            ),
+            (
+                "compare",
+                serde_json::json!({
+                    "model_ids": ["incoai/Qwen4-35B-A3B-Splash", "mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF"],
+                    "suite": "scenario", "scenarios": ["arithmetic", " Coding "]
+                }),
+            ),
+        ] {
+            let rejected = client
+                .post(format!("{base}/api/eval/{endpoint}"))
+                .bearer_auth(key)
+                .json(&request)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+            let body: Value = rejected.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "invalid_eval_scenarios");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("coding")
+            );
+        }
+        let mixed = client
+            .post(format!("{base}/api/eval/compare"))
+            .bearer_auth(key)
+            .json(&serde_json::json!({
+                "model_ids": ["incoai/Qwen4-35B-A3B-Splash", "wsl/flux-image"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mixed.status(), StatusCode::BAD_REQUEST);
+        let mixed: Value = mixed.json().await.unwrap();
+        assert_eq!(mixed["error"]["code"], "mixed_eval_nodes");
+        let message = mixed["error"]["message"].as_str().unwrap();
+        assert!(message.contains("mac_local") && message.contains("wsl_cuda"));
+
+        let remote_asr = client
+            .post(format!("{base}/api/eval/run"))
+            .bearer_auth(key)
+            .json(&serde_json::json!({"node":"wsl_cuda", "model_id":"test-asr"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(remote_asr.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            remote_asr.json::<Value>().await.unwrap()["error"]["code"],
+            "unsupported_eval_modality"
+        );
+        assert!(jobs.list().is_empty());
+        assert!(!evals_dir(&dir).exists());
+
         // 2) Full quick VLM run against mock SSE server succeeds & persists to <data_dir>/evals/
         let start_resp = client
             .post(format!("{base}/api/eval/run"))
@@ -2531,8 +2689,9 @@ mod tests {
 
         let run1 = wait_for_eval_done(&client, &base, key, &run1_id).await;
         assert_eq!(run1["status"], "succeeded", "run1={run1}");
-        assert_eq!(run1["passed_cases"], 5);
-        assert_eq!(run1["total_cases"], 5);
+        assert_eq!(run1["passed_cases"], 4);
+        assert_eq!(run1["total_cases"], 4);
+        assert_eq!(run1["skipped_cases"], 0);
         assert_eq!(run1["contended"], false);
         assert_eq!(run1["median_decode_tok_per_sec"], 152.4);
         assert_eq!(run1["peak_memory_mb"], 19600.0);
@@ -2569,9 +2728,7 @@ mod tests {
         );
         mock_state.return_wrong_model.store(false, Ordering::SeqCst);
 
-        // 4) Buggy coding implementation fails boundary test + active inflight marks contended=true!
-        mock_state.buggy_coding.store(true, Ordering::SeqCst);
-        // Simulate another concurrent inflight request on Qwen4
+        // 4) A concurrent request on another model marks this run as contended.
         let _active_spec = arbiter_ref
             .acquire("incoai/Qwen4-35B-A3B-Splash", false)
             .await
@@ -2582,7 +2739,7 @@ mod tests {
             .json(&serde_json::json!({
                 "model_id": "mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF",
                 "suite": "scenario",
-                "scenarios": ["coding"]
+                "scenarios": ["arithmetic"]
             }))
             .send()
             .await
@@ -2593,16 +2750,9 @@ mod tests {
         let run2_id = contended_start["run_id"].as_str().unwrap().to_string();
         let run2 = wait_for_eval_done(&client, &base, key, &run2_id).await;
         arbiter_ref.release_inflight("incoai/Qwen4-35B-A3B-Splash");
-        mock_state.buggy_coding.store(false, Ordering::SeqCst);
 
-        assert_eq!(run2["status"], "failed");
+        assert_eq!(run2["status"], "succeeded");
         assert_eq!(run2["contended"], true);
-        assert!(
-            run2["cases"][0]["error"]
-                .as_str()
-                .unwrap()
-                .contains("disjoint_adjacent_integers")
-        );
 
         // 5) GET /api/eval/runs returns runs + latest_by_model
         let list_json: Value = client
@@ -2622,11 +2772,52 @@ mod tests {
                 .is_some()
         );
 
+        // A page limit must not hide another node's summary for the same model ID.
+        let mut other = crate::eval::load_eval_run(&dir, &run1_id).unwrap().unwrap();
+        other.id = "eval-other-node".into();
+        other.job_id = other.id.clone();
+        other.node = "second".into();
+        other.created_at = "2000-01-01T00:00:00Z".into();
+        crate::eval::save_eval_run(&dir, &other).unwrap();
+        let first_page: Value = client
+            .get(format!("{base}/api/eval/runs?limit=1"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(first_page["runs"].as_array().unwrap().len(), 1);
+        let model = &other.model_id;
+        assert_eq!(first_page["latest_by_model"][model]["id"], run2_id);
+        assert_eq!(
+            first_page["latest_by_node"]["mac_local"][model]["id"],
+            run2_id
+        );
+        assert_eq!(
+            first_page["latest_by_node"]["second"][model]["id"],
+            other.id
+        );
+        let scoped: Value = client
+            .get(format!("{base}/api/eval/runs"))
+            .query(&[("node", "second"), ("model_id", model.as_str())])
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(scoped["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(scoped["runs"][0]["id"], other.id);
+        assert_eq!(scoped["latest_by_model"][model]["id"], other.id);
+
         // 6) POST /api/eval/compare (existing run_ids) returns side-by-side comparison + warnings
         let cmp_json: Value = client
             .post(format!("{base}/api/eval/compare"))
             .bearer_auth(key)
-            .json(&serde_json::json!({ "run_ids": [run1_id, run2_id] }))
+            .json(&serde_json::json!({ "run_ids": [run1_id, run2_id, other.id] }))
             .send()
             .await
             .unwrap()
@@ -2634,7 +2825,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cmp_json["ok"], true);
-        assert_eq!(cmp_json["run_count"], 2);
+        assert_eq!(cmp_json["run_count"], 3);
         assert_eq!(cmp_json["comparable"], false);
         assert!(
             cmp_json["warnings"]
@@ -2644,21 +2835,30 @@ mod tests {
                 .any(|w| w.as_str().unwrap_or("").contains("contended"))
         );
 
+        assert!(
+            cmp_json["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("node mismatch"))
+        );
+
         // 7) POST /api/eval/compare (model_ids) queues sequential non-contending runs
-        let batch_resp = client
-            .post(format!("{base}/api/eval/compare"))
-            .bearer_auth(key)
-            .json(&serde_json::json!({
-                "model_ids": [
-                    "mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF",
-                    "incoai/Qwen4-35B-A3B-Splash"
-                ],
-                "suite": "scenario",
-                "scenarios": ["arithmetic"]
-            }))
-            .send()
-            .await
-            .unwrap();
+        let submit_batch = || {
+            client
+                .post(format!("{base}/api/eval/compare"))
+                .bearer_auth(key)
+                .json(&serde_json::json!({
+                    "model_ids": [
+                        "mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF",
+                        "incoai/Qwen4-35B-A3B-Splash"
+                    ],
+                    "suite": "scenario",
+                    "scenarios": ["arithmetic"]
+                }))
+                .send()
+        };
+        let batch_resp = submit_batch().await.unwrap();
         assert_eq!(batch_resp.status(), StatusCode::ACCEPTED);
         let batch_json: Value = batch_resp.json().await.unwrap();
         assert_eq!(batch_json["ok"], true);
@@ -2699,11 +2899,32 @@ mod tests {
         );
         assert!(batch_cmp["warnings"].as_array().unwrap().is_empty());
 
+        // Pair requests at the engine boundary so separate batches overlap deterministically.
+        mock_state
+            .overlap
+            .set(tokio::sync::Barrier::new(2))
+            .unwrap();
+        let (first, second) = tokio::join!(submit_batch(), submit_batch());
+        for response in [first, second] {
+            let batch: Value = response.unwrap().json().await.unwrap();
+            let ids = batch["run_ids"].as_array().unwrap();
+            let mut saw_contention = false;
+            for id in ids {
+                let run = wait_for_eval_done(&client, &base, key, id.as_str().unwrap()).await;
+                assert_eq!(run["status"], "succeeded");
+                saw_contention |= run["contended"] == true;
+            }
+            assert!(
+                saw_contention,
+                "overlapping batches must not both report uncontended runs"
+            );
+        }
+
         // 8) Post-run release policy: unpinned model that was NOT loaded before eval IS released afterward
         let cold_release_hits = Arc::new(AtomicUsize::new(0));
         let rel_mock_state = MockUpstreamState {
             return_wrong_model: Arc::new(AtomicBool::new(false)),
-            buggy_coding: Arc::new(AtomicBool::new(false)),
+            overlap: Arc::default(),
             release_hits: Arc::clone(&cold_release_hits),
         };
         let rel_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

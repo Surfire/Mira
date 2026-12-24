@@ -383,7 +383,7 @@ _mira_completions() {
       COMPREPLY=( $(compgen -W "list probe ${global_flags}" -- "${cur}") )
       ;;
     models)
-      COMPREPLY=( $(compgen -W "list add delete --node --refresh-wsl --modality --download --delete-files ${global_flags}" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "list add download-preview download delete --node --refresh-wsl --modality --delete-files ${global_flags}" -- "${cur}") )
       ;;
     colab)
       COMPREPLY=( $(compgen -W "status wake stop vlm prepare --accelerator-order --fallback-timeout-secs --idle-timeout-min --profile ${global_flags}" -- "${cur}") )

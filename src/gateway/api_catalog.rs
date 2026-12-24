@@ -9,8 +9,8 @@ use serde::Deserialize;
 
 use crate::catalog::{
     self, CatalogAddRequest, CatalogDeleteError, CatalogDeleteExecuteRequest,
-    CatalogDeletePlanRequest, CatalogDeleteRequest, CatalogImportRequest, CatalogModel,
-    DownloadExecuteRequest, DownloadPreviewRequest,
+    CatalogDeletePlanRequest, CatalogImportRequest, CatalogModel, DownloadExecuteRequest,
+    DownloadPreviewRequest,
 };
 use crate::jobs::{PauseOutcome, is_active_status};
 
@@ -73,6 +73,13 @@ pub(crate) async fn api_catalog_add(
         Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     };
     let is_provider = entry.source.as_deref() == Some("provider");
+    if req.download_now && !is_provider {
+        return super::error::MiraError::bad_request(
+            "Registration does not start a download. Preview files with POST /api/catalog/download-preview, then confirm with POST /api/catalog/download.",
+        )
+        .with_code("download_preview_required")
+        .into_response_with_cors(&headers);
+    }
     let saved = match state.catalog.upsert_custom(entry) {
         Ok(s) => s,
         Err(err) => {
@@ -84,9 +91,7 @@ pub(crate) async fn api_catalog_add(
         }
     };
 
-    let mut job_id: Option<String> = None;
-    let mut already_installed = false;
-    let mut detail = if is_provider {
+    let detail = if is_provider {
         format!(
             "External OpenAI-compatible provider ({}) · query/test only",
             saved
@@ -97,124 +102,6 @@ pub(crate) async fn api_catalog_add(
     } else {
         "User custom model".to_string()
     };
-
-    if req.download_now && !is_provider {
-        let resolved_kind = cfg_snap
-            .nodes
-            .get(&saved.node)
-            .and_then(|n| crate::nodes::canonical_node_kind(&n.kind));
-        match saved.node.as_str() {
-            "mac_local" => {
-                let dl_req = DownloadExecuteRequest {
-                    node: "mac_local".to_string(),
-                    repo_or_url: saved.repo_or_url.clone(),
-                    source: req.source.clone(),
-                    revision: None,
-                    files: None,
-                    modality: Some(saved.modality.clone()),
-                    name: Some(saved.name.clone()),
-                    target_subdir: None,
-                    confirm: true,
-                };
-                match catalog::start_catalog_download(
-                    dl_req,
-                    cfg_snap.clone(),
-                    Arc::clone(&state.catalog),
-                    Arc::clone(&state.arbiter),
-                    Arc::clone(&state.wsl),
-                    Arc::clone(&state.jobs),
-                    Arc::clone(&state.ledger),
-                )
-                .await
-                {
-                    Ok(resp) => {
-                        already_installed = resp.already_installed;
-                        job_id = resp.job_id;
-                        detail = if resp.already_installed {
-                            format!("Already installed & verified at {}", resp.target_dir)
-                        } else {
-                            format!(
-                                "Downloading on Mac ({}) -> {}",
-                                resp.backend.as_deref().unwrap_or("unified"),
-                                resp.target_dir
-                            )
-                        };
-                    }
-                    Err(unified_err) => {
-                        tracing::warn!(error = %unified_err, "unified Mac download preview/start failed; falling back to legacy Mac download job");
-                        let hf_endpoint = cfg_snap
-                            .nodes
-                            .get("wsl_cuda")
-                            .and_then(|n| n.hf_endpoint.clone())
-                            .unwrap_or_else(|| "https://hf-mirror.com".to_string());
-                        match catalog::spawn_mac_download_job(
-                            state.catalog.mac_mlx_cache_dir().to_path_buf(),
-                            hf_endpoint,
-                            saved.repo_or_url.clone(),
-                            Arc::clone(&state.jobs),
-                            Arc::clone(&state.ledger),
-                        ) {
-                            Ok(id) => {
-                                detail = "Downloading on Mac (ModelScope-first)".to_string();
-                                job_id = Some(id);
-                            }
-                            Err(err) => {
-                                return json_error(
-                                    &headers,
-                                    StatusCode::BAD_REQUEST,
-                                    err.to_string(),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            "wsl_cuda" => match state.wsl.spawn_download_job(saved.repo_or_url.clone()) {
-                Ok(id) => {
-                    detail = "Downloading on WSL CUDA (ModelScope-first)".to_string();
-                    job_id = Some(id);
-                }
-                Err(err) => {
-                    return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
-                }
-            },
-            "colab" => match state.colab.spawn_prepare_job() {
-                Ok(id) => {
-                    detail = "Triggered 0-CU Colab GDrive cache sync".to_string();
-                    job_id = Some(id);
-                }
-                Err(_) => {
-                    detail = "Registered for Colab. Run POST /api/colab/prepare to sync 0-CU GDrive cache.".to_string();
-                }
-            },
-            other if resolved_kind == Some(crate::nodes::KIND_REMOTE_SSH) => {
-                match state
-                    .wsl
-                    .spawn_download_job_on_node(Some(other), saved.repo_or_url.clone())
-                {
-                    Ok(id) => {
-                        detail = format!("Downloading on {other} (ModelScope-first)");
-                        job_id = Some(id);
-                    }
-                    Err(err) => {
-                        return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
-                    }
-                }
-            }
-            _ if resolved_kind == Some(crate::nodes::KIND_COLAB_GATE) => {
-                match state.colab.spawn_prepare_job() {
-                    Ok(id) => {
-                        detail = "Triggered 0-CU Colab GDrive cache sync".to_string();
-                        job_id = Some(id);
-                    }
-                    Err(_) => {
-                        detail = "Registered for Colab. Run POST /api/colab/prepare to sync 0-CU GDrive cache.".to_string();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
 
     let model_view = CatalogModel {
         id: saved.id,
@@ -236,13 +123,7 @@ pub(crate) async fn api_catalog_add(
         detail,
         format: saved.format,
         quantization: saved.quantization,
-        install_state: Some(if already_installed {
-            "installed".to_string()
-        } else if job_id.is_some() {
-            "downloading".to_string()
-        } else {
-            "remote".to_string()
-        }),
+        install_state: Some("remote".to_string()),
         runtime_state: Some(if is_provider {
             "ready".to_string()
         } else {
@@ -265,7 +146,7 @@ pub(crate) async fn api_catalog_add(
         serde_json::json!({
             "ok": true,
             "model": model_view,
-            "job_id": job_id,
+            "job_id": null,
         }),
     )
 }
@@ -321,6 +202,9 @@ pub(crate) async fn api_catalog_download(
             StatusCode::OK,
             serde_json::to_value(resp).unwrap_or_default(),
         ),
+        Err(err) if err.is::<catalog::ModelBusy>() => {
+            json_error(&headers, StatusCode::CONFLICT, err.to_string())
+        }
         Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     }
 }
@@ -330,36 +214,7 @@ pub(crate) async fn api_catalog_download_pause(
     Path(job_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    match state.jobs.pause_job(&job_id) {
-        PauseOutcome::Updated | PauseOutcome::AlreadyInState => json_with_cors(
-            &headers,
-            StatusCode::OK,
-            serde_json::json!({
-                "ok": true,
-                "job_id": job_id,
-                "status": "paused",
-                "paused": true,
-            }),
-        ),
-        PauseOutcome::NotPausable => json_error(
-            &headers,
-            StatusCode::CONFLICT,
-            format!("job '{job_id}' does not support pause/resume"),
-        ),
-        PauseOutcome::AlreadyTerminal(st) => json_error(
-            &headers,
-            StatusCode::CONFLICT,
-            format!("job '{job_id}' cannot be paused (status: {st})"),
-        ),
-        PauseOutcome::NotFound => json_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            format!("download job '{job_id}' not found"),
-        ),
-    }
+    download_control(state, job_id, headers, true).await
 }
 
 pub(crate) async fn api_catalog_download_resume(
@@ -367,18 +222,25 @@ pub(crate) async fn api_catalog_download_resume(
     Path(job_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    download_control(state, job_id, headers, false).await
+}
+
+async fn download_control(
+    state: Arc<AppState>,
+    job_id: String,
+    headers: HeaderMap,
+    paused: bool,
+) -> Response {
     if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match state.jobs.resume_job(&job_id) {
+    match state.jobs.set_download_paused(&job_id, paused).await {
         PauseOutcome::Updated | PauseOutcome::AlreadyInState => json_with_cors(
             &headers,
             StatusCode::OK,
             serde_json::json!({
-                "ok": true,
-                "job_id": job_id,
-                "status": "running",
-                "paused": false,
+                "ok": true, "job_id": job_id, "paused": paused,
+                "status": if paused { "paused" } else { "running" },
             }),
         ),
         PauseOutcome::NotPausable => json_error(
@@ -386,10 +248,16 @@ pub(crate) async fn api_catalog_download_resume(
             StatusCode::CONFLICT,
             format!("job '{job_id}' does not support pause/resume"),
         ),
+        PauseOutcome::Busy => json_error(
+            &headers,
+            StatusCode::CONFLICT,
+            "A download control request is pending. Refresh the job before retrying.",
+        ),
+        PauseOutcome::Failed(msg) => json_error(&headers, StatusCode::BAD_GATEWAY, msg),
         PauseOutcome::AlreadyTerminal(st) => json_error(
             &headers,
             StatusCode::CONFLICT,
-            format!("job '{job_id}' cannot be resumed (status: {st})"),
+            format!("job '{job_id}' cannot be paused or resumed (status: {st})"),
         ),
         PauseOutcome::NotFound => json_error(
             &headers,
@@ -408,13 +276,13 @@ pub(crate) async fn api_catalog_download_retry(
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     if let Some(job) = state.jobs.get(&job_id)
-        && is_active_status(&job.status)
+        && (is_active_status(&job.status) || crate::jobs::is_cleanup_pending(&job))
     {
         return json_error(
             &headers,
             StatusCode::CONFLICT,
             format!(
-                "download job '{job_id}' is still active (status: {}); cancel before retrying",
+                "download job '{job_id}' is active or cleanup is unconfirmed (status: {}); check the transfer before retrying",
                 job.status
             ),
         );
@@ -464,6 +332,9 @@ pub(crate) async fn api_catalog_download_retry(
                 "message": resp.message,
             }),
         ),
+        Err(err) if err.is::<catalog::ModelBusy>() => {
+            json_error(&headers, StatusCode::CONFLICT, err.to_string())
+        }
         Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     }
 }
@@ -660,15 +531,11 @@ pub(crate) async fn api_catalog_delete_item(
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
 
-    let req: CatalogDeleteRequest = if let (Some(node), Some(id)) = (q.node, q.id) {
-        CatalogDeleteRequest {
-            node,
-            id,
-            delete_files: q.delete_files.unwrap_or(false),
-        }
-    } else if !body.is_empty() {
-        match serde_json::from_slice::<CatalogDeleteRequest>(&body) {
-            Ok(v) => v,
+    let body_req = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<CatalogDeleteQuery>(&body) {
+            Ok(v) => Some(v),
             Err(err) => {
                 return json_error(
                     &headers,
@@ -677,7 +544,24 @@ pub(crate) async fn api_catalog_delete_item(
                 );
             }
         }
+    };
+    if q.delete_files == Some(true)
+        || body_req
+            .as_ref()
+            .is_some_and(|r| r.delete_files == Some(true))
+    {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "DELETE /api/catalog/item only unregisters models. To delete files, POST /api/catalog/delete-plan, review the plan, then POST /api/catalog/delete-execute with the matching plan_token and confirm=true.",
+        );
+    }
+    let req = if q.node.is_some() || q.id.is_some() {
+        q
     } else {
+        body_req.unwrap_or(q)
+    };
+    let (Some(node), Some(id)) = (req.node, req.id) else {
         return json_error(
             &headers,
             StatusCode::BAD_REQUEST,
@@ -686,65 +570,19 @@ pub(crate) async fn api_catalog_delete_item(
     };
 
     let cfg_snap = state.cfg_snapshot();
-    let node = match catalog::normalize_catalog_node_for_config(&req.node, &cfg_snap) {
+    let node = match catalog::normalize_catalog_node_for_config(&node, &cfg_snap) {
         Ok(n) => n,
         Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     };
-    let id = match catalog::validate_catalog_item_id(&req.id) {
+    let id = match catalog::validate_catalog_item_id(&id) {
         Ok(v) => v,
         Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     };
 
-    // CRITICAL ORDER: Execute physical file deletion FIRST so I/O or SSH errors
-    // NEVER leave orphan physical files with a missing models.json registration!
-    let mut deleted_files = false;
-    if req.delete_files {
-        let resolved_kind = cfg_snap
-            .nodes
-            .get(&node)
-            .and_then(|n| crate::nodes::canonical_node_kind(&n.kind));
-        match node.as_str() {
-            "mac_local" => match state.catalog.delete_mac_mlx_files(&id) {
-                Ok(d) => deleted_files = d,
-                Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
-            },
-            "wsl_cuda" => match state.wsl.delete_cached_model(&id).await {
-                Ok(d) => deleted_files = d,
-                Err(err) => return json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
-            },
-            "colab" => {
-                deleted_files = false;
-            }
-            "external" => {
-                return json_error(
-                    &headers,
-                    StatusCode::BAD_REQUEST,
-                    "External provider: unregister only (set delete_files=false)",
-                );
-            }
-            _ if resolved_kind == Some(crate::nodes::KIND_OPENAI_PROVIDER) => {
-                return json_error(
-                    &headers,
-                    StatusCode::BAD_REQUEST,
-                    "External provider: unregister only (set delete_files=false)",
-                );
-            }
-            other if resolved_kind == Some(crate::nodes::KIND_REMOTE_SSH) => {
-                match state
-                    .wsl
-                    .delete_cached_model_for_node(Some(other), &id)
-                    .await
-                {
-                    Ok(d) => deleted_files = d,
-                    Err(err) => {
-                        return json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
+    let _operation = match state.catalog.reserve_model(&state.jobs, &node, &id) {
+        Ok(operation) => operation,
+        Err(err) => return json_error(&headers, StatusCode::CONFLICT, err.to_string()),
+    };
     let removed_custom = match state.catalog.remove_custom(&node, &id) {
         Ok(r) => r,
         Err(err) => {
@@ -764,7 +602,7 @@ pub(crate) async fn api_catalog_delete_item(
             "node": node,
             "id": id,
             "removed_custom": removed_custom,
-            "deleted_files": deleted_files,
+            "deleted_files": false,
         }),
     )
 }
@@ -808,6 +646,7 @@ mod tests {
         let cfg_path = dir.join("mira.toml");
         let mut cfg = MiraConfig::default();
         cfg.server.api_key = "del-test-key".to_string();
+        cfg.llm.splash_bin = dir.join("no-splash").to_string_lossy().into_owned();
         cfg.storage.data_dir = dir.to_string_lossy().into_owned();
         cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
         cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
@@ -832,7 +671,7 @@ mod tests {
             "official/glimmer".to_string(),
             ModelSpec {
                 model_id: "official/glimmer".to_string(),
-                port: 18101,
+                port: 0,
                 model_dir: official_gguf.to_string_lossy().into_owned(),
                 mmproj_path: Some(shared_mmproj.to_string_lossy().into_owned()),
                 draft_dir: Some(draft_dir.to_string_lossy().into_owned()),
@@ -846,7 +685,7 @@ mod tests {
             "community/glimmer".to_string(),
             ModelSpec {
                 model_id: "community/glimmer".to_string(),
-                port: 18102,
+                port: 0,
                 model_dir: community_gguf.to_string_lossy().into_owned(),
                 mmproj_path: Some(shared_mmproj.to_string_lossy().into_owned()),
                 draft_dir: Some(draft_dir.to_string_lossy().into_owned()),
@@ -868,6 +707,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let arbiter_ref = Arc::clone(&state.arbiter);
         let catalog_ref = Arc::clone(&state.catalog);
+        let jobs = Arc::clone(&state.jobs);
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, build_router(state)).await;
         });
@@ -875,6 +715,61 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let base = format!("http://{addr}");
         let key = &cfg.server.api_key;
+
+        // Legacy query, JSON and mixed requests must never delete files or unregister on rejection.
+        let weights = dir.join("mac-mlx/modelscope/models/acme/legacy/weights.safetensors");
+        fs::create_dir_all(weights.parent().unwrap()).unwrap();
+        fs::write(&weights, b"preserve").unwrap();
+        client
+            .post(format!("{base}/api/catalog"))
+            .bearer_auth(key)
+            .json(&serde_json::json!({"node": "mac_local", "modality": "chat",
+                "repo_or_url": "acme/legacy", "download_now": false}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let legacy = format!("{base}/api/catalog/item");
+        let query = format!("{legacy}?node=mac_local&id=acme/legacy");
+        let physical =
+            serde_json::json!({"node": "mac_local", "id": "acme/legacy", "delete_files": true});
+        for request in [
+            client.delete(format!("{query}&delete_files=true")),
+            client.delete(&legacy).json(&physical),
+            client.delete(&query).json(&physical),
+            client
+                .delete(format!("{legacy}?delete_files=true"))
+                .json(&serde_json::json!({"node": "mac_local", "id": "acme/legacy"})),
+        ] {
+            let res = request.bearer_auth(key).send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            let message = res.text().await.unwrap();
+            assert!(
+                message.contains("/api/catalog/delete-plan")
+                    && message.contains("/api/catalog/delete-execute")
+            );
+            assert_eq!(fs::read(&weights).unwrap(), b"preserve");
+            assert!(
+                catalog_ref
+                    .list_custom()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.id == "acme/legacy")
+            );
+        }
+        let unregister: serde_json::Value = client
+            .delete(&query)
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(unregister["removed_custom"], true);
+        assert_eq!(unregister["deleted_files"], false);
+        assert_eq!(fs::read(&weights).unwrap(), b"preserve");
 
         // 1) Default model is blocked from deletion
         let def_plan: serde_json::Value = client
@@ -966,6 +861,48 @@ mod tests {
             .unwrap();
         assert_eq!(no_confirm.status(), StatusCode::BAD_REQUEST);
 
+        let execute = |permanent: bool| {
+            client
+            .post(format!("{base}/api/catalog/delete-execute")).bearer_auth(key)
+            .json(&serde_json::json!({"plan_token": token, "node": "mac_local",
+                "id": "official/glimmer", "delete_files": true, "permanent": permanent, "confirm": true}))
+        };
+        assert_eq!(
+            execute(true).send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let _cancel = jobs.create_job(
+            "busy".into(),
+            "download".into(),
+            "mac_local".into(),
+            "models--official--glimmer".into(),
+        );
+        assert_eq!(
+            execute(false).send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert!(official_gguf.is_file());
+        jobs.finish_job_with_cleanup("busy", "cancelled", vec![], None, false);
+        let pending_plan: serde_json::Value = client
+            .post(format!("{base}/api/catalog/delete-plan"))
+            .bearer_auth(key)
+            .json(&serde_json::json!({
+                "node": "mac_local", "id": "official/glimmer", "delete_files": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pending_plan["blocked"], true);
+        assert_eq!(
+            execute(false).send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert!(official_gguf.is_file());
+        jobs.remove("busy");
+
         // 5) Mutate file -> stale plan_token MUST return 409 Conflict without deleting!
         fs::write(&official_gguf, vec![9u8; 9000]).unwrap();
         let stale_res = client
@@ -1026,8 +963,7 @@ mod tests {
         assert!(community_gguf.is_file(), "sibling model MUST survive");
         assert!(exec_ok["trash_dir"].as_str().is_some());
 
-        // 7) Legacy DELETE /api/catalog/item physical-delete-before-unregister atomicity:
-        // Add custom entry on offline_ssh; deleting with delete_files=true MUST fail AND keep models.json entry!
+        // 7) Neither offline execution nor a legacy request can remove registration.
         let add_ssh: serde_json::Value = client
             .post(format!("{base}/api/catalog"))
             .bearer_auth(key)
@@ -1061,6 +997,18 @@ mod tests {
             .unwrap();
         assert_eq!(offline_plan["blocked"], true);
 
+        let offline_execute = client
+            .post(format!("{base}/api/catalog/delete-execute"))
+            .bearer_auth(key)
+            .json(
+                &serde_json::json!({"plan_token": offline_plan["plan_token"], "node": "offline_ssh",
+                "id": "acme/remote-model", "delete_files": true, "confirm": true}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(offline_execute.status(), StatusCode::CONFLICT);
+
         let legacy_fail = client
             .delete(format!(
                 "{base}/api/catalog/item?node=offline_ssh&id=acme/remote-model&delete_files=true"
@@ -1069,7 +1017,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(legacy_fail.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(legacy_fail.status(), StatusCode::BAD_REQUEST);
         assert!(
             catalog_ref
                 .list_custom()
@@ -1366,26 +1314,9 @@ mod tests {
 
         let state = make_test_state(&dir, cfg.clone(), cfg_path, None);
         let jobs_ref = Arc::clone(&state.jobs);
+        let catalog = Arc::clone(&state.catalog);
 
-        let app = Router::new()
-            .route(
-                "/api/catalog/download-preview",
-                post(super::api_catalog_download_preview),
-            )
-            .route("/api/catalog/download", post(super::api_catalog_download))
-            .route(
-                "/api/catalog/download/{job_id}/pause",
-                post(super::api_catalog_download_pause),
-            )
-            .route(
-                "/api/catalog/download/{job_id}/resume",
-                post(super::api_catalog_download_resume),
-            )
-            .route(
-                "/api/catalog/download/{job_id}/retry",
-                post(super::api_catalog_download_retry),
-            )
-            .with_state(state);
+        let app = build_router(state);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1416,6 +1347,23 @@ mod tests {
             .unwrap();
         assert_eq!(no_confirm.status(), StatusCode::BAD_REQUEST);
 
+        // Legacy registration cannot initiate transfer, even for nodes with a separate sync API.
+        for node in ["mac_local", "colab"] {
+            let resp = client.post(format!("{base}/api/catalog/add"))
+                .bearer_auth(key)
+                .json(&serde_json::json!({
+                    "node": node, "repo_or_url": "acme/tiny", "modality": "chat", "download_now": true
+                }))
+                .send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                resp.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+                "download_preview_required"
+            );
+        }
+        assert!(catalog.list_custom().unwrap().is_empty());
+        assert!(jobs_ref.list_summaries().is_empty());
+
         // 3) Pause / Resume lifecycle on a pausable job
         let _cancel_rx = jobs_ref.create_job(
             "dl-ctrl-1".into(),
@@ -1423,7 +1371,36 @@ mod tests {
             "mac_local".into(),
             "acme/m".into(),
         );
-        let _pause_rx = jobs_ref.set_pausable("dl-ctrl-1", true).unwrap();
+        let _remote = jobs_ref.create_job(
+            "dl-ssh".into(),
+            "download".into(),
+            "wsl_cuda".into(),
+            "acme/m".into(),
+        );
+        for action in ["pause", "resume"] {
+            let response = client
+                .post(format!("{base}/api/catalog/download/dl-ssh/{action}"))
+                .bearer_auth(key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+        }
+        let mut pause_rx = jobs_ref.enable_download_control("dl-ctrl-1");
+        let transfer = Arc::clone(&jobs_ref);
+        tokio::spawn(async move {
+            for phase in ["paused", "downloading"] {
+                pause_rx.changed().await.unwrap();
+                transfer.set_download_progress(
+                    "dl-ctrl-1",
+                    crate::jobs::DownloadProgressUpdate {
+                        phase: Some(phase.into()),
+                        bytes_done: Some(42),
+                        ..Default::default()
+                    },
+                );
+            }
+        });
 
         let p_resp: serde_json::Value = client
             .post(format!("{base}/api/catalog/download/dl-ctrl-1/pause"))
@@ -1437,6 +1414,27 @@ mod tests {
         assert_eq!(p_resp["ok"], true);
         assert_eq!(p_resp["status"], "paused");
         assert_eq!(p_resp["paused"], true);
+
+        // A reconnect must reconstruct the same job without waiting for more bytes.
+        let mut events = client
+            .get(format!("{base}/api/jobs/dl-ctrl-1/events"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap();
+        let event = events.chunk().await.unwrap().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(
+            std::str::from_utf8(&event)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(payload["data"]["status"], "paused");
+        assert_eq!(payload["data"]["pausable"], true);
+        assert_eq!(payload["data"]["bytes_done"], 42);
+        drop(events);
 
         // Active (paused) job cannot be retried -> 409 Conflict
         let retry_active = client
@@ -1459,6 +1457,41 @@ mod tests {
         assert_eq!(r_resp["ok"], true);
         assert_eq!(r_resp["status"], "running");
         assert_eq!(r_resp["paused"], false);
+
+        // Retrying an older attempt must not bypass the current transfer or
+        // its unresolved cleanup. Rejection happens before network preview.
+        let _old = jobs_ref.create_job(
+            "original".into(),
+            "download".into(),
+            "mac_local".into(),
+            "acme/m".into(),
+        );
+        jobs_ref.set_retry_spec(
+            "original",
+            serde_json::json!({
+                "node": "mac_local", "repo_or_url": "hf:acme/m"
+            }),
+        );
+        jobs_ref.finish_job("original", "failed", vec![], None);
+        let retry = || {
+            client
+                .post(format!("{base}/api/catalog/download/original/retry"))
+                .bearer_auth(key)
+                .send()
+        };
+        assert_eq!(retry().await.unwrap().status(), StatusCode::CONFLICT);
+        assert!(jobs_ref.begin_download_commit("dl-ctrl-1"));
+        let late_cancel = client
+            .post(format!("{base}/api/jobs/dl-ctrl-1/cancel"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(late_cancel.status(), StatusCode::CONFLICT);
+        assert!(!*_cancel_rx.borrow());
+        jobs_ref.finish_job_with_cleanup("dl-ctrl-1", "failed", vec![], None, false);
+        assert_eq!(retry().await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(jobs_ref.list_summaries().len(), 3);
 
         // 4) Unknown job returns 404
         let missing = client
