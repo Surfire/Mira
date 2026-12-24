@@ -1,4 +1,4 @@
-import { state, $, escapeHtml, escapeAttr, hooks, modelsFingerprint, getLoadState, beginLoad } from "./state.js";
+import { state, $, escapeHtml, escapeAttr, hooks, applyModelSnapshot, getLoadState, beginLoad } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson, isActiveJobStatus } from "./api.js";
 import { renderLoadNotice } from "./errors.js";
@@ -121,6 +121,11 @@ export function renderTelemetry(snap) {
   // Pause DOM updates while tab is hidden; will sync immediately on visibilitychange
   if (document.hidden) return;
 
+  const sample = $("overview-sampled-at");
+  if (sample && Number.isFinite(Date.parse(snap.ts))) {
+    sample.dateTime = snap.ts;
+    sample.textContent = t("overview.sample_time", { time: new Date(snap.ts).toLocaleTimeString(state.locale, { hour12: false }) });
+  }
   const mac = snap.mac || {};
   const used = mac.used_gb ?? 0;
   const total = mac.total_gb ?? 0;
@@ -210,18 +215,9 @@ export function renderTelemetry(snap) {
 
   syncDisabledNodesCollapse(wslEnabled, colabEnabled);
 
-  // Fingerprint snap.models before touching <select> or #models-tbody — eliminates 3s SSE DOM thrashing!
-  if (Array.isArray(snap.models)) {
-    const fp = modelsFingerprint(snap.models);
-    if (fp !== state.lastModelsFingerprint || prevColabEnabled !== state.colabEnabled) {
-      state.lastModelsFingerprint = fp;
-      state.models = snap.models;
-      hooks.populateModelSelects();
-      hooks.renderModelsTable({ patchOnly: true });
-      syncOverviewOnboarding();
-    }
-  } else if (prevColabEnabled !== state.colabEnabled) {
+  if (applyModelSnapshot(snap.models, snap.ts) || prevColabEnabled !== state.colabEnabled) {
     hooks.populateModelSelects();
+    hooks.renderModelsTable({ patchOnly: true });
     syncOverviewOnboarding();
   }
 }
@@ -481,10 +477,10 @@ export async function refreshOverviewCharts() {
   renderOverviewErrorState();
 }
 
-export async function refreshOverviewData() {
+export async function refreshOverviewData(rescan = false) {
   const finish = beginLoad("overview");
   try {
-    const data = await apiJson("/api/overview");
+    const data = await apiJson(rescan ? "/api/overview?refresh=true" : "/api/overview");
     if (!data?.telemetry || !Array.isArray(data.active_jobs)) throw new Error("Invalid overview");
     if (!finish(data.summary == null ? ledgerUnavailable : null)) return;
     renderTelemetry(data.telemetry);
@@ -509,13 +505,13 @@ export async function refreshOverviewData() {
   syncOverviewOnboarding();
 }
 
-export async function refreshOverview(force = false) {
+export async function refreshOverview(force = false, rescan = false) {
   if (!force && (document.hidden || state.activeView !== "overview")) {
     state.overviewDirty = true;
     return;
   }
   state.overviewDirty = false;
-  await Promise.all([refreshOverviewData(), refreshOverviewCharts()]);
+  await Promise.all([refreshOverviewData(rescan), refreshOverviewCharts()]);
 }
 
 /* --- Global Task Drawer --- */
@@ -670,7 +666,7 @@ export function connectTelemetrySse() {
 }
 
 export function bindOverviewEvents() {
-  $("btn-refresh-overview")?.addEventListener("click", () => refreshOverview(true));
+  $("btn-refresh-overview")?.addEventListener("click", () => refreshOverview(true, true));
   $("btn-toggle-ledger")?.addEventListener("click", toggleLedgerCollapse);
 
   $("btn-overview-configure-models")?.addEventListener("click", () => {

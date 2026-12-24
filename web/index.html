@@ -157,7 +157,10 @@
             <h1 data-i18n="overview.title">算力总览</h1>
             <p data-i18n="overview.desc">Mac 统一内存、WSL 按需独显与 Colab 弹性算力实时状态及消耗账本。</p>
           </div>
-          <button type="button" class="btn-soft" id="btn-refresh-overview" data-i18n="action.refresh">刷新</button>
+          <div class="inline-actions">
+            <time class="node-foot" id="overview-sampled-at"></time>
+            <button type="button" class="btn-soft" id="btn-refresh-overview" data-i18n="action.refresh">刷新</button>
+          </div>
         </header>
 
         <section class="surface onboarding-banner hidden" id="overview-onboarding-banner">

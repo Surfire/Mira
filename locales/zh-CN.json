@@ -105,6 +105,7 @@
   "cmdk.colab_sleep": "休眠 Colab 云端节点",
   "cmdk.toggle_theme": "切换浅色 / 深色主题",
   "cmdk.toggle_locale": "切换界面语言 (中文 / English)",
+  "overview.sample_time": "更新于 {time}",
   "overview.kicker": "COMPUTE OVERVIEW",
   "overview.title": "算力总览",
   "overview.desc": "Mac 统一内存、WSL 按需独显与 Colab 弹性算力实时状态及消耗账本。",

@@ -105,6 +105,7 @@
   "cmdk.colab_sleep": "Sleep Colab Cloud Node",
   "cmdk.toggle_theme": "Toggle Light / Dark Theme",
   "cmdk.toggle_locale": "Switch Language (中文 / English)",
+  "overview.sample_time": "Updated {time}",
   "overview.kicker": "COMPUTE OVERVIEW",
   "overview.title": "Compute Overview",
   "overview.desc": "Live telemetry across Apple Silicon, ephemeral WSL CUDA, and Colab with SQLite ledger.",

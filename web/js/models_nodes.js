@@ -1,4 +1,4 @@
-import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, modelsFingerprint, getLoadState, beginLoad } from "./state.js";
+import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, applyModelSnapshot, getLoadState, beginLoad } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson, safeUrl, watchJobEvents } from "./api.js";
 import { renderLoadNotice } from "./errors.js";
@@ -953,10 +953,9 @@ export async function refreshModels({ force = false } = {}) {
     const data = await apiJson(force ? "/api/models?refresh=true" : "/api/models");
     if (!Array.isArray(data?.models)) throw new Error("Invalid model list");
     if (!finish()) return false;
-    state.models = data.models;
+    applyModelSnapshot(data.models, data.sampled_at);
     currentGpuShare = normalizeGpuShare(data.gpu_share ?? 100);
     syncGpuSharePills(currentGpuShare);
-    state.lastModelsFingerprint = modelsFingerprint(state.models);
     populateModelSelects();
     renderModelsTable();
     hooks.syncOverviewOnboarding?.();
@@ -967,6 +966,13 @@ export async function refreshModels({ force = false } = {}) {
     hooks.syncOverviewOnboarding?.();
     return false;
   }
+}
+
+// Both catalog and /v1/models consult discovery. Wait for the forced scan first.
+async function rescanModels() {
+  if (!(await refreshModels({ force: true }))) return false;
+  await Promise.all([refreshCatalog(false), refreshV1Models()]);
+  return !getLoadState("catalog").error;
 }
 
 export async function refreshEvalSummary() {
@@ -1203,7 +1209,8 @@ export function watchCatalogJob(jobId, opts = {}) {
       }
       state.lastOverviewActiveJobs = state.lastOverviewActiveJobs.filter((job) => job.id !== jobId);
       syncDownloadButtons(st, false, true, failed && d.data?.cleanup_state !== "pending_confirm");
-      refreshCatalog(false);
+      if (isDownload && !failed) void rescanModels();
+      else void refreshCatalog(false);
       hooks.markOverviewDirty();
       hooks.updateGlobalJobsBadge?.();
       if (typeof opts.onDone === "function") opts.onDone(d);
@@ -1656,7 +1663,7 @@ async function executeDeletePlan() {
       message: t("catalog.delete_done", { files: deletedCount, reclaimed }, `已完成移除（删除 ${deletedCount} 个文件，释放 ${reclaimed}）`),
       type: "ok",
     });
-    await Promise.all([refreshModels({ force: true }), refreshCatalog(false), refreshV1Models()]);
+    await rescanModels();
   } catch (err) {
     showToast({ message: err?.message || String(err), type: "error" });
     await fetchDeletePlan();
@@ -2499,7 +2506,7 @@ async function submitAddModel(e) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      await Promise.all([refreshModels({ force: true }), refreshCatalog(false), refreshV1Models()]);
+      await rescanModels();
       showAddModelFeedback(true, t("catalog.import_saved", "模型已原位导入模型中心"));
       setTimeout(() => closeAddModelModal(), 650);
     } catch (err) {
@@ -3437,11 +3444,7 @@ export function bindModelsNodesEvents() {
   });
 
   // Model Center & Integrated WSL LRU Cache
-  $("btn-refresh-models")?.addEventListener("click", () => {
-    refreshModels({ force: true });
-    refreshCatalog(false);
-    refreshV1Models();
-  });
+  $("btn-refresh-models")?.addEventListener("click", rescanModels);
   $("btn-catalog-refresh-wsl")?.addEventListener("click", () => refreshCatalog(true));
   $("btn-colab-prepare")?.addEventListener("click", runColabPrepare);
   $("btn-add-model")?.addEventListener("click", openAddModelModal);
@@ -3667,9 +3670,7 @@ export function bindModelsNodesEvents() {
       if (act === "scan") {
         emptyAct.disabled = true;
         try {
-          if (!(await refreshModels({ force: true }))) return;
-          await Promise.all([refreshCatalog(false), refreshV1Models()]);
-          renderModelsTable();
+          if (!(await rescanModels())) return;
           showToast({
             message: t("catalog.scan_done", { count: state.models.length }, `扫描完成，发现 ${state.models.length} 个本机模型`),
             type: "ok",

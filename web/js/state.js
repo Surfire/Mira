@@ -15,6 +15,7 @@ export const state = {
   overviewDirty: false,
   lastTelemetrySnap: null,
   lastModelsFingerprint: "",
+  modelsSampledAt: 0,
   models: [],
   v1Models: [],
   colabEnabled: false,
@@ -156,9 +157,17 @@ export function formatVersionTag(ver) {
   return s.startsWith("v") ? s : `v${s}`;
 }
 
-export function modelsFingerprint(models) {
-  if (!Array.isArray(models)) return "";
-  return models
-    .map((m) => `${m.model_id || ""}:${m.state || ""}:${m.pinned ? 1 : 0}:${m.inflight || 0}`)
+// The streamed and HTTP snapshots refer to the same sampling clock.
+export function applyModelSnapshot(models, sampledAt) {
+  if (!Array.isArray(models)) return false;
+  const at = Date.parse(sampledAt);
+  if (at < state.modelsSampledAt) return false;
+  if (Number.isFinite(at)) state.modelsSampledAt = at;
+  const fp = models
+    .map((m) => `${m.model_id || ""}:${m.state || ""}:${m.pinned ? 1 : 0}:${m.inflight || 0}:${m.is_default ? 1 : 0}`)
     .join("|");
+  const changed = fp !== state.lastModelsFingerprint;
+  state.lastModelsFingerprint = fp;
+  state.models = models;
+  return changed;
 }
