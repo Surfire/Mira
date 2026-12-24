@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const GGUF_VERSION_3: u32 = 3;
@@ -292,40 +293,73 @@ pub enum MmprojCandidateCheck {
 
 /// Validate whether `path` is a complete, header-verified GGUF vision projector matching `expected_proj`.
 pub fn validate_mmproj_candidate(path: &Path, expected_proj: &str) -> MmprojCandidateCheck {
-    let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
-        return MmprojCandidateCheck::NotProjector;
-    };
-    let is_named_mmproj = is_projector_filename(fname);
+    GgufScan::default().validate_mmproj_candidate(path, expected_proj)
+}
 
-    if let Some(reason) = weight_file_incomplete_reason(path) {
-        return if is_named_mmproj {
-            MmprojCandidateCheck::Incomplete(reason)
-        } else {
-            MmprojCandidateCheck::NotProjector
+/// Share parsed metadata for one discovery pass. Aliases can have distinct download
+/// markers and roles, so both are still checked against the original filename.
+#[derive(Default)]
+pub(crate) struct GgufScan {
+    headers: HashMap<(PathBuf, u64, SystemTime), GgufHeader>,
+}
+
+impl GgufScan {
+    pub(crate) fn header(&mut self, path: &Path) -> Result<GgufHeader, String> {
+        let stamp = fs::canonicalize(path).and_then(|canonical| {
+            let meta = fs::metadata(&canonical)?;
+            Ok((canonical, meta.len(), meta.modified()?))
+        });
+        let Ok(key) = stamp else {
+            return read_gguf_header(path);
         };
-    }
-
-    let Ok(hdr) = read_gguf_header(path) else {
-        return if is_named_mmproj {
-            MmprojCandidateCheck::Incomplete("invalid or truncated GGUF header".to_string())
-        } else {
-            MmprojCandidateCheck::NotProjector
-        };
-    };
-    if hdr.role(fname) != GgufRole::VisionProjector {
-        return MmprojCandidateCheck::NotProjector;
-    }
-
-    if hdr.projector_type.as_deref() == Some(expected_proj) {
-        let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        MmprojCandidateCheck::Compatible {
-            projector_type: expected_proj.to_string(),
-            size_bytes,
-            priority: mmproj_precision_priority(fname),
+        if let Some(header) = self.headers.get(&key) {
+            return Ok(header.clone());
         }
-    } else {
-        MmprojCandidateCheck::Incompatible {
-            found_projector_type: hdr.projector_type,
+        let header = read_gguf_header(&key.0)?;
+        self.headers.insert(key, header.clone());
+        Ok(header)
+    }
+
+    pub(crate) fn validate_mmproj_candidate(
+        &mut self,
+        path: &Path,
+        expected_proj: &str,
+    ) -> MmprojCandidateCheck {
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            return MmprojCandidateCheck::NotProjector;
+        };
+        let is_named_mmproj = is_projector_filename(fname);
+
+        if let Some(reason) = weight_file_incomplete_reason(path) {
+            return if is_named_mmproj {
+                MmprojCandidateCheck::Incomplete(reason)
+            } else {
+                MmprojCandidateCheck::NotProjector
+            };
+        }
+
+        let Ok(hdr) = self.header(path) else {
+            return if is_named_mmproj {
+                MmprojCandidateCheck::Incomplete("invalid or truncated GGUF header".to_string())
+            } else {
+                MmprojCandidateCheck::NotProjector
+            };
+        };
+        if hdr.role(fname) != GgufRole::VisionProjector {
+            return MmprojCandidateCheck::NotProjector;
+        }
+
+        if hdr.projector_type.as_deref() == Some(expected_proj) {
+            let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            MmprojCandidateCheck::Compatible {
+                projector_type: expected_proj.to_string(),
+                size_bytes,
+                priority: mmproj_precision_priority(fname),
+            }
+        } else {
+            MmprojCandidateCheck::Incompatible {
+                found_projector_type: hdr.projector_type,
+            }
         }
     }
 }
@@ -853,6 +887,39 @@ mod tests {
             truncated.skip_value(9).unwrap_err(),
             "truncated GGUF metadata"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_reuses_alias_headers_but_rechecks_markers_roles_and_truncation() {
+        let dir = std::env::temp_dir().join(format!("mira_gguf_alias_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.gguf");
+        let alias = dir.join("mmproj-F16.gguf");
+        write_test_gguf(
+            &path,
+            &[("clip.projector_type", TestGgufVal::Str("vision"))],
+        );
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        let mut scan = GgufScan::default();
+        assert_eq!(
+            scan.validate_mmproj_candidate(&path, "vision"),
+            MmprojCandidateCheck::NotProjector
+        );
+        assert!(matches!(
+            scan.validate_mmproj_candidate(&alias, "vision"),
+            MmprojCandidateCheck::Compatible { .. }
+        ));
+        assert_eq!(scan.headers.len(), 1);
+
+        fs::write(dir.join("mmproj-F16.gguf.part"), []).unwrap();
+        assert!(matches!(
+            scan.validate_mmproj_candidate(&alias, "vision"),
+            MmprojCandidateCheck::Incomplete(_)
+        ));
+        fs::write(&path, b"GGUF").unwrap();
+        assert!(scan.header(&path).unwrap_err().contains("truncated"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
