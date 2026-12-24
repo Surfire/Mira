@@ -1134,6 +1134,29 @@ function openModelDetailDrawer(node, id) {
   openModal("model-detail-modal");
 }
 
+function formatDeleteFileEntryHtml(entry) {
+  if (typeof entry === "string") {
+    return escapeHtml(entry);
+  }
+  if (entry && typeof entry === "object") {
+    const path = String(entry.path || entry.canonical_path || "").trim();
+    const role = entry.role ? `[${entry.role}]` : "";
+    const size =
+      entry.size_bytes != null && Number.isFinite(Number(entry.size_bytes)) && Number(entry.size_bytes) > 0
+        ? `(${formatBytesHuman(entry.size_bytes)})`
+        : "";
+    const sharedBy =
+      Array.isArray(entry.shared_by) && entry.shared_by.length ? `shared: ${entry.shared_by.join(", ")}` : "";
+    const reason = entry.reason ? String(entry.reason) : "";
+    const meta = [role, size, reason, sharedBy].filter(Boolean).join(" · ");
+    if (path && meta) {
+      return `${escapeHtml(path)} <span style="opacity:0.75">${escapeHtml(meta)}</span>`;
+    }
+    return escapeHtml(path || meta || JSON.stringify(entry));
+  }
+  return escapeHtml(String(entry ?? ""));
+}
+
 function renderDeletePlanBody() {
   const bodyEl = $("delete-plan-body");
   const confirmBtn = $("btn-delete-plan-confirm");
@@ -1179,14 +1202,14 @@ function renderDeletePlanBody() {
   const filesHtml = filesToDelete.length
     ? `<div class="stack" style="gap:6px">
         <strong style="font-size:12.5px">${escapeHtml(t("catalog.delete_files_heading", { count: filesToDelete.length }, `将被删除的文件 (${filesToDelete.length})`))}</strong>
-        <ul class="delete-file-list">${filesToDelete.map((f) => `<li>${escapeHtml(f)}</li>`).join("")}</ul>
+        <ul class="delete-file-list">${filesToDelete.map((f) => `<li>${formatDeleteFileEntryHtml(f)}</li>`).join("")}</ul>
       </div>`
     : `<div class="node-foot">${escapeHtml(t("catalog.delete_files_none", "仅移除目录注册条目，不会删除任何磁盘文件。"))}</div>`;
 
   const keptHtml = sharedKept.length
     ? `<div class="stack" style="gap:6px">
         <strong style="font-size:12.5px">${escapeHtml(t("catalog.delete_kept_heading", { count: sharedKept.length }, `受保护的共享文件 · 将完整保留 (${sharedKept.length})`))}</strong>
-        <ul class="delete-file-list is-protected">${sharedKept.map((f) => `<li>${escapeHtml(f)}</li>`).join("")}</ul>
+        <ul class="delete-file-list is-protected">${sharedKept.map((f) => `<li>${formatDeleteFileEntryHtml(f)}</li>`).join("")}</ul>
       </div>`
     : "";
 

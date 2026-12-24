@@ -474,6 +474,50 @@ pub(crate) async fn set_default_model(
         .await
 }
 
+pub(crate) fn format_delete_file_entry(entry: &serde_json::Value) -> Option<String> {
+    if let Some(s) = entry.as_str() {
+        return (!s.trim().is_empty()).then(|| s.to_string());
+    }
+    let obj = entry.as_object()?;
+    let path = obj
+        .get("path")
+        .or_else(|| obj.get("canonical_path"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let mut meta = Vec::new();
+    if let Some(role) = obj
+        .get("role")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        meta.push(format!("[{role}]"));
+    }
+    if let Some(bytes) = obj.get("size_bytes").and_then(|v| v.as_u64())
+        && bytes > 0
+    {
+        meta.push(format!("({})", format_bytes_human(bytes)));
+    }
+    if let Some(reason) = obj
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        meta.push(reason.to_string());
+    }
+    if let Some(shared) = obj.get("shared_by").and_then(|v| v.as_array()) {
+        let names: Vec<&str> = shared.iter().filter_map(|v| v.as_str()).collect();
+        if !names.is_empty() {
+            meta.push(format!("shared: {}", names.join(", ")));
+        }
+    }
+    if meta.is_empty() {
+        Some(path.to_string())
+    } else {
+        Some(format!("{path}  {}", meta.join(" · ")))
+    }
+}
+
 fn print_delete_plan(plan: &serde_json::Value) {
     let node = plan.get("node").and_then(|v| v.as_str()).unwrap_or("?");
     let id = plan.get("id").and_then(|v| v.as_str()).unwrap_or("?");
@@ -533,8 +577,8 @@ fn print_delete_plan(plan: &serde_json::Value) {
     if let Some(files) = plan.get("files_to_delete").and_then(|v| v.as_array()) {
         println!("  Files to Delete ({}):", files.len());
         for f in files {
-            if let Some(s) = f.as_str() {
-                println!("    - {s}");
+            if let Some(line) = format_delete_file_entry(f) {
+                println!("    - {line}");
             }
         }
     }
@@ -543,8 +587,8 @@ fn print_delete_plan(plan: &serde_json::Value) {
     {
         println!("  Shared Files Kept Intact ({}):", kept.len());
         for f in kept {
-            if let Some(s) = f.as_str() {
-                println!("    - {s}");
+            if let Some(line) = format_delete_file_entry(f) {
+                println!("    - {line}");
             }
         }
     }
@@ -1487,5 +1531,40 @@ mod tests {
         assert_eq!(def["default_model"], "Qwen4-35B");
 
         server.abort();
+    }
+
+    #[test]
+    fn format_delete_file_entry_handles_both_structured_objects_and_plain_strings() {
+        let plain = serde_json::json!("/tmp/models/a.gguf");
+        assert_eq!(
+            format_delete_file_entry(&plain).as_deref(),
+            Some("/tmp/models/a.gguf")
+        );
+
+        let structured = serde_json::json!({
+            "path": "/tmp/models/official/model.gguf",
+            "canonical_path": "/tmp/models/official/model.gguf",
+            "role": "target",
+            "size_bytes": 1_073_741_824u64,
+            "is_symlink": false,
+            "shared_by": []
+        });
+        let rendered = format_delete_file_entry(&structured).unwrap();
+        assert!(rendered.contains("/tmp/models/official/model.gguf"));
+        assert!(rendered.contains("[target]"));
+        assert!(rendered.contains("1.00 GB"));
+
+        let shared = serde_json::json!({
+            "path": "/tmp/models/official/mmproj.gguf",
+            "role": "mmproj",
+            "size_bytes": 536_870_912u64,
+            "reason": "shared across models",
+            "shared_by": ["community/glimmer"]
+        });
+        let rendered_shared = format_delete_file_entry(&shared).unwrap();
+        assert!(rendered_shared.contains("/tmp/models/official/mmproj.gguf"));
+        assert!(rendered_shared.contains("[mmproj]"));
+        assert!(rendered_shared.contains("shared across models"));
+        assert!(rendered_shared.contains("community/glimmer"));
     }
 }
