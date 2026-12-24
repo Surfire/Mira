@@ -193,6 +193,22 @@ struct MiraAPIClientTests {
         #expect(status.ok)
         #expect(status.gpuShare == 75)
 
+        #expect(status.effectiveGpuShare == nil)
+        #expect(status.gpuShareMixed == nil)
+
+        let live = try JSONDecoder().decode(GpuShareStatus.self, from: Data("""
+        {"gpu_share":100,"effective_gpu_share":75,"gpu_share_mixed":false}
+        """.utf8))
+        #expect(live.gpuShare == 100)
+        #expect(live.effectiveGpuShare == 75)
+        #expect(live.gpuShareMixed == false)
+
+        let mixed = try JSONDecoder().decode(GpuShareStatus.self, from: Data("""
+        {"gpu_share":100,"effective_gpu_share":null,"gpu_share_mixed":true}
+        """.utf8))
+        #expect(mixed.effectiveGpuShare == nil)
+        #expect(mixed.gpuShareMixed == true)
+
         let minimalGet = try JSONDecoder().decode(GpuShareStatus.self, from: Data("{}".utf8))
         #expect(minimalGet.ok)
         #expect(minimalGet.gpuShare == 100)
@@ -616,24 +632,27 @@ struct MiraStoreTests {
         #expect(store.gpuShareSupported)
 
         // 1. Refresh from gateway
-        store.fetchGpuShareOverride = { GpuShareStatus(ok: true, gpuShare: 75) }
+        var daemonShare = 75
+        store.fetchGpuShareOverride = { GpuShareStatus(ok: true, gpuShare: daemonShare) }
         await store.refreshGpuShare()
         #expect(store.gpuShare == 75)
+        #expect(store.displayedGpuShare == 75)
         #expect(store.gpuShareSupported)
 
         // 2. Successful update persists and shows success banner
         var requestedTarget: Int?
         store.setGpuShareOverride = { target in
             requestedTarget = target
+            daemonShare = target
             return GpuShareUpdateResponse(ok: true, gpuShare: target, applied: ["qwen4"], persisted: true)
         }
         await store.updateGpuShare(50)
         #expect(requestedTarget == 50)
         #expect(store.gpuShare == 50)
         #expect(store.banner?.tone == .success)
-        #expect(store.banner?.message == "Splash GPU share set to 50%")
+        #expect(store.banner?.message == "Saved Splash GPU share target of 50%")
 
-        // 3. Transient failure reverts optimistic value and reports error banner
+        // 3. Transient failure keeps the confirmed value and reports an error
         store.setGpuShareOverride = { _ in
             throw MiraAPIError.httpError(statusCode: 500, message: "splash busy")
         }
@@ -649,6 +668,65 @@ struct MiraStoreTests {
         await store.refreshGpuShare()
         #expect(!store.gpuShareSupported)
         #expect(store.gpuShare == 100)
+    }
+
+    @Test("Energy Mode reads live shares and lets users reapply the target after an incomplete update")
+    @MainActor
+    func energyModeGpuShareLiveState() async {
+        let store = MiraStore(config: MiraConfig(host: "localhost", port: 1, defaultLocale: "en-US"))
+        store.gatewayOnline = true
+        var snapshot = GpuShareStatus(gpuShare: 100, effectiveGpuShare: 75, gpuShareMixed: false)
+        var readCount = 0
+        store.fetchGpuShareOverride = {
+            readCount += 1
+            return snapshot
+        }
+
+        await store.refreshGpuShare()
+        #expect(store.gpuShare == 100)
+        #expect(store.displayedGpuShare == 75)
+
+        var applied: [Int] = []
+        store.setGpuShareOverride = { target in
+            applied.append(target)
+            snapshot = GpuShareStatus(gpuShare: 100, gpuShareMixed: true)
+            return GpuShareUpdateResponse(gpuShare: 100, applied: ["first"], failed: ["second"])
+        }
+        await store.updateGpuShare(100)
+        #expect(applied == [100])
+        #expect(readCount == 2)
+        #expect(store.displayedGpuShare == nil)
+        #expect(store.gpuShareMixed == true)
+        #expect(store.banner?.tone == .error)
+        #expect(store.gpuShareUpdateError?.contains("could not apply") == true)
+
+        store.setGpuShareOverride = { target in
+            applied.append(target)
+            snapshot = GpuShareStatus(gpuShare: 100, effectiveGpuShare: 100, gpuShareMixed: false)
+            return GpuShareUpdateResponse(gpuShare: 100, applied: ["first", "second"], persisted: false)
+        }
+        await store.updateGpuShare(100)
+        #expect(readCount == 3)
+        #expect(store.displayedGpuShare == 100)
+        #expect(store.banner?.tone == .error)
+        #expect(store.gpuShareUpdateError?.contains("could not be saved") == true)
+
+        store.setGpuShareOverride = { target in
+            applied.append(target)
+            return GpuShareUpdateResponse(gpuShare: 100)
+        }
+        snapshot = GpuShareStatus(gpuShare: 100, effectiveGpuShare: 75, gpuShareMixed: false)
+        await store.updateGpuShare(100)
+        #expect(applied == [100, 100, 100])
+        #expect(readCount == 4)
+        #expect(store.displayedGpuShare == 75)
+        #expect(store.banner?.tone == .success)
+        #expect(store.banner?.message == "Saved Splash GPU share target of 100%")
+        #expect(store.gpuShareUpdateError == nil)
+
+        snapshot = GpuShareStatus(gpuShare: 100, gpuShareMixed: false)
+        await store.refreshGpuShare()
+        #expect(store.displayedGpuShare == nil)
     }
 }
 

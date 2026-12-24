@@ -5,7 +5,7 @@ import { renderLoadNotice } from "./errors.js";
 import { openModal, closeModal, showToast, confirmDialog } from "./modal.js";
 
 let pendingSelectRefresh = false;
-let currentGpuShare = 100;
+let gpuShare = { target: 100, actual: null, mixed: false };
 let gpuShareBusy = false;
 let catalogModalityFilter = "all";
 let catalogStateFilter = "all";
@@ -125,17 +125,18 @@ function normalizeGpuShare(raw) {
   return Math.max(50, Math.min(100, Math.round(n)));
 }
 
-function activeEnergyPreset(share) {
-  const v = normalizeGpuShare(share);
-  if (v >= 88) return 100;
-  if (v >= 63) return 75;
-  return 50;
-}
-
-function syncGpuSharePills(share = currentGpuShare) {
+function syncGpuSharePills() {
   const group = $("mac-energy-pills");
   if (!group) return;
-  const preset = activeEnergyPreset(share);
+  const { target, actual, mixed } = gpuShare;
+  const preset = mixed ? null : actual;
+  const hint = $("mac-energy-hint");
+  if (hint) {
+    if (mixed) hint.textContent = t("catalog.energy_mixed", { target });
+    else if (actual != null && actual !== target) hint.textContent = t("catalog.energy_live", { actual, target });
+    else if (actual == null || ![50, 75, 100].includes(actual)) hint.textContent = t("catalog.energy_target", { target });
+    else hint.textContent = t("catalog.energy_hint");
+  }
   group.querySelectorAll("button[data-gpu-share]").forEach((btn) => {
     const val = Number(btn.dataset.gpuShare);
     const active = val === preset;
@@ -804,6 +805,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
   $("wsl-cache-inline")?.classList.toggle("hidden", empty || filter !== "wsl_cuda" || !hasEnabledRemoteSshNode());
   $("mac-energy-inline")?.classList.toggle("hidden", empty || (filter !== "all" && filter !== "mac_local"));
   syncCatalogToolbarButtons();
+  syncGpuSharePills();
 
   // Skip offscreen table rebuild if patchOnly and Models view isn't visible
   if (patchOnly && state.activeView !== "models") return;
@@ -966,8 +968,13 @@ export async function refreshModels({ force = false } = {}) {
     if (!Array.isArray(data?.models)) throw new Error("Invalid model list");
     if (!finish()) return false;
     applyModelSnapshot(data.models, data.sampled_at);
-    currentGpuShare = normalizeGpuShare(data.gpu_share ?? 100);
-    syncGpuSharePills(currentGpuShare);
+    if (!gpuShareBusy) {
+      gpuShare = {
+        target: normalizeGpuShare(data.gpu_share),
+        actual: "effective_gpu_share" in data ? data.effective_gpu_share : normalizeGpuShare(data.gpu_share),
+        mixed: data.gpu_share_mixed === true,
+      };
+    }
     populateModelSelects();
     renderModelsTable();
     hooks.syncOverviewOnboarding?.();
@@ -3654,31 +3661,26 @@ export function bindModelsNodesEvents() {
     const btn = e.target.closest("button[data-gpu-share]");
     if (!btn || gpuShareBusy) return;
     const target = normalizeGpuShare(btn.dataset.gpuShare);
-    if (target === activeEnergyPreset(currentGpuShare) && target === currentGpuShare) return;
-
-    const prev = currentGpuShare;
     gpuShareBusy = true;
-    syncGpuSharePills(target);
+    syncGpuSharePills();
     try {
       const res = await apiJson("/api/llm/gpu-share", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ gpu_share: target }),
       });
-      currentGpuShare = normalizeGpuShare(res?.gpu_share ?? target);
-      showToast({
-        message: t("toast.gpu_share_updated", { pct: currentGpuShare }, `Splash GPU 占比已调整为 ${currentGpuShare}%`),
-        type: "ok",
-      });
+      if (res.failed?.length || res.persisted === false) {
+        showToast({ message: t("toast.gpu_share_incomplete"), type: "error" });
+      } else {
+        gpuShare = { target, actual: null, mixed: false };
+        showToast({ message: t("toast.gpu_share_saved", { target }), type: "ok" });
+      }
     } catch (err) {
-      currentGpuShare = prev;
-      showToast({
-        message: err?.message || t("toast.gpu_share_failed", "更新 GPU 占比失败"),
-        type: "error",
-      });
+      showToast({ message: err?.message || t("toast.gpu_share_failed"), type: "error" });
     } finally {
       gpuShareBusy = false;
-      syncGpuSharePills(currentGpuShare);
+      syncGpuSharePills();
+      await refreshModels();
     }
   });
 
