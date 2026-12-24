@@ -2873,15 +2873,15 @@ html.mira-macos-app .page-head .kicker {
 .add-mode-switch { align-self: flex-start; }
 
 /* Unified Download Preview & Live Transfer Controls */
-.dl-repo-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.add-model-actions {
+  position: sticky;
+  bottom: -16px;
+  z-index: 1;
+  padding: 12px 0;
+  background: var(--surface-bg);
+  border-top: 1px solid var(--surface-border);
 }
-.dl-repo-row input {
-  flex: 1;
-  min-width: 0;
-}
+.add-model-modal-card { scroll-padding-bottom: 72px; }
 .dl-preview-panel {
   display: flex;
   flex-direction: column;

@@ -15,6 +15,7 @@ let activeDeleteTarget = null;
 let latestEvalByModel = {};
 const selectedCompareModels = new Map();
 let activeDownloadPreview = null;
+let previewRequest = null;
 let activeCatalogJobIsDownload = false;
 let activeEvalTarget = { mode: "single", node: "mac_local", modelId: "", runId: null };
 let activeEvalWatch = null;
@@ -1719,6 +1720,7 @@ function setAddModelNode(node) {
     c.classList.toggle("active", c.dataset.addNode === normalized);
   });
   renderAddModelExamples();
+  resetDownloadPreview();
 }
 
 function setAddModelMode(mode) {
@@ -1732,23 +1734,34 @@ function setAddModelMode(mode) {
   $("add-model-repo-group")?.classList.toggle("hidden", isImport);
   $("add-model-import-group")?.classList.toggle("hidden", !isImport);
   $("add-model-adv")?.classList.toggle("hidden", isImport);
-  $("add-model-download-wrap")?.classList.toggle("hidden", isImport);
-  if (isImport) {
-    $("download-preview-panel")?.classList.add("hidden");
-  }
-  const submitBtn = $("btn-add-model-submit");
-  if (submitBtn) {
-    submitBtn.textContent = isImport
-      ? t("catalog.import_submit", "原位导入")
-      : t("catalog.add_submit", "添加模型");
-  }
-  $("add-model-feedback")?.classList.add("hidden");
+  resetDownloadPreview();
+}
+
+function wantsDownload() {
+  return addModelMode === "repo" && $("add-model-node").value !== "colab" && $("add-model-download").checked;
+}
+
+function resetDownloadPreview() {
+  previewRequest?.abort();
+  previewRequest = null;
+  activeDownloadPreview = null;
+  $("download-preview-panel").classList.add("hidden");
+  $("add-model-feedback").classList.add("hidden");
+  $("add-model-download-wrap").classList.toggle("hidden", addModelMode === "import" || $("add-model-node").value === "colab");
+  $("add-model-source-fields").classList.toggle("hidden", !wantsDownload());
+  const btn = $("btn-add-model-submit");
+  btn.disabled = false;
+  btn.textContent = addModelMode === "import"
+    ? t("catalog.import_submit", "原位导入")
+    : wantsDownload()
+    ? t("catalog.dl_preview_btn", "预览文件")
+    : t("catalog.add_submit", "仅登记");
 }
 
 function updateDownloadPreviewSelectedSummary() {
   const listEl = $("download-preview-files");
   const sumEl = $("download-preview-selected-summary");
-  const confirmBtn = $("btn-confirm-download");
+  const confirmBtn = $("btn-add-model-submit");
   if (!listEl || !activeDownloadPreview) return;
   const checks = Array.from(listEl.querySelectorAll("input[type='checkbox'][data-dl-file]"));
   const selected = checks.filter((c) => c.checked);
@@ -1841,7 +1854,9 @@ function renderDownloadPreview(data) {
         .join("")
     : `<div class="node-foot">--</div>`;
 
+  $("btn-add-model-submit").textContent = t("catalog.dl_confirm_btn", "确认开始下载");
   updateDownloadPreviewSelectedSummary();
+  panel.scrollIntoView({ block: "nearest" });
 }
 
 async function previewCatalogDownload() {
@@ -1851,7 +1866,9 @@ async function previewCatalogDownload() {
     $("add-model-repo")?.focus();
     return;
   }
-  const btn = $("btn-preview-download");
+  const request = new AbortController();
+  previewRequest = request;
+  const btn = $("btn-add-model-submit");
   const orig = btn?.textContent || "";
   if (btn) {
     btn.disabled = true;
@@ -1872,20 +1889,21 @@ async function previewCatalogDownload() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+      signal: request.signal,
     });
-    renderDownloadPreview(data);
+    if (!request.signal.aborted) renderDownloadPreview(data);
   } catch (err) {
+    if (request.signal.aborted) return;
     showAddModelFeedback(false, err?.message || String(err));
+    btn.disabled = false;
+    btn.textContent = orig;
   } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = orig;
-    }
+    if (previewRequest === request) previewRequest = null;
   }
 }
 
-async function confirmCatalogDownload() {
-  if (!activeDownloadPreview) return;
+async function confirmCatalogDownload(payload) {
+  const preview = activeDownloadPreview;
   const listEl = $("download-preview-files");
   const files = Array.from(listEl?.querySelectorAll("input[type='checkbox'][data-dl-file]:checked") || []).map(
     (c) => c.dataset.dlFile
@@ -1894,7 +1912,7 @@ async function confirmCatalogDownload() {
     showAddModelFeedback(false, t("catalog.dl_need_files", "请至少勾选一个需要下载的文件"));
     return;
   }
-  const btn = $("btn-confirm-download");
+  const btn = $("btn-add-model-submit");
   const orig = btn?.textContent || "";
   if (btn) {
     btn.disabled = true;
@@ -1905,21 +1923,22 @@ async function confirmCatalogDownload() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        node: activeDownloadPreview.node || $("add-model-node")?.value || "mac_local",
-        repo_or_url: activeDownloadPreview.repo_or_url || $("add-model-repo")?.value.trim(),
-        source: activeDownloadPreview.source || $("add-model-source")?.value || null,
-        revision: activeDownloadPreview.revision || $("add-model-revision")?.value.trim() || null,
+        ...payload,
+        node: preview.node,
+        repo_or_url: preview.repo_or_url,
+        source: preview.source,
+        revision: preview.revision,
         files,
-        modality: $("add-model-modality")?.value || null,
-        name: $("add-model-name")?.value.trim() || null,
         confirm: true,
       }),
     });
-    await refreshCatalog(false);
+    void refreshCatalog(false);
+    if (preview !== activeDownloadPreview) return;
+    resetDownloadPreview();
     if (res?.already_installed) {
       const msg = t(
         "catalog.dl_already_installed",
-        { dir: res.target_dir || activeDownloadPreview.target_dir || "" },
+        { dir: res.target_dir || preview.target_dir || "" },
         `目标文件已完整存在，已直接复用：${res.target_dir || ""}`
       );
       showAddModelFeedback(true, msg);
@@ -1931,12 +1950,10 @@ async function confirmCatalogDownload() {
       showAddModelFeedback(true, res?.message || t("catalog.add_saved", "模型已添加到模型中心"));
     }
   } catch (err) {
+    if (preview !== activeDownloadPreview) return;
     showAddModelFeedback(false, err?.message || String(err));
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = orig;
-    }
+    btn.textContent = orig;
+    updateDownloadPreviewSelectedSummary();
   }
 }
 
@@ -2083,7 +2100,11 @@ async function runModelEval() {
   const scenarios =
     suite === "scenario"
       ? Array.from($("eval-scenarios-grid")?.querySelectorAll("input[type='checkbox']:checked") || []).map((c) => c.value)
-      : null;
+      : undefined;
+  if (scenarios?.length === 0) {
+    showToast({ message: t("eval.scenarios_required", "请选择至少一个验证场景。"), type: "error" });
+    return;
+  }
 
   const runBtn = $("btn-eval-run");
   const cancelBtn = $("btn-eval-cancel");
@@ -2109,7 +2130,7 @@ async function runModelEval() {
         node: activeEvalTarget.node || "mac_local",
         model_id: modelId,
         suite,
-        scenarios: scenarios && scenarios.length ? scenarios : null,
+        scenarios,
         reasoning_effort: reasoningEffort || null,
         allow_cloud_wake: false,
       }),
@@ -2325,7 +2346,7 @@ export function openAddModelModal() {
       : targets[0]?.id || "mac_local";
   setAddModelNode(initialNode);
   setAddModelMode("repo");
-  if ($("add-model-modality")) $("add-model-modality").value = "image";
+  if ($("add-model-modality")) $("add-model-modality").value = initialNode === "mac_local" ? "chat" : "image";
   if ($("add-model-repo")) $("add-model-repo").value = "";
   if ($("add-model-source")) $("add-model-source").value = "";
   if ($("add-model-revision")) $("add-model-revision").value = "";
@@ -2335,12 +2356,10 @@ export function openAddModelModal() {
   if ($("add-model-guidance")) $("add-model-guidance").value = "";
   if ($("add-model-download")) $("add-model-download").checked = true;
   if ($("add-model-adv")) $("add-model-adv").open = false;
-  activeDownloadPreview = null;
-  $("download-preview-panel")?.classList.add("hidden");
-  $("add-model-feedback")?.classList.add("hidden");
+  resetDownloadPreview();
   $("add-model-job-monitor")?.classList.add("hidden");
   renderAddModelExamples();
-  openModal("add-model-modal", { focusEl: $("add-model-repo") });
+  openModal("add-model-modal", { focusEl: $("add-model-repo"), onClose: resetDownloadPreview });
 }
 
 export function closeAddModelModal() {
@@ -2357,6 +2376,7 @@ function showAddModelFeedback(ok, text) {
 async function submitAddModel(e) {
   e.preventDefault();
   const btn = $("btn-add-model-submit");
+  if (btn.disabled) return;
   const origText = btn.textContent;
 
   if (addModelMode === "import") {
@@ -2414,27 +2434,24 @@ async function submitAddModel(e) {
     name: name || null,
     default_steps: Number.isFinite(stepsNum) ? stepsNum : null,
     default_guidance: Number.isFinite(guidanceNum) ? guidanceNum : null,
-    download_now: Boolean($("add-model-download").checked),
   };
+  if (wantsDownload()) {
+    return activeDownloadPreview ? confirmCatalogDownload(payload) : previewCatalogDownload();
+  }
 
   btn.disabled = true;
   btn.textContent = t("catalog.add_submitting", "正在提交...");
   $("add-model-feedback")?.classList.add("hidden");
 
   try {
-    const res = await apiJson("/api/catalog/add", {
+    await apiJson("/api/catalog/add", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    await refreshCatalog(false);
-    if (res?.job_id) {
-      showAddModelFeedback(true, `${t("catalog.add_saved", "模型已添加到模型中心")} · ${res.job_id}`);
-      watchCatalogJob(res.job_id, { showInModal: true });
-    } else {
-      showAddModelFeedback(true, t("catalog.add_saved", "模型已添加到模型中心"));
-      setTimeout(() => closeAddModelModal(), 650);
-    }
+    void refreshCatalog(false);
+    showAddModelFeedback(true, t("catalog.add_saved", "模型已添加到模型中心"));
+    setTimeout(closeAddModelModal, 650);
   } catch (err) {
     showAddModelFeedback(false, err.message);
   } finally {
@@ -3337,11 +3354,13 @@ export function bindModelsNodesEvents() {
   $("add-model-examples")?.addEventListener("click", (e) => {
     const ex = e.target.closest("button[data-example-repo]");
     if (!ex) return;
+    resetDownloadPreview();
     $("add-model-repo").value = ex.dataset.exampleRepo;
     $("add-model-repo").focus();
   });
-  $("btn-preview-download")?.addEventListener("click", previewCatalogDownload);
-  $("btn-confirm-download")?.addEventListener("click", confirmCatalogDownload);
+  for (const id of ["add-model-repo", "add-model-revision", "add-model-source", "add-model-modality", "add-model-download"]) {
+    $(id)?.addEventListener("input", resetDownloadPreview);
+  }
   $("download-preview-files")?.addEventListener("change", (e) => {
     if (e.target.matches("input[type='checkbox'][data-dl-file]")) {
       updateDownloadPreviewSelectedSummary();

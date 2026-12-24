@@ -126,6 +126,10 @@ pub struct DownloadExecuteRequest {
     #[serde(default)]
     pub target_subdir: Option<String>,
     #[serde(default)]
+    pub default_steps: Option<u32>,
+    #[serde(default)]
+    pub default_guidance: Option<f32>,
+    #[serde(default)]
     pub confirm: bool,
 }
 
@@ -1648,15 +1652,12 @@ pub async fn start_unified_download_with_runtime(
         Some(m) => normalize_catalog_modality(m)?.to_string(),
         None => infer_modality_from_name(&repo_or_url).to_string(),
     };
-    let explicit_revision = match req
-        .revision
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(r) => Some(validate_revision(r)?),
-        None => None,
-    };
+    crate::catalog::validate_generation_defaults(req.default_steps, req.default_guidance)?;
+    if req.files.as_ref().is_some_and(Vec::is_empty) {
+        return Err(anyhow!(
+            "select at least one file; omit files to use the recommendations"
+        ));
+    }
 
     let resolved_kind = cfg
         .nodes
@@ -1675,48 +1676,72 @@ pub async fn start_unified_download_with_runtime(
         ));
     }
 
-    if node == "mac_local" {
-        return start_mac_local_download(
-            req,
-            repo_or_url,
-            modality,
-            explicit_revision,
-            cfg,
-            runtime,
-            catalog,
-            arbiter,
-            jobs,
-            ledger,
-        )
-        .await;
+    if node != "mac_local"
+        && node != "wsl_cuda"
+        && resolved_kind != Some(crate::nodes::KIND_REMOTE_SSH)
+    {
+        return Err(anyhow!("unsupported download target node '{node}'"));
+    }
+    if node != "mac_local" && !cfg.nodes.get(&node).is_some_and(|n| n.enabled) {
+        return Err(anyhow!(
+            "remote SSH node '{node}' is disabled or not configured"
+        ));
     }
 
-    // Remote SSH / WSL CUDA node
-    if node == "wsl_cuda" || resolved_kind == Some(crate::nodes::KIND_REMOTE_SSH) {
-        return start_remote_ssh_download(
-            req,
-            node,
-            repo_or_url,
-            modality,
-            explicit_revision,
-            cfg,
-            catalog,
-            wsl,
-            jobs,
-            ledger,
-        )
-        .await;
+    // Resolve the exact same manifest for local and SSH transfers. A stale or empty
+    // selection must never turn into an unfiltered repository download.
+    let preview = preview_download_with_config(
+        &DownloadPreviewRequest {
+            source: req.source.clone(),
+            repo_or_url: repo_or_url.clone(),
+            node: node.clone(),
+            revision: req.revision.clone(),
+            modality: Some(modality.clone()),
+        },
+        &cfg,
+        &runtime.preview,
+    )
+    .await?;
+    let mut selected = req.files.unwrap_or(preview.recommended_files);
+    if selected.is_empty() {
+        return Err(anyhow!(
+            "preview found no downloadable files for '{repo_or_url}'"
+        ));
     }
-
-    Err(anyhow!("unsupported download target node '{node}'"))
+    let mut seen = HashSet::new();
+    selected.retain(|name| seen.insert(name.clone()));
+    let manifest: BTreeMap<_, _> = preview
+        .files
+        .into_iter()
+        .map(|file| (file.rfilename.clone(), file))
+        .collect();
+    let files = selected
+        .iter()
+        .map(|name| {
+            manifest.get(name).cloned().ok_or_else(|| {
+                anyhow!("file '{name}' is absent from the current preview; preview again")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let req = DownloadExecuteRequest {
+        node,
+        repo_or_url,
+        modality: Some(modality),
+        files: Some(selected),
+        revision: Some(preview.revision),
+        source: Some(preview.source),
+        ..req
+    };
+    if req.node != "mac_local" {
+        return start_remote_ssh_download(req, cfg, catalog, wsl, jobs, ledger);
+    }
+    start_mac_local_download(req, files, cfg, runtime, catalog, arbiter, jobs, ledger).await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn start_mac_local_download(
     req: DownloadExecuteRequest,
-    repo_or_url: String,
-    modality: String,
-    explicit_revision: Option<String>,
+    files: Vec<DownloadPreviewFile>,
     cfg: MiraConfig,
     runtime: DownloadRuntimeConfig,
     catalog: Arc<CatalogStore>,
@@ -1724,67 +1749,26 @@ async fn start_mac_local_download(
     jobs: Arc<JobRegistry>,
     ledger: Arc<Ledger>,
 ) -> Result<DownloadExecuteResponse> {
+    let repo_or_url = &req.repo_or_url;
     let models_root = expand_tilde(&cfg.llm.models_root);
     let target_dir =
-        resolve_mac_target_dir(&models_root, &repo_or_url, req.target_subdir.as_deref())?;
+        resolve_mac_target_dir(&models_root, repo_or_url, req.target_subdir.as_deref())?;
     let target_dir_str = target_dir.to_string_lossy().into_owned();
-
-    // Run read-only preview to resolve source, revision, sizes, and SHA256 hashes
-    let preview_req = DownloadPreviewRequest {
-        source: req.source.clone(),
-        repo_or_url: repo_or_url.clone(),
-        node: "mac_local".to_string(),
-        revision: explicit_revision.clone(),
-        modality: Some(modality.clone()),
-    };
-    let preview = preview_download_with_config(&preview_req, &cfg, &runtime.preview).await?;
-    let effective_source = preview.source.clone();
-    let effective_revision = explicit_revision.unwrap_or_else(|| preview.revision.clone());
-
-    let selected_names: Vec<String> = match req.files.as_ref().filter(|v| !v.is_empty()) {
-        Some(list) => {
-            let mut seen = HashSet::new();
-            let mut cleaned = Vec::with_capacity(list.len());
-            for item in list {
-                let rel = validate_relative_rfilename(item)?;
-                if seen.insert(rel.clone()) {
-                    cleaned.push(rel);
-                }
-            }
-            cleaned
-        }
-        None => {
-            if preview.recommended_files.is_empty() {
-                return Err(anyhow!(
-                    "preview found no downloadable files for '{repo_or_url}'"
-                ));
-            }
-            preview.recommended_files.clone()
-        }
-    };
-
-    let preview_map: BTreeMap<String, &DownloadPreviewFile> = preview
-        .files
-        .iter()
-        .map(|f| (f.rfilename.clone(), f))
-        .collect();
-
-    let mut planned: Vec<PlannedDownloadFile> = Vec::with_capacity(selected_names.len());
-    for rfilename in &selected_names {
-        let meta = preview_map.get(rfilename);
+    let mut planned = Vec::with_capacity(files.len());
+    for meta in files {
         let urls = build_file_urls(
-            &effective_source,
-            &repo_or_url,
-            &effective_revision,
-            rfilename,
+            req.source.as_deref().expect("resolved source"),
+            repo_or_url,
+            req.revision.as_deref().expect("resolved revision"),
+            &meta.rfilename,
             &runtime.preview,
         );
         planned.push(PlannedDownloadFile {
-            rfilename: rfilename.clone(),
-            dest_path: target_dir.join(rfilename),
+            dest_path: target_dir.join(&meta.rfilename),
+            rfilename: meta.rfilename,
             urls,
-            expected_size: meta.and_then(|m| m.size_bytes),
-            expected_sha256: meta.and_then(|m| m.sha256.clone()),
+            expected_size: meta.size_bytes,
+            expected_sha256: meta.sha256,
         });
     }
 
@@ -1820,15 +1804,7 @@ async fn start_mac_local_download(
         .context("idempotent verification task failed")?;
 
     if pending_files.is_empty() {
-        register_completed_mac_download(
-            &catalog,
-            &arbiter,
-            &repo_or_url,
-            req.name.as_deref(),
-            &modality,
-            &target_dir,
-        )
-        .await;
+        register_completed_mac_download(&catalog, &arbiter, &req, &target_dir).await;
         return Ok(DownloadExecuteResponse {
             ok: true,
             already_installed: true,
@@ -1853,18 +1829,7 @@ async fn start_mac_local_download(
     let mut pause_rx = jobs
         .set_pausable(&job_id, true)
         .expect("newly created job must exist");
-    let retry_payload = DownloadExecuteRequest {
-        node: "mac_local".to_string(),
-        repo_or_url: repo_or_url.clone(),
-        source: Some(effective_source.clone()),
-        revision: Some(effective_revision.clone()),
-        files: Some(selected_names.clone()),
-        modality: Some(modality.clone()),
-        name: req.name.clone(),
-        target_subdir: req.target_subdir.clone(),
-        confirm: true,
-    };
-    if let Ok(val) = serde_json::to_value(&retry_payload) {
+    if let Ok(val) = serde_json::to_value(&req) {
         jobs.set_retry_spec(&job_id, val);
     }
 
@@ -1926,8 +1891,6 @@ async fn start_mac_local_download(
 
     let job_id_bg = job_id.clone();
     let repo_bg = repo_or_url.clone();
-    let name_bg = req.name.clone();
-    let modality_bg = modality.clone();
     let target_dir_bg = target_dir.clone();
     let reused_files_out = reused_files.clone();
 
@@ -1961,15 +1924,7 @@ async fn start_mac_local_download(
 
         let (status, artifacts, error) = match result {
             Ok(BatchOutcome::Completed(paths)) => {
-                register_completed_mac_download(
-                    &catalog,
-                    &arbiter,
-                    &repo_bg,
-                    name_bg.as_deref(),
-                    &modality_bg,
-                    &target_dir_bg,
-                )
-                .await;
+                register_completed_mac_download(&catalog, &arbiter, &req, &target_dir_bg).await;
                 ("succeeded".to_string(), paths, None)
             }
             Ok(BatchOutcome::Cancelled) => (
@@ -2518,11 +2473,10 @@ async fn download_file_via_http(
 async fn register_completed_mac_download(
     catalog: &Arc<CatalogStore>,
     arbiter: &Arc<Arbiter>,
-    repo_or_url: &str,
-    explicit_name: Option<&str>,
-    modality: &str,
+    req: &DownloadExecuteRequest,
     target_dir: &Path,
 ) {
+    let repo_or_url = &req.repo_or_url;
     let target_clone = target_dir.to_path_buf();
     let inspection = tokio::task::spawn_blocking(move || inspect_local_import_path(&target_clone))
         .await
@@ -2530,7 +2484,9 @@ async fn register_completed_mac_download(
         .and_then(|r| r.ok());
 
     let id = strip_repo_prefix(repo_or_url).to_string();
-    let name = explicit_name
+    let name = req
+        .name
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
@@ -2545,10 +2501,10 @@ async fn register_completed_mac_download(
         id,
         name,
         node: "mac_local".to_string(),
-        modality: modality.to_string(),
+        modality: req.modality.clone().expect("resolved modality"),
         repo_or_url: repo_or_url.to_string(),
-        default_steps: None,
-        default_guidance: None,
+        default_steps: req.default_steps,
+        default_guidance: req.default_guidance,
         added_at: Utc::now().to_rfc3339(),
         source: Some("custom".to_string()),
         managed_path: Some(target_dir.to_string_lossy().into_owned()),
@@ -2564,62 +2520,51 @@ async fn register_completed_mac_download(
 
 /// Route WSL / remote SSH downloads cleanly using existing node config (`ssh_host`, `model_cache_dir`, `hf_endpoint`, `uv_bin`)
 /// without reinstalling downloaders or overriding proxy.
-#[allow(clippy::too_many_arguments)]
-async fn start_remote_ssh_download(
+fn start_remote_ssh_download(
     req: DownloadExecuteRequest,
-    node: String,
-    repo_or_url: String,
-    modality: String,
-    explicit_revision: Option<String>,
     cfg: MiraConfig,
     catalog: Arc<CatalogStore>,
     wsl: Arc<WslRunner>,
     jobs: Arc<JobRegistry>,
     ledger: Arc<Ledger>,
 ) -> Result<DownloadExecuteResponse> {
-    let node_cfg: NodeConfig = cfg
-        .nodes
-        .get(&node)
-        .cloned()
-        .ok_or_else(|| anyhow!("remote SSH node '{node}' is not configured"))?;
-    if !node_cfg.enabled {
-        return Err(anyhow!("remote SSH node '{node}' is disabled"));
-    }
+    let node = &req.node;
+    let repo_or_url = &req.repo_or_url;
+    let node_cfg = &cfg.nodes[node];
     let cache_dir = node_cfg
         .model_cache_dir
-        .clone()
-        .unwrap_or_else(|| "~/.cache/mira/models".to_string());
+        .as_deref()
+        .unwrap_or("~/.cache/mira/models");
     let target_dir = format!(
         "{}/{}",
         cache_dir.trim_end_matches('/'),
-        strip_repo_prefix(&repo_or_url)
+        strip_repo_prefix(repo_or_url)
     );
-
-    let selected_files: Vec<String> = match req.files.as_ref() {
-        Some(list) if !list.is_empty() => {
-            let mut out = Vec::with_capacity(list.len());
-            for f in list {
-                out.push(validate_relative_rfilename(f)?);
-            }
-            out
+    let selected_files = req.files.as_ref().expect("resolved selection");
+    let source = req.source.as_deref().expect("resolved source");
+    let job_id = if source == "url" {
+        wsl.spawn_download_job_on_node(Some(node), repo_or_url.clone())?
+    } else {
+        // Remote SDKs interpret allow_patterns as globs, not literal filenames.
+        if selected_files.iter().any(|f| f.contains(['*', '?', '['])) {
+            return Err(anyhow!(
+                "remote download does not support wildcard characters in filenames"
+            ));
         }
-        _ => Vec::new(),
-    };
-
-    let prefixed_repo = match req.source.as_deref().map(str::trim) {
-        Some(s) if s.eq_ignore_ascii_case("hf") && !repo_or_url.starts_with("hf:") => {
-            format!("hf:{repo_or_url}")
-        }
-        Some(s)
-            if s.eq_ignore_ascii_case("modelscope") && !repo_or_url.starts_with("modelscope:") =>
-        {
-            format!("modelscope:{repo_or_url}")
-        }
-        _ => repo_or_url.clone(),
+        spawn_filtered_remote_ssh_download(
+            node.clone(),
+            node_cfg.clone(),
+            format!("{source}:{}", strip_repo_prefix(repo_or_url)),
+            req.revision.clone(),
+            selected_files.clone(),
+            wsl,
+            Arc::clone(&jobs),
+            ledger,
+        )?
     };
 
     // Upsert catalog registration for remote node
-    let id = strip_repo_prefix(&repo_or_url).to_string();
+    let id = strip_repo_prefix(repo_or_url).to_string();
     let name = req
         .name
         .as_deref()
@@ -2631,10 +2576,10 @@ async fn start_remote_ssh_download(
         id,
         name,
         node: node.clone(),
-        modality,
+        modality: req.modality.clone().expect("resolved modality"),
         repo_or_url: repo_or_url.clone(),
-        default_steps: None,
-        default_guidance: None,
+        default_steps: req.default_steps,
+        default_guidance: req.default_guidance,
         added_at: Utc::now().to_rfc3339(),
         source: Some("custom".to_string()),
         managed_path: None,
@@ -2643,28 +2588,7 @@ async fn start_remote_ssh_download(
         quantization: None,
     });
 
-    // When no specific file patterns or revision are specified, delegate directly to WslRunner::spawn_download_job_on_node
-    let job_id = if selected_files.is_empty() && explicit_revision.is_none() {
-        wsl.spawn_download_job_on_node(Some(&node), prefixed_repo)?
-    } else {
-        spawn_filtered_remote_ssh_download(
-            node.clone(),
-            node_cfg,
-            prefixed_repo,
-            explicit_revision,
-            selected_files,
-            wsl,
-            Arc::clone(&jobs),
-            ledger,
-        )?
-    };
-
-    if let Ok(val) = serde_json::to_value(&DownloadExecuteRequest {
-        node: node.clone(),
-        repo_or_url,
-        confirm: true,
-        ..req
-    }) {
+    if let Ok(val) = serde_json::to_value(&req) {
         jobs.set_retry_spec(&job_id, val);
     }
 
@@ -3175,12 +3099,38 @@ mod tests {
         let ledger = Ledger::open(dir.join("mira.db")).unwrap();
         let wsl = make_test_wsl(&cfg, &arbiter, &jobs, &ledger);
 
+        for files in [vec![], vec!["missing.gguf".to_string()]] {
+            let result = start_unified_download_with_runtime(
+                DownloadExecuteRequest {
+                    node: "mac_local".into(),
+                    repo_or_url: "acme/Tiny-GGUF".into(),
+                    source: Some("hf".into()),
+                    confirm: true,
+                    files: Some(files),
+                    ..Default::default()
+                },
+                cfg.clone(),
+                runtime.clone(),
+                Arc::clone(&catalog),
+                Arc::clone(&arbiter),
+                Arc::clone(&wsl),
+                Arc::clone(&jobs),
+                Arc::clone(&ledger),
+            )
+            .await;
+            assert!(result.is_err());
+            assert!(jobs.list_summaries().is_empty());
+            assert!(catalog.list_custom().unwrap().is_empty());
+        }
+
         // 1) Complete file with matching size + SHA256 -> reused immediately without job or HTTP download!
         let res = start_unified_download_with_runtime(
             DownloadExecuteRequest {
                 node: "mac_local".to_string(),
                 repo_or_url: "acme/Tiny-GGUF".to_string(),
                 source: Some("hf".to_string()),
+                default_steps: Some(12),
+                default_guidance: Some(2.5),
                 confirm: true,
                 ..Default::default()
             },
@@ -3196,6 +3146,9 @@ mod tests {
         .unwrap();
         assert!(res.ok);
         assert!(res.already_installed);
+        let entry = catalog.list_custom().unwrap().pop().unwrap();
+        assert_eq!(entry.default_steps, Some(12));
+        assert_eq!(entry.default_guidance, Some(2.5));
         assert!(res.job_id.is_none());
         assert_eq!(res.files_reused, vec!["Tiny-Q4_K_M.gguf"]);
         assert_eq!(download_hits.load(Ordering::SeqCst), 0);

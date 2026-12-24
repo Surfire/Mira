@@ -1520,7 +1520,7 @@ print("GPU:", gpu)
       <div class="section-head" style="margin-bottom:8px">
         <div>
           <h2 id="add-model-title" data-i18n="catalog.add_title">添加 / 拉取新模型</h2>
-          <div class="node-foot" data-i18n="catalog.add_sub">将 ModelScope、HuggingFace 或直链模型注册到 Mira，并可选立即后台拉取权重。</div>
+          <div class="node-foot" data-i18n="catalog.add_sub">可仅登记模型，或预览文件后确认下载。</div>
         </div>
         <button type="button" class="btn-soft" id="btn-add-model-close" data-i18n="action.close">关闭</button>
       </div>
@@ -1568,11 +1568,8 @@ print("GPU:", gpu)
 
         <div class="mini-field" id="add-model-repo-group">
           <label for="add-model-repo" data-i18n="catalog.add_repo_label">3. ModelScope / HuggingFace 仓库 ID 或直链 URL</label>
-          <div class="dl-repo-row">
-            <input id="add-model-repo" type="text" class="mono-input" placeholder="e.g. mlx-community/MiniMax-Music3-4bit" />
-            <button type="button" class="btn-soft" id="btn-preview-download" data-i18n="catalog.dl_preview_btn">预览文件</button>
-          </div>
-          <div class="node-form-grid" style="margin-top:8px">
+          <input id="add-model-repo" type="text" class="mono-input" placeholder="e.g. mlx-community/MiniMax-Music3-4bit" />
+          <div class="node-form-grid" id="add-model-source-fields" style="margin-top:8px">
             <div class="mini-field">
               <label for="add-model-source" data-i18n="catalog.dl_source_label">下载源（可选）</label>
               <select id="add-model-source">
@@ -1606,7 +1603,6 @@ print("GPU:", gpu)
           </div>
           <div class="composer-bar">
             <span class="node-foot" id="download-preview-selected-summary"></span>
-            <button type="button" class="btn-cta" id="btn-confirm-download" data-i18n="catalog.dl_confirm_btn">确认开始下载</button>
           </div>
         </div>
 
@@ -1632,7 +1628,7 @@ print("GPU:", gpu)
 
         <label class="check-pill" id="add-model-download-wrap">
           <input type="checkbox" id="add-model-download" checked />
-          <span data-i18n="catalog.add_download_now">立即后台拉取权重（优先国内 ModelScope 镜像）</span>
+          <span data-i18n="catalog.add_download_now">下载模型文件</span>
         </label>
 
         <div class="probe-banner hidden" id="add-model-feedback"></div>
@@ -1655,9 +1651,9 @@ print("GPU:", gpu)
           <details class="log-toggle" open><summary data-i18n="studio.runtime_logs">运行日志</summary><pre class="log-box" id="add-model-job-logs"></pre></details>
         </div>
 
-        <div class="composer-bar" style="margin-top:4px">
+        <div class="composer-bar add-model-actions">
           <button type="button" class="btn-soft" id="btn-add-model-cancel" data-i18n="action.cancel">取消</button>
-          <button type="submit" class="btn-cta" id="btn-add-model-submit" data-i18n="catalog.add_submit">添加模型</button>
+          <button type="submit" class="btn-cta" id="btn-add-model-submit">预览文件</button>
         </div>
       </form>
     </div>
@@ -1758,16 +1754,15 @@ print("GPU:", gpu)
         <div class="stack hidden" id="eval-scenarios-wrap" style="gap:6px">
           <label style="font-size:12px;color:var(--text-secondary)" data-i18n="eval.scenarios_label">选择验证场景</label>
           <div class="eval-scenario-grid" id="eval-scenarios-grid">
-            <label class="check-pill"><input type="checkbox" value="text" checked /><span>Text</span></label>
-            <label class="check-pill"><input type="checkbox" value="chinese" checked /><span>Chinese</span></label>
-            <label class="check-pill"><input type="checkbox" value="translation" /><span>Translation</span></label>
-            <label class="check-pill"><input type="checkbox" value="json" checked /><span>JSON Schema</span></label>
-            <label class="check-pill"><input type="checkbox" value="code" checked /><span>Code Unit</span></label>
-            <label class="check-pill"><input type="checkbox" value="math" /><span>Math</span></label>
-            <label class="check-pill"><input type="checkbox" value="reasoning" /><span>Reasoning</span></label>
-            <label class="check-pill"><input type="checkbox" value="long_context" /><span>Long Context</span></label>
-            <label class="check-pill"><input type="checkbox" value="tool_calls" checked /><span>Tool Calls</span></label>
-            <label class="check-pill"><input type="checkbox" value="vision" /><span>Vision</span></label>
+            <label class="check-pill"><input type="checkbox" value="reading" checked /><span data-i18n="eval.scenario_reading">阅读理解</span></label>
+            <label class="check-pill"><input type="checkbox" value="chinese" checked /><span data-i18n="eval.scenario_chinese">中文写作</span></label>
+            <label class="check-pill"><input type="checkbox" value="translation" /><span data-i18n="eval.scenario_translation">翻译</span></label>
+            <label class="check-pill"><input type="checkbox" value="json" checked /><span data-i18n="eval.scenario_json">JSON 结构</span></label>
+            <label class="check-pill"><input type="checkbox" value="arithmetic" /><span data-i18n="eval.scenario_arithmetic">算术</span></label>
+            <label class="check-pill"><input type="checkbox" value="logic" /><span data-i18n="eval.scenario_logic">逻辑推理</span></label>
+            <label class="check-pill"><input type="checkbox" value="long_context" /><span data-i18n="eval.scenario_long_context">长上下文</span></label>
+            <label class="check-pill"><input type="checkbox" value="tool_calls" checked /><span data-i18n="eval.scenario_tool_calls">工具调用</span></label>
+            <label class="check-pill"><input type="checkbox" value="image_url" /><span data-i18n="eval.scenario_image_url">图像理解</span></label>
           </div>
         </div>
 
