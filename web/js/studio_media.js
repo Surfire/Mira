@@ -501,7 +501,7 @@ export async function refreshGallery(modality) {
   const finish = beginLoad(resource);
   let items;
   try {
-    const data = await apiJson(`/api/gallery?modality=${encodeURIComponent(modality)}&limit=24`);
+    const data = await apiJson(`/api/gallery?modality=${encodeURIComponent(modality)}&limit=24&compact=true`);
     if (!Array.isArray(data?.items)) throw new Error("Invalid gallery items");
     items = data.items.filter((it) => !state.pendingDeletedJobIds.has(it.job_id));
   } catch (error) {

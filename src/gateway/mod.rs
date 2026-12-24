@@ -5550,22 +5550,26 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let gal: serde_json::Value = client
-            .get(format!("{base}/api/gallery?modality=image&limit=1"))
-            .bearer_auth(&cfg.server.api_key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let items = gal["items"].as_array().unwrap();
-        assert_eq!(
-            items.len(),
-            1,
-            "gallery must filter status='succeeded' inside SQL before LIMIT: {gal:?}"
-        );
-        assert_eq!(items[0]["job_id"].as_str(), Some("job-evicted-ok"));
+        for compact in [false, true] {
+            let gal: serde_json::Value = client
+                .get(format!(
+                    "{base}/api/gallery?modality=image&limit=1&compact={compact}"
+                ))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let items = gal["items"].as_array().unwrap();
+            assert_eq!(
+                items.len(),
+                1,
+                "gallery must filter status='succeeded' inside SQL before LIMIT: {gal:?}"
+            );
+            assert_eq!(items[0]["job_id"].as_str(), Some("job-evicted-ok"));
+        }
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -5739,6 +5743,30 @@ mod tests {
         let large_png = build_test_rgb_png(1024, 1024);
         assert!(large_png.len() > 1_000_000);
         std::fs::write(outputs_dir.join("job-thumb-img/out.png"), &large_png).unwrap();
+
+        let image_metadata = serde_json::json!({
+            "prompt": "An editorial desk under a warm lamp",
+            "negative_prompt": "blurred surfaces, blown highlights",
+            "width": 1024, "height": 1024, "steps": 34, "guidance": 7.5, "seed": 1234,
+            "quant": "q4",
+            "worker": {"version": "test", "resolution": [1024, 1024], "device": "test"},
+        });
+        let music_metadata = serde_json::json!({
+            "prompt": "Test fixture",
+            "lyrics": "[Verse]\nFixture text",
+            "instrumental": false,
+            "timing": {"duration_sec": 60, "queue_sec": 4.1, "generation_sec": 22.5},
+        });
+        for (id, metadata) in [
+            ("job-thumb-img", &image_metadata),
+            ("job-thumb-audio", &music_metadata),
+        ] {
+            std::fs::write(
+                outputs_dir.join(id).join("metadata.json"),
+                serde_json::to_vec(metadata).unwrap(),
+            )
+            .unwrap();
+        }
 
         // 2. Valid WAV audio artifact
         let wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00";
@@ -5914,16 +5942,67 @@ mod tests {
         assert_eq!(audio_resp.status(), StatusCode::OK);
         assert_eq!(audio_resp.bytes().await.unwrap().as_ref(), wav_bytes);
 
-        // GET /api/gallery emits thumb_url for image and video only, omitting for audio/music
-        let gal: serde_json::Value = client
-            .get(format!("{base}/api/gallery?limit=10"))
+        // Both gallery responses use the same ordering and top-level fields.
+        let fetch_gallery = |compact: bool| {
+            let query = if compact {
+                "limit=10&compact=true"
+            } else {
+                "limit=10"
+            };
+            let request = client
+                .get(format!("{base}/api/gallery?{query}"))
+                .bearer_auth(&cfg.server.api_key);
+            async move {
+                request
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap()
+            }
+        };
+        let full = fetch_gallery(false).await;
+        let compact = fetch_gallery(true).await;
+        eprintln!(
+            "gallery body bytes: full={}, compact={}",
+            full.len(),
+            compact.len()
+        );
+        assert!(compact.len() < full.len());
+        let mut expected: serde_json::Value = serde_json::from_slice(&full).unwrap();
+        for item in expected["items"].as_array_mut().unwrap() {
+            item["metadata"] = match item["job_id"].as_str().unwrap() {
+                "job-thumb-img" => {
+                    assert_eq!(item["metadata"], image_metadata);
+                    serde_json::json!({"quant": "q4"})
+                }
+                "job-thumb-audio" => {
+                    assert_eq!(item["metadata"], music_metadata);
+                    serde_json::json!({"lyrics": "[Verse]\nFixture text", "instrumental": false})
+                }
+                _ => serde_json::json!({}),
+            };
+        }
+        let gal: serde_json::Value = serde_json::from_slice(&compact).unwrap();
+        assert_eq!(gal, expected);
+
+        let details: serde_json::Value = client
+            .get(format!("{base}/api/artifacts/job-thumb-img/metadata.json"))
             .bearer_auth(&cfg.server.api_key)
             .send()
             .await
             .unwrap()
+            .error_for_status()
+            .unwrap()
             .json()
             .await
             .unwrap();
+        assert_eq!(details, image_metadata);
+
+        // The compact gallery still emits thumb_url for image and video only.
         let items = gal["items"].as_array().unwrap();
         let find_item = |id: &str| {
             items

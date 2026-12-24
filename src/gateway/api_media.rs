@@ -49,6 +49,14 @@ pub(crate) struct JobsQuery {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct GalleryQuery {
+    limit: Option<usize>,
+    modality: Option<String>,
+    #[serde(default)]
+    compact: bool,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct ImageGenQuery {
     #[serde(default)]
     wait: Option<bool>,
@@ -2111,7 +2119,7 @@ pub(crate) async fn api_delete_job(
 
 pub(crate) async fn api_gallery(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<JobsQuery>,
+    Query(q): Query<GalleryQuery>,
     headers: HeaderMap,
 ) -> Response {
     let limit = q.limit.unwrap_or(24).clamp(1, 100);
@@ -2126,6 +2134,7 @@ pub(crate) async fn api_gallery(
     };
 
     let outputs_dir = state.outputs_dir.clone();
+    let compact = q.compact;
     let items = tokio::task::spawn_blocking(move || {
         let mut items = Vec::new();
         for job in jobs {
@@ -2181,12 +2190,22 @@ pub(crate) async fn api_gallery(
                 "gen_sec": meta.get("gen_sec"),
                 "load_sec": meta.get("load_sec"),
                 "warm_hit": meta.get("warm_hit"),
-                "metadata": meta,
             });
-            if let Some(tu) = thumb_url
-                && let Some(map) = item.as_object_mut()
-            {
-                map.insert("thumb_url".to_string(), serde_json::Value::String(tu));
+            let metadata = if compact {
+                // These fields are consumed by the Studio details and remix controls.
+                serde_json::Value::Object(
+                    ["quant", "lyrics", "instrumental"]
+                        .into_iter()
+                        .filter_map(|key| meta.get(key).map(|value| (key.to_owned(), value.clone())))
+                        .collect(),
+                )
+            } else {
+                meta
+            };
+            let fields = item.as_object_mut().expect("gallery item object");
+            fields.insert("metadata".to_string(), metadata);
+            if let Some(tu) = thumb_url {
+                fields.insert("thumb_url".to_string(), serde_json::Value::String(tu));
             }
             items.push(item);
         }
