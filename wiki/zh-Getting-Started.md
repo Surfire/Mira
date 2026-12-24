@@ -2,7 +2,7 @@
 
 # 快速安装与首次启动
 
-本指南介绍如何在 Apple Silicon Mac 上安装 **Mira v0.2.3**、完成首次配置文件初始化、启动内置 Web Studio 与原生菜单栏客户端 `Mira.app`。
+本指南对应 **Mira v0.3.0-rc.1** 源码候选版。DMG、CLI 压缩包和 Homebrew 命令安装稳定版。验证候选版时按源码构建一节操作。
 
 ---
 
@@ -20,7 +20,7 @@
 ## 二、安装方式
 
 ### 方式 A：直接下载 macOS 桌面应用 DMG（推荐）
-1. 前往 [GitHub Releases](https://github.com/Surfire/Mira/releases/latest) 下载 **`Mira-macos-arm64.dmg`**（可配合同页 `SHA256SUMS.txt` 校验）：
+1. 前往 [GitHub 稳定版](https://github.com/Surfire/Mira/releases/latest) 下载 **`Mira-macos-arm64.dmg`**（可配合同页 `SHA256SUMS.txt` 校验）：
    ```sh
    shasum -a 256 -c SHA256SUMS.txt
    ```
@@ -32,7 +32,7 @@
 
 ### 方式 B：独立 CLI / 守护进程压缩包
 适合习惯终端或仅需后台 API 与 Agent Skill 的用户：
-1. 从 [GitHub Releases](https://github.com/Surfire/Mira/releases/latest) 下载 **`mira-cli-macos-arm64.tar.gz`**。
+1. 从 [GitHub 稳定版](https://github.com/Surfire/Mira/releases/latest) 下载 **`mira-cli-macos-arm64.tar.gz`**。
 2. 解压并将 `mira` 放入 `PATH`（例如 `~/.local/bin`）：
    ```sh
    tar -xzf mira-cli-macos-arm64.tar.gz -C ~/.local/bin

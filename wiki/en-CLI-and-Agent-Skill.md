@@ -76,7 +76,9 @@ mira models download --node mac_local --modality music mlx-community/MiniMax-Mus
 mira models download --node mac_local --modality music mlx-community/MiniMax-Music3-4bit --yes
 ```
 
-Adding a model only registers it. Run `mira models download` to preview the files, then use `--yes` after checking the source, revision and selection. Preview again if files change. Use `mira models delete-plan` before removing files. Unregistering leaves weights intact. Evaluation history is per node and model. Compare models on one node per batch. Current suites do not execute generated code. ASR checks connectivity only.
+Model registration leaves weights untouched. Preview with `mira models download-preview` or run `mira models download` without `--yes`. When confirming, specify the reviewed source, revision and filenames with `--source`, `--revision` and repeated `--file`. For file deletion, review `mira models delete-plan --delete-files` before confirming with `mira models delete --delete-files --yes`.
+
+Use `mira models test <model-id> --suite scenario --scenario reading` for a single scenario or `mira models compare <id-a> <id-b> --node mac_local` for a same-node comparison. Run history is indexed by node and model. Coding is unavailable, ASR checks connectivity only, and cloud wake is opt-in.
 
 ---
 
@@ -120,14 +122,18 @@ Default base URL: `http://127.0.0.1:8003`. All `/v1/*` routes require `Authoriza
 | `POST /v1/audio/music` | Local Apple Silicon MLX music synthesis |
 | `POST /v1/workflows/run` | Submit PEP 723 Python CUDA workflows |
 | `GET /api/overview` / `/api/overview/charts` | Live multi-node telemetry and chart series |
-| `GET/POST /api/llm/gpu-share` | Get or live-update Splash Energy Mode GPU share (`50..=100`) with atomic persistence |
-| `GET/POST/DELETE /api/catalog` | Unified model catalog inspection, registration, and safe deletion |
+| `GET/POST /api/llm/gpu-share` | Inspect the target and any observable running share, or set a target from `50..=100` |
+| `GET/POST /api/catalog`, `DELETE /api/catalog/item` | Inspect, register or unregister models |
+| `POST /api/catalog/download-preview` → `POST /api/catalog/download` | Review files, then confirm with `confirm=true`, the selected files and the preview's `manifest_digest` |
+| `POST /api/catalog/delete-plan` → `POST /api/catalog/delete-execute` | Review a deletion plan, then submit its `plan_token` and `confirm=true` |
+| `POST /api/eval/run`, `GET /api/eval/runs`, `POST /api/eval/compare` | Start a run, inspect history or compare models |
+| `GET /api/version`, `GET /api/gallery?compact=true` | Build fingerprint and the optional lightweight gallery |
 
 ---
 
 ## 4. Native `mira mcp` Server & One-Click Agent Skill
 
-Mira ships a zero-dependency stdio **MCP (2024-11-05)** server exposing **14 multimodal tools** (`mira_status`, `mira_models`, `mira_nodes`, `mira_chat`, `mira_enhance`, `mira_image`, `mira_characters`, `mira_video`, `mira_music`, `mira_tts`, `mira_asr`, `mira_colab_control`, `mira_run_workflow`, and `mira_jobs`) directly to Claude Desktop, Cursor, Codex, and Antigravity:
+Mira's stdio **MCP (2024-11-05)** server exposes **20 tools** to agents and editors. The available tools are `mira_status`, `mira_models`, `mira_model_import`, `mira_model_delete_plan`, `mira_model_delete`, `mira_model_download_preview`, `mira_model_test`, `mira_eval_results`, `mira_nodes`, `mira_chat`, `mira_enhance`, `mira_image`, `mira_characters`, `mira_video`, `mira_music`, `mira_tts`, `mira_asr`, `mira_colab_control`, `mira_run_workflow`, `mira_jobs`.
 
 ```sh
 mira mcp                           # Start stdio MCP JSON-RPC server

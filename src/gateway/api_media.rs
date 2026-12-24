@@ -2027,6 +2027,11 @@ pub(crate) async fn api_fetch_job(
             "ok": true,
             "id": id,
             "job_id": id,
+            "modality": rec.modality,
+            "node": rec.node,
+            "model": rec.model,
+            "created_at": rec.created_at,
+            "finished_at": rec.finished_at,
             "status": "succeeded",
             "delivery_state": "local",
             "artifact_path": primary_url,
@@ -2469,16 +2474,14 @@ pub(crate) async fn api_list_workflows(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    let workflows = state
-        .ledger
-        .list_workflows_async(50)
-        .await
-        .unwrap_or_default();
-    json_with_cors(
-        &headers,
-        StatusCode::OK,
-        serde_json::json!({ "workflows": workflows }),
-    )
+    match state.ledger.list_workflows_async(50).await {
+        Ok(workflows) => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::json!({ "workflows": workflows }),
+        ),
+        Err(err) => json_error(&headers, StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
 }
 
 pub(crate) async fn api_run_workflow(

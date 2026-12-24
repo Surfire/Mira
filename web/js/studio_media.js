@@ -858,6 +858,8 @@ export async function retryFetchJob(jobId) {
     const mod = String(updated?.modality || "").toLowerCase();
     if (["image", "video", "music"].includes(mod)) {
       await refreshGallery(mod);
+    } else if (mod === "workflow" && state.activeView === "models") {
+      await hooks.refreshWorkflows();
     }
     hooks.markOverviewDirty();
     if (isModalOpen("job-detail-modal") && state.currentJobDetailId === jobId) {

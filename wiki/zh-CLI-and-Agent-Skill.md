@@ -74,7 +74,9 @@ mira models download --node mac_local --modality music mlx-community/MiniMax-Mus
 mira models download --node mac_local --modality music mlx-community/MiniMax-Music3-4bit --yes
 ```
 
-添加模型只登记。用 `mira models download` 先查看文件，在确认来源、版本和所需文件后使用 `--yes`。文件变更时重新预览。删除文件前先用 `mira models delete-plan`，仅移除登记不会删除权重。评测按节点与模型区分，同一批次需在同一节点运行。新版套件不执行生成的代码，ASR 仅检查连通性。
+添加模型只登记。用 `mira models download-preview` 或不带 `--yes` 的 `mira models download` 查看文件。确认时用 `--source`、`--revision` 和可重复的 `--file` 指明核对过的来源、版本与文件。删除权重时先查看 `mira models delete-plan --delete-files` 的计划，再用 `mira models delete --delete-files --yes` 确认。
+
+用 `mira models test <model-id> --suite scenario --scenario reading` 跑指定场景，或用 `mira models compare <id-a> <id-b> --node mac_local` 做同节点对比。历史按节点与模型区分。评测不执行生成代码，ASR 仅检查连通性，云节点须显式允许唤醒。
 
 ---
 
@@ -118,14 +120,18 @@ Mira 会自动注入 `MIRA_OUT_DIR`、`MIRA_MODEL_CACHE`、`HF_HOME`、`MODELSCO
 | `POST /v1/audio/music` | 本地 MLX 音乐生成 |
 | `POST /v1/workflows/run` | 提交 PEP 723 Python CUDA 工作流 |
 | `GET /api/overview` / `/api/overview/charts` | 三节点实时遥测与趋势图表数据 |
-| `GET/POST /api/llm/gpu-share` | 查询或实时调整本机 Splash Energy Mode GPU 占比（`50..=100`）并落盘 |
-| `GET/POST/DELETE /api/catalog` | 统一模型目录查询、添加与安全删除 |
+| `GET/POST /api/llm/gpu-share` | 查看目标与可观测运行占比，或设置 `50..=100` 的目标 |
+| `GET/POST /api/catalog`、`DELETE /api/catalog/item` | 查询模型目录、登记或解除登记 |
+| `POST /api/catalog/download-preview` → `POST /api/catalog/download` | 确认时提交 `confirm=true`、选中文件和预览的 `manifest_digest` |
+| `POST /api/catalog/delete-plan` → `POST /api/catalog/delete-execute` | 查看删除计划后提交其 `plan_token` 并设 `confirm=true` |
+| `POST /api/eval/run`、`GET /api/eval/runs`、`POST /api/eval/compare` | 发起评测、查看历史或对比模型 |
+| `GET /api/version`、`GET /api/gallery?compact=true` | 查看构建信息或按需获取轻量图库列表 |
 
 ---
 
 ## 四、原生 `mira mcp` 服务与一键安装 Agent Skill
 
-Mira 内置零依赖 stdio **MCP（2024-11-05）** 服务端，直接向 Claude Desktop、Cursor、Codex 与 Antigravity 暴露 **14 项多模态工具**（含 `mira_status`、`mira_models`、`mira_nodes`、`mira_chat`、`mira_enhance`、`mira_image`、`mira_characters`、`mira_video`、`mira_music`、`mira_tts`、`mira_asr`、`mira_colab_control`、`mira_run_workflow`、`mira_jobs`）：
+Mira 的 stdio **MCP（2024-11-05）** 服务端提供 **20 项工具**，包括 `mira_status`, `mira_models`, `mira_model_import`, `mira_model_delete_plan`, `mira_model_delete`, `mira_model_download_preview`, `mira_model_test`, `mira_eval_results`, `mira_nodes`, `mira_chat`, `mira_enhance`, `mira_image`, `mira_characters`, `mira_video`, `mira_music`, `mira_tts`, `mira_asr`, `mira_colab_control`, `mira_run_workflow`, `mira_jobs`。
 
 ```sh
 mira mcp                           # 启动 stdio MCP JSON-RPC 服务端

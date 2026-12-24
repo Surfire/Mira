@@ -2,7 +2,7 @@
 
 # Installation & Quick Start
 
-This guide covers installing **Mira v0.2.3** on Apple Silicon macOS, initializing your first configuration, launching the embedded Web Studio, and enabling the native `Mira.app` MenuBar client and desktop widgets.
+This guide covers the **Mira v0.3.0-rc.1** source candidate on Apple Silicon macOS. The DMG, CLI tarball and Homebrew instructions install stable releases. Use the source build option to validate the candidate.
 
 ---
 
@@ -20,7 +20,7 @@ This guide covers installing **Mira v0.2.3** on Apple Silicon macOS, initializin
 ## 2. Installation Options
 
 ### Option A: macOS DMG App Bundle (Recommended)
-1. Download **`Mira-macos-arm64.dmg`** from [GitHub Releases](https://github.com/Surfire/Mira/releases/latest) (optionally verify with `SHA256SUMS.txt`):
+1. Download **`Mira-macos-arm64.dmg`** from [Stable releases](https://github.com/Surfire/Mira/releases/latest) (optionally verify with `SHA256SUMS.txt`):
    ```sh
    shasum -a 256 -c SHA256SUMS.txt
    ```
@@ -32,7 +32,7 @@ This guide covers installing **Mira v0.2.3** on Apple Silicon macOS, initializin
 
 ### Option B: Standalone CLI & Daemon Tarball
 Ideal for terminal-first workflows or headless API serving:
-1. Download **`mira-cli-macos-arm64.tar.gz`** from [GitHub Releases](https://github.com/Surfire/Mira/releases/latest).
+1. Download **`mira-cli-macos-arm64.tar.gz`** from [Stable releases](https://github.com/Surfire/Mira/releases/latest).
 2. Extract into a directory on your `PATH` (such as `~/.local/bin`):
    ```sh
    tar -xzf mira-cli-macos-arm64.tar.gz -C ~/.local/bin

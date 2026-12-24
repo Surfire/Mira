@@ -1296,6 +1296,24 @@ pub async fn run_models(ctx: &CliContext, action: Option<ModelsAction>) -> Resul
     Ok(())
 }
 
+fn gpu_share_summary(data: &serde_json::Value) -> Result<String> {
+    let target = data["gpu_share"]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("missing GPU share target"))?;
+    if data["gpu_share_mixed"] == true {
+        return Ok(format!(
+            "Splash GPU share varies by engine (target {target}%)"
+        ));
+    }
+    Ok(match data["effective_gpu_share"].as_u64() {
+        Some(actual) if actual != target => {
+            format!("Splash GPU share: {actual}% (target {target}%)")
+        }
+        Some(actual) => format!("Splash GPU share: {actual}%"),
+        None => format!("Splash GPU share target: {target}%"),
+    })
+}
+
 pub async fn run_gpu_share(ctx: &CliContext, percent: Option<u8>) -> Result<()> {
     if let Some(p) = percent
         && !(50..=100).contains(&p)
@@ -1312,43 +1330,28 @@ pub async fn run_gpu_share(ctx: &CliContext, percent: Option<u8>) -> Result<()> 
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
-                let share = data
-                    .get("gpu_share")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(100);
-                println!("Splash GPU share: {share}%");
+                println!("{}", gpu_share_summary(&data)?);
             }
         }
         Some(p) => {
             let data = client.set_gpu_share(p).await?;
+            let count = |field: &str| data[field].as_array().map_or(0, Vec::len);
+            let failed = count("failed");
+            let persisted = data["persisted"].as_bool();
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
-                let share = data
-                    .get("gpu_share")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(u64::from(p));
-                let applied = data
-                    .get("applied")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                let skipped = data
-                    .get("skipped")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                let failed = data
-                    .get("failed")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                let persisted = data
-                    .get("persisted")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let share = data["gpu_share"].as_u64().unwrap_or(u64::from(p));
                 println!(
-                    "Splash GPU share: {share}% (applied={applied}, skipped={skipped}, failed={failed}, persisted={persisted})"
+                    "Splash GPU share target: {share}% (applied={}, skipped={}, failed={failed}, persisted={})",
+                    count("applied"),
+                    count("skipped"),
+                    data["persisted"]
+                );
+            }
+            if failed > 0 || persisted == Some(false) {
+                anyhow::bail!(
+                    "GPU share update incomplete. Check running engines and configuration, then retry."
                 );
             }
         }
@@ -1683,6 +1686,27 @@ mod tests {
         assert!((cache_entry_size_gb(&pruned["entries"][0]) - 0.5).abs() < 1e-6);
 
         server.abort();
+    }
+
+    #[test]
+    fn gpu_share_distinguishes_live_mixed_and_target_only() {
+        use serde_json::json;
+        let mut data = json!({"gpu_share": 100});
+        assert_eq!(
+            gpu_share_summary(&data).unwrap(),
+            "Splash GPU share target: 100%"
+        );
+        data["effective_gpu_share"] = json!(75);
+        assert_eq!(
+            gpu_share_summary(&data).unwrap(),
+            "Splash GPU share: 75% (target 100%)"
+        );
+        data["effective_gpu_share"] = json!(null);
+        data["gpu_share_mixed"] = json!(true);
+        assert_eq!(
+            gpu_share_summary(&data).unwrap(),
+            "Splash GPU share varies by engine (target 100%)"
+        );
     }
 
     #[tokio::test]
