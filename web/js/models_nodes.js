@@ -254,6 +254,7 @@ export function syncCatalogToolbarButtons() {
 
   const wslRefreshBtn = $("btn-catalog-refresh-wsl");
   if (wslRefreshBtn) {
+    wslRefreshBtn.classList.toggle("hidden", !wslEnabled);
     wslRefreshBtn.disabled = !wslEnabled;
     wslRefreshBtn.title = wslEnabled
       ? ""
@@ -269,6 +270,7 @@ export function syncCatalogToolbarButtons() {
   }
   const colabBtn = $("btn-colab-prepare");
   if (colabBtn) {
+    colabBtn.classList.toggle("hidden", !colabEnabled);
     colabBtn.disabled = !colabEnabled;
     colabBtn.title = colabEnabled
       ? t("catalog.sync_gdrive_tip", "免算力单元同步模型权重至 Google Drive")
@@ -769,8 +771,12 @@ export function renderModelsTable({ patchOnly = false } = {}) {
   renderStorageStrip();
 
   const filter = state.catalogFilter || "all";
-  $("wsl-cache-inline")?.classList.toggle("hidden", filter !== "wsl_cuda");
-  $("mac-energy-inline")?.classList.toggle("hidden", filter !== "all" && filter !== "mac_local");
+  const empty = !items.length;
+  $("catalog-filter-pills")?.classList.toggle("hidden", empty);
+  $("catalog-search-bar")?.classList.toggle("hidden", empty);
+  $("btn-refresh-models")?.classList.toggle("hidden", empty);
+  $("wsl-cache-inline")?.classList.toggle("hidden", empty || filter !== "wsl_cuda" || !hasEnabledRemoteSshNode());
+  $("mac-energy-inline")?.classList.toggle("hidden", empty || (filter !== "all" && filter !== "mac_local"));
   syncCatalogToolbarButtons();
 
   // Skip offscreen table rebuild if patchOnly and Models view isn't visible
@@ -798,11 +804,9 @@ export function renderModelsTable({ patchOnly = false } = {}) {
       tbody.innerHTML = `<tr><td colspan="7" class="empty-row">
         <div class="catalog-empty-state">
           <div class="catalog-empty-title">${escapeHtml(t("catalog.empty_no_models", "尚未发现本机或远端模型"))}</div>
-          <div class="catalog-empty-sub">${escapeHtml(t("catalog.empty_no_models_sub", "扫描本机已缓存的 MLX / Splash 权重，或直接添加新模型后即可开始对话与创作。"))}</div>
           <div class="inline-actions catalog-empty-actions">
-            <button type="button" class="btn-cta" data-empty-act="scan">${escapeHtml(t("catalog.action_scan_local", "扫描本机模型"))}</button>
-            <button type="button" class="btn-soft" data-empty-act="add">${escapeHtml(t("catalog.add_model", "+ 添加新模型"))}</button>
-            <button type="button" class="btn-soft" data-empty-act="chat">${escapeHtml(t("catalog.action_back_chat", "返回对话"))}</button>
+            <button type="button" class="btn-soft" data-empty-act="scan">${escapeHtml(t("catalog.action_scan_local", "扫描本机模型"))}</button>
+            <button type="button" class="btn-soft" data-empty-act="import">${escapeHtml(t("catalog.add_mode_import", "导入本机已有路径"))}</button>
           </div>
         </div>
       </td></tr>`;
@@ -812,7 +816,6 @@ export function renderModelsTable({ patchOnly = false } = {}) {
           <div class="catalog-empty-title">${escapeHtml(t("catalog.empty", "当前筛选下暂无模型"))}</div>
           <div class="inline-actions catalog-empty-actions">
             <button type="button" class="btn-soft" data-empty-act="show-all">${escapeHtml(t("catalog.action_show_all", "查看全部模型"))}</button>
-            <button type="button" class="btn-soft" data-empty-act="add">${escapeHtml(t("catalog.add_model", "+ 添加新模型"))}</button>
           </div>
         </div>
       </td></tr>`;
@@ -3636,10 +3639,10 @@ export function bindModelsNodesEvents() {
         } finally {
           if (emptyAct.isConnected) emptyAct.disabled = false;
         }
-      } else if (act === "add") {
+      } else if (act === "import") {
         openAddModelModal();
-      } else if (act === "chat") {
-        hooks.switchView("chat");
+        setAddModelMode("import");
+        requestAnimationFrame(() => $("add-model-import-path")?.focus());
       } else if (act === "show-all") {
         state.catalogFilter = "all";
         catalogModalityFilter = "all";
