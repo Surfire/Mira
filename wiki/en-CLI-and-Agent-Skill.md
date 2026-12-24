@@ -76,6 +76,8 @@ mira models download --node mac_local --modality music mlx-community/MiniMax-Mus
 mira models download --node mac_local --modality music mlx-community/MiniMax-Music3-4bit --yes
 ```
 
+Adding a model only registers it. Run `mira models download` to preview the files, then use `--yes` after checking the source, revision and selection. Preview again if files change. Use `mira models delete-plan` before removing files. Unregistering leaves weights intact. Evaluation history is per node and model. Compare models on one node per batch. Current suites do not execute generated code. ASR checks connectivity only.
+
 ---
 
 ## 2. Programmable PEP 723 CUDA Workflow Sandbox

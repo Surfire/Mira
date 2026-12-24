@@ -177,7 +177,7 @@ fn detect_git_dirty() -> Option<bool> {
         ])
         .output()
         .ok()?;
-    out.status.success().then(|| !out.stdout.is_empty())
+    out.status.success().then_some(!out.stdout.is_empty())
 }
 
 /// Pure-Rust UTC RFC3339 timestamp (Howard Hinnant's civil-from-days algorithm) so
