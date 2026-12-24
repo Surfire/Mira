@@ -5,7 +5,10 @@ import { renderLoadNotice } from "./errors.js";
 import { renderOverviewCharts } from "./charts.js";
 import { openModal, closeModal, isModalOpen, showToast, scheduleSoftDelete } from "./modal.js";
 
+const localStudio = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
 let telemetryEs = null;
+let telemetryRetryTimer = null;
+let telemetryBackoff = 0;
 let lastRenderedJobs = [];
 
 function sumMediaCounts(mc) {
@@ -637,32 +640,76 @@ export function softDeleteJobAsset(jobId, modality = null) {
   });
 }
 
-export function connectTelemetrySse() {
-  if (telemetryEs) {
+function setTelemetryStatus(key) {
+  const indicator = $("sse-indicator");
+  const label = $("sse-text");
+  indicator.classList.toggle("is-reconnecting", key !== "status.live");
+  indicator.dataset.i18nTitle = label.dataset.i18n = key;
+  indicator.title = label.textContent = t(key);
+}
+
+function scheduleTelemetryRetry() {
+  telemetryBackoff = Math.min(15_000, telemetryBackoff * 2 || 1000);
+  const status = telemetryBackoff >= 8000 ? "status.check_gateway" : "status.reconnecting";
+  setTelemetryStatus(localStudio ? status : "status.open_locally");
+  telemetryRetryTimer = setTimeout(retryTelemetry, telemetryBackoff);
+}
+
+async function retryTelemetry() {
+  clearTimeout(telemetryRetryTimer);
+  telemetryRetryTimer = null;
+  if (localStudio) {
+    // A new gateway process issues a new HttpOnly session on the Studio entry route.
     try {
-      telemetryEs.close();
+      const response = await fetch("/", {
+        mode: "same-origin",
+        credentials: "same-origin",
+        redirect: "error",
+        cache: "no-store",
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) return scheduleTelemetryRetry();
     } catch {
-      // noop
+      return scheduleTelemetryRetry();
     }
   }
+  connectTelemetrySse();
+}
+
+export function connectTelemetrySse() {
+  if (telemetryEs || telemetryRetryTimer !== null) return;
   const es = new EventSource("/api/telemetry/stream");
   telemetryEs = es;
 
+  // The gateway sends an initial snapshot immediately, then samples every 3s.
+  let firstFrameTimer = setTimeout(disconnect, 15_000);
+  function disconnect() {
+    if (telemetryEs !== es) return;
+    clearTimeout(firstFrameTimer);
+    es.close(); // Own the retry even when the browser would retry on its own.
+    telemetryEs = null;
+    scheduleTelemetryRetry();
+  }
+  es.onerror = disconnect;
+
   es.addEventListener("telemetry", (ev) => {
-    const ind = $("sse-indicator");
-    ind?.classList.remove("is-reconnecting");
-    if ($("sse-text")) $("sse-text").textContent = t("status.live", "实时连接");
+    if (telemetryEs !== es) return;
     try {
-      renderTelemetry(JSON.parse(ev.data));
+      const snap = JSON.parse(ev.data);
+      if (!Number.isFinite(snap?.mac?.used_gb) || !Array.isArray(snap.models) || !Number.isFinite(Date.parse(snap.ts))) return;
+      renderTelemetry(snap);
     } catch {
-      // ignore malformed frame
+      return; // Ignore malformed frames, including during recovery.
+    }
+    if (firstFrameTimer === null) return;
+    clearTimeout(firstFrameTimer);
+    firstFrameTimer = null;
+    setTelemetryStatus("status.live");
+    if (telemetryBackoff) {
+      telemetryBackoff = 0;
+      refreshOverview();
     }
   });
-
-  es.onerror = () => {
-    $("sse-indicator")?.classList.add("is-reconnecting");
-    if ($("sse-text")) $("sse-text").textContent = t("status.reconnecting", "重连中...");
-  };
 }
 
 export function bindOverviewEvents() {
@@ -786,8 +833,10 @@ export function bindOverviewEvents() {
 
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
+      if (telemetryEs?.readyState === EventSource.CLOSED) telemetryEs.onerror();
+      if (telemetryRetryTimer !== null) retryTelemetry();
       if (state.lastTelemetrySnap) renderTelemetry(state.lastTelemetrySnap);
-      if (state.overviewDirty && state.activeView === "overview") {
+      if (!telemetryBackoff && state.overviewDirty && state.activeView === "overview") {
         refreshOverview(true);
       }
     }
