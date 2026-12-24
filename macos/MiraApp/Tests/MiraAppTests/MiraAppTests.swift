@@ -656,6 +656,36 @@ struct MiraStoreTests {
 
 @Suite("StudioWindowController", .serialized)
 struct StudioWindowControllerTests {
+    @Test("Settings content fits the window in both locales and connection states",
+          arguments: ["en-US", "zh-CN"], [true, false])
+    @MainActor
+    func settingsContentFitsWindow(locale: String, online: Bool) async throws {
+        let store = MiraStore(config: MiraConfig(host: "localhost", port: 1, defaultLocale: locale))
+        store.gatewayOnline = online
+        store.gpuShareSupported = online
+        if online {
+            store.fetchGpuShareOverride = { GpuShareStatus(ok: true, gpuShare: 100) }
+        }
+        let window = AppWindowManager.makeSettingsWindow(store: store)
+        defer { window.close() }
+
+        let view = try #require(window.contentViewController?.view)
+        view.layoutSubtreeIfNeeded()
+        let contentSize = window.contentLayoutRect.size
+        let fittedSize = view.fittingSize
+        #expect(fittedSize.width > 0 && fittedSize.height > 0)
+        #expect(abs(contentSize.width - fittedSize.width) <= 1)
+        #expect(abs(contentSize.height - fittedSize.height) <= 1)
+
+        store.gatewayOnline = !online
+        store.gpuShareSupported = !online
+        await Task.yield()
+        view.layoutSubtreeIfNeeded()
+        let updatedHeight = view.fittingSize.height
+        #expect(online ? updatedHeight > fittedSize.height : updatedHeight < fittedSize.height)
+        #expect(window.contentLayoutRect.height >= updatedHeight - 1)
+    }
+
     @Test("Normalizes view tabs and parses mira:// deep links including mira://jobs/<id>")
     func tabNormalizationAndDeepLinks() throws {
         #expect(AppWindowManager.normalizedTabName("nodes") == "models")
