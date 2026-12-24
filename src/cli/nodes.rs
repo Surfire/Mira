@@ -68,16 +68,55 @@ pub enum ModelsAction {
         #[arg(long)]
         download: bool,
     },
-    /// Delete a custom model entry and optionally remove cached weights
-    Delete {
-        /// Target node (mac_local, wsl_cuda, colab)
-        #[arg(long)]
+    /// Import existing local model weights in-place without copying
+    Import {
+        /// Existing local path to a GGUF file or MLX/Splash model directory
+        path: String,
+        /// Target node (default: mac_local)
+        #[arg(long, default_value = "mac_local")]
         node: String,
+        /// Optional display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional modality override (chat, image, video, music, voice)
+        #[arg(long)]
+        modality: Option<String>,
+    },
+    /// Preview a safe two-phase model deletion plan without modifying files
+    DeletePlan {
         /// Model ID or repo identifier
         id: String,
-        /// Also delete cached weight files inside the node's cache root
+        /// Target node (default: mac_local)
+        #[arg(long, default_value = "mac_local")]
+        node: String,
+        /// Include physical weight files in the deletion plan
         #[arg(long)]
         delete_files: bool,
+        /// Plan permanent deletion instead of recoverable quarantine/trash
+        #[arg(long)]
+        permanent: bool,
+    },
+    /// Delete a model registration and optionally remove exclusive weight files
+    Delete {
+        /// Model ID or repo identifier
+        id: String,
+        /// Target node (default: mac_local)
+        #[arg(long, default_value = "mac_local")]
+        node: String,
+        /// Also delete exclusive weight files (requires --yes to execute)
+        #[arg(long)]
+        delete_files: bool,
+        /// Permanently delete files instead of moving to recoverable quarantine/trash
+        #[arg(long)]
+        permanent: bool,
+        /// Confirm execution of the planned deletion (required with --delete-files)
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Set the default local LLM model
+    Default {
+        /// Model ID to set as default
+        model_id: String,
     },
 }
 
@@ -342,6 +381,175 @@ pub async fn run_nodes(ctx: &CliContext, action: Option<NodesAction>) -> Result<
     Ok(())
 }
 
+pub(crate) fn format_bytes_human(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub(crate) async fn import_catalog_model(
+    client: &DaemonClient,
+    node: &str,
+    path: &str,
+    name: Option<&str>,
+    modality: Option<&str>,
+) -> Result<serde_json::Value> {
+    let body = serde_json::json!({
+        "node": node,
+        "path": path,
+        "name": name,
+        "modality": modality,
+    });
+    client
+        .post_json("/api/catalog/import", Some(&body), Duration::from_secs(30))
+        .await
+}
+
+pub(crate) async fn plan_catalog_delete(
+    client: &DaemonClient,
+    node: &str,
+    id: &str,
+    delete_files: bool,
+    permanent: bool,
+) -> Result<serde_json::Value> {
+    let body = serde_json::json!({
+        "node": node,
+        "id": id,
+        "delete_files": delete_files,
+        "permanent": permanent,
+    });
+    client
+        .post_json(
+            "/api/catalog/delete-plan",
+            Some(&body),
+            Duration::from_secs(30),
+        )
+        .await
+}
+
+pub(crate) async fn execute_catalog_delete(
+    client: &DaemonClient,
+    plan_token: &str,
+    node: &str,
+    id: &str,
+    delete_files: bool,
+    permanent: bool,
+) -> Result<serde_json::Value> {
+    let body = serde_json::json!({
+        "plan_token": plan_token,
+        "node": node,
+        "id": id,
+        "delete_files": delete_files,
+        "permanent": permanent,
+        "confirm": true,
+    });
+    client
+        .post_json(
+            "/api/catalog/delete-execute",
+            Some(&body),
+            Duration::from_secs(60),
+        )
+        .await
+}
+
+pub(crate) async fn set_default_model(
+    client: &DaemonClient,
+    model_id: &str,
+) -> Result<serde_json::Value> {
+    let body = serde_json::json!({
+        "model_id": model_id,
+    });
+    client
+        .post_json("/api/models/default", Some(&body), Duration::from_secs(15))
+        .await
+}
+
+fn print_delete_plan(plan: &serde_json::Value) {
+    let node = plan.get("node").and_then(|v| v.as_str()).unwrap_or("?");
+    let id = plan.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+    let blocked = plan
+        .get("blocked")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let recoverable = plan
+        .get("recoverable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let logical_bytes = plan
+        .get("logical_size_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let reclaimable_bytes = plan
+        .get("reclaimable_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let token = plan
+        .get("plan_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+
+    println!("Delete Plan for '{id}' on {node}:");
+    println!(
+        "  Status:       {}",
+        if blocked { "BLOCKED" } else { "READY" }
+    );
+    println!(
+        "  Mode:         {}",
+        if recoverable {
+            "recoverable (quarantine/trash)"
+        } else {
+            "PERMANENT (irreversible)"
+        }
+    );
+    println!("  Logical Size: {}", format_bytes_human(logical_bytes));
+    println!("  Reclaimable:  {}", format_bytes_human(reclaimable_bytes));
+    println!("  Plan Token:   {token}");
+
+    if let Some(warning) = plan.get("warning").and_then(|v| v.as_str())
+        && !warning.is_empty()
+    {
+        println!("  Warning:      {warning}");
+    }
+    if let Some(reasons) = plan.get("block_reasons").and_then(|v| v.as_array())
+        && !reasons.is_empty()
+    {
+        println!("  Block Reasons ({}):", reasons.len());
+        for r in reasons {
+            if let Some(s) = r.as_str() {
+                println!("    - {s}");
+            }
+        }
+    }
+    if let Some(files) = plan.get("files_to_delete").and_then(|v| v.as_array()) {
+        println!("  Files to Delete ({}):", files.len());
+        for f in files {
+            if let Some(s) = f.as_str() {
+                println!("    - {s}");
+            }
+        }
+    }
+    if let Some(kept) = plan.get("shared_kept_files").and_then(|v| v.as_array())
+        && !kept.is_empty()
+    {
+        println!("  Shared Files Kept Intact ({}):", kept.len());
+        for f in kept {
+            if let Some(s) = f.as_str() {
+                println!("    - {s}");
+            }
+        }
+    }
+}
+
 pub async fn run_models(ctx: &CliContext, action: Option<ModelsAction>) -> Result<()> {
     let client = DaemonClient::from_context(ctx)?;
     match action.unwrap_or(ModelsAction::List {
@@ -377,17 +585,27 @@ pub async fn run_models(ctx: &CliContext, action: Option<ModelsAction>) -> Resul
                 println!("Unified Model Catalog ({}):", filtered.len());
                 for m in filtered {
                     let size = m
-                        .get("size_gb")
+                        .get("logical_size_gb")
+                        .or_else(|| m.get("size_gb"))
                         .and_then(|v| v.as_f64())
                         .map(|g| format!("{g:.2}GB"))
                         .unwrap_or_else(|| "-".to_string());
+                    let shared_tag = if m.get("mmproj_shared").and_then(|v| v.as_bool())
+                        == Some(true)
+                        || m.get("vision_status").and_then(|v| v.as_str()) == Some("shared_mmproj")
+                    {
+                        " [shared-mmproj]"
+                    } else {
+                        ""
+                    };
                     println!(
-                        "  - {:10} {:6} {:14} {:8} {}",
+                        "  - {:10} {:6} {:14} {:8} {}{}",
                         m.get("node").and_then(|v| v.as_str()).unwrap_or("?"),
                         m.get("modality").and_then(|v| v.as_str()).unwrap_or("?"),
                         m.get("status").and_then(|v| v.as_str()).unwrap_or("?"),
                         size,
                         m.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                        shared_tag,
                     );
                 }
             }
@@ -430,36 +648,163 @@ pub async fn run_models(ctx: &CliContext, action: Option<ModelsAction>) -> Resul
                 );
             }
         }
-        ModelsAction::Delete {
+        ModelsAction::Import {
+            path,
             node,
-            id,
-            delete_files,
+            name,
+            modality,
         } => {
-            let data = client
-                .delete_json(
-                    "/api/catalog/item",
-                    &[
-                        ("node", node.as_str()),
-                        ("id", id.as_str()),
-                        ("delete_files", if delete_files { "true" } else { "false" }),
-                    ],
-                    Duration::from_secs(30),
-                )
-                .await?;
+            let data =
+                import_catalog_model(&client, &node, &path, name.as_deref(), modality.as_deref())
+                    .await?;
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
+                let id = data
+                    .pointer("/model/id")
+                    .or_else(|| data.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&path);
+                let target_node = data
+                    .pointer("/model/node")
+                    .or_else(|| data.get("node"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&node);
+                println!("Imported model '{id}' in-place on {target_node} (no weights copied)");
+            }
+        }
+        ModelsAction::DeletePlan {
+            id,
+            node,
+            delete_files,
+            permanent,
+        } => {
+            let plan = plan_catalog_delete(&client, &node, &id, delete_files, permanent).await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                print_delete_plan(&plan);
+            }
+        }
+        ModelsAction::Delete {
+            id,
+            node,
+            delete_files,
+            permanent,
+            yes,
+        } => {
+            let plan = match plan_catalog_delete(&client, &node, &id, delete_files, permanent).await
+            {
+                Ok(p) => p,
+                Err(err) if !delete_files && !permanent && err.to_string().contains("404") => {
+                    let data = client
+                        .delete_json(
+                            "/api/catalog/item",
+                            &[
+                                ("node", node.as_str()),
+                                ("id", id.as_str()),
+                                ("delete_files", "false"),
+                            ],
+                            Duration::from_secs(30),
+                        )
+                        .await?;
+                    if ctx.json {
+                        println!("{}", serde_json::to_string_pretty(&data)?);
+                    } else {
+                        println!(
+                            "Deleted '{}' on {} (removed_custom={}, deleted_files=false)",
+                            id,
+                            node,
+                            data.get("removed_custom")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
+            if delete_files && !yes {
+                if ctx.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "executed": false,
+                            "requires_yes": true,
+                            "plan": plan,
+                        }))?
+                    );
+                } else {
+                    print_delete_plan(&plan);
+                    println!("\nPreview only — pass --yes to execute this deletion.");
+                }
+                return Ok(());
+            }
+            if plan.get("blocked").and_then(|v| v.as_bool()) == Some(true) {
+                if ctx.json {
+                    println!("{}", serde_json::to_string_pretty(&plan)?);
+                } else {
+                    print_delete_plan(&plan);
+                }
+                let reasons: Vec<&str> = plan
+                    .get("block_reasons")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                let detail = if reasons.is_empty() {
+                    "model deletion is blocked".to_string()
+                } else {
+                    format!("model deletion is blocked: {}", reasons.join("; "))
+                };
+                return Err(CliError::General(detail).into());
+            }
+            let plan_token = plan
+                .get("plan_token")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CliError::General("delete plan did not return a plan_token".to_string())
+                })?;
+            let data =
+                execute_catalog_delete(&client, plan_token, &node, &id, delete_files, permanent)
+                    .await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                let deleted_count = data
+                    .get("deleted_files")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let reclaimed = data
+                    .get("reclaimed_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let removed_custom = data
+                    .get("removed_custom")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 println!(
-                    "Deleted '{}' on {} (removed_custom={}, deleted_files={})",
+                    "Deleted '{}' on {} (deleted_files={}, reclaimed={}, removed_custom={})",
                     id,
                     node,
-                    data.get("removed_custom")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                    data.get("deleted_files")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
+                    deleted_count,
+                    format_bytes_human(reclaimed),
+                    removed_custom,
                 );
+            }
+        }
+        ModelsAction::Default { model_id } => {
+            let data = set_default_model(&client, &model_id).await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                let active = data
+                    .get("default_model")
+                    .or_else(|| data.get("model_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&model_id);
+                println!("Default LLM model set to '{active}'");
             }
         }
     }
@@ -930,6 +1275,216 @@ mod tests {
         assert_eq!(updated["gpu_share"], 75);
         assert_eq!(updated["persisted"], true);
         assert_eq!(client.get_gpu_share().await.unwrap()["gpu_share"], 75);
+
+        server.abort();
+    }
+
+    #[test]
+    fn parses_models_import_delete_plan_delete_and_default_subcommands() {
+        use clap::Parser;
+
+        #[derive(Parser, Debug)]
+        struct ModelsCli {
+            #[command(subcommand)]
+            action: ModelsAction,
+        }
+
+        let imp = ModelsCli::try_parse_from([
+            "models",
+            "import",
+            "/tmp/my-model",
+            "--node",
+            "mac_local",
+            "--name",
+            "My Model",
+            "--modality",
+            "chat",
+        ])
+        .unwrap();
+        match imp.action {
+            ModelsAction::Import {
+                path,
+                node,
+                name,
+                modality,
+            } => {
+                assert_eq!(path, "/tmp/my-model");
+                assert_eq!(node, "mac_local");
+                assert_eq!(name.as_deref(), Some("My Model"));
+                assert_eq!(modality.as_deref(), Some("chat"));
+            }
+            other => panic!("expected Import, got {other:?}"),
+        }
+
+        let plan = ModelsCli::try_parse_from([
+            "models",
+            "delete-plan",
+            "demo/model",
+            "--delete-files",
+            "--permanent",
+        ])
+        .unwrap();
+        match plan.action {
+            ModelsAction::DeletePlan {
+                id,
+                node,
+                delete_files,
+                permanent,
+            } => {
+                assert_eq!(id, "demo/model");
+                assert_eq!(node, "mac_local");
+                assert!(delete_files);
+                assert!(permanent);
+            }
+            other => panic!("expected DeletePlan, got {other:?}"),
+        }
+
+        let del = ModelsCli::try_parse_from([
+            "models",
+            "delete",
+            "demo/model",
+            "--node",
+            "wsl_cuda",
+            "--delete-files",
+            "--yes",
+        ])
+        .unwrap();
+        match del.action {
+            ModelsAction::Delete {
+                id,
+                node,
+                delete_files,
+                permanent,
+                yes,
+            } => {
+                assert_eq!(id, "demo/model");
+                assert_eq!(node, "wsl_cuda");
+                assert!(delete_files);
+                assert!(!permanent);
+                assert!(yes);
+            }
+            other => panic!("expected Delete, got {other:?}"),
+        }
+
+        let def = ModelsCli::try_parse_from(["models", "default", "Qwen4-35B"]).unwrap();
+        match def.action {
+            ModelsAction::Default { model_id } => assert_eq!(model_id, "Qwen4-35B"),
+            other => panic!("expected Default, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn models_import_delete_plan_execute_and_default_endpoints() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let execute_calls = Arc::new(AtomicUsize::new(0));
+        let execute_calls_srv = Arc::clone(&execute_calls);
+
+        let app = Router::new()
+            .route(
+                "/api/catalog/import",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "model": {
+                            "id": body["name"].as_str().unwrap_or("imported/demo"),
+                            "node": body["node"],
+                            "path": body["path"],
+                            "modality": body["modality"],
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/catalog/delete-plan",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "plan_token": "tok-abc123",
+                        "node": body["node"],
+                        "id": body["id"],
+                        "blocked": false,
+                        "block_reasons": [],
+                        "files_to_delete": ["/models/a.gguf"],
+                        "shared_kept_files": ["/models/mmproj.gguf"],
+                        "logical_size_bytes": 1073741824u64,
+                        "reclaimable_bytes": 536870912u64,
+                        "recoverable": !body["permanent"].as_bool().unwrap_or(false),
+                        "warning": ""
+                    }))
+                }),
+            )
+            .route(
+                "/api/catalog/delete-execute",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let calls = Arc::clone(&execute_calls_srv);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(body["plan_token"], "tok-abc123");
+                        assert_eq!(body["confirm"], true);
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "deleted_files": ["/models/a.gguf"],
+                            "reclaimed_bytes": 536870912u64,
+                            "removed_custom": true,
+                            "remaining_refs": []
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/models/default",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "default_model": body["model_id"],
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = DaemonClient::new(
+            format!("http://{addr}"),
+            "test-key".into(),
+            MiraConfig::default(),
+        )
+        .unwrap();
+
+        let imported = import_catalog_model(
+            &client,
+            "mac_local",
+            "/tmp/weights.gguf",
+            Some("demo-gguf"),
+            Some("chat"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported["model"]["id"], "demo-gguf");
+
+        let plan = plan_catalog_delete(&client, "mac_local", "demo-gguf", true, false)
+            .await
+            .unwrap();
+        assert_eq!(plan["plan_token"], "tok-abc123");
+        assert_eq!(plan["recoverable"], true);
+
+        let executed =
+            execute_catalog_delete(&client, "tok-abc123", "mac_local", "demo-gguf", true, false)
+                .await
+                .unwrap();
+        assert_eq!(executed["ok"], true);
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 1);
+
+        let def = set_default_model(&client, "Qwen4-35B").await.unwrap();
+        assert_eq!(def["default_model"], "Qwen4-35B");
 
         server.abort();
     }

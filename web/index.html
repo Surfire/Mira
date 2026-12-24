@@ -1057,6 +1057,9 @@
 
         <div class="models-pane" id="mtab-local">
           <section class="surface stack">
+            <!-- Per-node Disk Storage Summary Strip -->
+            <div class="catalog-storage-strip hidden" id="catalog-storage-strip"></div>
+
             <div class="catalog-toolbar">
               <div class="catalog-filter-pills" id="catalog-filter-pills" role="tablist">
                 <button type="button" class="chip active" role="tab" aria-selected="true" data-catalog-filter="all">
@@ -1082,6 +1085,36 @@
                 <button type="button" class="btn-soft" id="btn-refresh-models" data-i18n="action.refresh">刷新</button>
                 <button type="button" class="btn-cta" id="btn-add-model" data-i18n="catalog.add_model">+ 添加新模型</button>
               </div>
+            </div>
+
+            <!-- Modality, State & Instant Search Bar -->
+            <div class="catalog-search-bar" id="catalog-search-bar">
+              <div class="catalog-search-filters">
+                <select id="catalog-modality-filter" class="catalog-filter-select" aria-label="Modality">
+                  <option value="all" data-i18n="catalog.filter_modality_all">全部模态</option>
+                  <option value="chat" data-i18n="catalog.filter_modality_chat">对话</option>
+                  <option value="vision" data-i18n="catalog.filter_modality_vision">视觉</option>
+                  <option value="audio" data-i18n="catalog.filter_modality_audio">语音 / 音频</option>
+                  <option value="image" data-i18n="catalog.filter_modality_image">生图</option>
+                  <option value="video" data-i18n="catalog.filter_modality_video">生视频</option>
+                  <option value="music" data-i18n="catalog.filter_modality_music">音乐</option>
+                </select>
+                <select id="catalog-state-filter" class="catalog-filter-select" aria-label="State">
+                  <option value="all" data-i18n="catalog.filter_state_all">全部状态</option>
+                  <option value="installed" data-i18n="catalog.filter_state_installed">已安装</option>
+                  <option value="running" data-i18n="catalog.filter_state_running">运行中</option>
+                  <option value="remote" data-i18n="catalog.filter_state_remote">远端</option>
+                  <option value="unavailable" data-i18n="catalog.filter_state_unavailable">不可用</option>
+                </select>
+              </div>
+              <input
+                type="search"
+                id="catalog-search-input"
+                class="catalog-search-input"
+                data-i18n-placeholder="catalog.search_placeholder"
+                placeholder="搜索模型名称、仓库、格式或量化..."
+                autocomplete="off"
+              />
             </div>
 
             <!-- Integrated Mac Splash Energy Mode strip (visible on all / mac_local filter) -->
@@ -1482,6 +1515,11 @@ print("GPU:", gpu)
       </div>
 
       <form id="add-model-form" class="stack" novalidate>
+        <div class="seg-mini add-mode-switch" id="add-model-mode-switch" role="tablist">
+          <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-add-mode="repo" data-i18n="catalog.add_mode_repo">仓库 / URL</button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-add-mode="import" data-i18n="catalog.add_mode_import">导入本机已有路径</button>
+        </div>
+
         <div class="mini-field">
           <label data-i18n="catalog.add_node_label">1. 目标算力节点</label>
           <div class="add-node-grid" id="add-model-node-grid">
@@ -1517,13 +1555,19 @@ print("GPU:", gpu)
           </div>
         </div>
 
-        <div class="mini-field">
+        <div class="mini-field" id="add-model-repo-group">
           <label for="add-model-repo" data-i18n="catalog.add_repo_label">3. ModelScope / HuggingFace 仓库 ID 或直链 URL</label>
-          <input id="add-model-repo" type="text" class="mono-input" placeholder="e.g. mlx-community/MiniMax-Music3-4bit" required />
+          <input id="add-model-repo" type="text" class="mono-input" placeholder="e.g. mlx-community/MiniMax-Music3-4bit" />
           <div class="add-model-examples">
             <span class="add-examples-label" data-i18n="catalog.add_examples_label">示例（点击填入）：</span>
             <div class="add-examples-chips" id="add-model-examples"></div>
           </div>
+        </div>
+
+        <div class="mini-field hidden" id="add-model-import-group">
+          <label for="add-model-import-path" data-i18n="catalog.import_path_label">3. 本机模型目录或 GGUF 文件路径</label>
+          <input id="add-model-import-path" type="text" class="mono-input" data-i18n-placeholder="catalog.import_path_placeholder" placeholder="例如：~/dev/models/owner/repo 或 /path/to/model.gguf" />
+          <div class="node-foot" data-i18n="catalog.import_path_hint">原位纳管已有权重，不复制文件、不重复下载；导入时自动校验格式与完整性。</div>
         </div>
 
         <details class="node-adv-details" id="add-model-adv">
@@ -1540,7 +1584,7 @@ print("GPU:", gpu)
           </div>
         </details>
 
-        <label class="check-pill">
+        <label class="check-pill" id="add-model-download-wrap">
           <input type="checkbox" id="add-model-download" checked />
           <span data-i18n="catalog.add_download_now">立即后台拉取权重（优先国内 ModelScope 镜像）</span>
         </label>
@@ -1561,6 +1605,52 @@ print("GPU:", gpu)
           <button type="submit" class="btn-cta" id="btn-add-model-submit" data-i18n="catalog.add_submit">添加模型</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Model Detail & Asset Manifest Drawer -->
+  <div class="modal-backdrop drawer-backdrop hidden" id="model-detail-modal">
+    <div class="task-drawer-card model-detail-drawer surface" role="dialog" aria-modal="true" aria-labelledby="model-detail-title">
+      <div class="section-head task-drawer-head">
+        <div>
+          <h2 id="model-detail-title" data-i18n="catalog.detail_title">模型详情与资产清单</h2>
+          <div class="node-foot" id="model-detail-subtitle"></div>
+        </div>
+        <button type="button" class="btn-soft" id="btn-model-detail-close" data-i18n="action.close">关闭</button>
+      </div>
+      <div class="task-drawer-body model-detail-body" id="model-detail-body"></div>
+      <div class="model-detail-footer" id="model-detail-footer"></div>
+    </div>
+  </div>
+
+  <!-- Two-Phase Safe Delete Preview Modal -->
+  <div class="modal-backdrop hidden" id="delete-plan-modal">
+    <div class="modal-card delete-plan-modal-card surface" role="dialog" aria-modal="true" aria-labelledby="delete-plan-title">
+      <div class="section-head" style="margin-bottom:8px">
+        <div>
+          <h2 id="delete-plan-title" data-i18n="catalog.delete_plan_title">安全卸载 / 移除预览</h2>
+          <div class="node-foot" id="delete-plan-subtitle"></div>
+        </div>
+        <button type="button" class="btn-soft" id="btn-delete-plan-close" data-i18n="action.close">关闭</button>
+      </div>
+
+      <div class="delete-plan-options">
+        <label class="check-pill">
+          <input type="checkbox" id="delete-plan-files" />
+          <span data-i18n="catalog.delete_opt_files">同时删除磁盘上的独占权重文件</span>
+        </label>
+        <label class="check-pill" id="delete-plan-permanent-wrap">
+          <input type="checkbox" id="delete-plan-permanent" />
+          <span data-i18n="catalog.delete_opt_permanent">永久删除（跳过废纸篓/隔离区，不可恢复）</span>
+        </label>
+      </div>
+
+      <div id="delete-plan-body" class="delete-plan-body"></div>
+
+      <div class="composer-bar" style="margin-top:12px">
+        <button type="button" class="btn-soft" id="btn-delete-plan-cancel" data-i18n="action.cancel">取消</button>
+        <button type="button" class="btn-danger" id="btn-delete-plan-confirm" disabled data-i18n="catalog.delete_confirm_btn">确认执行</button>
+      </div>
     </div>
   </div>
 
