@@ -26,10 +26,21 @@ public struct SettingsView: View {
         ]
     }
 
-    private var activeEnergyPreset: Int {
-        if store.gpuShare >= 88 { return 100 }
-        if store.gpuShare >= 63 { return 75 }
-        return 50
+    private var energyModeStatus: String? {
+        if !store.gatewayOnline || !store.gpuShareSupported {
+            return strings.text(.settingsEnergyOfflineHint)
+        }
+        let effective = store.displayedGpuShare
+        if store.gpuShareMixed == true || effective != store.gpuShare
+            || !energyPresets.contains(where: { $0.share == effective })
+        {
+            return strings.settingsEnergyStatus(
+                target: store.gpuShare,
+                effective: effective,
+                mixed: store.gpuShareMixed == true
+            )
+        }
+        return nil
     }
 
     private var isEnergyControlEnabled: Bool {
@@ -124,9 +135,8 @@ public struct SettingsView: View {
 
                 HStack(spacing: 4) {
                     ForEach(energyPresets, id: \.share) { preset in
-                        let selected = activeEnergyPreset == preset.share
+                        let selected = store.displayedGpuShare == preset.share
                         Button {
-                            guard store.gpuShare != preset.share else { return }
                             Task { await store.updateGpuShare(preset.share) }
                         } label: {
                             Text(strings.text(preset.key))
@@ -162,10 +172,16 @@ public struct SettingsView: View {
                 .background(palette.wellBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .opacity(store.gatewayOnline && store.gpuShareSupported ? 1.0 : 0.55)
 
-                if !store.gatewayOnline || !store.gpuShareSupported {
-                    Text(strings.text(.settingsEnergyOfflineHint))
+                if let status = energyModeStatus {
+                    Text(status)
                         .font(.system(size: 10))
                         .foregroundStyle(palette.inkTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let error = store.gpuShareUpdateError {
+                    Text(error)
+                        .font(.system(size: 10))
+                        .foregroundStyle(palette.red)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
