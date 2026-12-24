@@ -258,6 +258,78 @@ pub fn expected_projector_type(family: &str) -> Option<&'static str> {
     }
 }
 
+/// Deterministic precision priority for selecting among compatible GGUF vision projectors:
+/// `BF16` (0) > `F16`/`FP16` (1) > `Q8_0` (2) > `INT4`/`Q4` (3) > other (4).
+pub fn mmproj_precision_priority(filename: &str) -> u8 {
+    let upper = filename.to_ascii_uppercase();
+    if upper.contains("BF16") {
+        0
+    } else if upper.contains("F16") || upper.contains("FP16") {
+        1
+    } else if upper.contains("Q8_0") {
+        2
+    } else if upper.contains("INT4") || upper.contains("Q4") {
+        3
+    } else {
+        4
+    }
+}
+
+/// Outcome of validating a candidate GGUF file as a vision projector (`--mmproj`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MmprojCandidateCheck {
+    Compatible {
+        projector_type: String,
+        size_bytes: u64,
+        priority: u8,
+    },
+    Incomplete(String),
+    Incompatible {
+        found_projector_type: Option<String>,
+    },
+    NotProjector,
+}
+
+/// Validate whether `path` is a complete, header-verified GGUF vision projector matching `expected_proj`.
+pub fn validate_mmproj_candidate(path: &Path, expected_proj: &str) -> MmprojCandidateCheck {
+    let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+        return MmprojCandidateCheck::NotProjector;
+    };
+    let is_named_mmproj = is_projector_filename(fname);
+
+    if let Some(reason) = weight_file_incomplete_reason(path) {
+        return if is_named_mmproj {
+            MmprojCandidateCheck::Incomplete(reason)
+        } else {
+            MmprojCandidateCheck::NotProjector
+        };
+    }
+
+    let Ok(hdr) = read_gguf_header(path) else {
+        return if is_named_mmproj {
+            MmprojCandidateCheck::Incomplete("invalid or truncated GGUF header".to_string())
+        } else {
+            MmprojCandidateCheck::NotProjector
+        };
+    };
+    if hdr.role(fname) != GgufRole::VisionProjector {
+        return MmprojCandidateCheck::NotProjector;
+    }
+
+    if hdr.projector_type.as_deref() == Some(expected_proj) {
+        let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        MmprojCandidateCheck::Compatible {
+            projector_type: expected_proj.to_string(),
+            size_bytes,
+            priority: mmproj_precision_priority(fname),
+        }
+    } else {
+        MmprojCandidateCheck::Incompatible {
+            found_projector_type: hdr.projector_type,
+        }
+    }
+}
+
 /// Check whether a downloaded weight file appears incomplete (sidecar temp markers, sparse holes
 /// from preallocated downloaders such as Rayburst/aria2, or truncated binary structure).
 /// Returns `Some(reason)` if incomplete, `None` if complete.

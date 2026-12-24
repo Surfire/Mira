@@ -84,6 +84,17 @@ pub struct LlmConfig {
     pub max_memory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context: Option<String>,
+    /// Automatically share a compatible same-family GGUF vision projector (`--mmproj`)
+    /// across scanned model roots when a GGUF model's own directory has none.
+    /// Defaults to enabled (`None` or `Some(true)`). Set `Some(false)` to disable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_mmproj: Option<bool>,
+    /// Explicit per-model `mmproj` overrides (`model_id -> mmproj_path` or `"none"` to force text-only).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mmproj_overrides: BTreeMap<String, String>,
+    /// Additional authorized local model roots scanned and eligible for in-place import / safe delete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed_roots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -387,6 +398,9 @@ impl Default for LlmConfig {
             max_concurrent_requests: None,
             max_memory: None,
             max_context: None,
+            shared_mmproj: None,
+            mmproj_overrides: BTreeMap::new(),
+            managed_roots: Vec::new(),
         }
     }
 }
@@ -667,6 +681,45 @@ impl MiraConfig {
 
         Self::write_toml_table_atomic(path, &root)
     }
+
+    /// Atomically persist only `[llm].default_model` into `path`, preserving all other config sections.
+    pub fn persist_default_model(&self, path: &Path, model_id: &str) -> Result<()> {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("default_model must not be empty");
+        }
+        let mut root = self.load_or_encode_toml_table(path)?;
+
+        let llm_tbl = root
+            .entry("llm".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(tbl) = llm_tbl {
+            tbl.insert(
+                "default_model".to_string(),
+                toml::Value::String(trimmed.to_string()),
+            );
+        }
+
+        Self::write_toml_table_atomic(path, &root)
+    }
+
+    /// Atomically persist only `[llm].managed_roots` into `path`, preserving all other config sections.
+    pub fn persist_managed_roots(&self, path: &Path, roots: &[String]) -> Result<()> {
+        let mut root = self.load_or_encode_toml_table(path)?;
+
+        let llm_tbl = root
+            .entry("llm".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(tbl) = llm_tbl {
+            let arr = roots
+                .iter()
+                .map(|r| toml::Value::String(r.clone()))
+                .collect();
+            tbl.insert("managed_roots".to_string(), toml::Value::Array(arr));
+        }
+
+        Self::write_toml_table_atomic(path, &root)
+    }
 }
 
 #[cfg(test)]
@@ -922,5 +975,51 @@ streaming_backend = "unsupported-cloud"
 "#,
         );
         assert!(bad.is_err(), "unknown streaming_backend must be rejected");
+    }
+
+    #[test]
+    fn parses_optional_model_center_llm_fields_and_persists_default_model() {
+        let dir = std::env::temp_dir().join(format!("mira-cfg-mmproj-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+
+        let raw = r#"
+[server]
+api_key = "keep-me"
+
+[llm]
+shared_mmproj = false
+managed_roots = ["~/extra-models"]
+
+[llm.mmproj_overrides]
+"mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF:INT4-Q4_K" = "none"
+"#;
+        fs::write(&cfg_path, raw).unwrap();
+        let cfg = MiraConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(cfg.llm.shared_mmproj, Some(false));
+        assert_eq!(cfg.llm.managed_roots, vec!["~/extra-models".to_string()]);
+        assert_eq!(
+            cfg.llm
+                .mmproj_overrides
+                .get("mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF:INT4-Q4_K")
+                .map(String::as_str),
+            Some("none")
+        );
+
+        assert!(cfg.persist_default_model(&cfg_path, "   ").is_err());
+        cfg.persist_default_model(
+            &cfg_path,
+            "mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF:INT4-Q4_K",
+        )
+        .unwrap();
+        let reloaded = MiraConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(
+            reloaded.llm.default_model.as_deref(),
+            Some("mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF:INT4-Q4_K")
+        );
+        assert_eq!(reloaded.server.api_key, "keep-me");
+        assert_eq!(reloaded.llm.shared_mmproj, Some(false));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
