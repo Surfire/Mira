@@ -44,7 +44,7 @@
   </picture>
 </p>
 
-> **Mira v0.3.2** reconnects open local Studio pages after a gateway restart. The current view and draft stay in place. You can leave the page open, and reconnecting does not replay the original request. Save drafts before upgrading from an older version, then reopen Studio. Follow the prompts to update credentials after manual key rotation or to sign in again remotely. [Changelog](CHANGELOG.md#v032)
+> **Mira v0.3.2** reconnects open local Studio pages after a gateway restart. The current view and draft stay in place. You can leave the page open, and reconnecting does not replay the original request. Save drafts before upgrading from an older version, then reopen Studio. Update any explicit credentials after manual API key rotation. Automatic session renewal requires a loopback address. [Changelog](CHANGELOG.md#v032)
 
 For build reports, include the version, commit, Web digest, and local changes indicator from About Mira. [Rotate API keys](wiki/en-Getting-Started.md) · [Compare performance after a restart](wiki/en-Mac-Splash-and-Models.md)
 
@@ -264,6 +264,7 @@ python3 -B scripts/test-asr-worker.py -v  # Requires NumPy
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
 python3 -B scripts/check-release-readiness.py --version 0.3.2
+python3 -B scripts/smoke-control-plane.py --isolated --studio --bin target/release/mira  # macOS / WebKit
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```
 

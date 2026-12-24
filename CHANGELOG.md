@@ -7,9 +7,11 @@
 ## v0.3.2
 
 - 网关重启后，已打开的本机 Studio 自动恢复实时连接，保留当前视图和草稿，无需手动重载页面。连接恢复不会重发原请求。
-- 手动轮换 API 密钥后请更新显式配置的凭据，远端会话失效后请重新登录。从旧版升级前先保存草稿，切换后重新打开工作台。
+- 任务详情缺失时，工作台停止追踪并显示状态未知。读取账本临时失败时继续查询，不把断线当成任务失败。
+- 手动轮换 API 密钥后请更新显式配置的凭据，自动续期仅限本机回环地址。从旧版升级前先保存草稿，切换后重新打开工作台。
 - Open local Studio pages reconnect automatically after a gateway restart. The current view and draft stay in place, and reconnecting does not replay the original request.
-- Update credentials after manual API key rotation or sign in again when a remote session expires. Save drafts before upgrading from an older version, then reopen Studio.
+- Studio stops tracking a confirmed missing job and reports its status as unknown. Temporary history errors remain retryable.
+- Update credentials after manual API key rotation. Session renewal requires a loopback address. Save drafts before upgrading from an older version, then reopen Studio.
 
 ---
 

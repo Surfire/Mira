@@ -44,7 +44,7 @@
   </picture>
 </p>
 
-> **Mira v0.3.2** 网关重启后，已打开的本机 Studio 自动恢复实时连接，保留当前视图和草稿，无需手动重载页面，也不会重发原请求。升级旧版时请先保存草稿，再重新打开工作台。手动轮换密钥后请更新显式配置的凭据，远端会话失效后请重新登录。[查看更新日志](CHANGELOG.md#v032)
+> **Mira v0.3.2** 网关重启后，已打开的本机 Studio 自动恢复实时连接，保留当前视图和草稿，无需手动重载页面，也不会重发原请求。升级旧版时请先保存草稿，再重新打开工作台。手动轮换密钥后请更新显式配置的凭据，自动续期仅限本机回环地址。[查看更新日志](CHANGELOG.md#v032)
 
 排查构建差异时，请记录「关于 Mira」中的版本、提交、Web 摘要和本地修改标记。[密钥轮换](wiki/zh-Getting-Started.md) · [重启后性能对比](wiki/zh-Mac-Splash-and-Models.md)
 
@@ -263,6 +263,7 @@ python3 -B scripts/test-asr-worker.py -v  # 需要 NumPy
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
 python3 -B scripts/check-release-readiness.py --version 0.3.2
+python3 -B scripts/smoke-control-plane.py --isolated --studio --bin target/release/mira  # macOS / WebKit
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```
 

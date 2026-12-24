@@ -89,7 +89,7 @@ To add a widget, right-click the desktop, choose **Edit Widgets**, and search fo
 
 ### Reconnect Local Studio After a Gateway Restart
 
-Leave the local Studio page open. When the gateway becomes available again, Studio reconnects automatically and keeps the current view and draft in place. Reconnecting does not replay the original request. If a restart interrupted an operation, check the conversation or job history before resubmitting. If a remote session expires, follow the prompt to sign in again.
+Leave the local Studio page open. When the gateway becomes available again, Studio reconnects automatically and keeps the current view and draft in place. Reconnecting does not replay the original request. If a restart interrupted an operation, check the conversation or job history before resubmitting. Automatic session renewal requires a loopback address on the gateway host.
 
 ### Upgrade an Existing Installation
 
@@ -102,7 +102,7 @@ Save drafts from the old Studio page before upgrading. Reopen Studio after switc
 ### Rotate an Existing API Key
 
 1. Let active requests and jobs finish, then stop the gateway. Generate a new random key in your password manager and replace only `[server].api_key` in the configuration the gateway actually uses. Keep the file private with mode `0600`. Keep both keys in the password manager until verification is complete.
-2. Restart the gateway using the same configuration. The CLI reads that file on its next invocation. In Mira.app, choose **Settings → Reload Config** or relaunch the app. Reload the local Web Studio to obtain a fresh session cookie. If you previously entered an API Bearer Token in Studio settings, clear it for local automatic authentication or replace it if you need explicit authentication. Update other API clients and scripts through their usual secret storage.
+2. Restart the gateway using the same configuration. The CLI reads that file on its next invocation. In Mira.app, choose **Settings → Reload Config** or relaunch the app. Local Studio renews its session cookie automatically. If you previously entered an API Bearer Token in Studio settings, clear it for local automatic authentication or replace it if you need explicit authentication. Update other API clients and scripts through their usual secret storage.
 3. From an interactive terminal, run this check against the local gateway. Change the port if yours differs. The prompts hide both keys and the check prints HTTP statuses only. It sends no cookies, so an active browser session cannot mask an invalid key.
 
    ```sh
