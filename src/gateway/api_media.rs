@@ -49,6 +49,14 @@ pub(crate) struct JobsQuery {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct GalleryQuery {
+    limit: Option<usize>,
+    modality: Option<String>,
+    #[serde(default)]
+    compact: bool,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct ImageGenQuery {
     #[serde(default)]
     wait: Option<bool>,
@@ -979,7 +987,11 @@ pub(crate) async fn api_list_voices(
     headers: HeaderMap,
 ) -> Response {
     let cfg_snap = state.cfg_snapshot();
-    let voices = state.voice.list_voices();
+    let Ok(voices) = state.voice.list_voices().await else {
+        return MiraError::service_unavailable("Could not read the voice directory")
+            .with_code("voice_directory_unavailable")
+            .into_response_with_cors(&headers);
+    };
     json_with_cors(
         &headers,
         StatusCode::OK,
@@ -1654,6 +1666,11 @@ pub(crate) async fn api_cancel_job(
                 }),
             )
         }
+        crate::jobs::CancelOutcome::Finalizing => json_error(
+            &headers,
+            StatusCode::CONFLICT,
+            "The download is finalizing and can no longer be cancelled.",
+        ),
         crate::jobs::CancelOutcome::AlreadyTerminal(status) => json_with_cors(
             &headers,
             StatusCode::OK,
@@ -2107,17 +2124,22 @@ pub(crate) async fn api_delete_job(
 
 pub(crate) async fn api_gallery(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<JobsQuery>,
+    Query(q): Query<GalleryQuery>,
     headers: HeaderMap,
 ) -> Response {
     let limit = q.limit.unwrap_or(24).clamp(1, 100);
-    let jobs = state
+    let Ok(jobs) = state
         .ledger
         .list_jobs_filtered_async(limit, q.modality, Some("succeeded".to_string()))
         .await
-        .unwrap_or_default();
+    else {
+        return MiraError::service_unavailable("Could not load the gallery from task history")
+            .with_code("ledger_unavailable")
+            .into_response_with_cors(&headers);
+    };
 
     let outputs_dir = state.outputs_dir.clone();
+    let compact = q.compact;
     let items = tokio::task::spawn_blocking(move || {
         let mut items = Vec::new();
         for job in jobs {
@@ -2173,12 +2195,22 @@ pub(crate) async fn api_gallery(
                 "gen_sec": meta.get("gen_sec"),
                 "load_sec": meta.get("load_sec"),
                 "warm_hit": meta.get("warm_hit"),
-                "metadata": meta,
             });
-            if let Some(tu) = thumb_url
-                && let Some(map) = item.as_object_mut()
-            {
-                map.insert("thumb_url".to_string(), serde_json::Value::String(tu));
+            let metadata = if compact {
+                // These fields are consumed by the Studio details and remix controls.
+                serde_json::Value::Object(
+                    ["quant", "lyrics", "instrumental"]
+                        .into_iter()
+                        .filter_map(|key| meta.get(key).map(|value| (key.to_owned(), value.clone())))
+                        .collect(),
+                )
+            } else {
+                meta
+            };
+            let fields = item.as_object_mut().expect("gallery item object");
+            fields.insert("metadata".to_string(), metadata);
+            if let Some(tu) = thumb_url {
+                fields.insert("thumb_url".to_string(), serde_json::Value::String(tu));
             }
             items.push(item);
         }
@@ -2273,10 +2305,7 @@ pub(crate) async fn api_job_events(
                 ts: Utc::now().to_rfc3339(),
                 kind: "status".to_string(),
                 message: job.step_info.clone().unwrap_or_else(|| job.status.clone()),
-                data: Some(serde_json::json!({
-                    "status": job.status,
-                    "progress_pct": job.progress_pct.unwrap_or(0.0),
-                })),
+                data: Some(crate::jobs::JobRegistry::status_event_payload(&job)),
             };
             let stream = futures_util::stream::unfold(
                 JobSseState::EmitOnceThen {
