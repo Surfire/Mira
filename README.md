@@ -168,6 +168,8 @@ mira update [--json]                                     # 检查 GitHub Release
 
 ### 对话与识图工作台（Warm-Dark 深色主题）
 
+在对话栏中打开、搜索和置顶会话，在输入框旁选择模型。Studio 从网关的 SQLite 账本读取已有会话并保存新对话。能访问该网关的用户也能读取历史，请谨慎分享 API 密钥。升级前请保存草稿，在停止旧网关后备份配置与账本。
+
 <p align="center">
   <img src="assets/readme/studio-chat-dark.png" width="96%" alt="Mira Studio 对话与识图：本机 Splash 实时速率、TTFT 与 KV Cache 复用率展示">
 </p>

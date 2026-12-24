@@ -70,6 +70,8 @@ brew install ffmpeg
 
 ## 五、安全与隐私自查
 
+Studio 对话历史存放在网关的 SQLite 账本中。有权限访问该网关的用户可以读取历史，请谨慎分享 API 密钥，并将账本备份视为私有数据。
+
 1. **绝不提交个人文件**：`~/.config/mira/mira.toml`、`~/.local/share/mira/mira.db` 与 `~/.local/share/mira/voices/` 永远位于用户主目录而非 Git 仓库。
 2. **贡献代码前必跑脱敏门禁**：
    ```sh

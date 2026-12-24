@@ -24,6 +24,10 @@ Local Studio reconnects after gateway restarts and preserves the current view an
 
 本机 Studio 会在网关重启后自动恢复实时连接，保留当前视图和草稿，不重发原请求。手动轮换密钥后更新显式配置的凭据，自动续期仅限本机回环地址。升级旧版前请保存草稿，切换后重新打开工作台。
 
+Studio Chat can open existing conversations from the gateway's SQLite ledger. The sidebar supports search and pinning, and the model picker is next to the composer. Anyone authorized to access the gateway can read that history. Before upgrading, save drafts, stop the old gateway, and back up its configuration and the ledger configured by `[storage].ledger_db`.
+
+Studio 对话可读取网关 SQLite 账本中已有的会话。侧栏支持搜索和置顶，模型选择位于输入框旁。能访问该网关的用户均可读取历史，请谨慎分享 API 密钥。升级前先保存草稿，再停止旧网关并备份配置与 `[storage].ledger_db` 指向的账本。
+
 ## Native MCP Server (`mira mcp`), Daemon & Diagnostics
 
 - **Native stdio MCP (2024-11-05, 20 multimodal tools)**: Exposes `mira_status`, `mira_models`, `mira_model_import`, `mira_model_delete_plan`, `mira_model_delete`, `mira_model_download_preview`, `mira_model_test`, `mira_eval_results`, `mira_nodes`, `mira_chat`, `mira_enhance`, `mira_image`, `mira_characters`, `mira_video`, `mira_music`, `mira_tts`, `mira_asr`, `mira_colab_control`, `mira_run_workflow`, and `mira_jobs` directly to Claude Desktop, Cursor, Codex, or Antigravity:
