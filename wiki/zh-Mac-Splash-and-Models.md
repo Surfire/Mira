@@ -83,6 +83,8 @@ idle_unload = "10m"
 
 `mira asr <FILE> --language English --srt -o ./transcript.srt` 使用本机 Qwen3-ASR 批量转写。CLI 的语言提示默认是 `Chinese`。实时转写从工作台语音页使用，或以 Bearer 鉴权连接 `/v1/audio/transcriptions/stream`。流式后端在 `[voice.asr].streaming_backend` 中设置，默认 `auto`。配置了可用的 SenseVoice 模型时可走 Sherpa-ONNX CPU 推理，批量请求仍使用 Qwen3-ASR。
 
+自动断句模式下，连续语音接近 60 秒时会切段并返回该段的 `final`。手动模式下，请在每段满 60 秒前发送 `eos`。超出单段上限时返回 `utterance_too_long`。长录音建议使用批量转写。
+
 
 ---
 

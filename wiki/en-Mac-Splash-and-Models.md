@@ -83,6 +83,8 @@ idle_unload = "10m"
 
 `mira asr <FILE> --language English --srt -o ./transcript.srt` runs batch transcription through local Qwen3-ASR. The CLI language hint defaults to `Chinese`. For streaming, use the Voice workbench or connect to `/v1/audio/transcriptions/stream` with Bearer authentication. Set the streaming backend with `[voice.asr].streaming_backend`, which defaults to `auto`. With a configured SenseVoice model, streaming can run on the CPU through Sherpa-ONNX. Batch requests continue to use Qwen3-ASR.
 
+Automatic endpointing splits continuous speech as it approaches 60 seconds and returns a `final` event for each segment. In manual mode, send `eos` before each segment reaches 60 seconds. Exceeding that limit returns `utterance_too_long`. Use batch transcription for long recordings.
+
 
 ---
 
