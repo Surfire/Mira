@@ -338,69 +338,166 @@
 
       <!-- 2. CHAT & VLM -->
       <section class="view view-chat" id="view-chat">
-        <header class="page-head compact chat-page-head">
-          <div class="chat-head-title">
-            <div class="kicker" data-i18n="chat.kicker">CHAT &amp; VISION</div>
-            <h1 data-i18n="chat.title">对话与识图</h1>
-          </div>
-          <div class="chat-controls-bar">
-            <div class="chat-primary-controls">
-              <select class="pill-select" id="chat-model-a" data-i18n-aria-label="chat.primary_model_label" aria-label="主模型"><option value="" disabled selected data-empty-placeholder="1" data-i18n="chat.no_models_option">暂无可用对话模型</option></select>
-              <button type="button" class="btn-soft" id="btn-chat-new-session" data-i18n="chat.new_session">新对话</button>
-              <button type="button" class="btn-soft chat-mobile-more-btn" id="btn-chat-mobile-controls" aria-expanded="false" aria-controls="chat-secondary-controls" data-i18n-aria-label="chat.more_controls" aria-label="更多对话选项">⋯</button>
-            </div>
-            <div class="chat-secondary-controls" id="chat-secondary-controls">
-              <select class="pill-select subtle" id="chat-session-select" data-i18n-aria-label="chat.session_label" aria-label="对话会话"></select>
-              <select class="pill-select subtle" id="chat-model-b" data-i18n-aria-label="chat.compare_model_label" aria-label="对比模型"><option value="" data-i18n="chat.single_model">单模型</option></select>
-              <button type="button" class="btn-soft" id="btn-chat-clear" data-i18n="action.clear">清空</button>
-            </div>
-          </div>
-        </header>
+        <div class="chat-workspace" id="chat-workspace">
+          <div class="chat-rail-backdrop hidden" id="chat-rail-backdrop"></div>
 
-        <div class="chat-stage-wrap">
-          <div class="chat-stage" id="chat-feed" aria-live="polite">
-            <div class="empty-canvas">
-              <div class="empty-title" data-i18n="chat.empty_title">本地多模态对话与识图</div>
-              <div class="empty-sub" data-i18n="chat.empty_sub">输入问题、粘贴或拖入图片开始对话，也可在右上角选择第二个模型并行测速对比。</div>
+          <!-- Left Collapsible Session History Sidebar -->
+          <aside class="chat-rail" id="chat-rail" data-i18n-aria-label="chat.history_title" aria-label="历史会话">
+            <div class="chat-rail-head">
+              <button type="button" class="chat-new-btn" id="btn-chat-new-session">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                <span data-i18n="chat.new_session">新对话</span>
+              </button>
+              <button type="button" class="chat-icon-btn" id="btn-chat-rail-close" data-i18n-title="chat.toggle_sidebar" data-i18n-aria-label="chat.toggle_sidebar" title="展开或折叠会话栏" aria-label="展开或折叠会话栏">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+              </button>
+            </div>
+
+            <div class="chat-rail-search">
+              <svg class="chat-rail-search-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="16.65" y1="16.65" x2="21" y2="21"/></svg>
+              <input type="text" id="chat-session-search" data-i18n-aria-label="chat.search_placeholder" aria-label="搜索会话" autocomplete="off" spellcheck="false" data-i18n-placeholder="chat.search_placeholder" placeholder="搜索会话..." />
+            </div>
+
+            <button type="button" class="link-btn hidden" id="btn-chat-import" data-i18n="chat.import_local">导入本地历史</button>
+            <div class="chat-session-list" id="chat-session-list" role="list"></div>
+          </aside>
+
+          <!-- Main Chat Column -->
+          <div class="chat-main is-empty" id="chat-main">
+            <header class="chat-topbar">
+              <div class="chat-topbar-left">
+                <button type="button" class="chat-icon-btn" id="btn-chat-rail-toggle" aria-expanded="true" aria-controls="chat-rail" data-i18n-title="chat.toggle_sidebar" data-i18n-aria-label="chat.toggle_sidebar" title="展开或折叠会话栏" aria-label="展开或折叠会话栏">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+                </button>
+                <button type="button" class="chat-session-title-btn" id="btn-chat-title" title="">
+                  <span id="chat-active-title" data-i18n="chat.new_session">新对话</span>
+                </button>
+              </div>
+              <div class="chat-topbar-right">
+                <button type="button" class="chat-top-pill" id="btn-chat-compare-toggle" aria-pressed="false" data-i18n-title="chat.compare_toggle" title="对比">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="7" height="16" rx="1.5"/><rect x="14" y="4" width="7" height="16" rx="1.5"/></svg>
+                  <span data-i18n="chat.compare_toggle">对比</span>
+                </button>
+                <div class="chat-menu-anchor">
+                  <button type="button" class="chat-icon-btn" id="btn-chat-more-menu" aria-expanded="false" aria-controls="chat-more-popover" data-i18n-title="chat.more_controls" data-i18n-aria-label="chat.more_controls" title="更多对话选项" aria-label="更多对话选项">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="19" cy="12" r="1.4" fill="currentColor"/></svg>
+                  </button>
+                  <div class="chat-popover chat-more-popover hidden" id="chat-more-popover" role="menu">
+                    <button type="button" class="chat-popover-item" id="btn-chat-menu-rename" role="menuitem" data-i18n="chat.rename_session">重命名</button>
+                    <button type="button" class="chat-popover-item" id="btn-chat-menu-pin" role="menuitem" data-i18n="chat.pin_session">置顶</button>
+                    <button type="button" class="chat-popover-item" id="btn-chat-menu-export" role="menuitem" data-i18n="chat.export_markdown">导出 Markdown</button>
+                    <div class="chat-popover-sep"></div>
+                    <button type="button" class="chat-popover-item" id="btn-chat-clear" role="menuitem" data-i18n="action.clear">清空</button>
+                    <button type="button" class="chat-popover-item is-danger" id="btn-chat-menu-delete" role="menuitem" data-i18n="chat.delete_session">删除会话</button>
+                  </div>
+                </div>
+              </div>
+            </header>
+
+            <div class="chat-stage-wrap" id="chat-stage-wrap">
+              <div class="chat-welcome" id="chat-welcome">
+                <div class="chat-welcome-mark" aria-hidden="true">
+                  <svg width="28" height="28" viewBox="0 0 24 24"><use href="#mira-star" /></svg>
+                </div>
+                <h1 class="chat-welcome-title" id="chat-welcome-title" data-i18n="chat.welcome_heading">有什么可以帮你的？</h1>
+                <p class="chat-welcome-sub" id="chat-welcome-sub" data-i18n="chat.empty_sub">输入问题、粘贴或拖入图片开始对话，可在下方直接切换模型与思考深度。</p>
+              </div>
+
+              <div class="chat-stage" id="chat-feed" aria-live="polite"></div>
+              <button type="button" class="jump-bottom-pill hidden" id="btn-chat-jump" data-i18n="chat.jump_bottom">↓ 回到底部</button>
+            </div>
+
+            <div class="chat-composer-dock" id="chat-composer-dock">
+              <div id="chat-empty-model-notice" class="chat-inline-notice hidden" role="status">
+                <div class="chat-inline-notice-body">
+                  <svg class="chat-inline-notice-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r="0.8" fill="currentColor"/></svg>
+                  <span id="chat-empty-model-notice-text" data-i18n="chat.no_model_notice">配置对话模型后即可发送。草稿会保留。</span>
+                </div>
+                <button type="button" class="btn-soft chat-notice-cta" id="btn-chat-configure-models" data-i18n="chat.configure_models">配置模型</button>
+              </div>
+
+              <form class="composer-shell" id="chat-form" novalidate>
+                <div id="chat-image-preview" class="attach-bar hidden"></div>
+                <textarea id="chat-input" rows="2" data-i18n-aria-label="chat.input_label" aria-label="消息草稿" data-i18n-placeholder="chat.input_placeholder" placeholder="输入问题、粘贴 (⌘V) 或拖入图片... (Enter 发送，Shift+Enter 换行)"></textarea>
+
+                <div class="chat-composer-bar">
+                  <div class="chat-composer-left">
+                    <label class="c-tool-btn c-icon-only" data-i18n-title="chat.attach_image" title="图片">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+                      <span class="sr-only" data-i18n="chat.attach_image">图片</span>
+                      <input type="file" id="chat-image-file" accept="image/*" hidden />
+                    </label>
+
+                    <!-- Inline Primary Model Picker -->
+                    <div class="chat-popover-anchor">
+                      <button type="button" class="c-model-btn" id="btn-chat-model-a" aria-haspopup="listbox" aria-expanded="false" aria-controls="chat-model-popover">
+                        <span class="c-model-dot" id="chat-model-a-dot" aria-hidden="true"></span>
+                        <span class="c-model-label" id="chat-model-a-label" data-i18n="chat.no_models_option">暂无可用对话模型</span>
+                        <svg class="c-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                      </button>
+                      <div class="chat-popover chat-model-popover hidden" id="chat-model-popover" role="listbox"></div>
+                    </div>
+
+                    <!-- Inline Compare Model B Pill (progressive disclosure) -->
+                    <div class="c-compare-pill hidden" id="chat-compare-pill">
+                      <button type="button" class="c-model-btn is-compare" id="btn-chat-model-b" aria-haspopup="listbox" aria-expanded="false" aria-controls="chat-model-popover">
+                        <span class="c-vs-tag">VS</span>
+                        <span class="c-model-label" id="chat-model-b-label" data-i18n="chat.pick_compare_model">选择对比模型</span>
+                        <svg class="c-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                      </button>
+                      <button type="button" class="c-compare-exit" id="btn-chat-compare-exit" data-i18n-title="chat.compare_exit" data-i18n-aria-label="chat.compare_exit" title="关闭双模型对比" aria-label="关闭双模型对比">×</button>
+                    </div>
+
+                    <!-- Adaptive Reasoning Effort Picker -->
+                    <div class="chat-popover-anchor">
+                      <button type="button" class="c-tool-btn" id="btn-chat-reasoning" aria-haspopup="listbox" aria-expanded="false" aria-controls="chat-reasoning-popover" data-i18n-title="chat.reasoning_title" title="思考深度">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 2A5.5 5.5 0 0 0 4 7.5c0 2.02 1.09 3.79 2.72 4.74.49.29.78.81.78 1.38V15a2 2 0 0 0 2 2h5a2 2 0 0 0 2-2v-1.38c0-.57.29-1.09.78-1.38A5.5 5.5 0 0 0 14.5 2h-5z"/><line x1="9" y1="21" x2="15" y2="21"/></svg>
+                        <span id="chat-reasoning-label" data-i18n="chat.reasoning_none">快速直出</span>
+                        <svg class="c-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                      </button>
+                      <div class="chat-popover chat-reasoning-popover hidden" id="chat-reasoning-popover" role="listbox"></div>
+                    </div>
+
+                    <!-- Compact Params Popover -->
+                    <div class="chat-popover-anchor">
+                      <button type="button" class="c-tool-btn c-icon-only" id="btn-chat-opts" aria-expanded="false" aria-controls="chat-opts-popover" data-i18n-title="action.advanced" data-i18n-aria-label="action.advanced" title="参数" aria-label="参数">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2"/></svg>
+                        <span class="c-override-dot hidden" id="chat-opts-dot" aria-hidden="true"></span>
+                      </button>
+                      <div class="chat-popover chat-opts-popover hidden" id="chat-opts-popover">
+                        <div class="chat-opts-head">
+                          <span class="popover-title" data-i18n="action.advanced">参数</span>
+                          <button type="button" class="link-btn" id="btn-chat-opts-reset" data-i18n="chat.reset_params">重置默认</button>
+                        </div>
+                        <div class="chat-opts-grid">
+                          <div class="mini-field"><label for="chat-temp" data-i18n="field.temperature">Temperature</label><input id="chat-temp" type="number" step="0.05" min="0" max="2" value="0.7" /></div>
+                          <div class="mini-field"><label for="chat-max-tokens" data-i18n="field.max_tokens">Max Tokens</label><input id="chat-max-tokens" type="number" step="256" min="64" max="131072" value="" data-i18n-placeholder="chat.max_tokens_placeholder" placeholder="自动（不限）" /></div>
+                          <div class="mini-field wide"><label for="chat-system" data-i18n="field.system_prompt">System Prompt</label><textarea id="chat-system" rows="2" data-i18n-placeholder="chat.system_placeholder" placeholder="可选系统提示词..."></textarea></div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="chat-composer-right">
+                    <button type="button" class="c-stop-btn hidden" id="btn-chat-stop" data-i18n-title="chat.stop" data-i18n-aria-label="chat.stop" title="停止生成" aria-label="停止生成">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="3"/></svg>
+                    </button>
+                    <button class="c-send-btn" type="submit" id="btn-chat-send" data-i18n-title="action.send" data-i18n-aria-label="action.send" title="发送" aria-label="发送">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="6 11 12 5 18 11"/></svg>
+                    </button>
+                  </div>
+                </div>
+              </form>
+
+              <div class="chat-starter-row" id="chat-starter-row">
+                <button type="button" class="chat-starter-chip" data-starter="summarize" data-i18n="chat.starter_summarize_label">提炼重点</button>
+                <button type="button" class="chat-starter-chip" data-starter="code" data-i18n="chat.starter_code_label">代码审查</button>
+                <button type="button" class="chat-starter-chip" data-starter="translate" data-i18n="chat.starter_translate_label">中英精译</button>
+                <button type="button" class="chat-starter-chip" data-starter="vision" data-i18n="chat.starter_vision_label">识图分析</button>
+              </div>
             </div>
           </div>
-          <button type="button" class="jump-bottom-pill hidden" id="btn-chat-jump" data-i18n="chat.jump_bottom">↓ 回到底部</button>
         </div>
-
-        <div id="chat-image-preview" class="attach-bar hidden"></div>
-
-        <div id="chat-empty-model-notice" class="chat-inline-notice hidden" role="status">
-          <span data-i18n="chat.no_model_notice">配置对话模型后即可发送。草稿会保留。</span>
-          <button type="button" class="btn-soft chat-notice-cta" id="btn-chat-configure-models" data-i18n="chat.configure_models">配置模型</button>
-        </div>
-
-        <form class="composer-shell" id="chat-form" novalidate>
-          <textarea id="chat-input" rows="2" data-i18n-aria-label="chat.input_label" aria-label="消息草稿" data-i18n-placeholder="chat.input_placeholder" placeholder="输入问题、粘贴 (⌘V) 或拖入图片... (Enter 发送，Shift+Enter 换行)"></textarea>
-          <div class="composer-bar">
-            <div class="composer-tools">
-              <label class="chip-btn">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
-                <span data-i18n="chat.attach_image">图片</span>
-                <input type="file" id="chat-image-file" accept="image/*" hidden />
-              </label>
-              <select class="chip-select" id="chat-reasoning" data-i18n-aria-label="chat.reasoning_title" aria-label="思考深度" disabled data-i18n-title="chat.reasoning_title" title="思考深度">
-                <option value="none" data-i18n="chat.reasoning_none">快速直出</option>
-                <option value="low" data-i18n="chat.reasoning_low">轻度思考</option>
-                <option value="medium" data-i18n="chat.reasoning_medium">中度思考</option>
-              </select>
-              <button type="button" class="chip-btn" id="btn-chat-opts" aria-expanded="false" aria-controls="chat-opts-drawer" data-i18n="action.advanced">参数</button>
-            </div>
-            <div class="inline-actions">
-              <button type="button" class="btn-soft hidden" id="btn-chat-stop" data-i18n="chat.stop">停止生成</button>
-              <button class="btn-cta" type="submit" id="btn-chat-send" disabled data-i18n="action.send">发送</button>
-            </div>
-          </div>
-          <div class="inline-drawer hidden" id="chat-opts-drawer">
-            <div class="mini-field"><label for="chat-temp" data-i18n="field.temperature">Temperature</label><input id="chat-temp" type="number" step="0.05" min="0" max="2" value="0.7" /></div>
-            <div class="mini-field"><label for="chat-max-tokens" data-i18n="field.max_tokens">Max Tokens</label><input id="chat-max-tokens" type="number" step="256" min="64" max="131072" value="" data-i18n-placeholder="chat.max_tokens_placeholder" placeholder="自动（不限）" /></div>
-            <div class="mini-field wide"><label for="chat-system" data-i18n="field.system_prompt">System Prompt</label><input id="chat-system" type="text" data-i18n-placeholder="chat.system_placeholder" placeholder="可选系统提示词..." /></div>
-          </div>
-        </form>
       </section>
 
       <!-- 3. IMAGE STUDIO -->
