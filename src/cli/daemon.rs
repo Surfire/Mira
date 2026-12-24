@@ -305,6 +305,7 @@ pub async fn run_daemon(ctx: &CliContext, action: DaemonAction) -> Result<()> {
                     .args(["bootout", &service_target])
                     .output();
 
+                // RunAtLoad starts the service during bootstrap. A forced kickstart would kill it.
                 let boot = Command::new("/bin/launchctl")
                     .args(["bootstrap", &domain, &plist_path.to_string_lossy()])
                     .output()
@@ -317,10 +318,6 @@ pub async fn run_daemon(ctx: &CliContext, action: DaemonAction) -> Result<()> {
                     ))
                     .into());
                 }
-
-                let _ = Command::new("/bin/launchctl")
-                    .args(["kickstart", "-k", &service_target])
-                    .output();
 
                 let payload = serde_json::json!({
                     "installed": true,
