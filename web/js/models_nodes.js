@@ -1611,7 +1611,7 @@ async function executeDeletePlan() {
       message: t("catalog.delete_done", { files: deletedCount, reclaimed }, `已完成移除（删除 ${deletedCount} 个文件，释放 ${reclaimed}）`),
       type: "ok",
     });
-    await Promise.all([refreshModels(), refreshCatalog(false), refreshV1Models()]);
+    await Promise.all([refreshModels({ force: true }), refreshCatalog(false), refreshV1Models()]);
   } catch (err) {
     showToast({ message: err?.message || String(err), type: "error" });
     await fetchDeletePlan();
@@ -2440,7 +2440,7 @@ async function submitAddModel(e) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      await Promise.all([refreshModels(), refreshCatalog(false), refreshV1Models()]);
+      await Promise.all([refreshModels({ force: true }), refreshCatalog(false), refreshV1Models()]);
       showAddModelFeedback(true, t("catalog.import_saved", "模型已原位导入模型中心"));
       setTimeout(() => closeAddModelModal(), 650);
     } catch (err) {
@@ -3379,7 +3379,7 @@ export function bindModelsNodesEvents() {
 
   // Model Center & Integrated WSL LRU Cache
   $("btn-refresh-models")?.addEventListener("click", () => {
-    refreshModels();
+    refreshModels({ force: true });
     refreshCatalog(false);
     refreshV1Models();
   });

@@ -892,7 +892,7 @@ impl Arbiter {
         self.lookup_default_cached()
     }
 
-    fn lookup_default_cached(&self) -> Option<String> {
+    pub(crate) fn lookup_default_cached(&self) -> Option<String> {
         let guard = self.inner.lock();
         if let Some(pref) = &guard.default_model
             && guard.specs.contains_key(pref)
