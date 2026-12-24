@@ -72,7 +72,8 @@ mira enhance "rainy Tokyo alley at midnight" --modality video --target-model wsl
 mira image "minimalist architectural study" --no-wait --json
 mira jobs list --modality image                          # List, wait, cancel, or recover async jobs
 mira models list
-mira models add --node mac_local --modality music mlx-community/MiniMax-Music3-4bit --download
+mira models download --node mac_local --modality music mlx-community/MiniMax-Music3-4bit
+mira models download --node mac_local --modality music mlx-community/MiniMax-Music3-4bit --yes
 ```
 
 ---

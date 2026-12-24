@@ -14,7 +14,7 @@ export const LOAD_RESOURCES = [
 ];
 
 function createLoadEntry() {
-  return { status: "idle", error: null, updatedAt: 0 };
+  return { status: "idle", error: null, hasValue: false, pending: false, updatedAt: 0 };
 }
 
 export const $ = (id) => document.getElementById(id);
@@ -29,6 +29,7 @@ export const state = {
   overviewDirty: false,
   lastTelemetrySnap: null,
   lastModelsFingerprint: "",
+  modelsSampledAt: 0,
   models: [],
   v1Models: [],
   colabEnabled: false,
@@ -97,12 +98,38 @@ export function getLoadState(resource) {
 }
 
 export function setLoadState(resource, status, error = null) {
+  const prev = getLoadState(resource);
+  const nextError = status === "error" ? error || null : null;
   state.loadStatus[resource] = {
     status,
-    error: status === "error" ? error || null : null,
+    error: nextError,
+    hasValue: Boolean(prev.hasValue || status === "ok"),
+    pending: status === "loading",
     updatedAt: Date.now(),
   };
   return state.loadStatus[resource];
+}
+
+// Each resource accepts results only from its latest request.
+export function beginLoad(resource) {
+  const prev = getLoadState(resource);
+  const load = {
+    status: "loading",
+    error: prev.error,
+    hasValue: Boolean(prev.hasValue),
+    pending: true,
+    updatedAt: Date.now(),
+  };
+  state.loadStatus[resource] = load;
+  return (error = null) => {
+    if (state.loadStatus[resource] !== load) return false;
+    load.pending = false;
+    load.error = error || null;
+    load.status = error ? "error" : "ok";
+    load.hasValue = Boolean(load.hasValue || !error);
+    load.updatedAt = Date.now();
+    return true;
+  };
 }
 
 // Cross-module hooks populated during boot to avoid circular imports
@@ -171,9 +198,17 @@ export function formatVersionTag(ver) {
   return s.startsWith("v") ? s : `v${s}`;
 }
 
-export function modelsFingerprint(models) {
-  if (!Array.isArray(models)) return "";
-  return models
-    .map((m) => `${m.model_id || ""}:${m.state || ""}:${m.pinned ? 1 : 0}:${m.inflight || 0}`)
+// The streamed and HTTP snapshots refer to the same sampling clock.
+export function applyModelSnapshot(models, sampledAt) {
+  if (!Array.isArray(models)) return false;
+  const at = Date.parse(sampledAt);
+  if (at < state.modelsSampledAt) return false;
+  if (Number.isFinite(at)) state.modelsSampledAt = at;
+  const fp = models
+    .map((m) => `${m.model_id || ""}:${m.state || ""}:${m.pinned ? 1 : 0}:${m.inflight || 0}:${m.is_default ? 1 : 0}`)
     .join("|");
+  const changed = fp !== state.lastModelsFingerprint;
+  state.lastModelsFingerprint = fp;
+  state.models = models;
+  return changed;
 }

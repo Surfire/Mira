@@ -6,6 +6,7 @@ import { renderOverviewCharts } from "./js/charts.js";
 import {
   refreshOverview,
   refreshOverviewCharts,
+  refreshOverviewData,
   renderOverviewLocaleRefresh,
   markOverviewDirty,
   applyLedgerCollapseState,
@@ -274,6 +275,9 @@ async function retryResource(resource) {
   switch (resource) {
     case "overview":
       await refreshOverview(true);
+      break;
+    case "ledger":
+      await refreshOverviewData();
       break;
     case "charts":
       await refreshOverviewCharts();
@@ -572,14 +576,7 @@ onLocaleChange(() => {
   renderAboutModal();
   refreshChatLocale();
   if (state.updateInfo) renderUpdateStatus(state.updateInfo);
-  if (
-    state.models.length ||
-    state.catalog.length ||
-    getLoadState("catalog").status === "error" ||
-    getLoadState("models").status === "error"
-  ) {
-    renderModelsTable();
-  }
+  renderModelsTable();
   if (state.workflows.length || getLoadState("workflows").status === "error") {
     renderWorkflowsTable();
   }
@@ -628,7 +625,7 @@ onLocaleChange(() => {
   connectTelemetrySse();
 
   refreshOverview(true);
-  refreshV1Models().then(() => syncOverviewOnboarding());
+  refreshV1Models();
 
   // Defer low-priority background metadata after initial paint (voices & catalog load lazily on view switch)
   setTimeout(() => {

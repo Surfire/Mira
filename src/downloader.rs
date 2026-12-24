@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -24,8 +24,8 @@ use crate::catalog::{
 };
 use crate::config::{MiraConfig, NodeConfig, expand_tilde};
 use crate::gguf::{
-    extract_quant_from_filename, gguf_target_stem, is_draft_filename, is_other_companion_filename,
-    is_projector_filename, mmproj_precision_priority, weight_file_incomplete_reason,
+    check_weight_file, extract_quant_from_filename, gguf_target_stem, is_draft_filename,
+    is_other_companion_filename, is_projector_filename, mmproj_precision_priority,
 };
 use crate::jobs::{DownloadProgressUpdate, JobRegistry, JobTaskGuard};
 use crate::ledger::{JobRecord, Ledger};
@@ -84,6 +84,8 @@ pub struct DownloadPreviewFile {
     pub rfilename: String,
     pub size_bytes: Option<u64>,
     pub sha256: Option<String>,
+    #[serde(skip)]
+    git_blob: Option<String>,
     pub role: String, // "target" | "mmproj" | "draft" | "config" | "tokenizer" | "other"
     pub quant_tag: Option<String>,
     pub selected_default: bool,
@@ -105,6 +107,7 @@ pub struct DownloadPreviewResponse {
     pub requires_custom_code: bool,
     pub custom_code_files: Vec<String>,
     pub recommended_files: Vec<String>,
+    pub manifest_digest: String,
     pub files: Vec<DownloadPreviewFile>,
 }
 
@@ -126,7 +129,13 @@ pub struct DownloadExecuteRequest {
     #[serde(default)]
     pub target_subdir: Option<String>,
     #[serde(default)]
+    pub default_steps: Option<u32>,
+    #[serde(default)]
+    pub default_guidance: Option<f32>,
+    #[serde(default)]
     pub confirm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,16 +205,54 @@ impl PreviewConfig {
         }
     }
 
+    fn download_get(
+        &self,
+        client: &reqwest::Client,
+        source: &str,
+        url: &str,
+    ) -> reqwest::RequestBuilder {
+        let request = client.get(url);
+        if source == "hf"
+            && let Some(token) = &self.hf_token
+            && reqwest::Url::parse(url).is_ok_and(|u| {
+                u.origin().ascii_serialization() == DEFAULT_HF_PRIMARY
+                    && u.username().is_empty()
+                    && u.password().is_none()
+            })
+        {
+            return request.bearer_auth(token.expose());
+        }
+        request
+    }
+
     fn build_http_client(&self) -> Result<reqwest::Client> {
         let mut b = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(10))
+            .redirect(download_redirects())
             .timeout(self.timeout);
         if self.no_proxy {
             b = b.no_proxy();
         }
         b.build().context("failed to build HTTP client")
     }
+}
+
+// reqwest strips Authorization across hosts/ports. Also reject a protocol
+// downgrade on the same host and port, including through intermediate redirects.
+fn download_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt
+            .previous()
+            .last()
+            .is_some_and(|url| url.scheme() == "https")
+            && attempt.url().scheme() != "https"
+        {
+            attempt.stop()
+        } else {
+            reqwest::redirect::Policy::limited(10).redirect(attempt)
+        }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -551,17 +598,12 @@ fn is_valid_sha256_hex(s: &str) -> bool {
 }
 
 pub fn compute_file_sha256(path: &Path) -> Result<String> {
-    let mut file =
-        File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
+    std::io::copy(
+        &mut std::io::BufReader::with_capacity(1024 * 1024, file),
+        &mut hasher,
+    )?;
     Ok(format!("{:x}", hasher.finalize()))
 }
 
@@ -576,10 +618,21 @@ pub fn verify_file_complete(
     expected_sha256: Option<&str>,
     skip_hash: bool,
 ) -> Result<(), String> {
-    if !path.is_file() {
-        return Err("file missing".to_string());
-    }
-    if let Some(reason) = weight_file_incomplete_reason(path) {
+    verify_download_file(
+        path,
+        expected_size,
+        expected_sha256.filter(|_| !skip_hash),
+        false,
+    )
+}
+
+fn verify_download_file(
+    path: &Path,
+    expected_size: Option<u64>,
+    expected_hash: Option<&str>,
+    staged: bool,
+) -> Result<(), String> {
+    if let Some(reason) = check_weight_file(path, staged) {
         return Err(reason);
     }
     let meta = fs::metadata(path).map_err(|e| format!("cannot stat file: {e}"))?;
@@ -591,15 +644,19 @@ pub fn verify_file_complete(
             "size mismatch (expected {exp} bytes, got {actual_size} bytes)"
         ));
     }
-    if !skip_hash
-        && let Some(exp_hash) = expected_sha256
-        && is_valid_sha256_hex(exp_hash)
-    {
-        let actual_hash =
-            compute_file_sha256(path).map_err(|e| format!("sha256 verification error: {e}"))?;
+    if let Some(exp_hash) = expected_hash {
+        let actual_hash = if exp_hash.len() == 40 {
+            let mut file = File::open(path).map_err(|e| e.to_string())?;
+            let mut git = sha1::Sha1::new();
+            git.update(format!("blob {actual_size}\0"));
+            std::io::copy(&mut file, &mut git).map_err(|e| e.to_string())?;
+            format!("{:x}", git.finalize())
+        } else {
+            compute_file_sha256(path).map_err(|e| format!("sha256 verification error: {e}"))?
+        };
         if !actual_hash.eq_ignore_ascii_case(exp_hash) {
             return Err(format!(
-                "sha256 mismatch (expected {}, got {})",
+                "file digest mismatch (expected {}, got {})",
                 exp_hash.to_ascii_lowercase(),
                 actual_hash
             ));
@@ -617,7 +674,8 @@ fn check_preview_already_present(
         || fs::metadata(path)
             .map(|m| m.len() > PREVIEW_HASH_MAX_BYTES)
             .unwrap_or(false);
-    verify_file_complete(path, expected_size, expected_sha256, skip_hash).is_ok()
+    expected_sha256.is_some()
+        && verify_file_complete(path, expected_size, expected_sha256, skip_hash).is_ok()
 }
 
 /// Classify a repository file into `"target" | "mmproj" | "draft" | "config" | "tokenizer" | "other"`.
@@ -770,6 +828,7 @@ struct RawRemoteFile {
     rfilename: String,
     size_bytes: Option<u64>,
     sha256: Option<String>,
+    git_blob: Option<String>,
 }
 
 /// Apply role classification, quant extraction, smart multi-quant selection, and local presence check.
@@ -793,13 +852,14 @@ fn finalize_preview_files(
             check_preview_already_present(
                 &dir.join(&clean_name),
                 rf.size_bytes,
-                rf.sha256.as_deref(),
+                rf.sha256.as_deref().or(rf.git_blob.as_deref()),
             )
         });
         files.push(DownloadPreviewFile {
             rfilename: clean_name,
             size_bytes: rf.size_bytes,
             sha256: rf.sha256,
+            git_blob: rf.git_blob,
             role,
             quant_tag,
             selected_default: false,
@@ -926,11 +986,7 @@ async fn fetch_hf_metadata(
             Some(rev) => format!("{base}/api/models/{repo}/revision/{rev}?blobs=true"),
             None => format!("{base}/api/models/{repo}?blobs=true"),
         };
-        let mut req = client.get(&url);
-        if let Some(ref tok) = cfg.hf_token {
-            req = req.bearer_auth(tok.expose());
-        }
-        match req.send().await {
+        match cfg.download_get(client, "hf", &url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 let val: serde_json::Value = resp
                     .json()
@@ -984,7 +1040,7 @@ async fn fetch_hf_metadata(
                         let Some(rfilename) = s.get("rfilename").and_then(|v| v.as_str()) else {
                             continue;
                         };
-                        let lfs = s.get("lfs");
+                        let lfs = s.get("lfs").filter(|value| !value.is_null());
                         let size_bytes = lfs
                             .and_then(|l| l.get("size"))
                             .and_then(|v| v.as_u64())
@@ -995,8 +1051,19 @@ async fn fetch_hf_metadata(
                             .or_else(|| s.get("sha256").and_then(|v| v.as_str()))
                             .filter(|h| is_valid_sha256_hex(h))
                             .map(|h| h.to_ascii_lowercase());
+                        // LFS blob IDs identify the pointer, not the downloaded bytes.
+                        let git_blob = s
+                            .get("blobId")
+                            .and_then(|v| v.as_str())
+                            .filter(|h| {
+                                lfs.is_none()
+                                    && h.len() == 40
+                                    && h.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                            .map(str::to_ascii_lowercase);
                         files.push(RawRemoteFile {
                             rfilename: rfilename.to_string(),
+                            git_blob,
                             size_bytes,
                             sha256,
                         });
@@ -1114,6 +1181,7 @@ async fn fetch_modelscope_metadata(
                 .map(|h| h.to_ascii_lowercase());
             files.push(RawRemoteFile {
                 rfilename: path.to_string(),
+                git_blob: None,
                 size_bytes,
                 sha256,
             });
@@ -1197,6 +1265,7 @@ async fn fetch_url_head_metadata(
         has_auto_map: false,
         files: vec![RawRemoteFile {
             rfilename: fname,
+            git_blob: None,
             size_bytes,
             sha256,
         }],
@@ -1275,23 +1344,28 @@ pub async fn preview_download_with_config(
         let td = resolve_mac_target_dir(&models_root, &repo_or_url, None)?;
         let free = disk_free_bytes_for_path(&td);
         (td.to_string_lossy().into_owned(), Some(td), free)
-    } else if let Some(node_cfg) = cfg.nodes.get(&node) {
-        let cache_dir = node_cfg
-            .model_cache_dir
-            .clone()
-            .unwrap_or_else(|| "~/.cache/mira/models".to_string());
-        let subdir = strip_repo_prefix(&repo_or_url);
-        (
-            format!("{}/{}", cache_dir.trim_end_matches('/'), subdir),
-            None,
-            None,
-        )
     } else {
-        (
-            format!("~/.cache/mira/models/{}", strip_repo_prefix(&repo_or_url)),
-            None,
-            None,
-        )
+        let cache = cfg
+            .nodes
+            .get(&node)
+            .and_then(|n| n.model_cache_dir.as_deref())
+            .unwrap_or("~/.cache/mira/models")
+            .trim_end_matches('/');
+        let repo = strip_repo_prefix(&repo_or_url);
+        let target = match fetched.source.as_str() {
+            "url" => {
+                let name = &fetched.files[0].rfilename;
+                let stem = Path::new(name)
+                    .file_stem()
+                    .and_then(|v| v.to_str())
+                    .filter(|s| !s.starts_with('.') && !name.contains('/'))
+                    .ok_or_else(|| anyhow!("invalid remote download filename"))?;
+                format!("{cache}/modelscope/models/custom/{stem}")
+            }
+            "hf" => format!("{cache}/hf/hub/models--{}", repo.replace('/', "--")),
+            _ => format!("{cache}/modelscope/models/{repo}"),
+        };
+        (target, None, None)
     };
 
     let (files, recommended_files, custom_code_files, estimated_total_bytes) =
@@ -1302,6 +1376,23 @@ pub async fn preview_download_with_config(
         .context("preview file analysis task failed")?;
 
     let requires_custom_code = fetched.has_auto_map || !custom_code_files.is_empty();
+
+    // Keep file order, local presence and free space out of the identity.
+    let identities: BTreeMap<_, _> = files
+        .iter()
+        .map(|f| (&f.rfilename, (f.size_bytes, &f.sha256, &f.git_blob)))
+        .collect();
+    let manifest_digest = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(
+            &node,
+            &target_dir_str,
+            &fetched.source,
+            &repo_or_url,
+            &fetched.revision,
+            identities
+        ))?)
+    );
 
     Ok(DownloadPreviewResponse {
         ok: true,
@@ -1317,6 +1408,7 @@ pub async fn preview_download_with_config(
         requires_custom_code,
         custom_code_files,
         recommended_files,
+        manifest_digest,
         files,
     })
 }
@@ -1552,6 +1644,16 @@ impl RayburstClient {
         Ok(())
     }
 
+    async fn stop_transfer(&self, gid: &str) -> bool {
+        if let Err(err) = self.force_remove(gid).await {
+            warn!(%gid, %err, "Rayburst removal request failed");
+        }
+        match self.tell_status(gid).await {
+            Ok(status) => matches!(status.status.as_str(), "removed" | "complete" | "error"),
+            Err(err) => err.to_string().to_lowercase().contains("not found"),
+        }
+    }
+
     pub async fn force_remove(&self, gid: &str) -> Result<()> {
         let _ = self
             .call("aria2.forceRemove", vec![serde_json::json!(gid)], None)
@@ -1566,11 +1668,28 @@ impl RayburstClient {
 
 #[derive(Debug, Clone)]
 struct PlannedDownloadFile {
+    source: String,
     rfilename: String,
     dest_path: PathBuf,
     urls: Vec<String>,
     expected_size: Option<u64>,
-    expected_sha256: Option<String>,
+    expected_hash: Option<String>,
+}
+
+impl PlannedDownloadFile {
+    // The URLs include the source repo and resolved revision. Never mix HTTP's
+    // contiguous prefix with aria2's potentially sparse pieces.
+    fn partial_identity(&self, rayburst: bool) -> Result<String> {
+        let key = serde_json::to_vec(&(
+            &self.source,
+            &self.urls,
+            &self.rfilename,
+            self.expected_size,
+            &self.expected_hash,
+            rayburst,
+        ))?;
+        Ok(format!("{:x}", Sha256::digest(key)))
+    }
 }
 
 fn build_file_urls(
@@ -1648,15 +1767,12 @@ pub async fn start_unified_download_with_runtime(
         Some(m) => normalize_catalog_modality(m)?.to_string(),
         None => infer_modality_from_name(&repo_or_url).to_string(),
     };
-    let explicit_revision = match req
-        .revision
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(r) => Some(validate_revision(r)?),
-        None => None,
-    };
+    crate::catalog::validate_generation_defaults(req.default_steps, req.default_guidance)?;
+    if req.files.as_ref().is_some_and(Vec::is_empty) {
+        return Err(anyhow!(
+            "select at least one file; omit files to use the recommendations"
+        ));
+    }
 
     let resolved_kind = cfg
         .nodes
@@ -1675,48 +1791,93 @@ pub async fn start_unified_download_with_runtime(
         ));
     }
 
-    if node == "mac_local" {
-        return start_mac_local_download(
-            req,
-            repo_or_url,
-            modality,
-            explicit_revision,
-            cfg,
-            runtime,
-            catalog,
-            arbiter,
-            jobs,
-            ledger,
-        )
-        .await;
+    if node != "mac_local"
+        && node != "wsl_cuda"
+        && resolved_kind != Some(crate::nodes::KIND_REMOTE_SSH)
+    {
+        return Err(anyhow!("unsupported download target node '{node}'"));
+    }
+    if node != "mac_local" && !cfg.nodes.get(&node).is_some_and(|n| n.enabled) {
+        return Err(anyhow!(
+            "remote SSH node '{node}' is disabled or not configured"
+        ));
     }
 
-    // Remote SSH / WSL CUDA node
-    if node == "wsl_cuda" || resolved_kind == Some(crate::nodes::KIND_REMOTE_SSH) {
+    let _operation = catalog.reserve_model(&jobs, &node, &repo_or_url)?;
+
+    // Resolve the exact same manifest for local and SSH transfers. A stale or empty
+    // selection must never turn into an unfiltered repository download.
+    let preview = preview_download_with_config(
+        &DownloadPreviewRequest {
+            source: req.source.clone(),
+            repo_or_url: repo_or_url.clone(),
+            node: node.clone(),
+            revision: req.revision.clone(),
+            modality: Some(modality.clone()),
+        },
+        &cfg,
+        &runtime.preview,
+    )
+    .await?;
+    if req
+        .manifest_digest
+        .as_ref()
+        .is_some_and(|d| d != &preview.manifest_digest)
+    {
+        return Err(anyhow!(
+            "download manifest changed since preview; preview again"
+        ));
+    }
+    let mut selected = req.files.unwrap_or(preview.recommended_files);
+    if selected.is_empty() {
+        return Err(anyhow!(
+            "preview found no downloadable files for '{repo_or_url}'"
+        ));
+    }
+    let mut seen = HashSet::new();
+    selected.retain(|name| seen.insert(name.clone()));
+    let manifest: BTreeMap<_, _> = preview
+        .files
+        .into_iter()
+        .map(|file| (file.rfilename.clone(), file))
+        .collect();
+    let files = selected
+        .iter()
+        .map(|name| {
+            manifest.get(name).cloned().ok_or_else(|| {
+                anyhow!("file '{name}' is absent from the current preview; preview again")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let req = DownloadExecuteRequest {
+        manifest_digest: Some(preview.manifest_digest),
+        node,
+        repo_or_url,
+        modality: Some(modality),
+        files: Some(selected),
+        revision: Some(preview.revision),
+        source: Some(preview.source),
+        ..req
+    };
+    if req.node != "mac_local" {
         return start_remote_ssh_download(
             req,
-            node,
-            repo_or_url,
-            modality,
-            explicit_revision,
+            files,
+            preview.target_dir,
             cfg,
             catalog,
             wsl,
             jobs,
             ledger,
-        )
-        .await;
+        );
     }
-
-    Err(anyhow!("unsupported download target node '{node}'"))
+    start_mac_local_download(req, files, cfg, runtime, catalog, arbiter, jobs, ledger).await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn start_mac_local_download(
     req: DownloadExecuteRequest,
-    repo_or_url: String,
-    modality: String,
-    explicit_revision: Option<String>,
+    files: Vec<DownloadPreviewFile>,
     cfg: MiraConfig,
     runtime: DownloadRuntimeConfig,
     catalog: Arc<CatalogStore>,
@@ -1724,111 +1885,63 @@ async fn start_mac_local_download(
     jobs: Arc<JobRegistry>,
     ledger: Arc<Ledger>,
 ) -> Result<DownloadExecuteResponse> {
+    let repo_or_url = &req.repo_or_url;
     let models_root = expand_tilde(&cfg.llm.models_root);
     let target_dir =
-        resolve_mac_target_dir(&models_root, &repo_or_url, req.target_subdir.as_deref())?;
+        resolve_mac_target_dir(&models_root, repo_or_url, req.target_subdir.as_deref())?;
     let target_dir_str = target_dir.to_string_lossy().into_owned();
-
-    // Run read-only preview to resolve source, revision, sizes, and SHA256 hashes
-    let preview_req = DownloadPreviewRequest {
-        source: req.source.clone(),
-        repo_or_url: repo_or_url.clone(),
-        node: "mac_local".to_string(),
-        revision: explicit_revision.clone(),
-        modality: Some(modality.clone()),
-    };
-    let preview = preview_download_with_config(&preview_req, &cfg, &runtime.preview).await?;
-    let effective_source = preview.source.clone();
-    let effective_revision = explicit_revision.unwrap_or_else(|| preview.revision.clone());
-
-    let selected_names: Vec<String> = match req.files.as_ref().filter(|v| !v.is_empty()) {
-        Some(list) => {
-            let mut seen = HashSet::new();
-            let mut cleaned = Vec::with_capacity(list.len());
-            for item in list {
-                let rel = validate_relative_rfilename(item)?;
-                if seen.insert(rel.clone()) {
-                    cleaned.push(rel);
-                }
-            }
-            cleaned
-        }
-        None => {
-            if preview.recommended_files.is_empty() {
-                return Err(anyhow!(
-                    "preview found no downloadable files for '{repo_or_url}'"
-                ));
-            }
-            preview.recommended_files.clone()
-        }
-    };
-
-    let preview_map: BTreeMap<String, &DownloadPreviewFile> = preview
-        .files
-        .iter()
-        .map(|f| (f.rfilename.clone(), f))
-        .collect();
-
-    let mut planned: Vec<PlannedDownloadFile> = Vec::with_capacity(selected_names.len());
-    for rfilename in &selected_names {
-        let meta = preview_map.get(rfilename);
+    let mut planned = Vec::with_capacity(files.len());
+    for meta in files {
         let urls = build_file_urls(
-            &effective_source,
-            &repo_or_url,
-            &effective_revision,
-            rfilename,
+            req.source.as_deref().expect("resolved source"),
+            repo_or_url,
+            req.revision.as_deref().expect("resolved revision"),
+            &meta.rfilename,
             &runtime.preview,
         );
+        if urls.is_empty() {
+            return Err(anyhow!("no download source for '{}'", meta.rfilename));
+        }
         planned.push(PlannedDownloadFile {
-            rfilename: rfilename.clone(),
-            dest_path: target_dir.join(rfilename),
+            source: req.source.clone().expect("resolved source"),
+            dest_path: target_dir.join(&meta.rfilename),
+            rfilename: meta.rfilename,
             urls,
-            expected_size: meta.and_then(|m| m.size_bytes),
-            expected_sha256: meta.and_then(|m| m.sha256.clone()),
+            expected_size: meta.size_bytes,
+            expected_hash: meta.sha256.or(meta.git_blob),
         });
     }
 
-    // Idempotent pre-check on disk (SEEK_HOLE + expected size + SHA256 when available)
-    let planned_for_check = planned.clone();
+    // A matching name and size cannot prove that an existing file is ours.
     let (reused_files, pending_files, reused_bytes): (Vec<String>, Vec<PlannedDownloadFile>, u64) =
         tokio::task::spawn_blocking(move || {
             let mut reused = Vec::new();
             let mut pending = Vec::new();
             let mut reused_bytes = 0u64;
-            for item in planned_for_check {
-                if verify_file_complete(
-                    &item.dest_path,
-                    item.expected_size,
-                    item.expected_sha256.as_deref(),
-                    false,
-                )
-                .is_ok()
-                {
-                    reused_bytes = reused_bytes.saturating_add(
-                        item.expected_size
-                            .or_else(|| fs::metadata(&item.dest_path).ok().map(|m| m.len()))
-                            .unwrap_or(0),
-                    );
-                    reused.push(item.rfilename);
-                } else {
+            for item in planned {
+                if !item.dest_path.try_exists()? && !item.dest_path.is_symlink()
+                    && !item.dest_path.with_added_extension("aria2").try_exists()? {
                     pending.push(item);
+                    continue;
                 }
+                if item.expected_hash.is_none() || verify_file_complete(
+                    &item.dest_path, item.expected_size, item.expected_hash.as_deref(), false,
+                ).is_err() {
+                    return Err(anyhow!(
+                        "cannot verify existing '{}'; choose a different target_subdir to keep the original",
+                        item.rfilename
+                    ));
+                }
+                reused_bytes = reused_bytes.saturating_add(fs::metadata(&item.dest_path)?.len());
+                reused.push(item.rfilename);
             }
-            (reused, pending, reused_bytes)
+            Ok((reused, pending, reused_bytes))
         })
         .await
-        .context("idempotent verification task failed")?;
+        .context("idempotent verification task failed")??;
 
     if pending_files.is_empty() {
-        register_completed_mac_download(
-            &catalog,
-            &arbiter,
-            &repo_or_url,
-            req.name.as_deref(),
-            &modality,
-            &target_dir,
-        )
-        .await;
+        register_completed_mac_download(&catalog, &arbiter, &req, &target_dir).await;
         return Ok(DownloadExecuteResponse {
             ok: true,
             already_installed: true,
@@ -1842,6 +1955,20 @@ async fn start_mac_local_download(
         });
     }
 
+    // A disconnected caller can abort this probe. Do not expose a running
+    // job until we can spawn its owner without another await.
+    let rayburst = match runtime
+        .rayburst
+        .clone()
+        .and_then(|cfg| RayburstClient::new(cfg).ok())
+    {
+        Some(client) => {
+            let version = client.probe_version().await;
+            Some((client, version))
+        }
+        None => None,
+    };
+
     // Create tracked pausable download job & save sanitized retry payload
     let job_id = format!("dl-{}", &Uuid::new_v4().to_string()[..8]);
     let mut cancel_rx = jobs.create_job(
@@ -1850,21 +1977,7 @@ async fn start_mac_local_download(
         "mac_local".to_string(),
         repo_or_url.clone(),
     );
-    let mut pause_rx = jobs
-        .set_pausable(&job_id, true)
-        .expect("newly created job must exist");
-    let retry_payload = DownloadExecuteRequest {
-        node: "mac_local".to_string(),
-        repo_or_url: repo_or_url.clone(),
-        source: Some(effective_source.clone()),
-        revision: Some(effective_revision.clone()),
-        files: Some(selected_names.clone()),
-        modality: Some(modality.clone()),
-        name: req.name.clone(),
-        target_subdir: req.target_subdir.clone(),
-        confirm: true,
-    };
-    if let Ok(val) = serde_json::to_value(&retry_payload) {
+    if let Ok(val) = serde_json::to_value(&req) {
         jobs.set_retry_spec(&job_id, val);
     }
 
@@ -1894,28 +2007,22 @@ async fn start_mac_local_download(
         },
     );
 
-    // Probe Rayburst RPC availability up front (fast loopback check, <=1.5s)
-    let rayburst_client = match runtime.rayburst.clone() {
-        Some(rb_cfg) => match RayburstClient::new(rb_cfg) {
-            Ok(client) => match client.probe_version().await {
-                Ok(ver) => {
-                    info!(job_id = %job_id, aria2_version = %ver, "Rayburst RPC detected for Mac download");
-                    jobs.push_log(
-                        &job_id,
-                        format!("[mira-dl] using Rayburst aria2 RPC (v{ver}) -> {target_dir_str}"),
-                    );
-                    Some(Arc::new(client))
-                }
-                Err(_) => {
-                    jobs.push_log(
-                        &job_id,
-                        format!("[mira-dl] Rayburst RPC offline; falling back to native HTTP resume -> {target_dir_str}"),
-                    );
-                    None
-                }
-            },
-            Err(_) => None,
-        },
+    let rayburst_client = match rayburst {
+        Some((client, Ok(ver))) => {
+            info!(job_id = %job_id, aria2_version = %ver, "Rayburst RPC detected for Mac download");
+            jobs.push_log(
+                &job_id,
+                format!("[mira-dl] using Rayburst aria2 RPC (v{ver}) -> {target_dir_str}"),
+            );
+            Some(Arc::new(client))
+        }
+        Some((_, Err(_))) => {
+            jobs.push_log(
+                &job_id,
+                format!("[mira-dl] Rayburst RPC offline; falling back to native HTTP resume -> {target_dir_str}"),
+            );
+            None
+        }
         None => None,
     };
     let backend_label = if rayburst_client.is_some() {
@@ -1926,8 +2033,6 @@ async fn start_mac_local_download(
 
     let job_id_bg = job_id.clone();
     let repo_bg = repo_or_url.clone();
-    let name_bg = req.name.clone();
-    let modality_bg = modality.clone();
     let target_dir_bg = target_dir.clone();
     let reused_files_out = reused_files.clone();
 
@@ -1955,29 +2060,27 @@ async fn start_mac_local_download(
             &runtime,
             &jobs,
             &mut cancel_rx,
-            &mut pause_rx,
         )
         .await;
 
-        let (status, artifacts, error) = match result {
-            Ok(BatchOutcome::Completed(paths)) => {
-                register_completed_mac_download(
-                    &catalog,
-                    &arbiter,
-                    &repo_bg,
-                    name_bg.as_deref(),
-                    &modality_bg,
-                    &target_dir_bg,
-                )
-                .await;
-                ("succeeded".to_string(), paths, None)
-            }
-            Ok(BatchOutcome::Cancelled) => (
+        let cleanup_ok = !matches!(&result, Ok(BatchOutcome::CleanupPending(_)));
+        let cancelled = !jobs.begin_download_commit(&job_id_bg);
+        let (status, artifacts, error) = match (result, cancelled) {
+            (Ok(BatchOutcome::CleanupPending(msg)), _) => (
+                if cancelled { "cancelled" } else { "failed" }.to_string(),
+                Vec::new(),
+                Some(msg),
+            ),
+            (_, true) | (Ok(BatchOutcome::Cancelled), _) => (
                 "cancelled".to_string(),
                 Vec::new(),
                 Some("cancelled by user".to_string()),
             ),
-            Err(err) => ("failed".to_string(), Vec::new(), Some(err.to_string())),
+            (Ok(BatchOutcome::Completed(paths)), false) => {
+                register_completed_mac_download(&catalog, &arbiter, &req, &target_dir_bg).await;
+                ("succeeded".to_string(), paths, None)
+            }
+            (Err(err), false) => ("failed".to_string(), Vec::new(), Some(err.to_string())),
         };
 
         if let Err(commit_err) = ledger
@@ -2013,7 +2116,7 @@ async fn start_mac_local_download(
         {
             warn!(job_id = %job_id_bg, %commit_err, "failed to commit Mac unified download job record");
         }
-        jobs.finish_job_with_cleanup(&job_id_bg, &status, artifacts, error, true);
+        jobs.finish_job_with_cleanup(&job_id_bg, &status, artifacts, error, cleanup_ok);
         guard.disarm();
     });
 
@@ -2029,6 +2132,7 @@ async fn start_mac_local_download(
 }
 
 enum BatchOutcome {
+    CleanupPending(String),
     Completed(Vec<String>),
     Cancelled,
 }
@@ -2044,7 +2148,6 @@ async fn run_mac_download_batch(
     runtime: &DownloadRuntimeConfig,
     jobs: &Arc<JobRegistry>,
     cancel_rx: &mut watch::Receiver<bool>,
-    pause_rx: &mut watch::Receiver<bool>,
 ) -> Result<BatchOutcome> {
     fs::create_dir_all(target_dir)
         .with_context(|| format!("failed to create target directory {}", target_dir.display()))?;
@@ -2053,7 +2156,7 @@ async fn run_mac_download_batch(
     let mut completed_paths: Vec<String> = Vec::with_capacity(pending_files.len());
     let total_files = pending_files.len();
 
-    for (idx, file) in pending_files.into_iter().enumerate() {
+    for (idx, mut file) in pending_files.into_iter().enumerate() {
         if *cancel_rx.borrow() {
             return Ok(BatchOutcome::Cancelled);
         }
@@ -2072,6 +2175,56 @@ async fn run_mac_download_batch(
             ),
         );
 
+        let final_path = file.dest_path.clone();
+        file.dest_path = final_path.with_added_extension("part");
+        let marker = file.dest_path.with_added_extension("mira");
+        let control = file.dest_path.with_added_extension("aria2");
+        if file.dest_path.is_symlink() || marker.is_symlink() || control.is_symlink() {
+            return Err(anyhow!(
+                "refusing symlink at partial download for '{}'",
+                file.rfilename
+            ));
+        }
+        let identity = file.partial_identity(rayburst.is_some())?;
+        let saved = if marker.try_exists()? {
+            let text = fs::read_to_string(&marker)?;
+            if !is_valid_sha256_hex(&text) {
+                return Err(anyhow!(
+                    "unrecognized download marker for '{}'",
+                    file.rfilename
+                ));
+            }
+            Some(text)
+        } else {
+            None
+        };
+        if file.expected_hash.is_none() || saved.as_ref() != Some(&identity) {
+            if control.try_exists()? {
+                let Some(rb) = &rayburst else {
+                    return Err(anyhow!(
+                        "check the existing Rayburst download for '{}'",
+                        file.rfilename
+                    ));
+                };
+                if rb
+                    .has_active_or_waiting_task_for_path(&file.dest_path)
+                    .await?
+                {
+                    return Err(anyhow!(
+                        "Rayburst is already downloading '{}'",
+                        file.rfilename
+                    ));
+                }
+                fs::remove_file(&control)?;
+            }
+            if file.dest_path.try_exists()? {
+                fs::remove_file(&file.dest_path)?;
+            }
+            if saved.is_some() {
+                fs::remove_file(&marker)?;
+            }
+            File::create_new(&marker)?.write_all(identity.as_bytes())?;
+        }
         let file_outcome = if let Some(ref rb) = rayburst {
             download_file_via_rayburst(
                 job_id,
@@ -2081,7 +2234,6 @@ async fn run_mac_download_batch(
                 &mut total_expected_bytes,
                 jobs,
                 cancel_rx,
-                pause_rx,
             )
             .await
         } else {
@@ -2093,12 +2245,14 @@ async fn run_mac_download_batch(
                 runtime,
                 jobs,
                 cancel_rx,
-                pause_rx,
             )
             .await
         }?;
 
         match file_outcome {
+            FileTransferOutcome::CleanupPending(msg) => {
+                return Ok(BatchOutcome::CleanupPending(msg));
+            }
             FileTransferOutcome::Cancelled => return Ok(BatchOutcome::Cancelled),
             FileTransferOutcome::Finished(actual_bytes) => {
                 // Phase: verifying (SEEK_HOLE + expected size + SHA256 when provided)
@@ -2116,20 +2270,35 @@ async fn run_mac_download_batch(
                 );
                 let dest_verify = file.dest_path.clone();
                 let exp_size = file.expected_size;
-                let exp_sha = file.expected_sha256.clone();
+                let expected_hash = file.expected_hash;
                 let verify_res = tokio::task::spawn_blocking(move || {
-                    verify_file_complete(&dest_verify, exp_size, exp_sha.as_deref(), false)
+                    verify_download_file(&dest_verify, exp_size, expected_hash.as_deref(), true)
                 })
                 .await
                 .context("file verification task panicked")?;
+                if *cancel_rx.borrow() {
+                    return Ok(BatchOutcome::Cancelled);
+                }
                 if let Err(reason) = verify_res {
+                    // A complete but corrupt prefix cannot be used on the next retry.
+                    let _ = fs::remove_file(&marker);
                     return Err(anyhow!(
                         "integrity verification failed for '{}': {reason}",
                         file.rfilename
                     ));
                 }
+                // Publish only verified data. hard_link, unlike rename, never replaces
+                // an existing file if a user installed it while this transfer ran.
+                fs::hard_link(&file.dest_path, &final_path).with_context(|| {
+                    format!(
+                        "cannot install '{}' without overwriting an existing file",
+                        file.rfilename
+                    )
+                })?;
+                fs::remove_file(&file.dest_path)?;
+                let _ = fs::remove_file(marker);
                 completed_prior_bytes = completed_prior_bytes.saturating_add(actual_bytes);
-                completed_paths.push(file.dest_path.to_string_lossy().into_owned());
+                completed_paths.push(final_path.to_string_lossy().into_owned());
                 jobs.push_log(job_id, format!("[mira-dl] verified {}", file.rfilename));
             }
         }
@@ -2139,6 +2308,7 @@ async fn run_mac_download_batch(
 }
 
 enum FileTransferOutcome {
+    CleanupPending(String),
     Finished(u64),
     Cancelled,
 }
@@ -2152,7 +2322,6 @@ async fn download_file_via_rayburst(
     total_expected_bytes: &mut u64,
     jobs: &Arc<JobRegistry>,
     cancel_rx: &mut watch::Receiver<bool>,
-    pause_rx: &mut watch::Receiver<bool>,
 ) -> Result<FileTransferOutcome> {
     let dir = file
         .dest_path
@@ -2164,22 +2333,29 @@ async fn download_file_via_rayburst(
         .and_then(|s| s.to_str())
         .ok_or_else(|| anyhow!("invalid output filename for {}", file.rfilename))?;
 
-    let gid = rb.add_uri(&file.urls, dir, out_name).await?;
+    // Multiple mirrors may only contribute pieces when we can verify their content.
+    let urls = if file.expected_hash.is_some() {
+        &file.urls[..]
+    } else {
+        &file.urls[..1]
+    };
+    let gid = rb.add_uri(urls, dir, out_name).await?;
     jobs.push_log(
         job_id,
         format!("[mira-dl] Rayburst queued gid={gid} -> {out_name}"),
     );
 
-    // Apply initial pause state if user paused before enqueue completed
-    if *pause_rx.borrow() {
-        let _ = rb.pause(&gid).await;
-    }
-
+    let mut pause_rx = jobs.enable_download_control(job_id);
     let poll_interval = rb.cfg.poll_interval;
     loop {
         if *cancel_rx.borrow() {
-            let _ = rb.force_remove(&gid).await;
-            return Ok(FileTransferOutcome::Cancelled);
+            return Ok(if rb.stop_transfer(&gid).await {
+                FileTransferOutcome::Cancelled
+            } else {
+                FileTransferOutcome::CleanupPending(format!(
+                    "Could not confirm Rayburst stopped gid={gid}. Check Rayburst before retrying."
+                ))
+            });
         }
 
         match rb.tell_status(&gid).await {
@@ -2190,11 +2366,16 @@ async fn download_file_via_rayburst(
                 }
                 let agg_done = completed_prior_bytes.saturating_add(st.completed_length);
                 let remaining = total_expected_bytes.saturating_sub(agg_done);
-                let eta_secs = (st.download_speed > 0).then(|| remaining / st.download_speed);
-                let phase = if st.status == "paused" {
-                    "paused"
+                let speed = if st.status == "paused" {
+                    0
                 } else {
-                    "downloading"
+                    st.download_speed
+                };
+                let eta_secs = (speed > 0).then(|| remaining / speed);
+                let phase = match st.status.as_str() {
+                    "paused" => "paused",
+                    "active" | "waiting" | "complete" => "downloading",
+                    _ => "unknown",
                 };
 
                 jobs.set_download_progress(
@@ -2202,7 +2383,7 @@ async fn download_file_via_rayburst(
                     DownloadProgressUpdate {
                         bytes_done: Some(agg_done),
                         bytes_total: (*total_expected_bytes > 0).then_some(*total_expected_bytes),
-                        speed_bps: Some(st.download_speed),
+                        speed_bps: Some(speed),
                         eta_secs,
                         phase: Some(phase.to_string()),
                         step_info: Some(format!("{} ({})", file.rfilename, st.status)),
@@ -2253,27 +2434,29 @@ async fn download_file_via_rayburst(
                         return Ok(FileTransferOutcome::Finished(actual_size));
                     }
                 }
+                if !rb.stop_transfer(&gid).await {
+                    return Ok(FileTransferOutcome::CleanupPending(format!(
+                        "{err}. Check Rayburst gid={gid} before retrying."
+                    )));
+                }
                 return Err(err);
             }
         }
 
         tokio::select! {
-            _ = tokio::time::sleep(poll_interval) => {}
-            res = cancel_rx.changed() => {
-                if res.is_ok() && *cancel_rx.borrow() {
-                    let _ = rb.force_remove(&gid).await;
-                    return Ok(FileTransferOutcome::Cancelled);
-                }
-            }
+            biased;
+            _ = cancel_rx.changed() => {}
             res = pause_rx.changed() => {
                 if res.is_ok() {
-                    if *pause_rx.borrow() {
-                        let _ = rb.pause(&gid).await;
-                    } else {
-                        let _ = rb.unpause(&gid).await;
+                    let paused = *pause_rx.borrow_and_update();
+                    let result = if paused { rb.pause(&gid).await } else { rb.unpause(&gid).await };
+                    if let Err(err) = result {
+                        jobs.fail_download_control(job_id, format!("{err}. Check Rayburst and retry."));
                     }
+                    // Even an accepted RPC must be confirmed by the next tellStatus.
                 }
             }
+            _ = tokio::time::sleep(poll_interval) => {}
         }
     }
 }
@@ -2287,10 +2470,10 @@ async fn download_file_via_http(
     runtime: &DownloadRuntimeConfig,
     jobs: &Arc<JobRegistry>,
     cancel_rx: &mut watch::Receiver<bool>,
-    pause_rx: &mut watch::Receiver<bool>,
 ) -> Result<FileTransferOutcome> {
     let mut b = reqwest::Client::builder()
         .user_agent(USER_AGENT)
+        .redirect(download_redirects())
         .connect_timeout(Duration::from_secs(15));
     if runtime.no_proxy_downloads || runtime.preview.no_proxy {
         b = b.no_proxy();
@@ -2299,64 +2482,39 @@ async fn download_file_via_http(
         .build()
         .context("failed to build native HTTP download client")?;
 
-    let part_path = PathBuf::from(format!("{}.part", file.dest_path.to_string_lossy()));
-
-    // Wait if paused before starting
-    loop {
-        if *cancel_rx.borrow() {
-            return Ok(FileTransferOutcome::Cancelled);
-        }
-        if !*pause_rx.borrow() {
-            break;
-        }
-        tokio::select! {
-            _ = pause_rx.changed() => {}
-            _ = cancel_rx.changed() => {}
-        }
-    }
+    let part_path = &file.dest_path;
 
     let mut url_idx = 0usize;
     loop {
         if *cancel_rx.borrow() {
             return Ok(FileTransferOutcome::Cancelled);
         }
-        if *pause_rx.borrow() {
-            tokio::select! {
-                _ = pause_rx.changed() => {}
-                _ = cancel_rx.changed() => {}
-            }
-            continue;
-        }
-
         let current_url = file
             .urls
             .get(url_idx)
             .ok_or_else(|| anyhow!("all download URLs failed for '{}'", file.rfilename))?;
 
-        let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-        if let Some(exp) = file.expected_size
-            && existing_len == exp
-            && exp > 0
-        {
-            fs::rename(&part_path, &file.dest_path).with_context(|| {
-                format!(
-                    "failed to move completed partial file {} -> {}",
-                    part_path.display(),
-                    file.dest_path.display()
-                )
-            })?;
+        let existing_len = if file.expected_hash.is_some() {
+            fs::metadata(part_path).map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        if existing_len > 0 && file.expected_size == Some(existing_len) {
             return Ok(FileTransferOutcome::Finished(existing_len));
         }
 
-        let mut req = client.get(current_url);
-        if let Some(ref tok) = runtime.preview.hf_token {
-            req = req.bearer_auth(tok.expose());
-        }
+        let mut req = runtime
+            .preview
+            .download_get(&client, &file.source, current_url);
         if existing_len > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
         }
 
-        let resp = match req.send().await {
+        let response = tokio::select! {
+            _ = cancel_rx.changed() => return Ok(FileTransferOutcome::Cancelled),
+            response = req.send() => response,
+        };
+        let resp = match response {
             Ok(r) => r,
             Err(err) => {
                 if url_idx + 1 < file.urls.len() {
@@ -2371,70 +2529,81 @@ async fn download_file_via_http(
         };
 
         let status = resp.status();
-        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-            if let Some(exp) = file.expected_size
-                && existing_len == exp
-            {
-                fs::rename(&part_path, &file.dest_path)?;
-                return Ok(FileTransferOutcome::Finished(existing_len));
-            }
-            // Stale oversized .part file: restart cleanly from byte 0
-            let _ = fs::remove_file(&part_path);
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 {
+            fs::remove_file(part_path)?;
             continue;
         }
-        if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
-            if url_idx + 1 < file.urls.len() {
+        let (start_offset, resp_total) = match status {
+            reqwest::StatusCode::OK => (0, resp.content_length().or(file.expected_size)),
+            reqwest::StatusCode::PARTIAL_CONTENT if existing_len > 0 => {
+                let total = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|value| {
+                        let (range, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+                        let (start, end) = range.split_once('-')?;
+                        let total = total.parse::<u64>().ok()?;
+                        (start.parse::<u64>().ok()? == existing_len
+                            && end.parse::<u64>().ok()?.checked_add(1)? == total
+                            && total > existing_len
+                            && resp
+                                .content_length()
+                                .is_none_or(|len| len == total - existing_len))
+                        .then_some(total)
+                    })
+                    .context("invalid Content-Range for requested download offset")?;
+                (existing_len, Some(total))
+            }
+            _ if url_idx + 1 < file.urls.len() => {
                 url_idx += 1;
                 continue;
             }
+            _ => {
+                return Err(anyhow!(
+                    "HTTP download for '{}' returned unexpected status {status}",
+                    file.rfilename
+                ));
+            }
+        };
+        if let (Some(actual), Some(expected)) = (resp_total, file.expected_size)
+            && actual != expected
+        {
             return Err(anyhow!(
-                "HTTP download for '{}' returned status {status}",
+                "download size changed since preview for '{}'",
                 file.rfilename
             ));
         }
-
-        let is_partial = status == reqwest::StatusCode::PARTIAL_CONTENT;
-        let start_offset = if is_partial { existing_len } else { 0 };
-        let resp_total = resp
-            .headers()
-            .get(reqwest::header::CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|cr| cr.rsplit('/').next())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .or_else(|| {
-                resp.content_length()
-                    .map(|cl| start_offset.saturating_add(cl))
-            })
-            .or(file.expected_size)
-            .unwrap_or(0);
-
+        let resp_total = resp_total.unwrap_or(0);
         if *total_expected_bytes < completed_prior_bytes.saturating_add(resp_total) {
             *total_expected_bytes = completed_prior_bytes.saturating_add(resp_total);
         }
 
-        let mut out_file = if is_partial {
-            let mut f = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&part_path)
-                .await
-                .with_context(|| format!("failed to open {} for resume", part_path.display()))?;
-            f.flush().await?;
-            f
-        } else {
-            tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&part_path)
-                .await
-                .with_context(|| format!("failed to create {}", part_path.display()))?
-        };
+        let mut out_file = tokio::fs::OpenOptions::new()
+            .create(start_offset == 0)
+            .write(true)
+            .truncate(start_offset == 0)
+            .append(start_offset > 0)
+            .open(part_path)
+            .await
+            .with_context(|| format!("failed to open {}", part_path.display()))?;
 
         let mut written = start_offset;
         let mut window_bytes: u64 = 0;
         let mut window_start = Instant::now();
         let mut stream = resp.bytes_stream();
+        let mut pause_rx = jobs.enable_download_control(job_id);
+        jobs.set_download_progress(
+            job_id,
+            DownloadProgressUpdate {
+                phase: Some("downloading".into()),
+                bytes_done: Some(completed_prior_bytes.saturating_add(written)),
+                bytes_total: (*total_expected_bytes > 0).then_some(*total_expected_bytes),
+                speed_bps: Some(0),
+                step_info: Some(format!("downloading {}", file.rfilename)),
+                ..Default::default()
+            },
+        );
         let mut paused_mid_stream = false;
 
         loop {
@@ -2442,6 +2611,9 @@ async fn download_file_via_http(
                 chunk_opt = stream.next() => {
                     match chunk_opt {
                         Some(Ok(chunk)) => {
+                            if resp_total > 0 && written.saturating_add(chunk.len() as u64) > resp_total {
+                                return Err(anyhow!("response exceeds the expected size for '{}'", file.rfilename));
+                            }
                             out_file.write_all(&chunk).await.with_context(|| {
                                 format!("write failed for {}", part_path.display())
                             })?;
@@ -2490,7 +2662,7 @@ async fn download_file_via_http(
                 }
                 res = pause_rx.changed() => {
                     if res.is_ok() && *pause_rx.borrow() {
-                        let _ = out_file.flush().await;
+                        out_file.flush().await?;
                         paused_mid_stream = true;
                         break;
                     }
@@ -2499,18 +2671,31 @@ async fn download_file_via_http(
         }
 
         if paused_mid_stream {
-            // Stream closed cleanly with partial bytes preserved on disk; outer loop waits until resumed and uses Range!
-            continue;
+            drop(stream);
+            drop(out_file);
+            jobs.set_download_progress(
+                job_id,
+                DownloadProgressUpdate {
+                    phase: Some("paused".into()),
+                    bytes_done: Some(completed_prior_bytes.saturating_add(written)),
+                    speed_bps: Some(0),
+                    step_info: Some(file.rfilename.clone()),
+                    ..Default::default()
+                },
+            );
+            tokio::select! {
+                _ = cancel_rx.changed() => return Ok(FileTransferOutcome::Cancelled),
+                _ = pause_rx.changed() => continue,
+            }
         }
 
         drop(out_file);
-        fs::rename(&part_path, &file.dest_path).with_context(|| {
-            format!(
-                "failed to finalize downloaded file {} -> {}",
-                part_path.display(),
-                file.dest_path.display()
-            )
-        })?;
+        if resp_total > 0 && written != resp_total {
+            return Err(anyhow!(
+                "downloaded byte count does not match the response for '{}'",
+                file.rfilename
+            ));
+        }
         return Ok(FileTransferOutcome::Finished(written));
     }
 }
@@ -2518,11 +2703,10 @@ async fn download_file_via_http(
 async fn register_completed_mac_download(
     catalog: &Arc<CatalogStore>,
     arbiter: &Arc<Arbiter>,
-    repo_or_url: &str,
-    explicit_name: Option<&str>,
-    modality: &str,
+    req: &DownloadExecuteRequest,
     target_dir: &Path,
 ) {
+    let repo_or_url = &req.repo_or_url;
     let target_clone = target_dir.to_path_buf();
     let inspection = tokio::task::spawn_blocking(move || inspect_local_import_path(&target_clone))
         .await
@@ -2530,7 +2714,9 @@ async fn register_completed_mac_download(
         .and_then(|r| r.ok());
 
     let id = strip_repo_prefix(repo_or_url).to_string();
-    let name = explicit_name
+    let name = req
+        .name
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
@@ -2545,10 +2731,10 @@ async fn register_completed_mac_download(
         id,
         name,
         node: "mac_local".to_string(),
-        modality: modality.to_string(),
+        modality: req.modality.clone().expect("resolved modality"),
         repo_or_url: repo_or_url.to_string(),
-        default_steps: None,
-        default_guidance: None,
+        default_steps: req.default_steps,
+        default_guidance: req.default_guidance,
         added_at: Utc::now().to_rfc3339(),
         source: Some("custom".to_string()),
         managed_path: Some(target_dir.to_string_lossy().into_owned()),
@@ -2565,61 +2751,47 @@ async fn register_completed_mac_download(
 /// Route WSL / remote SSH downloads cleanly using existing node config (`ssh_host`, `model_cache_dir`, `hf_endpoint`, `uv_bin`)
 /// without reinstalling downloaders or overriding proxy.
 #[allow(clippy::too_many_arguments)]
-async fn start_remote_ssh_download(
+fn start_remote_ssh_download(
     req: DownloadExecuteRequest,
-    node: String,
-    repo_or_url: String,
-    modality: String,
-    explicit_revision: Option<String>,
+    files: Vec<DownloadPreviewFile>,
+    target_dir: String,
     cfg: MiraConfig,
     catalog: Arc<CatalogStore>,
     wsl: Arc<WslRunner>,
     jobs: Arc<JobRegistry>,
     ledger: Arc<Ledger>,
 ) -> Result<DownloadExecuteResponse> {
-    let node_cfg: NodeConfig = cfg
-        .nodes
-        .get(&node)
-        .cloned()
-        .ok_or_else(|| anyhow!("remote SSH node '{node}' is not configured"))?;
-    if !node_cfg.enabled {
-        return Err(anyhow!("remote SSH node '{node}' is disabled"));
+    let node = &req.node;
+    let repo_or_url = &req.repo_or_url;
+    let node_cfg = &cfg.nodes[node];
+    let source = req.source.as_deref().expect("resolved source");
+    // Remote SDKs interpret allow_patterns as globs, not literal filenames.
+    if source != "url" && files.iter().any(|f| f.rfilename.contains(['*', '?', '['])) {
+        return Err(anyhow!(
+            "remote download does not support wildcard characters in filenames"
+        ));
     }
-    let cache_dir = node_cfg
-        .model_cache_dir
-        .clone()
-        .unwrap_or_else(|| "~/.cache/mira/models".to_string());
-    let target_dir = format!(
-        "{}/{}",
-        cache_dir.trim_end_matches('/'),
-        strip_repo_prefix(&repo_or_url)
-    );
-
-    let selected_files: Vec<String> = match req.files.as_ref() {
-        Some(list) if !list.is_empty() => {
-            let mut out = Vec::with_capacity(list.len());
-            for f in list {
-                out.push(validate_relative_rfilename(f)?);
-            }
-            out
-        }
-        _ => Vec::new(),
-    };
-
-    let prefixed_repo = match req.source.as_deref().map(str::trim) {
-        Some(s) if s.eq_ignore_ascii_case("hf") && !repo_or_url.starts_with("hf:") => {
-            format!("hf:{repo_or_url}")
-        }
-        Some(s)
-            if s.eq_ignore_ascii_case("modelscope") && !repo_or_url.starts_with("modelscope:") =>
-        {
-            format!("modelscope:{repo_or_url}")
-        }
-        _ => repo_or_url.clone(),
-    };
+    let payload = serde_json::json!({
+        "source": source,
+        "repo": strip_repo_prefix(repo_or_url),
+        "revision": req.revision,
+        "files": files,
+        "target_dir": target_dir,
+        "cache_dir": node_cfg.model_cache_dir.as_deref().unwrap_or("~/.cache/mira/models"),
+        "hf_endpoint": node_cfg.hf_endpoint.as_deref().unwrap_or(DEFAULT_HF_MIRROR),
+    });
+    let job_id = spawn_filtered_remote_ssh_download(
+        node.clone(),
+        node_cfg.clone(),
+        repo_or_url.clone(),
+        payload,
+        wsl,
+        Arc::clone(&jobs),
+        ledger,
+    )?;
 
     // Upsert catalog registration for remote node
-    let id = strip_repo_prefix(&repo_or_url).to_string();
+    let id = strip_repo_prefix(repo_or_url).to_string();
     let name = req
         .name
         .as_deref()
@@ -2631,10 +2803,10 @@ async fn start_remote_ssh_download(
         id,
         name,
         node: node.clone(),
-        modality,
+        modality: req.modality.clone().expect("resolved modality"),
         repo_or_url: repo_or_url.clone(),
-        default_steps: None,
-        default_guidance: None,
+        default_steps: req.default_steps,
+        default_guidance: req.default_guidance,
         added_at: Utc::now().to_rfc3339(),
         source: Some("custom".to_string()),
         managed_path: None,
@@ -2643,28 +2815,7 @@ async fn start_remote_ssh_download(
         quantization: None,
     });
 
-    // When no specific file patterns or revision are specified, delegate directly to WslRunner::spawn_download_job_on_node
-    let job_id = if selected_files.is_empty() && explicit_revision.is_none() {
-        wsl.spawn_download_job_on_node(Some(&node), prefixed_repo)?
-    } else {
-        spawn_filtered_remote_ssh_download(
-            node.clone(),
-            node_cfg,
-            prefixed_repo,
-            explicit_revision,
-            selected_files,
-            wsl,
-            Arc::clone(&jobs),
-            ledger,
-        )?
-    };
-
-    if let Ok(val) = serde_json::to_value(&DownloadExecuteRequest {
-        node: node.clone(),
-        repo_or_url,
-        confirm: true,
-        ..req
-    }) {
+    if let Ok(val) = serde_json::to_value(&req) {
         jobs.set_retry_spec(&job_id, val);
     }
 
@@ -2684,8 +2835,7 @@ fn spawn_filtered_remote_ssh_download(
     node_id: String,
     node_cfg: NodeConfig,
     repo_or_url: String,
-    revision: Option<String>,
-    allow_patterns: Vec<String>,
+    payload: serde_json::Value,
     wsl: Arc<WslRunner>,
     jobs: Arc<JobRegistry>,
     ledger: Arc<Ledger>,
@@ -2695,15 +2845,6 @@ fn spawn_filtered_remote_ssh_download(
         .clone()
         .filter(|h| !h.trim().is_empty())
         .ok_or_else(|| anyhow!("remote node '{node_id}' missing ssh_host"))?;
-    let cache_dir = node_cfg
-        .model_cache_dir
-        .clone()
-        .unwrap_or_else(|| "~/.cache/mira/models".to_string());
-    let hf_endpoint = node_cfg
-        .hf_endpoint
-        .clone()
-        .unwrap_or_else(|| DEFAULT_HF_MIRROR.to_string());
-
     let job_id = format!("dl-{}", &Uuid::new_v4().to_string()[..8]);
     let mut cancel_rx = jobs.create_job(
         job_id.clone(),
@@ -2727,6 +2868,17 @@ fn spawn_filtered_remote_ssh_download(
             started,
         );
 
+        let direct = payload["source"] == "url";
+        if direct && !*cancel_rx.borrow() {
+            wsl.ensure_remote_disk_space(
+                Some(&node_id),
+                Some(&job_id_bg),
+                &node_cfg,
+                &host,
+                crate::wsl::WSL_MIN_FREE_DISK_GB,
+            )
+            .await;
+        }
         jobs.set_download_progress(
             &job_id_bg,
             DownloadProgressUpdate {
@@ -2734,71 +2886,28 @@ fn spawn_filtered_remote_ssh_download(
                 phase: Some("downloading".to_string()),
                 step_info: Some(format!(
                     "downloading {} file(s) on {node_id}",
-                    allow_patterns.len()
+                    payload["files"].as_array().map_or(0, Vec::len)
                 )),
                 ..Default::default()
             },
         );
-
-        let payload = serde_json::json!({
-            "repo": repo_or_url,
-            "cache_dir": cache_dir,
-            "hf_endpoint": hf_endpoint,
-            "revision": revision,
-            "allow_patterns": allow_patterns,
-        })
-        .to_string();
-
-        let script = r#"import json, os, sys
-from pathlib import Path
-
-req = json.loads(sys.stdin.read())
-raw = req["repo"].strip()
-root = Path(os.path.expanduser(req["cache_dir"]))
-ms_cache = root / "modelscope"
-hf_cache = root / "hf"
-ms_cache.mkdir(parents=True, exist_ok=True)
-hf_cache.mkdir(parents=True, exist_ok=True)
-os.environ["MODELSCOPE_CACHE"] = str(ms_cache)
-os.environ["HF_HOME"] = str(hf_cache)
-if req.get("hf_endpoint") and not os.environ.get("HF_ENDPOINT"):
-    os.environ["HF_ENDPOINT"] = req["hf_endpoint"]
-
-repo_id = raw.removeprefix("modelscope:").removeprefix("hf:")
-explicit_ms = raw.startswith("modelscope:")
-patterns = req.get("allow_patterns") or None
-rev = req.get("revision") or None
-
-if explicit_ms:
-    from modelscope import snapshot_download
-    kw = {"cache_dir": str(ms_cache)}
-    if rev:
-        kw["revision"] = rev
-    if patterns:
-        kw["allow_patterns"] = patterns
-    p = snapshot_download(repo_id, **kw)
-    print(f"[mira-dl] ModelScope ready -> {p}", flush=True)
-else:
-    from huggingface_hub import snapshot_download
-    kw = {"cache_dir": str(hf_cache / "hub")}
-    if rev:
-        kw["revision"] = rev
-    if patterns:
-        kw["allow_patterns"] = patterns
-    p = snapshot_download(repo_id, **kw)
-    print(f"[mira-dl] HF ready -> {p}", flush=True)
-"#;
-
+        let payload = payload.to_string();
+        let script = include_str!("wsl/download.py");
         let remote_pid = format!("/tmp/mira-dl-{job_id_bg}.pgid");
         let uv_bin = node_cfg
             .uv_bin
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("uv");
+        let deps = if direct {
+            ""
+        } else {
+            "--with huggingface_hub --with modelscope"
+        };
         let remote_cmd = format!(
             "UV_BIN=$(command -v {uv} 2>/dev/null || echo ''); \
              if [ -n \"$UV_BIN\" ]; then \
-               setsid -w bash -c 'echo $$ > {remote_pid}; exec \"$@\"' _ \"$UV_BIN\" run --with huggingface_hub --with modelscope python3 -c {py}; \
+               setsid -w bash -c 'echo $$ > {remote_pid}; exec \"$@\"' _ \"$UV_BIN\" run {deps} python3 -c {py}; \
              else \
                setsid -w bash -c 'echo $$ > {remote_pid}; exec \"$@\"' _ python3 -c {py}; \
              fi; \
@@ -2810,86 +2919,83 @@ else:
         let mut cmd = tokio::process::Command::new("ssh");
         cmd.args(crate::wsl::ssh_base_args(&host, 10));
         cmd.arg(&remote_cmd);
-        let child_res = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn();
-
-        let mut child = match child_res {
-            Ok(c) => c,
-            Err(err) => {
-                let msg = format!("failed to launch remote SSH download: {err}");
-                jobs.finish_job_with_cleanup(&job_id_bg, "failed", Vec::new(), Some(msg), true);
-                guard.disarm();
-                return;
-            }
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(payload.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let j_out = Arc::clone(&jobs);
-        let id_out = job_id_bg.clone();
-        let t_out = tokio::spawn(async move {
-            if let Some(s) = stdout {
-                let mut lines = BufReader::new(s).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    j_out.push_log(&id_out, line);
-                }
-            }
-        });
-        let j_err = Arc::clone(&jobs);
-        let id_err = job_id_bg.clone();
-        let t_err = tokio::spawn(async move {
-            if let Some(s) = stderr {
-                let mut lines = BufReader::new(s).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    j_err.push_log(&id_err, line);
-                }
-            }
-        });
-
-        let mut cancelled = false;
+        let mut cancelled = *cancel_rx.borrow();
         let mut cleanup_ok = true;
-        let exit_ok = tokio::select! {
-            st = child.wait() => st.map(|s| s.success()).unwrap_or(false),
-            _ = cancel_rx.changed() => {
-                cancelled = true;
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                let kill_cmd = format!(
-                    "if [ -f {remote_pid} ]; then PGID=$(cat {remote_pid}); kill -TERM -$PGID 2>/dev/null || true; sleep 1; kill -KILL -$PGID 2>/dev/null || true; rm -f {remote_pid}; fi"
-                );
-                let mut kill_ssh = tokio::process::Command::new("ssh");
-                kill_ssh.args(crate::wsl::ssh_base_args(&host, 5));
-                kill_ssh.arg(&kill_cmd);
-                cleanup_ok = matches!(kill_ssh.output().await, Ok(o) if o.status.success());
-                false
+        let transfer: Result<()> = async {
+            if cancelled {
+                return Ok(());
             }
-        };
-        let _ = t_out.await;
-        let _ = t_err.await;
-        if !cancelled && *cancel_rx.borrow() {
-            cancelled = true;
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .context("failed to launch remote SSH download")?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(payload.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let j_out = Arc::clone(&jobs);
+            let id_out = job_id_bg.clone();
+            let t_out = tokio::spawn(async move {
+                if let Some(s) = stdout {
+                    let mut lines = BufReader::new(s).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        j_out.push_log(&id_out, line);
+                    }
+                }
+            });
+            let j_err = Arc::clone(&jobs);
+            let id_err = job_id_bg.clone();
+            let t_err = tokio::spawn(async move {
+                if let Some(s) = stderr {
+                    let mut lines = BufReader::new(s).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        j_err.push_log(&id_err, line);
+                    }
+                }
+            });
+
+            let exit_ok = tokio::select! {
+                st = child.wait() => st.map(|s| s.success()).unwrap_or(false),
+                _ = cancel_rx.changed() => {
+                    cancelled = true;
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    cleanup_ok = WslRunner::stop_remote_download(&host, &remote_pid).await;
+                        false
+                }
+            };
+            let _ = t_out.await;
+            let _ = t_err.await;
+            if !exit_ok {
+                return Err(anyhow!("remote SSH model download failed"));
+            }
+            Ok(())
         }
+        .await;
+        cancelled |= !jobs.begin_download_commit(&job_id_bg);
 
         let (status, err) = if cancelled {
             (
                 "cancelled".to_string(),
-                Some("cancelled by user".to_string()),
+                Some(
+                    if cleanup_ok {
+                        "cancelled by user"
+                    } else {
+                        "Remote download shutdown unconfirmed. Check the SSH node before retrying."
+                    }
+                    .to_string(),
+                ),
             )
-        } else if exit_ok {
+        } else if let Err(err) = transfer {
+            ("failed".to_string(), Some(format!("{err:#}")))
+        } else {
             let _ = wsl.inspect_cache_for_node(Some(&node_id), false).await;
             ("succeeded".to_string(), None)
-        } else {
-            (
-                "failed".to_string(),
-                Some("remote SSH filtered model download failed".to_string()),
-            )
         };
 
         let _ = ledger
@@ -2980,6 +3086,76 @@ mod tests {
         cfg.llm.models_root = dir.join("models").to_string_lossy().into_owned();
         cfg.llm.hf_cache = dir.join("hf").to_string_lossy().into_owned();
         cfg
+    }
+
+    #[tokio::test]
+    async fn only_official_hf_requests_get_credentials_and_redirects_strip_them() {
+        let cfg = PreviewConfig {
+            hf_endpoints: vec![],
+            modelscope_base: String::new(),
+            hf_token: Some(RedactedSecret::new("test-only")),
+            timeout: Duration::from_secs(5),
+            allow_http_urls: true,
+            no_proxy: true,
+        };
+        let client = cfg.build_http_client().unwrap();
+        for (source, url, authorized) in [
+            ("hf", "https://huggingface.co/api/models/a/b", true),
+            (
+                "hf",
+                "https://huggingface.co:443/a/b/resolve/main/file",
+                true,
+            ),
+            ("hf", DEFAULT_HF_MIRROR, false),
+            ("hf", "https://huggingface.co.example.org", false),
+            ("hf", "https://huggingface.co:9443", false),
+            ("hf", "http://huggingface.co", false),
+            ("modelscope", DEFAULT_MODELSCOPE_BASE, false),
+            ("url", DEFAULT_HF_PRIMARY, false),
+        ] {
+            let request = cfg.download_get(&client, source, url).build().unwrap();
+            assert_eq!(
+                request.headers().contains_key("authorization"),
+                authorized,
+                "{source} {url}"
+            );
+        }
+
+        // Exercise the actual redirect client with a synthetic bearer, entirely on loopback.
+        let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://{}/file", sink.local_addr().unwrap());
+        let start = format!("http://{}/file", origin.local_addr().unwrap());
+        let sink_app = Router::new().route(
+            "/file",
+            get(|headers: HeaderMap| async move {
+                if headers.contains_key("authorization") {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::OK
+                }
+            }),
+        );
+        let origin_app = Router::new().route(
+            "/file",
+            get(move |headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer test-only");
+                axum::response::Redirect::temporary(&target)
+            }),
+        );
+        let sink_task = tokio::spawn(async move { axum::serve(sink, sink_app).await.unwrap() });
+        let origin_task =
+            tokio::spawn(async move { axum::serve(origin, origin_app).await.unwrap() });
+        let response = client
+            .get(start)
+            .bearer_auth("test-only")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.url().path(), "/file");
+        origin_task.abort();
+        sink_task.abort();
     }
 
     #[tokio::test]
@@ -3119,6 +3295,8 @@ mod tests {
         let dest = target_dir.join("Tiny-Q4_K_M.gguf");
         fs::write(&dest, &payload).unwrap();
 
+        let config = target_dir.join("config.json");
+        fs::write(&config, b"{}\n").unwrap();
         let expected_sha_srv = expected_sha.clone();
         let payload_len = payload.len() as u64;
         let download_hits = Arc::new(AtomicUsize::new(0));
@@ -3134,7 +3312,8 @@ mod tests {
                             "id": "acme/Tiny-GGUF",
                             "sha": "rev001",
                             "siblings": [
-                                { "rfilename": "Tiny-Q4_K_M.gguf", "lfs": { "size": payload_len, "sha256": sha } }
+                                { "rfilename": "Tiny-Q4_K_M.gguf", "lfs": { "size": payload_len, "sha256": sha } },
+                                { "rfilename": "config.json", "size": 3, "blobId": "0967ef424bce6791893e9a57bb952f80fd536e93" }
                             ]
                         }))
                     }
@@ -3175,12 +3354,38 @@ mod tests {
         let ledger = Ledger::open(dir.join("mira.db")).unwrap();
         let wsl = make_test_wsl(&cfg, &arbiter, &jobs, &ledger);
 
+        for files in [vec![], vec!["missing.gguf".to_string()]] {
+            let result = start_unified_download_with_runtime(
+                DownloadExecuteRequest {
+                    node: "mac_local".into(),
+                    repo_or_url: "acme/Tiny-GGUF".into(),
+                    source: Some("hf".into()),
+                    confirm: true,
+                    files: Some(files),
+                    ..Default::default()
+                },
+                cfg.clone(),
+                runtime.clone(),
+                Arc::clone(&catalog),
+                Arc::clone(&arbiter),
+                Arc::clone(&wsl),
+                Arc::clone(&jobs),
+                Arc::clone(&ledger),
+            )
+            .await;
+            assert!(result.is_err());
+            assert!(jobs.list_summaries().is_empty());
+            assert!(catalog.list_custom().unwrap().is_empty());
+        }
+
         // 1) Complete file with matching size + SHA256 -> reused immediately without job or HTTP download!
         let res = start_unified_download_with_runtime(
             DownloadExecuteRequest {
                 node: "mac_local".to_string(),
                 repo_or_url: "acme/Tiny-GGUF".to_string(),
                 source: Some("hf".to_string()),
+                default_steps: Some(12),
+                default_guidance: Some(2.5),
                 confirm: true,
                 ..Default::default()
             },
@@ -3196,8 +3401,37 @@ mod tests {
         .unwrap();
         assert!(res.ok);
         assert!(res.already_installed);
+        let entry = catalog.list_custom().unwrap().pop().unwrap();
+        assert_eq!(entry.default_steps, Some(12));
+        assert_eq!(entry.default_guidance, Some(2.5));
         assert!(res.job_id.is_none());
-        assert_eq!(res.files_reused, vec!["Tiny-Q4_K_M.gguf"]);
+        assert_eq!(res.files_reused, vec!["Tiny-Q4_K_M.gguf", "config.json"]);
+        fs::write(&config, b"[]\n").unwrap();
+        let changed = start_unified_download_with_runtime(
+            DownloadExecuteRequest {
+                node: "mac_local".into(),
+                repo_or_url: "acme/Tiny-GGUF".into(),
+                source: Some("hf".into()),
+                confirm: true,
+                ..Default::default()
+            },
+            cfg.clone(),
+            runtime.clone(),
+            Arc::clone(&catalog),
+            Arc::clone(&arbiter),
+            Arc::clone(&wsl),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            changed
+                .to_string()
+                .contains("cannot verify existing 'config.json'")
+        );
+        assert_eq!(fs::read(&config).unwrap(), b"[]\n");
+        assert!(jobs.list_summaries().is_empty());
         assert_eq!(download_hits.load(Ordering::SeqCst), 0);
 
         // 2) Replace file with a sparse preallocated file of the EXACT same logical size!
@@ -3236,6 +3470,7 @@ mod tests {
             expected_token: String,
             file_bytes: Vec<u8>,
             tasks: Arc<Mutex<HashMap<String, MockTask>>>,
+            reject_control: Arc<AtomicBool>,
             saw_pause: Arc<AtomicBool>,
             saw_unpause: Arc<AtomicBool>,
         }
@@ -3250,6 +3485,7 @@ mod tests {
             expected_token: format!("token:{secret_str}"),
             file_bytes: file_bytes.clone(),
             tasks: Arc::new(Mutex::new(HashMap::new())),
+            reject_control: Arc::new(AtomicBool::new(true)),
             saw_pause: Arc::new(AtomicBool::new(false)),
             saw_unpause: Arc::new(AtomicBool::new(false)),
         };
@@ -3309,6 +3545,10 @@ mod tests {
                                 "id": id,
                                 "result": gid
                             }))
+                        }
+                        "aria2.pause" | "aria2.forcePause" | "aria2.unpause" if st.reject_control.load(Ordering::SeqCst) => {
+                            axum::Json(serde_json::json!({"jsonrpc": "2.0", "id": id,
+                                "error": {"code":1, "message":"transfer control unavailable"}}))
                         }
                         "aria2.pause" | "aria2.forcePause" => {
                             let gid = params[1].as_str().unwrap();
@@ -3449,8 +3689,17 @@ mod tests {
         }
         assert!(jobs.get(&job_id).unwrap().bytes_done.unwrap_or(0) > 0);
 
+        assert!(matches!(
+            jobs.set_download_paused(&job_id, true).await,
+            PauseOutcome::Failed(_)
+        ));
+        assert_eq!(jobs.get(&job_id).unwrap().status, "running");
+        aria_state.reject_control.store(false, Ordering::SeqCst);
         // Exercise pause -> verify aria2.pause called -> resume -> verify aria2.unpause called
-        assert_eq!(jobs.pause_job(&job_id), PauseOutcome::Updated);
+        assert_eq!(
+            jobs.set_download_paused(&job_id, true).await,
+            PauseOutcome::Updated
+        );
         for _ in 0..80 {
             if aria_state.saw_pause.load(Ordering::SeqCst) {
                 break;
@@ -3460,19 +3709,47 @@ mod tests {
         assert!(aria_state.saw_pause.load(Ordering::SeqCst));
         assert!(jobs.get(&job_id).unwrap().paused);
 
-        assert_eq!(jobs.resume_job(&job_id), PauseOutcome::Updated);
-        for _ in 0..120 {
-            if let Some(j) = jobs.get(&job_id)
-                && j.status == "succeeded"
-            {
-                break;
+        aria_state.reject_control.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            jobs.set_download_paused(&job_id, false).await,
+            PauseOutcome::Failed(_)
+        ));
+        assert_eq!(jobs.get(&job_id).unwrap().status, "paused");
+        let mut events = jobs.subscribe(&job_id).unwrap();
+        aria_state.reject_control.store(false, Ordering::SeqCst);
+        assert_eq!(
+            jobs.set_download_paused(&job_id, false).await,
+            PauseOutcome::Updated
+        );
+        // On this single-threaded runtime the worker next yields during catalog
+        // registration. A late cancel must not reverse the verified installation.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.kind == "log" && event.message.starts_with("[mira-dl] verified ") {
+                    assert!(!jobs.cancel_job(&job_id));
+                    break;
+                }
+                assert_ne!(event.kind, "error", "{}", event.message);
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+            loop {
+                let event = events.recv().await.unwrap();
+                assert_ne!(event.kind, "error", "{}", event.message);
+                if event.kind == "done" {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
 
         let done = jobs.get(&job_id).unwrap();
         assert_eq!(done.status, "succeeded", "error: {:?}", done.error);
         assert_eq!(done.phase.as_deref(), Some("installed"));
+        assert_eq!(
+            ledger.get_job(&job_id).unwrap().unwrap().status,
+            done.status
+        );
         assert!(aria_state.saw_unpause.load(Ordering::SeqCst));
 
         // Verify secret NEVER leaked into job JSON snapshot or retry spec!
@@ -3498,6 +3775,211 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_download_stops_bytes_resumes_with_range_and_cancels() {
+        exercise_download_controls(None).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "set MIRA_TEST_ARIA2C to a Rayburst aria2 executable for isolated integration testing"]
+    async fn rayburst_download_controls_real_engine() {
+        exercise_download_controls(Some(std::env::var_os("MIRA_TEST_ARIA2C").unwrap())).await;
+    }
+
+    async fn exercise_download_controls(aria_bin: Option<std::ffi::OsString>) {
+        use tokio::time::{sleep, timeout};
+        const LEN: usize = 8 * 1024 * 1024;
+        let dir = std::env::temp_dir().join(format!("mira-control-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut engine = None;
+        let mut rayburst = None;
+        if let Some(bin) = aria_bin {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let secret = Uuid::new_v4().to_string();
+            let mut child = tokio::process::Command::new(bin)
+                .current_dir(&dir)
+                .env_clear()
+                .env("HOME", &dir)
+                .args([
+                    "--no-conf=true",
+                    "--enable-rpc=true",
+                    "--rpc-listen-all=false",
+                    "--enable-dht=false",
+                    "--enable-dht6=false",
+                    "--file-allocation=none",
+                ])
+                .arg(format!("--rpc-listen-port={port}"))
+                .arg(format!("--rpc-secret={secret}"))
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let client = Arc::new(
+                RayburstClient::new(RayburstConfig {
+                    rpc_url: format!("http://127.0.0.1:{port}/jsonrpc"),
+                    secret: Some(RedactedSecret::new(secret)),
+                    poll_interval: Duration::from_millis(40),
+                    probe_timeout: Duration::from_secs(1),
+                })
+                .unwrap(),
+            );
+            timeout(Duration::from_secs(5), async {
+                while client.probe_version().await.is_err() {
+                    assert!(child.try_wait().unwrap().is_none());
+                    sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .unwrap();
+            engine = Some(child);
+            rayburst = Some(client);
+        }
+        let offsets = Arc::new(Mutex::new(Vec::new()));
+        let ranges = Arc::clone(&offsets);
+        let app = Router::new().route(
+            "/file",
+            get(move |headers: HeaderMap| {
+                let offsets = Arc::clone(&ranges);
+                async move {
+                    let range = headers.get("range").map(|v| {
+                        v.to_str()
+                            .unwrap()
+                            .strip_prefix("bytes=")
+                            .unwrap()
+                            .split_once('-')
+                            .unwrap()
+                    });
+                    let start = range.map(|(s, _)| s.parse().unwrap()).unwrap_or(0usize);
+                    let end = range
+                        .and_then(|(_, s)| s.parse::<usize>().ok())
+                        .unwrap_or(LEN - 1)
+                        .min(LEN - 1);
+                    offsets.lock().push(start);
+                    let mut response = Response::builder()
+                        .header("accept-ranges", "bytes")
+                        .header("content-length", end + 1 - start);
+                    if range.is_some() {
+                        response = response
+                            .status(206)
+                            .header("content-range", format!("bytes {start}-{end}/{LEN}"));
+                    }
+                    let stream = futures_util::stream::unfold(start, move |pos| async move {
+                        if pos > end {
+                            return None;
+                        }
+                        sleep(Duration::from_millis(12)).await;
+                        let n = (end + 1 - pos).min(32768);
+                        Some((Ok::<_, std::io::Error>(vec![7u8; n]), pos + n))
+                    });
+                    response.body(Body::from_stream(stream)).unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let runtime = DownloadRuntimeConfig {
+            preview: PreviewConfig {
+                hf_endpoints: vec![],
+                modelscope_base: String::new(),
+                hf_token: None,
+                timeout: Duration::from_secs(5),
+                allow_http_urls: true,
+                no_proxy: true,
+            },
+            rayburst: None,
+            allow_http_urls: true,
+            no_proxy_downloads: true,
+        };
+        let file = PlannedDownloadFile {
+            source: "url".into(),
+            rfilename: "file".into(),
+            dest_path: dir.join("file"),
+            urls: vec![format!("http://{addr}/file")],
+            expected_size: Some(LEN as u64),
+            expected_hash: Some(format!("{:x}", Sha256::digest(vec![7u8; LEN]))),
+        };
+        let jobs = JobRegistry::new();
+        let mut cancel = jobs.create_job(
+            "dl".into(),
+            "download".into(),
+            "mac_local".into(),
+            "test".into(),
+        );
+        let mut events = jobs.subscribe("dl").unwrap();
+        let transfer = run_mac_download_batch(
+            "dl",
+            &dir,
+            vec![file],
+            0,
+            LEN as u64,
+            rayburst.clone(),
+            &runtime,
+            &jobs,
+            &mut cancel,
+        );
+        let controls = async {
+            let mut last_bytes = 0;
+            for attempt in 0..2 {
+                while jobs.get("dl").unwrap().bytes_done.unwrap_or(0) <= last_bytes {
+                    events.recv().await.unwrap();
+                }
+                assert_eq!(
+                    jobs.set_download_paused("dl", true).await,
+                    PauseOutcome::Updated
+                );
+                let paused = jobs.list_summaries().pop().unwrap();
+                assert_eq!(paused.status, "paused");
+                assert_eq!(paused.speed_bps, Some(0));
+                last_bytes = paused.bytes_done.unwrap();
+                sleep(Duration::from_millis(120)).await;
+                assert_eq!(jobs.get("dl").unwrap().bytes_done, Some(last_bytes));
+                if rayburst.is_none() {
+                    assert_eq!(
+                        fs::metadata(dir.join("file.part")).unwrap().len(),
+                        last_bytes
+                    );
+                }
+                if attempt == 0 {
+                    assert_eq!(
+                        jobs.set_download_paused("dl", false).await,
+                        PauseOutcome::Updated
+                    );
+                    if rayburst.is_none() {
+                        assert_eq!(offsets.lock().last().copied(), Some(last_bytes as usize));
+                    }
+                }
+            }
+            assert!(jobs.cancel_job("dl"));
+        };
+        let (result, ()) = timeout(Duration::from_secs(15), async {
+            tokio::join!(transfer, controls)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result.unwrap(), BatchOutcome::Cancelled));
+        if let Some(client) = rayburst {
+            assert!(
+                !client
+                    .has_active_or_waiting_task_for_path(&dir.join("file.part"))
+                    .await
+                    .unwrap()
+            );
+        }
+        if let Some(mut child) = engine {
+            child.kill().await.unwrap();
+            assert!(child.try_wait().unwrap().is_some());
+        }
+        server.abort();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn falls_back_to_native_http_range_resume_when_rayburst_unreachable() {
         let dir = std::env::temp_dir().join(format!("mira-dl-http-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
@@ -3515,16 +3997,22 @@ mod tests {
         let part_path = target_dir.join("Fallback-Q4_K_M.gguf.part");
         fs::write(&part_path, &full_payload[..65536]).unwrap();
 
-        let saw_range_header = Arc::new(AtomicBool::new(false));
+        let changed = Arc::new(AtomicBool::new(false));
+        let manifest_changed = Arc::clone(&changed);
+        let saw_range_header = Arc::new(AtomicUsize::new(0));
         let range_flag = Arc::clone(&saw_range_header);
         let payload_srv = full_payload.clone();
         let sha_srv = full_sha.clone();
 
         let mock_hf = Router::new()
             .route(
-                "/api/models/acme/Fallback-GGUF",
+                "/api/models/acme/{*repo}",
                 get(move || {
-                    let sha = sha_srv.clone();
+                    let sha = if manifest_changed.load(Ordering::SeqCst) {
+                        "1".repeat(64)
+                    } else {
+                        sha_srv.clone()
+                    };
                     async move {
                         axum::Json(serde_json::json!({
                             "id": "acme/Fallback-GGUF",
@@ -3542,6 +4030,7 @@ mod tests {
                     let data = payload_srv.clone();
                     let flag = Arc::clone(&range_flag);
                     async move {
+                        assert!(!headers.contains_key("authorization"));
                         if let Some(r) = headers.get("range").and_then(|v| v.to_str().ok())
                             && let Some(start_str) = r
                                 .strip_prefix("bytes=")
@@ -3549,12 +4038,12 @@ mod tests {
                             && let Ok(start) = start_str.parse::<usize>()
                             && start < data.len()
                         {
-                            flag.store(true, Ordering::SeqCst);
+                            let reported = if flag.fetch_add(1, Ordering::SeqCst) == 0 {0} else {start};
                             let slice = data[start..].to_vec();
                             let total = data.len();
                             return Response::builder()
                                 .status(StatusCode::PARTIAL_CONTENT)
-                                .header("content-range", format!("bytes {start}-{}/{total}", total - 1))
+                                .header("content-range", format!("bytes {reported}-{}/{total}", total - 1))
                                 .header("content-length", slice.len().to_string())
                                 .body(Body::from(slice))
                                 .unwrap();
@@ -3585,7 +4074,7 @@ mod tests {
             preview: PreviewConfig {
                 hf_endpoints: vec![format!("http://{addr}")],
                 modelscope_base: format!("http://{addr}"),
-                hf_token: None,
+                hf_token: Some(RedactedSecret::new("test-only")),
                 timeout: Duration::from_secs(5),
                 allow_http_urls: true,
                 no_proxy: true,
@@ -3600,24 +4089,107 @@ mod tests {
         let ledger = Ledger::open(dir.join("mira.db")).unwrap();
         let wsl = make_test_wsl(&cfg, &arbiter, &jobs, &ledger);
 
-        let started = start_unified_download_with_runtime(
-            DownloadExecuteRequest {
-                node: "mac_local".to_string(),
-                repo_or_url: "acme/Fallback-GGUF".to_string(),
-                source: Some("hf".to_string()),
-                confirm: true,
-                ..Default::default()
-            },
-            cfg.clone(),
-            runtime,
-            Arc::clone(&catalog),
-            Arc::clone(&arbiter),
-            Arc::clone(&wsl),
-            Arc::clone(&jobs),
-            Arc::clone(&ledger),
-        )
+        let staged = PlannedDownloadFile {
+            source: "hf".into(),
+            rfilename: "Fallback-Q4_K_M.gguf".into(),
+            dest_path: part_path.clone(),
+            urls: vec![format!(
+                "http://{addr}/acme/Fallback-GGUF/resolve/rev-http-1/Fallback-Q4_K_M.gguf"
+            )],
+            expected_size: Some(full_len),
+            expected_hash: Some(full_sha),
+        };
+        // A different URL or a missing digest invalidates a same-size partial.
+        let marker = part_path.with_added_extension("mira");
+        for (job_id, hash) in [
+            ("changed", staged.expected_hash.clone()),
+            ("unverified", None),
+        ] {
+            let mut new_file = staged.clone();
+            new_file.dest_path = target_dir.join(job_id);
+            new_file.expected_hash = hash;
+            let part = new_file.dest_path.with_added_extension("part");
+            fs::write(&part, vec![0u8; full_len as usize]).unwrap();
+            let mut previous = new_file.clone();
+            if job_id == "changed" {
+                previous.urls = vec!["https://previous.invalid/file".into()];
+            }
+            fs::write(
+                part.with_added_extension("mira"),
+                previous.partial_identity(false).unwrap(),
+            )
+            .unwrap();
+            let isolated = JobRegistry::new();
+            let mut cancel = isolated.create_job(
+                job_id.into(),
+                "download".into(),
+                "mac_local".into(),
+                "test".into(),
+            );
+            let result = run_mac_download_batch(
+                job_id,
+                &target_dir,
+                vec![new_file],
+                0,
+                full_len,
+                None,
+                &runtime,
+                &isolated,
+                &mut cancel,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(result, BatchOutcome::Completed(_)));
+            assert_eq!(fs::read(target_dir.join(job_id)).unwrap(), full_payload);
+        }
+        assert_eq!(saw_range_header.load(Ordering::SeqCst), 0);
+        fs::write(&marker, staged.partial_identity(false).unwrap()).unwrap();
+        let start = |req| {
+            start_unified_download_with_runtime(
+                req,
+                cfg.clone(),
+                runtime.clone(),
+                Arc::clone(&catalog),
+                Arc::clone(&arbiter),
+                Arc::clone(&wsl),
+                Arc::clone(&jobs),
+                Arc::clone(&ledger),
+            )
+        };
+        let first = start(DownloadExecuteRequest {
+            node: "mac_local".to_string(),
+            repo_or_url: "acme/Fallback-GGUF".to_string(),
+            source: Some("hf".to_string()),
+            confirm: true,
+            ..Default::default()
+        })
         .await
         .unwrap();
+        let failed_id = first.job_id.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !crate::jobs::is_terminal_status(&jobs.get(&failed_id).unwrap().status) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let failed = jobs.get(&failed_id).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.error.unwrap().contains("Content-Range"));
+        assert_eq!(fs::read(&part_path).unwrap(), &full_payload[..65536]);
+        let retry: DownloadExecuteRequest =
+            serde_json::from_value(jobs.get_retry_spec(&failed_id).unwrap()).unwrap();
+        changed.store(true, Ordering::SeqCst);
+        assert!(
+            start(retry.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("manifest changed")
+        );
+        assert_eq!(jobs.list_summaries().len(), 1);
+        changed.store(false, Ordering::SeqCst);
+        let started = start(retry).await.unwrap();
         assert_eq!(started.backend.as_deref(), Some("http"));
         let job_id = started.job_id.unwrap();
 
@@ -3632,10 +4204,8 @@ mod tests {
         let done = jobs.get(&job_id).unwrap();
         assert_eq!(done.status, "succeeded", "error: {:?}", done.error);
         assert_eq!(done.phase.as_deref(), Some("installed"));
-        assert!(
-            saw_range_header.load(Ordering::SeqCst),
-            "native HTTP fallback must send Range header to resume .part file"
-        );
+        assert_eq!(saw_range_header.load(Ordering::SeqCst), 2);
+        assert!(!marker.exists());
         let final_file = target_dir.join("Fallback-Q4_K_M.gguf");
         assert!(final_file.is_file());
         assert!(!part_path.exists());
@@ -3656,6 +4226,16 @@ mod tests {
         let get_hits_srv = Arc::clone(&get_body_hits);
 
         let mock_srv = Router::new()
+            .route(
+                "/artifact",
+                get(|| async {
+                    Response::builder()
+                        .header("content-disposition", "attachment; filename=preview.gguf")
+                        .header("etag", format!("{:x}", Sha256::digest(b"weights")))
+                        .body(Body::from("weights"))
+                        .unwrap()
+                }),
+            )
             .route(
                 "/weights/Sample-Q4_K_M.gguf",
                 axum::routing::head(|| async {
@@ -3731,6 +4311,71 @@ mod tests {
         assert_eq!(url_prev.files[0].rfilename, "Sample-Q4_K_M.gguf");
         assert_eq!(url_prev.files[0].size_bytes, Some(12_345_678));
         assert_eq!(get_body_hits.load(Ordering::SeqCst), 0);
+
+        // Run the actual remote script against loopback, including a name different from the URL.
+        let url = format!("http://{addr}/artifact");
+        let mut remote = cfg.clone();
+        remote
+            .nodes
+            .entry("wsl_cuda".into())
+            .or_default()
+            .model_cache_dir = Some(dir.to_string_lossy().into_owned());
+        let plan = preview_download_with_config(
+            &DownloadPreviewRequest {
+                source: Some("url".into()),
+                repo_or_url: url.clone(),
+                node: "wsl_cuda".into(),
+                revision: None,
+                modality: None,
+            },
+            &remote,
+            &preview_cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            Path::new(&plan.target_dir),
+            dir.join("modelscope/models/custom/preview")
+        );
+        let file = Path::new(&plan.target_dir).join("preview.gguf");
+        let run = |files: Vec<DownloadPreviewFile>| {
+            let payload = serde_json::json!({
+                "source": "url", "repo": url, "files": files,
+                "cache_dir": dir, "target_dir": plan.target_dir
+            });
+            async move {
+                let mut child = tokio::process::Command::new("python3")
+                    .args(["-I", "-c", include_str!("wsl/download.py")])
+                    .env("NO_PROXY", "127.0.0.1")
+                    .stdin(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(payload.to_string().as_bytes())
+                    .await
+                    .unwrap();
+                child.wait_with_output().await.unwrap()
+            }
+        };
+        let mut stale = plan.files.clone();
+        stale[0].sha256 = Some("0".repeat(64));
+        assert!(!run(stale).await.status.success());
+        assert!(!file.exists());
+        let result = run(plan.files.clone()).await;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"weights");
+        fs::write(&file, b"user").unwrap();
+        assert!(!run(plan.files).await.status.success());
+        assert_eq!(fs::read(&file).unwrap(), b"user");
 
         // 2) ModelScope preview
         let ms_prev = preview_download_with_config(
@@ -3940,24 +4585,27 @@ mod tests {
         }
 
         // 2) Cancelling an active Rayburst download MUST invoke aria2.forceRemove and finish cancelled!
-        let res2 = start_unified_download_with_runtime(
-            DownloadExecuteRequest {
-                node: "mac_local".to_string(),
-                repo_or_url: "acme/Cancel-GGUF".to_string(),
-                source: Some("hf".to_string()),
-                confirm: true,
-                ..Default::default()
-            },
-            cfg.clone(),
-            runtime,
-            Arc::clone(&catalog),
-            Arc::clone(&arbiter),
-            Arc::clone(&wsl),
-            Arc::clone(&jobs),
-            Arc::clone(&ledger),
-        )
-        .await
-        .unwrap();
+        let start = || {
+            start_unified_download_with_runtime(
+                DownloadExecuteRequest {
+                    node: "mac_local".to_string(),
+                    repo_or_url: "acme/Cancel-GGUF".to_string(),
+                    source: Some("hf".to_string()),
+                    confirm: true,
+                    ..Default::default()
+                },
+                cfg.clone(),
+                runtime.clone(),
+                Arc::clone(&catalog),
+                Arc::clone(&arbiter),
+                Arc::clone(&wsl),
+                Arc::clone(&jobs),
+                Arc::clone(&ledger),
+            )
+        };
+        let (res2, duplicate) = tokio::join!(biased; start(), start());
+        assert!(duplicate.unwrap_err().is::<crate::catalog::ModelBusy>());
+        let res2 = res2.unwrap();
         let jid2 = res2.job_id.unwrap();
         for _ in 0..80 {
             if let Some(j) = jobs.get(&jid2)
@@ -3976,7 +4624,15 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(jobs.get(&jid2).unwrap().status, "cancelled");
+        let cancelled = jobs.get(&jid2).unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        // This RPC fixture acknowledges forceRemove but keeps reporting an active task.
+        assert_eq!(cancelled.cleanup_state.as_deref(), Some("pending_confirm"));
+        assert_eq!(
+            ledger.get_job(&jid2).unwrap().unwrap().status,
+            cancelled.status
+        );
+        assert!(start().await.unwrap_err().is::<crate::catalog::ModelBusy>());
         assert!(
             saw_force_remove.load(Ordering::SeqCst),
             "cancelling Rayburst job must invoke aria2.forceRemove"

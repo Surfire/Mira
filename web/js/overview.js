@@ -1,6 +1,6 @@
-import { state, $, escapeHtml, escapeAttr, hooks, modelsFingerprint, getLoadState, setLoadState } from "./state.js";
+import { state, $, escapeHtml, escapeAttr, hooks, applyModelSnapshot, getLoadState, beginLoad } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
-import { apiJson } from "./api.js";
+import { apiJson, isActiveJobStatus } from "./api.js";
 import { classifyApiError, renderInlineErrorHtml } from "./errors.js";
 import { renderOverviewCharts } from "./charts.js";
 import { openModal, closeModal, isModalOpen, showToast, scheduleSoftDelete } from "./modal.js";
@@ -40,9 +40,9 @@ export function syncOverviewOnboarding() {
   const banner = $("overview-onboarding-banner");
   if (!banner) return;
   const anyDiscoveryOk =
-    getLoadState("v1Models").status === "ok" ||
-    getLoadState("models").status === "ok" ||
-    getLoadState("catalog").status === "ok";
+    getLoadState("v1Models").hasValue ||
+    getLoadState("models").hasValue ||
+    getLoadState("catalog").hasValue;
   if (!anyDiscoveryOk) {
     banner.classList.add("hidden");
     return;
@@ -118,10 +118,16 @@ function renderColabFallbackTrack(colab) {
 
 export function renderTelemetry(snap) {
   if (!snap) return;
+  if (Date.parse(snap.ts) < Date.parse(state.lastTelemetrySnap?.ts)) return;
   state.lastTelemetrySnap = snap;
   // Pause DOM updates while tab is hidden; will sync immediately on visibilitychange
   if (document.hidden) return;
 
+  const sample = $("overview-sampled-at");
+  if (sample && Number.isFinite(Date.parse(snap.ts))) {
+    sample.dateTime = snap.ts;
+    sample.textContent = t("overview.sample_time", { time: new Date(snap.ts).toLocaleTimeString(state.locale, { hour12: false }) });
+  }
   const mac = snap.mac || {};
   const used = mac.used_gb ?? 0;
   const total = mac.total_gb ?? 0;
@@ -211,18 +217,9 @@ export function renderTelemetry(snap) {
 
   syncDisabledNodesCollapse(wslEnabled, colabEnabled);
 
-  // Fingerprint snap.models before touching <select> or #models-tbody — eliminates 3s SSE DOM thrashing!
-  if (Array.isArray(snap.models)) {
-    const fp = modelsFingerprint(snap.models);
-    if (fp !== state.lastModelsFingerprint || prevColabEnabled !== state.colabEnabled) {
-      state.lastModelsFingerprint = fp;
-      state.models = snap.models;
-      hooks.populateModelSelects();
-      hooks.renderModelsTable({ patchOnly: true });
-      syncOverviewOnboarding();
-    }
-  } else if (prevColabEnabled !== state.colabEnabled) {
+  if (applyModelSnapshot(snap.models, snap.ts) || prevColabEnabled !== state.colabEnabled) {
     hooks.populateModelSelects();
+    hooks.renderModelsTable({ patchOnly: true });
     syncOverviewOnboarding();
   }
 }
@@ -232,11 +229,11 @@ export function updateGlobalJobsBadge(
   recentJobs = state.lastOverviewRecentJobs
 ) {
   const serverActive = Array.isArray(activeJobs)
-    ? activeJobs.filter((j) => ["queued", "running", "cancelling"].includes(String(j?.status || "").toLowerCase()))
+    ? activeJobs.filter((j) => isActiveJobStatus(j?.status))
     : [];
   const activeIds = new Set(serverActive.map((j) => j.id));
   const localExtra = Object.values(state.activeJobs || {}).filter((id) => id && !activeIds.has(id));
-  if (state.activeCatalogJobId && !activeIds.has(state.activeCatalogJobId)) {
+  if (state.activeCatalogWatch && state.activeCatalogJobId && !activeIds.has(state.activeCatalogJobId)) {
     localExtra.push(state.activeCatalogJobId);
   }
   const totalActive = serverActive.length + localExtra.length;
@@ -252,8 +249,11 @@ export function updateGlobalJobsBadge(
     tone = "active";
     const first = serverActive[0];
     const pct = first?.progress_pct != null ? `${Math.round(Number(first.progress_pct))}%` : "";
-    const activeText = t("tasks.running_pill", { count: totalActive }, `${totalActive} 运行中`);
-    const parts = [activeText];
+    const paused = serverActive.filter((job) => job.status === "paused").length;
+    const running = totalActive - paused;
+    const parts = [];
+    if (running) parts.push(t("tasks.running_pill", { count: running }, `${running} 运行中`));
+    if (paused) parts.push(t("tasks.paused_pill", { count: paused }, `${paused} 已暂停`));
     if (pct) parts.push(pct);
     else if (first?.step_info) parts.push(String(first.step_info).slice(0, 18));
     if (retryableCount > 0) {
@@ -305,7 +305,7 @@ export function renderLedgerRows(jobs = lastRenderedJobs) {
                 )}</button>`
               : "";
           const delBtn =
-            !["running", "queued", "cancelling"].includes(String(j.status || "").toLowerCase())
+            !isActiveJobStatus(j.status)
               ? `<button type="button" class="danger-link" data-del-job="${escapeAttr(j.id)}">${escapeHtml(
                   t("action.delete", "删除")
                 )}</button>`
@@ -421,6 +421,8 @@ function syncChartsCompactClass() {
   $("overview-charts")?.classList.toggle("is-all-empty", !hasMem && !hasLlm && !hasMod);
 }
 
+const ledgerUnavailable = { code: "ledger_unavailable" };
+
 function renderChartsErrorPlaceholders(errInfo) {
   const html = renderInlineErrorHtml(errInfo, {
     resource: "charts",
@@ -445,16 +447,19 @@ export function renderOverviewErrorState() {
   const chState = getLoadState("charts");
 
   if (ovState.status === "error") {
-    const hasCached = Boolean(state.lastTelemetrySnap || state.lastOverviewSummary);
+    const ledgerFailed = ovState.error?.code === "ledger_unavailable";
+    const hasCached = Boolean(state.lastOverviewSummary || (!ledgerFailed && state.lastTelemetrySnap));
     if (banner) {
       banner.innerHTML = renderInlineErrorHtml(ovState.error, {
-        resource: "overview",
+        resource: ledgerFailed && chState.status !== "error" ? "ledger" : "overview",
         variant: "banner",
-        titleKey: "error.overview_title",
-        titleFallback: "无法加载算力总览数据",
-        descKey: "error.overview_desc",
-        descFallback: "本机网关暂时无响应，当前节点指标与图表未更新。请确认 Mira 服务已启动或检查连接设置。",
-        showSettings: true,
+        titleKey: ledgerFailed ? "error.ledger_title" : "error.overview_title",
+        titleFallback: ledgerFailed ? "任务统计与历史暂不可用" : "无法加载算力总览数据",
+        descKey: ledgerFailed ? "" : "error.overview_desc",
+        descFallback: ledgerFailed
+          ? ""
+          : "本机网关暂时无响应，当前节点指标与图表未更新。请确认 Mira 服务已启动或检查连接设置。",
+        showSettings: !ledgerFailed,
         cached: hasCached,
       });
       banner.classList.remove("hidden");
@@ -501,89 +506,61 @@ export function renderOverviewLocaleRefresh() {
 }
 
 export async function refreshOverviewCharts() {
-  setLoadState("charts", "loading");
+  const finish = beginLoad("charts");
   try {
-    const chartsData = await apiJson("/api/overview/charts");
-    state.overviewCharts = chartsData;
-    setLoadState("charts", "ok");
-    renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
+    const charts = await apiJson("/api/overview/charts");
+    if (!Array.isArray(charts?.memory_series) || !Array.isArray(charts.llm_series) || !Array.isArray(charts.modality_counts)) {
+      throw new Error("Invalid overview charts");
+    }
+    if (!finish()) return;
+    state.overviewCharts = charts;
+    renderOverviewCharts(charts, state.lastOverviewSummary);
     syncChartsCompactClass();
-    renderOverviewErrorState();
-  } catch (e) {
-    const errInfo = classifyApiError(e);
-    setLoadState("charts", "error", errInfo);
-    console.error("overview charts refresh failed", e);
-    renderOverviewErrorState();
+  } catch (error) {
+    if (!finish(classifyApiError(error))) return;
+    console.error("overview charts refresh failed", error);
   }
+  renderOverviewErrorState();
 }
 
-export async function refreshOverview(force = false) {
+export async function refreshOverviewData(rescan = false) {
+  const finish = beginLoad("overview");
+  try {
+    const data = await apiJson(rescan ? "/api/overview?refresh=true" : "/api/overview");
+    if (!data?.telemetry || !Array.isArray(data.active_jobs)) throw new Error("Invalid overview");
+    if (!finish(data.summary == null ? classifyApiError(ledgerUnavailable) : null)) return;
+    renderTelemetry(data.telemetry);
+    state.lastOverviewActiveJobs = data.active_jobs;
+    if (data.summary != null) {
+      state.lastOverviewSummary = data.summary;
+      state.lastOverviewToday = data.today || null;
+      state.lastOverviewRecentJobs = Array.isArray(data.recent_jobs) ? data.recent_jobs : [];
+      renderOverviewSummary(data.summary, data.today);
+      const jobs = state.lastOverviewRecentJobs;
+      if ($("ledger-count-badge")) $("ledger-count-badge").textContent = String(data.summary.total_jobs ?? jobs.length);
+      applyLedgerCollapseState();
+      renderLedgerRows(jobs);
+      if (getLoadState("charts").status !== "error" || state.overviewCharts) {
+        renderOverviewCharts(state.overviewCharts, data.summary);
+        syncChartsCompactClass();
+      }
+    }
+    updateGlobalJobsBadge();
+  } catch (error) {
+    if (!finish(classifyApiError(error))) return;
+    console.error("overview refresh failed", error);
+  }
+  renderOverviewErrorState();
+  syncOverviewOnboarding();
+}
+
+export async function refreshOverview(force = false, rescan = false) {
   if (!force && (document.hidden || state.activeView !== "overview")) {
     state.overviewDirty = true;
     return;
   }
   state.overviewDirty = false;
-  setLoadState("overview", "loading");
-  setLoadState("charts", "loading");
-  try {
-    const [overviewRes, chartsRes] = await Promise.allSettled([
-      apiJson("/api/overview"),
-      apiJson("/api/overview/charts"),
-    ]);
-
-    if (chartsRes.status === "fulfilled") {
-      state.overviewCharts = chartsRes.value;
-      setLoadState("charts", "ok");
-    } else {
-      setLoadState("charts", "error", classifyApiError(chartsRes.reason));
-    }
-
-    if (overviewRes.status !== "fulfilled") {
-      const ovErr = classifyApiError(overviewRes.reason);
-      setLoadState("overview", "error", ovErr);
-      console.error("overview refresh failed", overviewRes.reason);
-      if (chartsRes.status === "fulfilled") {
-        renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
-        syncChartsCompactClass();
-      }
-      renderOverviewErrorState();
-      syncOverviewOnboarding();
-      return;
-    }
-
-    const data = overviewRes.value;
-    setLoadState("overview", "ok");
-    state.lastOverviewSummary = data.summary || null;
-    state.lastOverviewToday = data.today || null;
-    state.lastOverviewActiveJobs = Array.isArray(data.active_jobs) ? data.active_jobs : [];
-    state.lastOverviewRecentJobs = Array.isArray(data.recent_jobs) ? data.recent_jobs : [];
-
-    renderTelemetry(data.telemetry);
-    if (data.summary) renderOverviewSummary(data.summary, data.today);
-
-    if (chartsRes.status === "fulfilled" || state.overviewCharts) {
-      renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
-      syncChartsCompactClass();
-    }
-    renderOverviewErrorState();
-
-    const jobs = state.lastOverviewRecentJobs;
-    const totalCount = data.summary?.total_jobs ?? jobs.length;
-    if ($("ledger-count-badge")) $("ledger-count-badge").textContent = String(totalCount);
-    applyLedgerCollapseState();
-    renderLedgerRows(jobs);
-    updateGlobalJobsBadge(state.lastOverviewActiveJobs, state.lastOverviewRecentJobs);
-    syncOverviewOnboarding();
-  } catch (e) {
-    const errInfo = classifyApiError(e);
-    setLoadState("overview", "error", errInfo);
-    if (getLoadState("charts").status === "loading") {
-      setLoadState("charts", "error", errInfo);
-    }
-    console.error("overview refresh failed", e);
-    renderOverviewErrorState();
-    syncOverviewOnboarding();
-  }
+  await Promise.all([refreshOverviewData(rescan), refreshOverviewCharts()]);
 }
 
 /* --- Global Task Drawer --- */
@@ -738,7 +715,7 @@ export function connectTelemetrySse() {
 }
 
 export function bindOverviewEvents() {
-  $("btn-refresh-overview")?.addEventListener("click", () => refreshOverview(true));
+  $("btn-refresh-overview")?.addEventListener("click", () => refreshOverview(true, true));
   $("btn-toggle-ledger")?.addEventListener("click", toggleLedgerCollapse);
 
   $("btn-overview-configure-models")?.addEventListener("click", () => {

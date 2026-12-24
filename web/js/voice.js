@@ -1,4 +1,4 @@
-import { state, $, escapeHtml, escapeAttr, hooks, getLoadState, setLoadState } from "./state.js";
+import { state, $, escapeHtml, escapeAttr, hooks, getLoadState, beginLoad } from "./state.js";
 import { t, onLocaleChange } from "./i18n.js";
 import { apiJson, safeUrl } from "./api.js";
 import { classifyApiError, renderInlineErrorHtml } from "./errors.js";
@@ -608,11 +608,12 @@ function renderVoiceErrorState() {
 }
 
 export async function refreshVoices({ selectVoiceId = null, selectProfile = null } = {}) {
-  setLoadState("voices", "loading");
+  const finish = beginLoad("voices");
   try {
     const data = await apiJson("/api/voices");
-    state.voices = Array.isArray(data.voices) ? data.voices : [];
-    setLoadState("voices", "ok");
+    if (!Array.isArray(data?.voices)) throw new Error("Invalid voice list");
+    if (!finish()) return;
+    state.voices = data.voices;
     if (Array.isArray(data.prompt_cards) && data.prompt_cards.length > 0) {
       voicePromptCards = data.prompt_cards;
     }
@@ -642,7 +643,7 @@ export async function refreshVoices({ selectVoiceId = null, selectProfile = null
     syncTtsVoiceControls({ applyParams: Boolean(selectVoiceId), syncLanguage: Boolean(selectVoiceId) });
     renderProfilesView();
   } catch (e) {
-    setLoadState("voices", "error", classifyApiError(e));
+    if (!finish(classifyApiError(e))) return;
     console.error("voices load failed", e);
     renderVoiceErrorState();
     renderProfilesView();

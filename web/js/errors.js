@@ -13,13 +13,15 @@ export function classifyApiError(err) {
   }
   const status = Number(err?.status || 0);
   const rawMessage = String(err?.message || "").trim();
+  const code = typeof err?.code === "string" ? err.code : "";
+  const hint = typeof err?.data?.error?.hint === "string" ? err.data.error.hint.trim() : "";
   if (status === 401 || status === 403) {
-    return { kind: "auth", status, rawMessage };
+    return { kind: "auth", status, rawMessage, code, hint };
   }
   if (status > 0) {
-    return { kind: "server", status, rawMessage };
+    return { kind: "server", status, rawMessage, code, hint };
   }
-  return { kind: "network", status: 0, rawMessage };
+  return { kind: "network", status: 0, rawMessage, code, hint };
 }
 
 function defaultTitleFor(errInfo, titleKey, titleFallback) {
@@ -36,6 +38,14 @@ function defaultTitleFor(errInfo, titleKey, titleFallback) {
 }
 
 function defaultDescFor(errInfo, { descKey, descFallback, cached = false } = {}) {
+  if (errInfo.hint) {
+    return cached
+      ? `${errInfo.hint} ${t("error.cached_desc", "当前显示上次加载的数据。")}`
+      : errInfo.hint;
+  }
+  if (errInfo.code === "ledger_unavailable") {
+    return cached ? t("error.cached_desc", "当前显示上次加载的数据。") : "";
+  }
   if (errInfo.kind === "auth") {
     const status = errInfo.status || 401;
     if (cached) {
