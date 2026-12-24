@@ -36,7 +36,7 @@ pinned_models = ["incoai/Qwen4-35B-A3B-Splash"]
 - **Energy Mode 实时节能降噪**：通过 `mira gpu-share 100|75|50`、macOS `Mira.app` 设置页或 Web Studio 模型中心一键调节 GPU 占比，实时透传至运行中的 Splash 1.8+ 实例（`POST /v1/gpu-share`）并原子写回 `mira.toml`。
 - 模型中心区分登记、原位导入与确认下载。确认前查看来源、版本和所选文件，传输支持时可暂停或恢复。删除权重需先核对删除计划。用 `mira models test` 运行快速、指定场景或标准评测，或用 `mira models compare` 比较同节点模型。
 - `mira gpu-share` 优先显示可观测的 Splash 运行占比。引擎运行值不一致时会显示混合状态和目标。`mira gpu-share 75` 应用并保存 75% 的目标，请通过返回结果确认实际应用情况。
-- 在 Apple M5 Max（128 GB 统一内存）+ `Splash 1.9.1` 实测：`Qwen4-35B-A3B-Splash` 9 项基准中位解码 **352.5 tok/s**（TTFT `36 ms`）；`Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K`（含 `mmproj` + BF16 草稿）中位解码 **152.4 tok/s**（TTFT `134 ms`，常驻 `19.6 GB`，草稿命中率 `24.5%`，2 路并发 `147.5 tok/s`，释放后重载 `7.7s`）。
+- 候选包在预热 Splash 1.9.1 和 Qwen4-35B-A3B-Splash 上的 8 路并发结果见[项目首页的实测范围](https://github.com/Surfire/Mira#实测性能表现)。
 
 ---
 
@@ -77,7 +77,12 @@ idle_unload = "10m"
   ```sh
   mira tts "欢迎使用 Mira 本地多模态算力中枢" --voice narrator --style natural --verify-asr -o ./hello.wav
   ```
-- Apple M5 Max 上 `Qwen3-TTS` 1.7B 8-bit 实测 **RTF ~0.41–0.52**，开启 `--verify-asr` 后自动复听并输出字符级 Diff 差异，支持自动重试选优与 EBU R128 响度归一化。
+- 开启 `--verify-asr` 后自动复听并输出字符级 Diff 差异，支持自动重试选优与 EBU R128 响度归一化。
+
+### 批量与实时转写
+
+`mira asr <FILE> --language English --srt -o ./transcript.srt` 使用本机 Qwen3-ASR 批量转写。CLI 的语言提示默认是 `Chinese`。实时转写从工作台语音页使用，或以 Bearer 鉴权连接 `/v1/audio/transcriptions/stream`。流式后端在 `[voice.asr].streaming_backend` 中设置，默认 `auto`。配置了可用的 SenseVoice 模型时可走 Sherpa-ONNX CPU 推理，批量请求仍使用 Qwen3-ASR。
+
 
 ---
 
