@@ -1,6 +1,6 @@
 import { state, $, escapeHtml, escapeAttr, hooks, modelsFingerprint, getLoadState, beginLoad } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
-import { apiJson } from "./api.js";
+import { apiJson, isActiveJobStatus } from "./api.js";
 import { renderLoadNotice } from "./errors.js";
 import { renderOverviewCharts } from "./charts.js";
 import { openModal, closeModal, isModalOpen, showToast, scheduleSoftDelete } from "./modal.js";
@@ -231,11 +231,11 @@ export function updateGlobalJobsBadge(
   recentJobs = state.lastOverviewRecentJobs
 ) {
   const serverActive = Array.isArray(activeJobs)
-    ? activeJobs.filter((j) => ["queued", "running", "cancelling"].includes(String(j?.status || "").toLowerCase()))
+    ? activeJobs.filter((j) => isActiveJobStatus(j?.status))
     : [];
   const activeIds = new Set(serverActive.map((j) => j.id));
   const localExtra = Object.values(state.activeJobs || {}).filter((id) => id && !activeIds.has(id));
-  if (state.activeCatalogJobId && !activeIds.has(state.activeCatalogJobId)) {
+  if (state.activeCatalogWatch && state.activeCatalogJobId && !activeIds.has(state.activeCatalogJobId)) {
     localExtra.push(state.activeCatalogJobId);
   }
   const totalActive = serverActive.length + localExtra.length;
@@ -251,8 +251,11 @@ export function updateGlobalJobsBadge(
     tone = "active";
     const first = serverActive[0];
     const pct = first?.progress_pct != null ? `${Math.round(Number(first.progress_pct))}%` : "";
-    const activeText = t("tasks.running_pill", { count: totalActive }, `${totalActive} 运行中`);
-    const parts = [activeText];
+    const paused = serverActive.filter((job) => job.status === "paused").length;
+    const running = totalActive - paused;
+    const parts = [];
+    if (running) parts.push(t("tasks.running_pill", { count: running }, `${running} 运行中`));
+    if (paused) parts.push(t("tasks.paused_pill", { count: paused }, `${paused} 已暂停`));
     if (pct) parts.push(pct);
     else if (first?.step_info) parts.push(String(first.step_info).slice(0, 18));
     if (retryableCount > 0) {
@@ -304,7 +307,7 @@ export function renderLedgerRows(jobs = lastRenderedJobs) {
                 )}</button>`
               : "";
           const delBtn =
-            !["running", "queued", "cancelling"].includes(String(j.status || "").toLowerCase())
+            !isActiveJobStatus(j.status)
               ? `<button type="button" class="danger-link" data-del-job="${escapeAttr(j.id)}">${escapeHtml(
                   t("action.delete", "删除")
                 )}</button>`

@@ -2281,10 +2281,7 @@ pub(crate) async fn api_job_events(
                 ts: Utc::now().to_rfc3339(),
                 kind: "status".to_string(),
                 message: job.step_info.clone().unwrap_or_else(|| job.status.clone()),
-                data: Some(serde_json::json!({
-                    "status": job.status,
-                    "progress_pct": job.progress_pct.unwrap_or(0.0),
-                })),
+                data: Some(crate::jobs::JobRegistry::status_event_payload(&job)),
             };
             let stream = futures_util::stream::unfold(
                 JobSseState::EmitOnceThen {

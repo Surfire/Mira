@@ -1545,13 +1545,16 @@ struct WidgetSnapshotTests {
         #expect(snap.updatedDate != nil)
     }
 
-    @Test("ActiveJob.isActive treats running, queued, and cancelling as active and terminal states as inactive")
+    @Test("ActiveJob.isActive treats running, queued, paused, and cancelling as active and terminal states as inactive")
     func activeJobIsActiveStates() {
         func makeJob(_ status: String) -> ActiveJob {
             ActiveJob(id: "j-\(status)", modality: "image", node: "mac_local", model: "FLUX", status: status)
         }
         #expect(makeJob("running").isActive)
         #expect(makeJob("queued").isActive)
+        #expect(makeJob("paused").isActive)
+        #expect(makeJob("paused").isPaused)
+        #expect(!makeJob("running").isPaused)
         #expect(makeJob("cancelling").isActive)
         #expect(makeJob("cancelling").isCancelling)
         #expect(!makeJob("succeeded").isActive)

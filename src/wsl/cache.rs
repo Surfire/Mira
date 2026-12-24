@@ -63,7 +63,39 @@ fn per_node_cache_store() -> &'static RwLock<HashMap<(usize, String), PerNodeCac
 
 const REMOTE_DELETE: &str = include_str!("delete_cache.py");
 
+// The SSH client exits before the remote process group necessarily stops.
+// Keep the PID file for investigation if TERM/KILL cannot be confirmed.
+const STOP_DOWNLOAD: &str = r#"import os, signal, sys, time
+from pathlib import Path
+pid_file = Path(sys.argv[1])
+pgid = int(pid_file.read_text())
+if pgid <= 1:
+    raise SystemExit("invalid download process group")
+try:
+    os.killpg(pgid, signal.SIGTERM)
+    time.sleep(1)
+    os.killpg(pgid, signal.SIGKILL)
+    # Allow the launcher to reap the group before deciding cleanup is pending.
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        os.killpg(pgid, 0)
+        time.sleep(0.05)
+except ProcessLookupError:
+    pid_file.unlink(missing_ok=True)
+else:
+    raise SystemExit("download process group still exists")
+"#;
+
 impl WslRunner {
+    pub(crate) async fn stop_remote_download(host: &str, pid_file: &str) -> bool {
+        let cmd = format!(
+            "python3 -c {} {}",
+            shell_quote(STOP_DOWNLOAD),
+            shell_quote(pid_file)
+        );
+        matches!(ssh_command(host, 5, &cmd).output().await, Ok(out) if out.status.success())
+    }
+
     fn cache_store_key(&self, node_id: &str) -> (usize, String) {
         (Arc::as_ptr(&self.config) as usize, node_id.to_string())
     }
@@ -676,13 +708,7 @@ if not used_ms:
                     cancelled = true;
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    let kill_cmd = format!(
-                        "if [ -f {remote_pid} ]; then PGID=$(cat {remote_pid}); kill -TERM -$PGID 2>/dev/null || true; sleep 1; kill -KILL -$PGID 2>/dev/null || true; rm -f {remote_pid}; fi"
-                    );
-                    cleanup_ok = matches!(
-                        ssh_command(&host, 5, &kill_cmd).output().await,
-                        Ok(out) if out.status.success()
-                    );
+                    cleanup_ok = WslRunner::stop_remote_download(&host, &remote_pid).await;
                     false
                 }
             };
@@ -695,7 +721,7 @@ if not used_ms:
             let (status, err) = if cancelled {
                 (
                     "cancelled".to_string(),
-                    Some("cancelled by user".to_string()),
+                    Some(if cleanup_ok { "cancelled by user" } else { "Remote download shutdown unconfirmed. Check the SSH node before retrying." }.to_string()),
                 )
             } else if exit_ok {
                 let _ = runner

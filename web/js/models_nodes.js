@@ -17,7 +17,6 @@ let latestEvalByModel = {};
 const selectedCompareModels = new Map();
 let activeDownloadPreview = null;
 let previewRequest = null;
-let activeCatalogJobIsDownload = false;
 let activeEvalTarget = { mode: "single", node: "mac_local", modelId: "", runId: null };
 let activeEvalWatch = null;
 let activeEvalJobId = null;
@@ -1041,7 +1040,7 @@ export async function refreshWslCache(prune = false) {
   }
 }
 
-function watchCatalogJob(jobId, opts = {}) {
+export function watchCatalogJob(jobId, opts = {}) {
   const showInModal = Boolean(opts.showInModal);
   const isDownload = Boolean(opts.isDownload);
   if (state.activeCatalogWatch) {
@@ -1049,8 +1048,6 @@ function watchCatalogJob(jobId, opts = {}) {
     state.activeCatalogWatch = null;
   }
   state.activeCatalogJobId = jobId;
-  activeCatalogJobIsDownload = isDownload;
-  hooks.updateGlobalJobsBadge?.();
 
   const targets = [
     {
@@ -1081,7 +1078,7 @@ function watchCatalogJob(jobId, opts = {}) {
     });
   }
 
-  const syncDownloadButtons = (phaseStr, paused, finished, failed) => {
+  const syncDownloadButtons = (phaseStr, paused, finished, retryable, pausable = false) => {
     for (const el of targets) {
       if (el.phase) {
         if (phaseStr) {
@@ -1099,9 +1096,9 @@ function watchCatalogJob(jobId, opts = {}) {
           el.phase.classList.add("hidden");
         }
       }
-      el.pauseBtn?.classList.toggle("hidden", !isDownload || finished || paused);
-      el.resumeBtn?.classList.toggle("hidden", !isDownload || finished || !paused);
-      el.retryBtn?.classList.toggle("hidden", !isDownload || !failed);
+      el.pauseBtn?.classList.toggle("hidden", !pausable || paused);
+      el.resumeBtn?.classList.toggle("hidden", !pausable || !paused);
+      el.retryBtn?.classList.toggle("hidden", !isDownload || !retryable);
       el.cancelBtn?.classList.toggle("hidden", finished);
     }
   };
@@ -1132,8 +1129,9 @@ function watchCatalogJob(jobId, opts = {}) {
       const bytesTotal = Number(payload.bytes_total);
       const speed = formatSpeedBps(payload.speed_bps);
       const eta = formatEtaSecs(payload.eta_secs);
-      const paused = Boolean(payload.paused || String(payload.phase || "").toLowerCase() === "paused");
-      const phaseStr = paused ? "paused" : payload.phase || (isDownload ? "downloading" : "");
+      const paused = payload.status === "paused" || payload.paused === true;
+      const phaseStr = payload.connection_lost ? "" : paused ? "paused" : payload.status === "cancelling"
+        ? t("status.cancelling", "取消中") : payload.phase || (isDownload ? "downloading" : "");
 
       let pct = payload.progress_pct != null ? Number(payload.progress_pct) : null;
       if ((pct == null || !Number.isFinite(pct)) && Number.isFinite(bytesDone) && Number.isFinite(bytesTotal) && bytesTotal > 0) {
@@ -1162,7 +1160,13 @@ function watchCatalogJob(jobId, opts = {}) {
         }
       }
       if (isDownload) {
-        syncDownloadButtons(phaseStr, paused, false, false);
+        syncDownloadButtons(phaseStr, paused, false, false, payload.pausable === true);
+        const previous = state.lastOverviewActiveJobs.find((j) => j.id === jobId);
+        if (payload.status && previous?.status !== payload.status) {
+          if (previous) Object.assign(previous, payload);
+          else state.lastOverviewActiveJobs.push({ ...payload, id: jobId, modality: "download" });
+          hooks.updateGlobalJobsBadge?.();
+        }
       }
     },
     onFinish(d) {
@@ -1176,18 +1180,22 @@ function watchCatalogJob(jobId, opts = {}) {
         if (el.step) el.step.textContent = `${t(`status.${st}`, st)} · ${d.message || ""}`;
         if (el.bar && !failed) el.bar.style.width = "100%";
       }
-      syncDownloadButtons(st, false, true, failed);
+      state.lastOverviewActiveJobs = state.lastOverviewActiveJobs.filter((job) => job.id !== jobId);
+      syncDownloadButtons(st, false, true, failed && d.data?.cleanup_state !== "pending_confirm");
       refreshCatalog(false);
       hooks.markOverviewDirty();
       hooks.updateGlobalJobsBadge?.();
       if (typeof opts.onDone === "function") opts.onDone(d);
     },
   });
+  hooks.updateGlobalJobsBadge?.();
 }
 
 async function controlDownloadJob(action) {
   const jobId = state.activeCatalogJobId;
   if (!jobId) return;
+  const buttons = document.querySelectorAll(`#btn-catalog-job-${action}, #btn-add-model-job-${action}`);
+  buttons.forEach((button) => { button.disabled = true; });
   try {
     const res = await apiJson(`/api/catalog/download/${encodeURIComponent(jobId)}/${encodeURIComponent(action)}`, {
       method: "POST",
@@ -1198,9 +1206,11 @@ async function controlDownloadJob(action) {
       const nextJobId = res?.job_id || jobId;
       watchCatalogJob(nextJobId, { showInModal: !$("add-model-modal")?.classList.contains("hidden"), isDownload: true });
     }
-    showToast({ message: `${action}: ${jobId}`, type: "ok" });
+    hooks.markOverviewDirty();
   } catch (err) {
     showToast({ message: err?.message || String(err), type: "error" });
+  } finally {
+    buttons.forEach((button) => { button.disabled = false; });
   }
 }
 
