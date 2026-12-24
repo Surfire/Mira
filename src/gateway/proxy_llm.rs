@@ -1399,19 +1399,48 @@ fn serialize_rewritten_fields<'a>(
     fields: &mut BTreeMap<Cow<'a, str>, &'a RawValue>,
     capacity_hint: usize,
     new_model_raw: Option<&'a RawValue>,
-    inject_reasoning_none: bool,
+    default_reasoning_effort: Option<&str>,
     inject_stream_usage: bool,
 ) -> Result<Vec<u8>, serde_json::Error> {
     static REASONING_NONE: OnceLock<Box<RawValue>> = OnceLock::new();
+    static REASONING_LOW: OnceLock<Box<RawValue>> = OnceLock::new();
+    static REASONING_MEDIUM: OnceLock<Box<RawValue>> = OnceLock::new();
+    static REASONING_HIGH: OnceLock<Box<RawValue>> = OnceLock::new();
+    static REASONING_XHIGH: OnceLock<Box<RawValue>> = OnceLock::new();
     static STREAM_USAGE: OnceLock<Box<RawValue>> = OnceLock::new();
 
     if let Some(model_raw) = new_model_raw {
         fields.insert(Cow::Borrowed("model"), model_raw);
     }
-    if inject_reasoning_none {
-        let raw = REASONING_NONE
-            .get_or_init(|| RawValue::from_string("\"none\"".to_string()).expect("valid raw JSON"));
-        fields.insert(Cow::Borrowed("reasoning_effort"), raw.as_ref());
+    if let Some(effort) = default_reasoning_effort {
+        let raw: &'static RawValue = match effort {
+            "low" => REASONING_LOW
+                .get_or_init(|| {
+                    RawValue::from_string("\"low\"".to_string()).expect("valid raw JSON")
+                })
+                .as_ref(),
+            "medium" => REASONING_MEDIUM
+                .get_or_init(|| {
+                    RawValue::from_string("\"medium\"".to_string()).expect("valid raw JSON")
+                })
+                .as_ref(),
+            "high" => REASONING_HIGH
+                .get_or_init(|| {
+                    RawValue::from_string("\"high\"".to_string()).expect("valid raw JSON")
+                })
+                .as_ref(),
+            "xhigh" => REASONING_XHIGH
+                .get_or_init(|| {
+                    RawValue::from_string("\"xhigh\"".to_string()).expect("valid raw JSON")
+                })
+                .as_ref(),
+            _ => REASONING_NONE
+                .get_or_init(|| {
+                    RawValue::from_string("\"none\"".to_string()).expect("valid raw JSON")
+                })
+                .as_ref(),
+        };
+        fields.insert(Cow::Borrowed("reasoning_effort"), raw);
     }
     if inject_stream_usage {
         let raw = STREAM_USAGE.get_or_init(|| {
@@ -1442,7 +1471,7 @@ pub(crate) fn rewrite_top_level_json(
         &mut fields,
         body.len() + 96,
         owned_model.as_deref(),
-        inject_reasoning_none,
+        inject_reasoning_none.then_some("none"),
         inject_stream_usage,
     )
 }
@@ -1734,7 +1763,7 @@ pub(crate) async fn proxy_to_splash(
                         &mut fields,
                         rewritten_cap_hint,
                         Some(model_raw.as_ref()),
-                        false,
+                        None,
                         needs_stream_usage,
                     ) {
                         Ok(encoded) => rewritten_body = Some(Bytes::from(encoded)),
@@ -1772,13 +1801,15 @@ pub(crate) async fn proxy_to_splash(
 
                         let needs_model_rewrite =
                             raw_model.as_deref() != Some(canonical_model.as_str());
-                        let needs_reasoning_default =
-                            path_only == "/v1/chat/completions" && !has_reasoning_effort;
+                        let default_reasoning = (path_only == "/v1/chat/completions"
+                            && !has_reasoning_effort)
+                            .then(|| resolved_spec.default_reasoning_effort());
                         let needs_stream_usage = path_only == "/v1/chat/completions"
                             && stream == Some(true)
                             && !has_stream_options;
 
-                        if needs_model_rewrite || needs_reasoning_default || needs_stream_usage {
+                        if needs_model_rewrite || default_reasoning.is_some() || needs_stream_usage
+                        {
                             let owned_model = if needs_model_rewrite {
                                 serde_json::to_string(&canonical_model)
                                     .and_then(RawValue::from_string)
@@ -1790,7 +1821,7 @@ pub(crate) async fn proxy_to_splash(
                                 &mut fields,
                                 rewritten_cap_hint,
                                 owned_model.as_deref(),
-                                needs_reasoning_default,
+                                default_reasoning,
                                 needs_stream_usage,
                             ) {
                                 rewritten_body = Some(Bytes::from(encoded));
@@ -1809,7 +1840,7 @@ pub(crate) async fn proxy_to_splash(
                                 &mut fields,
                                 rewritten_cap_hint,
                                 None,
-                                false,
+                                None,
                                 false,
                             ) {
                                 rewritten_body = Some(Bytes::from(encoded));
@@ -1847,7 +1878,7 @@ pub(crate) async fn proxy_to_splash(
                                 &mut fields,
                                 rewritten_cap_hint,
                                 owned_model.as_deref(),
-                                false,
+                                None,
                                 needs_stream_usage,
                             ) {
                                 Ok(encoded) => rewritten_body = Some(Bytes::from(encoded)),
@@ -1873,7 +1904,7 @@ pub(crate) async fn proxy_to_splash(
                                 &mut fields,
                                 rewritten_cap_hint,
                                 None,
-                                false,
+                                None,
                                 false,
                             ) {
                                 rewritten_body = Some(Bytes::from(encoded));
@@ -2412,6 +2443,7 @@ pub(crate) async fn v1_chat_prefill(
             ),
         );
     };
+    let default_reasoning_effort = resolved_spec.default_reasoning_effort();
     let canonical_model = resolved_spec.model_id;
 
     // (b) Check residency BEFORE expanding `cache://`.
@@ -2500,6 +2532,7 @@ pub(crate) async fn v1_chat_prefill(
             &canonical_model,
             needs_model_rewrite,
             has_reasoning_effort,
+            default_reasoning_effort,
             rewritten_cap_hint,
         ) {
             Ok(b) => Bytes::from(b),
@@ -2709,6 +2742,7 @@ mod tests {
             max_memory: "32G".to_string(),
             extra_args: Vec::new(),
             weight_key: "/models/test/w.safetensors".to_string(),
+            ..Default::default()
         };
         let mut specs = BTreeMap::new();
         specs.insert(spec.model_id.clone(), spec);
@@ -3085,6 +3119,7 @@ mod tests {
             max_memory: "32G".to_string(),
             extra_args: Vec::new(),
             weight_key: "/models/test/w.safetensors".to_string(),
+            ..Default::default()
         };
         let mut recovered_specs = BTreeMap::new();
         recovered_specs.insert(recovered_spec.model_id.clone(), recovered_spec);
@@ -4963,5 +4998,114 @@ mod tests {
 
         let text_only = r#"[{"role":"user","content":[{"type":"text","text":"video_url mentioned in text only"}]}]"#;
         assert!(!probe_messages_str_has_vision(text_only));
+    }
+
+    #[tokio::test]
+    async fn muse_glimmer_defaults_reasoning_effort_to_low_and_preserves_explicit_tiers() {
+        let dir = std::env::temp_dir().join(format!("mira-proxy-glimmer-re-{}", Uuid::new_v4()));
+        let state = make_proxy_test_state(&dir);
+        let recorded = Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+                let recorded_srv = Arc::clone(&recorded_srv);
+                async move {
+                    recorded_srv.lock().push(payload);
+                    axum::Json(serde_json::json!({
+                        "id": "chatcmpl-glimmer",
+                        "object": "chat.completion",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok", "reasoning_content": "brief"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let model_id = "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K";
+        let spec = ModelSpec {
+            model_id: model_id.to_string(),
+            port,
+            service: "dyn_glimmer".to_string(),
+            family: "Muse-Glimmer-1.5-30B".to_string(),
+            model_dir: "/models/glimmer.gguf".to_string(),
+            max_memory: "44G".to_string(),
+            weight_key: "/models/glimmer.gguf".to_string(),
+            format: "gguf".to_string(),
+            ..Default::default()
+        };
+        let mut specs = BTreeMap::new();
+        specs.insert(spec.model_id.clone(), spec);
+        state
+            .arbiter
+            .set_test_catalog(specs, vec![model_id.to_string()]);
+        state
+            .arbiter
+            .set_test_model_state(model_id, ResidencyState::Loaded);
+
+        let mut json_headers = HeaderMap::new();
+        json_headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
+
+        // 1) Omitted reasoning_effort -> defaults to "low" (NOT "none")
+        let resp_default = proxy_to_splash(
+            Arc::clone(&state),
+            Method::POST,
+            "/v1/chat/completions".to_string(),
+            json_headers.clone(),
+            Bytes::from(
+                serde_json::json!({
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": false
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(resp_default.status(), StatusCode::OK);
+
+        // 2) Explicit official tiers ("low", "medium", "high", "xhigh") pass through verbatim
+        for effort in ["low", "medium", "high", "xhigh"] {
+            let resp = proxy_to_splash(
+                Arc::clone(&state),
+                Method::POST,
+                "/v1/chat/completions".to_string(),
+                json_headers.clone(),
+                Bytes::from(
+                    serde_json::json!({
+                        "model": model_id,
+                        "reasoning_effort": effort,
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream": false
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        let got: Vec<String> = recorded
+            .lock()
+            .iter()
+            .map(|p| p["reasoning_effort"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(got, vec!["low", "low", "medium", "high", "xhigh"]);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

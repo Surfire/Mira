@@ -1,0 +1,3989 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow};
+use chrono::Utc;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::watch;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::arbiter::Arbiter;
+use crate::catalog::{
+    CatalogStore, CustomModelEntry, infer_modality_from_name, inspect_local_import_path,
+    normalize_catalog_modality, normalize_catalog_node_for_config, validate_repo_or_url,
+};
+use crate::config::{MiraConfig, NodeConfig, expand_tilde};
+use crate::gguf::{
+    extract_quant_from_filename, gguf_target_stem, is_draft_filename, is_other_companion_filename,
+    is_projector_filename, mmproj_precision_priority, weight_file_incomplete_reason,
+};
+use crate::jobs::{DownloadProgressUpdate, JobRegistry, JobTaskGuard};
+use crate::ledger::{JobRecord, Ledger};
+use crate::wsl::WslRunner;
+
+const DEFAULT_HF_PRIMARY: &str = "https://huggingface.co";
+const DEFAULT_HF_MIRROR: &str = "https://hf-mirror.com";
+const DEFAULT_MODELSCOPE_BASE: &str = "https://www.modelscope.cn";
+const DEFAULT_RAYBURST_PORT: u16 = 29100;
+const PREVIEW_HASH_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const USER_AGENT: &str = "Mira/0.2";
+
+/// Secret wrapper that NEVER leaks its inner value via `Debug`, `Display`, or serialization.
+#[derive(Clone)]
+pub struct RedactedSecret(String);
+
+impl RedactedSecret {
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for RedactedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+fn default_mac_node() -> String {
+    "mac_local".to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DownloadPreviewRequest {
+    #[serde(default)]
+    pub source: Option<String>, // "auto" | "hf" | "modelscope" | "url"
+    pub repo_or_url: String,
+    #[serde(default = "default_mac_node")]
+    pub node: String,
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub modality: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DownloadPreviewFile {
+    pub rfilename: String,
+    pub size_bytes: Option<u64>,
+    pub sha256: Option<String>,
+    pub role: String, // "target" | "mmproj" | "draft" | "config" | "tokenizer" | "other"
+    pub quant_tag: Option<String>,
+    pub selected_default: bool,
+    pub already_present: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadPreviewResponse {
+    pub ok: bool,
+    pub source: String, // "hf" | "modelscope" | "url"
+    pub repo_or_url: String,
+    pub revision: String,
+    pub node: String,
+    pub target_dir: String,
+    pub disk_free_bytes: Option<u64>,
+    pub estimated_total_bytes: u64,
+    pub license: Option<String>,
+    pub gated: bool,
+    pub requires_custom_code: bool,
+    pub custom_code_files: Vec<String>,
+    pub recommended_files: Vec<String>,
+    pub files: Vec<DownloadPreviewFile>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DownloadExecuteRequest {
+    #[serde(default = "default_mac_node")]
+    pub node: String,
+    pub repo_or_url: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub files: Option<Vec<String>>,
+    #[serde(default)]
+    pub modality: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub target_subdir: Option<String>,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadExecuteResponse {
+    pub ok: bool,
+    pub already_installed: bool,
+    pub target_dir: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_reused: Vec<String>,
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewConfig {
+    pub hf_endpoints: Vec<String>,
+    pub modelscope_base: String,
+    pub hf_token: Option<RedactedSecret>,
+    pub timeout: Duration,
+    /// Only enabled in unit tests targeting local mock HTTP servers.
+    pub allow_http_urls: bool,
+    /// Disable proxy env vars for loopback unit test servers.
+    pub no_proxy: bool,
+}
+
+impl PreviewConfig {
+    pub fn from_mira_config(cfg: &MiraConfig) -> Self {
+        let mut endpoints = Vec::new();
+        if let Ok(env_ep) = std::env::var("HF_ENDPOINT") {
+            let trimmed = env_ep.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                endpoints.push(trimmed.to_string());
+            }
+        }
+        if !endpoints.iter().any(|e| e == DEFAULT_HF_PRIMARY) {
+            endpoints.push(DEFAULT_HF_PRIMARY.to_string());
+        }
+        if let Some(node_ep) = cfg
+            .nodes
+            .get("wsl_cuda")
+            .and_then(|n| n.hf_endpoint.as_deref())
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
+            && !endpoints.iter().any(|e| e == node_ep)
+        {
+            endpoints.push(node_ep.to_string());
+        }
+        if !endpoints.iter().any(|e| e == DEFAULT_HF_MIRROR) {
+            endpoints.push(DEFAULT_HF_MIRROR.to_string());
+        }
+        let hf_token = std::env::var("HF_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("HUGGING_FACE_HUB_TOKEN").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(RedactedSecret::new);
+        Self {
+            hf_endpoints: endpoints,
+            modelscope_base: DEFAULT_MODELSCOPE_BASE.to_string(),
+            hf_token,
+            timeout: Duration::from_secs(20),
+            allow_http_urls: false,
+            no_proxy: false,
+        }
+    }
+
+    fn build_http_client(&self) -> Result<reqwest::Client> {
+        let mut b = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(self.timeout);
+        if self.no_proxy {
+            b = b.no_proxy();
+        }
+        b.build().context("failed to build HTTP client")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RayburstConfig {
+    pub rpc_url: String,
+    pub secret: Option<RedactedSecret>,
+    pub poll_interval: Duration,
+    pub probe_timeout: Duration,
+}
+
+impl RayburstConfig {
+    pub fn default_config_path() -> PathBuf {
+        expand_tilde("~/Library/Application Support/dev.aninsomniacy.rayburst/config.json")
+    }
+
+    pub fn detect_default() -> Option<Self> {
+        Self::from_config_path(&Self::default_config_path())
+    }
+
+    /// Read Rayburst's local JSON-RPC endpoint and `rpcSecret` in memory only.
+    /// NEVER logs, prints, or serializes `rpcSecret`.
+    pub fn from_config_path(path: &Path) -> Option<Self> {
+        let raw = fs::read_to_string(path).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let prefs = val.get("preferences").unwrap_or(&val);
+        let port = prefs
+            .get("rpcListenPort")
+            .or_else(|| val.get("rpcListenPort"))
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(DEFAULT_RAYBURST_PORT);
+        let secret = prefs
+            .get("rpcSecret")
+            .or_else(|| val.get("rpcSecret"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(RedactedSecret::new);
+        Some(Self {
+            rpc_url: format!("http://127.0.0.1:{port}/jsonrpc"),
+            secret,
+            poll_interval: Duration::from_millis(350),
+            probe_timeout: Duration::from_millis(1500),
+        })
+    }
+
+    pub fn direct(rpc_url: impl Into<String>, secret: Option<String>) -> Self {
+        Self {
+            rpc_url: rpc_url.into(),
+            secret: secret.filter(|s| !s.is_empty()).map(RedactedSecret::new),
+            poll_interval: Duration::from_millis(50),
+            probe_timeout: Duration::from_millis(1500),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadRuntimeConfig {
+    pub preview: PreviewConfig,
+    pub rayburst: Option<RayburstConfig>,
+    pub allow_http_urls: bool,
+    pub no_proxy_downloads: bool,
+}
+
+impl DownloadRuntimeConfig {
+    pub fn from_mira_config(cfg: &MiraConfig) -> Self {
+        Self {
+            preview: PreviewConfig::from_mira_config(cfg),
+            rayburst: RayburstConfig::detect_default().or_else(|| {
+                Some(RayburstConfig {
+                    rpc_url: format!("http://127.0.0.1:{DEFAULT_RAYBURST_PORT}/jsonrpc"),
+                    secret: None,
+                    poll_interval: Duration::from_millis(350),
+                    probe_timeout: Duration::from_millis(1200),
+                })
+            }),
+            allow_http_urls: false,
+            no_proxy_downloads: false,
+        }
+    }
+}
+
+/// Sanitize a string so the Rayburst RPC secret can NEVER appear in logs, errors, or job snapshots.
+fn sanitize_secret_text(input: &str, secret: Option<&RedactedSecret>) -> String {
+    let Some(sec) = secret else {
+        return input.to_string();
+    };
+    if sec.is_empty() {
+        return input.to_string();
+    }
+    input.replace(sec.expose(), "<redacted>")
+}
+
+pub fn validate_revision(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(anyhow!("revision must be 1..=128 characters"));
+    }
+    if trimmed.contains("..")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('-')
+        || trimmed.contains('\\')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+    {
+        return Err(anyhow!("invalid revision '{trimmed}'"));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_relative_rfilename(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(anyhow!("filename must be 1..=512 characters"));
+    }
+    if trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(anyhow!("invalid relative filename '{trimmed}'"));
+    }
+    let path = Path::new(trimmed);
+    let mut normalized = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| anyhow!("non-UTF8 filename segment"))?;
+                if s.is_empty() || s == "." || s == ".." {
+                    return Err(anyhow!("invalid path segment in '{trimmed}'"));
+                }
+                normalized.push(s);
+            }
+            _ => {
+                return Err(anyhow!(
+                    "filename '{trimmed}' contains forbidden path traversal or root component"
+                ));
+            }
+        }
+    }
+    if normalized.is_empty() {
+        return Err(anyhow!("empty filename '{trimmed}'"));
+    }
+    Ok(normalized.join("/"))
+}
+
+pub fn validate_target_subdir(raw: &str) -> Result<PathBuf> {
+    let cleaned = validate_relative_rfilename(raw)?;
+    Ok(PathBuf::from(cleaned))
+}
+
+fn validate_repo_or_url_for_config(raw: &str, allow_http_urls: bool) -> Result<String> {
+    let trimmed = raw.trim();
+    if allow_http_urls && trimmed.starts_with("http://") {
+        if trimmed.contains("..")
+            || trimmed.contains('\0')
+            || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(anyhow!("invalid http URL"));
+        }
+        return Ok(trimmed.to_string());
+    }
+    validate_repo_or_url(trimmed)
+}
+
+fn normalize_source_hint(raw: Option<&str>, repo_or_url: &str) -> Result<&'static str> {
+    let explicit = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    match explicit.as_deref() {
+        None | Some("auto") => {
+            if repo_or_url.starts_with("https://") || repo_or_url.starts_with("http://") {
+                Ok("url")
+            } else if repo_or_url.starts_with("hf:") {
+                Ok("hf")
+            } else if repo_or_url.starts_with("modelscope:") {
+                Ok("modelscope")
+            } else {
+                Ok("auto")
+            }
+        }
+        Some("hf") | Some("huggingface") => Ok("hf"),
+        Some("modelscope") | Some("ms") => Ok("modelscope"),
+        Some("url") | Some("http") | Some("https") => Ok("url"),
+        Some(other) => Err(anyhow!(
+            "unsupported download source '{other}'; expected auto, hf, modelscope, or url"
+        )),
+    }
+}
+
+fn strip_repo_prefix(repo_or_url: &str) -> &str {
+    repo_or_url
+        .strip_prefix("hf:")
+        .or_else(|| repo_or_url.strip_prefix("modelscope:"))
+        .unwrap_or(repo_or_url)
+}
+
+fn filename_from_url(url: &str) -> String {
+    if let Ok(parsed) = reqwest::Url::parse(url)
+        && let Some(seg) = parsed
+            .path_segments()
+            .and_then(|mut s| s.rfind(|p| !p.is_empty()))
+    {
+        let decoded = percent_decode_simple(seg);
+        if validate_relative_rfilename(&decoded).is_ok() {
+            return decoded;
+        }
+    }
+    "model.gguf".to_string()
+}
+
+fn percent_decode_simple(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Resolve the canonical Mac download target directory under `models_root`:
+/// - `owner/repo` (or `hf:owner/repo`, `modelscope:owner/repo`) -> `<models_root>/<owner>/<repo>`
+/// - HF resolve URL `https://<host>/<owner>/<repo>/resolve/...` -> `<models_root>/<owner>/<repo>`
+/// - Generic direct URL -> `<models_root>/downloads/<stem>`
+/// - Explicit `target_subdir` -> `<models_root>/<target_subdir>`
+pub fn resolve_mac_target_dir(
+    models_root: &Path,
+    repo_or_url: &str,
+    target_subdir: Option<&str>,
+) -> Result<PathBuf> {
+    if let Some(sub) = target_subdir.map(str::trim).filter(|s| !s.is_empty()) {
+        let rel = validate_target_subdir(sub)?;
+        return Ok(models_root.join(rel));
+    }
+
+    if repo_or_url.starts_with("https://") || repo_or_url.starts_with("http://") {
+        if let Ok(parsed) = reqwest::Url::parse(repo_or_url) {
+            let segs: Vec<&str> = parsed
+                .path_segments()
+                .map(|s| s.filter(|p| !p.is_empty()).collect())
+                .unwrap_or_default();
+            // Recognize HF-style `<owner>/<repo>/resolve/<rev>/...`
+            if segs.len() >= 4
+                && segs[2] == "resolve"
+                && validate_relative_rfilename(segs[0]).is_ok()
+                && validate_relative_rfilename(segs[1]).is_ok()
+            {
+                return Ok(models_root.join(segs[0]).join(segs[1]));
+            }
+        }
+        let fname = filename_from_url(repo_or_url);
+        let stem = gguf_target_stem(&fname);
+        let safe_stem = stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        let leaf = if safe_stem.is_empty() {
+            "model".to_string()
+        } else {
+            safe_stem
+        };
+        return Ok(models_root.join("downloads").join(leaf));
+    }
+
+    let body = strip_repo_prefix(repo_or_url);
+    let parts: Vec<&str> = body.split('/').collect();
+    if parts.len() == 2 {
+        let owner = validate_relative_rfilename(parts[0])?;
+        let repo = validate_relative_rfilename(parts[1])?;
+        return Ok(models_root.join(owner).join(repo));
+    }
+    Err(anyhow!(
+        "cannot derive target directory from '{repo_or_url}'"
+    ))
+}
+
+/// Query exact free disk bytes for `path` (or nearest existing ancestor) via `statvfs`.
+pub fn disk_free_bytes_for_path(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut probe = path.to_path_buf();
+        while !probe.exists() {
+            if !probe.pop() {
+                return None;
+            }
+        }
+        let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+        if rc != 0 {
+            return None;
+        }
+        let frsize = if st.f_frsize > 0 {
+            st.f_frsize as u128
+        } else {
+            st.f_bsize as u128
+        };
+        let free = (st.f_bavail as u128).saturating_mul(frsize);
+        Some(u64::try_from(free).unwrap_or(u64::MAX))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn compute_file_sha256(path: &Path) -> Result<String> {
+    let mut file =
+        File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Strict file completeness & integrity proof:
+/// 1. File exists and passes `weight_file_incomplete_reason` (no `.aria2`/`.part` markers,
+///    non-zero size, OS `SEEK_HOLE` sparse hole check, safetensors header/tensor bounds).
+/// 2. Matches `expected_size` when provided.
+/// 3. Matches `expected_sha256` when provided (unless `skip_hash` is set for fast preview on huge files).
+pub fn verify_file_complete(
+    path: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+    skip_hash: bool,
+) -> Result<(), String> {
+    if !path.is_file() {
+        return Err("file missing".to_string());
+    }
+    if let Some(reason) = weight_file_incomplete_reason(path) {
+        return Err(reason);
+    }
+    let meta = fs::metadata(path).map_err(|e| format!("cannot stat file: {e}"))?;
+    let actual_size = meta.len();
+    if let Some(exp) = expected_size
+        && actual_size != exp
+    {
+        return Err(format!(
+            "size mismatch (expected {exp} bytes, got {actual_size} bytes)"
+        ));
+    }
+    if !skip_hash
+        && let Some(exp_hash) = expected_sha256
+        && is_valid_sha256_hex(exp_hash)
+    {
+        let actual_hash =
+            compute_file_sha256(path).map_err(|e| format!("sha256 verification error: {e}"))?;
+        if !actual_hash.eq_ignore_ascii_case(exp_hash) {
+            return Err(format!(
+                "sha256 mismatch (expected {}, got {})",
+                exp_hash.to_ascii_lowercase(),
+                actual_hash
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_preview_already_present(
+    path: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+) -> bool {
+    let skip_hash = expected_size.is_some_and(|s| s > PREVIEW_HASH_MAX_BYTES)
+        || fs::metadata(path)
+            .map(|m| m.len() > PREVIEW_HASH_MAX_BYTES)
+            .unwrap_or(false);
+    verify_file_complete(path, expected_size, expected_sha256, skip_hash).is_ok()
+}
+
+/// Classify a repository file into `"target" | "mmproj" | "draft" | "config" | "tokenizer" | "other"`.
+pub fn classify_file_role(rfilename: &str) -> &'static str {
+    let lower_full = rfilename.to_ascii_lowercase();
+    let fname = Path::new(rfilename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rfilename);
+    let lower = fname.to_ascii_lowercase();
+
+    if lower.ends_with(".py")
+        || lower.ends_with(".md")
+        || lower.starts_with("readme")
+        || lower.starts_with("license")
+        || lower == ".gitattributes"
+        || lower == ".gitignore"
+        || lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".svg")
+    {
+        return "other";
+    }
+
+    if lower.ends_with(".gguf") {
+        if is_projector_filename(fname) {
+            return "mmproj";
+        }
+        if is_draft_filename(fname)
+            || lower_full.contains("/draft")
+            || lower_full.contains("assistant")
+        {
+            return "draft";
+        }
+        if is_other_companion_filename(fname) {
+            return "other";
+        }
+        return "target";
+    }
+
+    if matches!(
+        lower.as_str(),
+        "tokenizer.json"
+            | "tokenizer_config.json"
+            | "tokenizer.model"
+            | "special_tokens_map.json"
+            | "added_tokens.json"
+            | "vocab.json"
+            | "vocab.txt"
+            | "merges.txt"
+            | "sentencepiece.bpe.model"
+            | "tiktoken.model"
+            | "spiece.model"
+    ) {
+        return "tokenizer";
+    }
+
+    if matches!(
+        lower.as_str(),
+        "config.json"
+            | "generation_config.json"
+            | "preprocessor_config.json"
+            | "video_preprocessor_config.json"
+            | "chat_template.jinja"
+            | "chat_template.json"
+            | "model.safetensors.index.json"
+            | "model_index.json"
+            | "params.json"
+            | "adapter_config.json"
+    ) || lower.ends_with(".index.json")
+    {
+        return "config";
+    }
+
+    if lower.ends_with(".safetensors")
+        || lower.ends_with(".npz")
+        || lower.ends_with(".ckpt")
+        || lower.ends_with(".onnx")
+        || lower.ends_with(".pt")
+        || lower.ends_with(".pth")
+        || (lower.ends_with(".bin")
+            && (lower.contains("model") || lower.contains("weight") || lower.contains("pytorch")))
+    {
+        if lower_full.contains("draft") || lower_full.contains("dflash") {
+            return "draft";
+        }
+        return "target";
+    }
+
+    "other"
+}
+
+fn extract_quant_tag(rfilename: &str, role: &str) -> Option<String> {
+    let fname = Path::new(rfilename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rfilename);
+    if role == "mmproj" {
+        let upper = fname.to_ascii_uppercase();
+        for tag in ["BF16", "F16", "FP16", "Q8_0", "INT4", "Q4_K", "F32"] {
+            if upper.contains(tag) {
+                return Some(tag.to_string());
+            }
+        }
+    }
+    if let Some(q) = extract_quant_from_filename(fname) {
+        return Some(q);
+    }
+    // Check parent directory segment (e.g. `Q4_K_M/model-00001-of-00003.gguf`)
+    if let Some(parent) = Path::new(rfilename)
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+    {
+        let probe = format!("model-{parent}.gguf");
+        if let Some(q) = extract_quant_from_filename(&probe) {
+            return Some(q);
+        }
+    }
+    None
+}
+
+/// Deterministic preference rank for selecting a single recommended GGUF quant in multi-quant repos.
+/// Lower score = higher priority. Balances quality and memory footprint (`Q4_K_M`/`Q4_K` first).
+fn gguf_quant_preference_rank(quant: Option<&str>) -> u8 {
+    let Some(q) = quant else {
+        return 90;
+    };
+    let u = q.to_ascii_uppercase();
+    match u.as_str() {
+        "Q4_K_M" | "UD-Q4_K_XL" | "UD-Q4_K_M" | "INT4-Q4_K_M" => 0,
+        "INT4-Q4_K" | "Q4_K" => 1,
+        "Q4_K_S" | "INT4-Q4_K_S" | "UD-Q4_K_S" | "IQ4_XS" | "UD-IQ4_XS" | "IQ4_NL" => 2,
+        "Q5_K_M" | "UD-Q5_K_XL" | "Q5_K_S" => 3,
+        "Q6_K" | "UD-Q6_K_XL" => 4,
+        "Q8_0" | "UD-Q8_K_XL" => 5,
+        "Q4_0" | "Q4_1" | "INT4" | "MXFP4" | "NVFP4" => 6,
+        "Q3_K_M" | "Q3_K_L" | "Q3_K_S" | "UD-Q3_K_XL" => 7,
+        "BF16" | "F16" | "FP16" => 8,
+        "Q2_K" | "UD-Q2_K_XL" | "IQ3_M" | "IQ3_S" | "IQ3_XS" | "IQ3_XXS" | "UD-IQ3_XXS" => 9,
+        _ => 15,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RawRemoteFile {
+    rfilename: String,
+    size_bytes: Option<u64>,
+    sha256: Option<String>,
+}
+
+/// Apply role classification, quant extraction, smart multi-quant selection, and local presence check.
+fn finalize_preview_files(
+    raw_files: Vec<RawRemoteFile>,
+    local_target_dir: Option<&Path>,
+) -> (Vec<DownloadPreviewFile>, Vec<String>, Vec<String>, u64) {
+    let mut custom_code_files: Vec<String> = Vec::new();
+    let mut files: Vec<DownloadPreviewFile> = Vec::with_capacity(raw_files.len());
+
+    for rf in raw_files {
+        let Ok(clean_name) = validate_relative_rfilename(&rf.rfilename) else {
+            continue;
+        };
+        if clean_name.to_ascii_lowercase().ends_with(".py") {
+            custom_code_files.push(clean_name.clone());
+        }
+        let role = classify_file_role(&clean_name).to_string();
+        let quant_tag = extract_quant_tag(&clean_name, &role);
+        let already_present = local_target_dir.is_some_and(|dir| {
+            check_preview_already_present(
+                &dir.join(&clean_name),
+                rf.size_bytes,
+                rf.sha256.as_deref(),
+            )
+        });
+        files.push(DownloadPreviewFile {
+            rfilename: clean_name,
+            size_bytes: rf.size_bytes,
+            sha256: rf.sha256,
+            role,
+            quant_tag,
+            selected_default: false,
+            already_present,
+        });
+    }
+    custom_code_files.sort();
+    custom_code_files.dedup();
+
+    // Group GGUF targets by logical variant `(parent_dir, stem_without_shard_suffix)`
+    let mut gguf_variants: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    let mut non_gguf_targets: Vec<usize> = Vec::new();
+    let mut mmproj_indices: Vec<usize> = Vec::new();
+
+    for (idx, f) in files.iter().enumerate() {
+        match f.role.as_str() {
+            "target" => {
+                if f.rfilename.to_ascii_lowercase().ends_with(".gguf") {
+                    let parent = Path::new(&f.rfilename)
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let fname = Path::new(&f.rfilename)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&f.rfilename);
+                    let stem = gguf_target_stem(fname);
+                    gguf_variants.entry((parent, stem)).or_default().push(idx);
+                } else {
+                    non_gguf_targets.push(idx);
+                }
+            }
+            "mmproj" => mmproj_indices.push(idx),
+            _ => {}
+        }
+    }
+
+    if !gguf_variants.is_empty() {
+        // Multi-quant or single-quant GGUF repo: ALWAYS pick ONLY the single best GGUF variant!
+        let best_variant_indices = gguf_variants
+            .iter()
+            .min_by_key(|(key, idxs)| {
+                let quant = idxs.iter().find_map(|&i| files[i].quant_tag.as_deref());
+                let rank = gguf_quant_preference_rank(quant);
+                let total_bytes: u64 = idxs.iter().filter_map(|&i| files[i].size_bytes).sum();
+                (rank, total_bytes, key.0.clone(), key.1.clone())
+            })
+            .map(|(_, idxs)| idxs.clone())
+            .unwrap_or_default();
+        for idx in best_variant_indices {
+            files[idx].selected_default = true;
+        }
+    } else if !non_gguf_targets.is_empty() {
+        // Safetensors / MLX repo: select all target weight shards
+        for idx in non_gguf_targets {
+            files[idx].selected_default = true;
+        }
+    } else if files.len() == 1 && !files[0].rfilename.to_ascii_lowercase().ends_with(".py") {
+        // Single-file direct URL download
+        files[0].selected_default = true;
+    }
+
+    // Pick at most ONE best compatible mmproj (highest precision priority: BF16 > F16 > Q8_0 > INT4)
+    if let Some(&best_mmproj) = mmproj_indices.iter().min_by_key(|&&idx| {
+        let fname = Path::new(&files[idx].rfilename)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&files[idx].rfilename);
+        (
+            mmproj_precision_priority(fname),
+            files[idx].size_bytes.unwrap_or(u64::MAX),
+            files[idx].rfilename.clone(),
+        )
+    }) {
+        files[best_mmproj].selected_default = true;
+    }
+
+    // Select essential small config & tokenizer metadata files
+    for f in &mut files {
+        if matches!(f.role.as_str(), "config" | "tokenizer") {
+            f.selected_default = true;
+        }
+    }
+
+    let recommended_files: Vec<String> = files
+        .iter()
+        .filter(|f| f.selected_default)
+        .map(|f| f.rfilename.clone())
+        .collect();
+
+    let estimated_total_bytes: u64 = files
+        .iter()
+        .filter(|f| f.selected_default)
+        .filter_map(|f| f.size_bytes)
+        .sum();
+
+    (
+        files,
+        recommended_files,
+        custom_code_files,
+        estimated_total_bytes,
+    )
+}
+
+struct FetchedRepoMetadata {
+    source: String,
+    revision: String,
+    license: Option<String>,
+    gated: bool,
+    has_auto_map: bool,
+    files: Vec<RawRemoteFile>,
+}
+
+async fn fetch_hf_metadata(
+    client: &reqwest::Client,
+    cfg: &PreviewConfig,
+    repo: &str,
+    revision: Option<&str>,
+) -> Result<FetchedRepoMetadata> {
+    let mut last_err: Option<anyhow::Error> = None;
+    for endpoint in &cfg.hf_endpoints {
+        let base = endpoint.trim_end_matches('/');
+        let url = match revision.filter(|r| !r.is_empty() && *r != "main") {
+            Some(rev) => format!("{base}/api/models/{repo}/revision/{rev}?blobs=true"),
+            None => format!("{base}/api/models/{repo}?blobs=true"),
+        };
+        let mut req = client.get(&url);
+        if let Some(ref tok) = cfg.hf_token {
+            req = req.bearer_auth(tok.expose());
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let val: serde_json::Value = resp
+                    .json()
+                    .await
+                    .with_context(|| format!("invalid JSON from HF API ({base})"))?;
+                let resolved_rev = val
+                    .get("sha")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| revision.map(ToString::to_string))
+                    .unwrap_or_else(|| "main".to_string());
+                let gated = match val.get("gated") {
+                    Some(serde_json::Value::Bool(b)) => *b,
+                    Some(serde_json::Value::String(s)) => {
+                        !s.trim().is_empty() && !s.eq_ignore_ascii_case("false")
+                    }
+                    _ => false,
+                };
+                let license = val
+                    .get("cardData")
+                    .and_then(|c| c.get("license"))
+                    .and_then(|l| match l {
+                        serde_json::Value::String(s) if !s.trim().is_empty() => {
+                            Some(s.trim().to_string())
+                        }
+                        serde_json::Value::Array(arr) => arr
+                            .iter()
+                            .filter_map(|v| v.as_str())
+                            .find(|s| !s.trim().is_empty())
+                            .map(|s| s.trim().to_string()),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        val.get("tags").and_then(|t| t.as_array()).and_then(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .find_map(|t| t.strip_prefix("license:"))
+                                .map(ToString::to_string)
+                        })
+                    });
+                let has_auto_map = val
+                    .get("config")
+                    .and_then(|c| c.get("auto_map"))
+                    .and_then(|m| m.as_object())
+                    .is_some_and(|m| !m.is_empty());
+
+                let mut files = Vec::new();
+                if let Some(siblings) = val.get("siblings").and_then(|v| v.as_array()) {
+                    for s in siblings {
+                        let Some(rfilename) = s.get("rfilename").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let lfs = s.get("lfs");
+                        let size_bytes = lfs
+                            .and_then(|l| l.get("size"))
+                            .and_then(|v| v.as_u64())
+                            .or_else(|| s.get("size").and_then(|v| v.as_u64()));
+                        let sha256 = lfs
+                            .and_then(|l| l.get("sha256"))
+                            .and_then(|v| v.as_str())
+                            .or_else(|| s.get("sha256").and_then(|v| v.as_str()))
+                            .filter(|h| is_valid_sha256_hex(h))
+                            .map(|h| h.to_ascii_lowercase());
+                        files.push(RawRemoteFile {
+                            rfilename: rfilename.to_string(),
+                            size_bytes,
+                            sha256,
+                        });
+                    }
+                }
+                return Ok(FetchedRepoMetadata {
+                    source: "hf".to_string(),
+                    revision: resolved_rev,
+                    license,
+                    gated,
+                    has_auto_map,
+                    files,
+                });
+            }
+            Ok(resp) => {
+                let code = resp.status();
+                last_err = Some(anyhow!("HF API {base} returned HTTP {code} for {repo}"));
+            }
+            Err(err) => {
+                last_err = Some(anyhow!("HF API {base} request failed: {err}"));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("no HuggingFace endpoints configured")))
+}
+
+async fn fetch_modelscope_metadata(
+    client: &reqwest::Client,
+    cfg: &PreviewConfig,
+    repo: &str,
+    revision: Option<&str>,
+) -> Result<FetchedRepoMetadata> {
+    let base = cfg.modelscope_base.trim_end_matches('/');
+    let info_url = format!("{base}/api/v1/models/{repo}");
+    let info_resp = client
+        .get(&info_url)
+        .send()
+        .await
+        .with_context(|| format!("ModelScope metadata request failed for {repo}"))?;
+    if !info_resp.status().is_success() {
+        return Err(anyhow!(
+            "ModelScope API returned HTTP {} for {repo}",
+            info_resp.status()
+        ));
+    }
+    let info_json: serde_json::Value = info_resp
+        .json()
+        .await
+        .context("invalid JSON from ModelScope metadata API")?;
+    if info_json.get("Code").and_then(|v| v.as_i64()) != Some(200) {
+        let msg = info_json
+            .get("Message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("repository not found");
+        return Err(anyhow!("ModelScope error for {repo}: {msg}"));
+    }
+    let data = info_json.get("Data").unwrap_or(&info_json);
+    let license = data
+        .get("License")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let resolved_rev = revision
+        .filter(|r| !r.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            data.get("Revision")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| "master".to_string());
+
+    let files_url =
+        format!("{base}/api/v1/models/{repo}/repo/files?Revision={resolved_rev}&Recursive=True");
+    let files_resp = client
+        .get(&files_url)
+        .send()
+        .await
+        .with_context(|| format!("ModelScope file listing request failed for {repo}"))?;
+    if !files_resp.status().is_success() {
+        return Err(anyhow!(
+            "ModelScope file listing returned HTTP {} for {repo}",
+            files_resp.status()
+        ));
+    }
+    let files_json: serde_json::Value = files_resp
+        .json()
+        .await
+        .context("invalid JSON from ModelScope file listing")?;
+    let mut files = Vec::new();
+    if let Some(arr) = files_json
+        .get("Data")
+        .and_then(|d| d.get("Files"))
+        .and_then(|v| v.as_array())
+    {
+        for item in arr {
+            let item_type = item.get("Type").and_then(|v| v.as_str()).unwrap_or("blob");
+            if item_type != "blob" {
+                continue;
+            }
+            let Some(path) = item
+                .get("Path")
+                .or_else(|| item.get("Name"))
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            let size_bytes = item.get("Size").and_then(|v| v.as_u64());
+            let sha256 = item
+                .get("Sha256")
+                .and_then(|v| v.as_str())
+                .filter(|h| is_valid_sha256_hex(h))
+                .map(|h| h.to_ascii_lowercase());
+            files.push(RawRemoteFile {
+                rfilename: path.to_string(),
+                size_bytes,
+                sha256,
+            });
+        }
+    }
+
+    Ok(FetchedRepoMetadata {
+        source: "modelscope".to_string(),
+        revision: resolved_rev,
+        license,
+        gated: false,
+        has_auto_map: false,
+        files,
+    })
+}
+
+async fn fetch_url_head_metadata(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<FetchedRepoMetadata> {
+    let head_resp = client
+        .head(url)
+        .send()
+        .await
+        .with_context(|| format!("HEAD request failed for {url}"))?;
+
+    let (status, headers) = if head_resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+        // Fallback: read at most 1 byte via Range header so we NEVER download weights during preview.
+        let r = client
+            .get(url)
+            .header(reqwest::header::RANGE, "bytes=0-0")
+            .send()
+            .await
+            .with_context(|| format!("Range probe failed for {url}"))?;
+        (r.status(), r.headers().clone())
+    } else {
+        (head_resp.status(), head_resp.headers().clone())
+    };
+
+    if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(anyhow!("URL preview returned HTTP {status} for {url}"));
+    }
+
+    let size_bytes = headers
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|cr| cr.rsplit('/').next())
+        .and_then(|n| n.trim().parse::<u64>().ok())
+        .or_else(|| {
+            headers
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|n| n.trim().parse::<u64>().ok())
+        });
+
+    let sha256 = headers
+        .get("x-linked-etag")
+        .or_else(|| headers.get(reqwest::header::ETAG))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.trim()
+                .trim_matches('"')
+                .trim_start_matches("W/")
+                .trim_matches('"')
+        })
+        .filter(|h| is_valid_sha256_hex(h))
+        .map(|h| h.to_ascii_lowercase());
+
+    let fname = headers
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_disposition_filename)
+        .filter(|n| validate_relative_rfilename(n).is_ok())
+        .unwrap_or_else(|| filename_from_url(url));
+
+    Ok(FetchedRepoMetadata {
+        source: "url".to_string(),
+        revision: "direct".to_string(),
+        license: None,
+        gated: false,
+        has_auto_map: false,
+        files: vec![RawRemoteFile {
+            rfilename: fname,
+            size_bytes,
+            sha256,
+        }],
+    })
+}
+
+fn parse_content_disposition_filename(header: &str) -> Option<String> {
+    for part in header.split(';') {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed.strip_prefix("filename=") {
+            let cleaned = rest.trim().trim_matches('"');
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Perform a strictly read-only download preview (metadata inspection only — NEVER downloads weights).
+pub async fn preview_download(
+    req: &DownloadPreviewRequest,
+    cfg: &MiraConfig,
+) -> Result<DownloadPreviewResponse> {
+    let preview_cfg = PreviewConfig::from_mira_config(cfg);
+    preview_download_with_config(req, cfg, &preview_cfg).await
+}
+
+pub async fn preview_download_with_config(
+    req: &DownloadPreviewRequest,
+    cfg: &MiraConfig,
+    preview_cfg: &PreviewConfig,
+) -> Result<DownloadPreviewResponse> {
+    let node = normalize_catalog_node_for_config(&req.node, cfg)?;
+    let repo_or_url =
+        validate_repo_or_url_for_config(&req.repo_or_url, preview_cfg.allow_http_urls)?;
+    let source_hint = normalize_source_hint(req.source.as_deref(), &repo_or_url)?;
+    let revision = match req
+        .revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(rev) => Some(validate_revision(rev)?),
+        None => None,
+    };
+
+    let client = preview_cfg.build_http_client()?;
+    let fetched = match source_hint {
+        "url" => fetch_url_head_metadata(&client, &repo_or_url).await?,
+        "hf" => {
+            let repo = strip_repo_prefix(&repo_or_url);
+            fetch_hf_metadata(&client, preview_cfg, repo, revision.as_deref()).await?
+        }
+        "modelscope" => {
+            let repo = strip_repo_prefix(&repo_or_url);
+            fetch_modelscope_metadata(&client, preview_cfg, repo, revision.as_deref()).await?
+        }
+        _ => {
+            let repo = strip_repo_prefix(&repo_or_url);
+            match fetch_hf_metadata(&client, preview_cfg, repo, revision.as_deref()).await {
+                Ok(meta) => meta,
+                Err(hf_err) => fetch_modelscope_metadata(&client, preview_cfg, repo, revision.as_deref())
+                    .await
+                    .map_err(|ms_err| {
+                        anyhow!(
+                            "failed to inspect '{repo}' on both HuggingFace ({hf_err}) and ModelScope ({ms_err})"
+                        )
+                    })?,
+            }
+        }
+    };
+
+    let (target_dir_str, local_dir_opt, disk_free_bytes) = if node == "mac_local" {
+        let models_root = expand_tilde(&cfg.llm.models_root);
+        let td = resolve_mac_target_dir(&models_root, &repo_or_url, None)?;
+        let free = disk_free_bytes_for_path(&td);
+        (td.to_string_lossy().into_owned(), Some(td), free)
+    } else if let Some(node_cfg) = cfg.nodes.get(&node) {
+        let cache_dir = node_cfg
+            .model_cache_dir
+            .clone()
+            .unwrap_or_else(|| "~/.cache/mira/models".to_string());
+        let subdir = strip_repo_prefix(&repo_or_url);
+        (
+            format!("{}/{}", cache_dir.trim_end_matches('/'), subdir),
+            None,
+            None,
+        )
+    } else {
+        (
+            format!("~/.cache/mira/models/{}", strip_repo_prefix(&repo_or_url)),
+            None,
+            None,
+        )
+    };
+
+    let (files, recommended_files, custom_code_files, estimated_total_bytes) =
+        tokio::task::spawn_blocking(move || {
+            finalize_preview_files(fetched.files, local_dir_opt.as_deref())
+        })
+        .await
+        .context("preview file analysis task failed")?;
+
+    let requires_custom_code = fetched.has_auto_map || !custom_code_files.is_empty();
+
+    Ok(DownloadPreviewResponse {
+        ok: true,
+        source: fetched.source,
+        repo_or_url,
+        revision: fetched.revision,
+        node,
+        target_dir: target_dir_str,
+        disk_free_bytes,
+        estimated_total_bytes,
+        license: fetched.license,
+        gated: fetched.gated,
+        requires_custom_code,
+        custom_code_files,
+        recommended_files,
+        files,
+    })
+}
+
+// ============================================================================
+// Rayburst / aria2 JSON-RPC Client (Zero Secret Leakage)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct Aria2TaskStatus {
+    pub gid: String,
+    pub status: String, // active | waiting | paused | complete | error | removed
+    pub total_length: u64,
+    pub completed_length: u64,
+    pub download_speed: u64,
+    pub error_message: Option<String>,
+    pub file_paths: Vec<String>,
+}
+
+pub struct RayburstClient {
+    cfg: RayburstConfig,
+    client: reqwest::Client,
+}
+
+impl RayburstClient {
+    pub fn new(cfg: RayburstConfig) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(cfg.probe_timeout)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .context("failed to build Rayburst RPC client")?;
+        Ok(Self { cfg, client })
+    }
+
+    fn token_param(&self) -> Option<serde_json::Value> {
+        self.cfg
+            .secret
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .map(|s| serde_json::Value::String(format!("token:{}", s.expose())))
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        mut args: Vec<serde_json::Value>,
+        timeout: Option<Duration>,
+    ) -> Result<serde_json::Value> {
+        let mut params = Vec::with_capacity(args.len() + 1);
+        if let Some(tok) = self.token_param() {
+            params.push(tok);
+        }
+        params.append(&mut args);
+
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": format!("mira-{}", &Uuid::new_v4().to_string()[..8]),
+            "method": method,
+            "params": params,
+        });
+        let mut req = self.client.post(&self.cfg.rpc_url).json(&body);
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        let resp = req.send().await.map_err(|e| {
+            anyhow!(
+                "Rayburst RPC {} failed: {}",
+                method,
+                sanitize_secret_text(&e.to_string(), self.cfg.secret.as_ref())
+            )
+        })?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "Rayburst RPC {} returned HTTP {}",
+                method,
+                resp.status()
+            ));
+        }
+        let val: serde_json::Value = resp.json().await.map_err(|e| {
+            anyhow!(
+                "Rayburst RPC {} invalid JSON: {}",
+                method,
+                sanitize_secret_text(&e.to_string(), self.cfg.secret.as_ref())
+            )
+        })?;
+        if let Some(err) = val.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown RPC error");
+            return Err(anyhow!(
+                "Rayburst RPC {} error: {}",
+                method,
+                sanitize_secret_text(msg, self.cfg.secret.as_ref())
+            ));
+        }
+        val.get("result")
+            .cloned()
+            .ok_or_else(|| anyhow!("Rayburst RPC {method} missing result field"))
+    }
+
+    pub async fn probe_version(&self) -> Result<String> {
+        let res = self
+            .call("aria2.getVersion", Vec::new(), Some(self.cfg.probe_timeout))
+            .await?;
+        let ver = res
+            .get("version")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("Rayburst RPC getVersion missing version"))?;
+        Ok(ver.to_string())
+    }
+
+    pub async fn add_uri(&self, urls: &[String], dir: &Path, out: &str) -> Result<String> {
+        let opts = serde_json::json!({
+            "dir": dir.to_string_lossy(),
+            "out": out,
+            "continue": "true",
+            "allow-overwrite": "false",
+            "auto-file-renaming": "false",
+            "split": "16",
+            "max-connection-per-server": "16",
+        });
+        let res = self
+            .call("aria2.addUri", vec![serde_json::json!(urls), opts], None)
+            .await?;
+        res.as_str()
+            .map(ToString::to_string)
+            .ok_or_else(|| anyhow!("Rayburst addUri did not return a GID string"))
+    }
+
+    fn parse_task_status(val: &serde_json::Value) -> Aria2TaskStatus {
+        let parse_u64 = |key: &str| {
+            val.get(key)
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                })
+                .unwrap_or(0)
+        };
+        let file_paths = val
+            .get("files")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|f| {
+                        f.get("path")
+                            .and_then(|p| p.as_str())
+                            .map(ToString::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Aria2TaskStatus {
+            gid: val
+                .get("gid")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            status: val
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string(),
+            total_length: parse_u64("totalLength"),
+            completed_length: parse_u64("completedLength"),
+            download_speed: parse_u64("downloadSpeed"),
+            error_message: val
+                .get("errorMessage")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            file_paths,
+        }
+    }
+
+    pub async fn tell_status(&self, gid: &str) -> Result<Aria2TaskStatus> {
+        let keys = serde_json::json!([
+            "gid",
+            "status",
+            "totalLength",
+            "completedLength",
+            "downloadSpeed",
+            "errorCode",
+            "errorMessage",
+            "files"
+        ]);
+        let res = self
+            .call("aria2.tellStatus", vec![serde_json::json!(gid), keys], None)
+            .await?;
+        Ok(Self::parse_task_status(&res))
+    }
+
+    pub async fn has_active_or_waiting_task_for_path(&self, dest: &Path) -> Result<bool> {
+        let target = dest.to_string_lossy();
+        for (method, extra_args) in [
+            ("aria2.tellActive", vec![]),
+            (
+                "aria2.tellWaiting",
+                vec![serde_json::json!(0), serde_json::json!(200)],
+            ),
+        ] {
+            let res = self.call(method, extra_args, None).await?;
+            if let Some(arr) = res.as_array() {
+                for item in arr {
+                    let st = Self::parse_task_status(item);
+                    if st.file_paths.iter().any(|p| p == target.as_ref()) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub async fn pause(&self, gid: &str) -> Result<()> {
+        if self
+            .call("aria2.pause", vec![serde_json::json!(gid)], None)
+            .await
+            .is_err()
+        {
+            let _ = self
+                .call("aria2.forcePause", vec![serde_json::json!(gid)], None)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn unpause(&self, gid: &str) -> Result<()> {
+        let _ = self
+            .call("aria2.unpause", vec![serde_json::json!(gid)], None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn force_remove(&self, gid: &str) -> Result<()> {
+        let _ = self
+            .call("aria2.forceRemove", vec![serde_json::json!(gid)], None)
+            .await?;
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Unified Download Execution Engine (Mac Local + Remote SSH/WSL)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct PlannedDownloadFile {
+    rfilename: String,
+    dest_path: PathBuf,
+    urls: Vec<String>,
+    expected_size: Option<u64>,
+    expected_sha256: Option<String>,
+}
+
+fn build_file_urls(
+    source: &str,
+    repo_or_url: &str,
+    revision: &str,
+    rfilename: &str,
+    preview_cfg: &PreviewConfig,
+) -> Vec<String> {
+    if source == "url" {
+        return vec![repo_or_url.to_string()];
+    }
+    let repo = strip_repo_prefix(repo_or_url);
+    if source == "modelscope" {
+        let base = preview_cfg.modelscope_base.trim_end_matches('/');
+        return vec![format!(
+            "{base}/models/{repo}/resolve/{revision}/{rfilename}"
+        )];
+    }
+    // HuggingFace: provide configured endpoints (primary + mirror) so aria2/HTTP can use them
+    preview_cfg
+        .hf_endpoints
+        .iter()
+        .map(|ep| {
+            format!(
+                "{}/{repo}/resolve/{revision}/{rfilename}",
+                ep.trim_end_matches('/')
+            )
+        })
+        .collect()
+}
+
+/// Start a unified download across `mac_local` or remote SSH/WSL nodes.
+/// Requires `req.confirm == true`. Enforces idempotent reuse on `mac_local` before spawning any job.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_unified_download(
+    req: DownloadExecuteRequest,
+    cfg: MiraConfig,
+    catalog: Arc<CatalogStore>,
+    arbiter: Arc<Arbiter>,
+    wsl: Arc<WslRunner>,
+    jobs: Arc<JobRegistry>,
+    ledger: Arc<Ledger>,
+) -> Result<DownloadExecuteResponse> {
+    let runtime = DownloadRuntimeConfig::from_mira_config(&cfg);
+    start_unified_download_with_runtime(req, cfg, runtime, catalog, arbiter, wsl, jobs, ledger)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn start_unified_download_with_runtime(
+    req: DownloadExecuteRequest,
+    cfg: MiraConfig,
+    runtime: DownloadRuntimeConfig,
+    catalog: Arc<CatalogStore>,
+    arbiter: Arc<Arbiter>,
+    wsl: Arc<WslRunner>,
+    jobs: Arc<JobRegistry>,
+    ledger: Arc<Ledger>,
+) -> Result<DownloadExecuteResponse> {
+    if !req.confirm {
+        return Err(anyhow!(
+            "explicit confirmation required (set confirm=true after reviewing download preview)"
+        ));
+    }
+
+    let node = normalize_catalog_node_for_config(&req.node, &cfg)?;
+    let repo_or_url = validate_repo_or_url_for_config(&req.repo_or_url, runtime.allow_http_urls)?;
+    let modality = match req
+        .modality
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(m) => normalize_catalog_modality(m)?.to_string(),
+        None => infer_modality_from_name(&repo_or_url).to_string(),
+    };
+    let explicit_revision = match req
+        .revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(r) => Some(validate_revision(r)?),
+        None => None,
+    };
+
+    let resolved_kind = cfg
+        .nodes
+        .get(&node)
+        .and_then(|n| crate::nodes::canonical_node_kind(&n.kind));
+
+    if node == "external" || resolved_kind == Some(crate::nodes::KIND_OPENAI_PROVIDER) {
+        return Err(anyhow!(
+            "external OpenAI-compatible providers cannot be downloaded; register via POST /api/catalog/add"
+        ));
+    }
+
+    if node == "colab" || resolved_kind == Some(crate::nodes::KIND_COLAB_GATE) {
+        return Err(anyhow!(
+            "Colab Drive models use POST /api/colab/prepare for explicit 0-CU Drive sync"
+        ));
+    }
+
+    if node == "mac_local" {
+        return start_mac_local_download(
+            req,
+            repo_or_url,
+            modality,
+            explicit_revision,
+            cfg,
+            runtime,
+            catalog,
+            arbiter,
+            jobs,
+            ledger,
+        )
+        .await;
+    }
+
+    // Remote SSH / WSL CUDA node
+    if node == "wsl_cuda" || resolved_kind == Some(crate::nodes::KIND_REMOTE_SSH) {
+        return start_remote_ssh_download(
+            req,
+            node,
+            repo_or_url,
+            modality,
+            explicit_revision,
+            cfg,
+            catalog,
+            wsl,
+            jobs,
+            ledger,
+        )
+        .await;
+    }
+
+    Err(anyhow!("unsupported download target node '{node}'"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_mac_local_download(
+    req: DownloadExecuteRequest,
+    repo_or_url: String,
+    modality: String,
+    explicit_revision: Option<String>,
+    cfg: MiraConfig,
+    runtime: DownloadRuntimeConfig,
+    catalog: Arc<CatalogStore>,
+    arbiter: Arc<Arbiter>,
+    jobs: Arc<JobRegistry>,
+    ledger: Arc<Ledger>,
+) -> Result<DownloadExecuteResponse> {
+    let models_root = expand_tilde(&cfg.llm.models_root);
+    let target_dir =
+        resolve_mac_target_dir(&models_root, &repo_or_url, req.target_subdir.as_deref())?;
+    let target_dir_str = target_dir.to_string_lossy().into_owned();
+
+    // Run read-only preview to resolve source, revision, sizes, and SHA256 hashes
+    let preview_req = DownloadPreviewRequest {
+        source: req.source.clone(),
+        repo_or_url: repo_or_url.clone(),
+        node: "mac_local".to_string(),
+        revision: explicit_revision.clone(),
+        modality: Some(modality.clone()),
+    };
+    let preview = preview_download_with_config(&preview_req, &cfg, &runtime.preview).await?;
+    let effective_source = preview.source.clone();
+    let effective_revision = explicit_revision.unwrap_or_else(|| preview.revision.clone());
+
+    let selected_names: Vec<String> = match req.files.as_ref().filter(|v| !v.is_empty()) {
+        Some(list) => {
+            let mut seen = HashSet::new();
+            let mut cleaned = Vec::with_capacity(list.len());
+            for item in list {
+                let rel = validate_relative_rfilename(item)?;
+                if seen.insert(rel.clone()) {
+                    cleaned.push(rel);
+                }
+            }
+            cleaned
+        }
+        None => {
+            if preview.recommended_files.is_empty() {
+                return Err(anyhow!(
+                    "preview found no downloadable files for '{repo_or_url}'"
+                ));
+            }
+            preview.recommended_files.clone()
+        }
+    };
+
+    let preview_map: BTreeMap<String, &DownloadPreviewFile> = preview
+        .files
+        .iter()
+        .map(|f| (f.rfilename.clone(), f))
+        .collect();
+
+    let mut planned: Vec<PlannedDownloadFile> = Vec::with_capacity(selected_names.len());
+    for rfilename in &selected_names {
+        let meta = preview_map.get(rfilename);
+        let urls = build_file_urls(
+            &effective_source,
+            &repo_or_url,
+            &effective_revision,
+            rfilename,
+            &runtime.preview,
+        );
+        planned.push(PlannedDownloadFile {
+            rfilename: rfilename.clone(),
+            dest_path: target_dir.join(rfilename),
+            urls,
+            expected_size: meta.and_then(|m| m.size_bytes),
+            expected_sha256: meta.and_then(|m| m.sha256.clone()),
+        });
+    }
+
+    // Idempotent pre-check on disk (SEEK_HOLE + expected size + SHA256 when available)
+    let planned_for_check = planned.clone();
+    let (reused_files, pending_files, reused_bytes): (Vec<String>, Vec<PlannedDownloadFile>, u64) =
+        tokio::task::spawn_blocking(move || {
+            let mut reused = Vec::new();
+            let mut pending = Vec::new();
+            let mut reused_bytes = 0u64;
+            for item in planned_for_check {
+                if verify_file_complete(
+                    &item.dest_path,
+                    item.expected_size,
+                    item.expected_sha256.as_deref(),
+                    false,
+                )
+                .is_ok()
+                {
+                    reused_bytes = reused_bytes.saturating_add(
+                        item.expected_size
+                            .or_else(|| fs::metadata(&item.dest_path).ok().map(|m| m.len()))
+                            .unwrap_or(0),
+                    );
+                    reused.push(item.rfilename);
+                } else {
+                    pending.push(item);
+                }
+            }
+            (reused, pending, reused_bytes)
+        })
+        .await
+        .context("idempotent verification task failed")?;
+
+    if pending_files.is_empty() {
+        register_completed_mac_download(
+            &catalog,
+            &arbiter,
+            &repo_or_url,
+            req.name.as_deref(),
+            &modality,
+            &target_dir,
+        )
+        .await;
+        return Ok(DownloadExecuteResponse {
+            ok: true,
+            already_installed: true,
+            target_dir: target_dir_str,
+            files_reused: reused_files,
+            job_id: None,
+            backend: Some("reused".to_string()),
+            message: Some(
+                "All requested files are already complete and verified on disk".to_string(),
+            ),
+        });
+    }
+
+    // Create tracked pausable download job & save sanitized retry payload
+    let job_id = format!("dl-{}", &Uuid::new_v4().to_string()[..8]);
+    let mut cancel_rx = jobs.create_job(
+        job_id.clone(),
+        "download".to_string(),
+        "mac_local".to_string(),
+        repo_or_url.clone(),
+    );
+    let mut pause_rx = jobs
+        .set_pausable(&job_id, true)
+        .expect("newly created job must exist");
+    let retry_payload = DownloadExecuteRequest {
+        node: "mac_local".to_string(),
+        repo_or_url: repo_or_url.clone(),
+        source: Some(effective_source.clone()),
+        revision: Some(effective_revision.clone()),
+        files: Some(selected_names.clone()),
+        modality: Some(modality.clone()),
+        name: req.name.clone(),
+        target_subdir: req.target_subdir.clone(),
+        confirm: true,
+    };
+    if let Ok(val) = serde_json::to_value(&retry_payload) {
+        jobs.set_retry_spec(&job_id, val);
+    }
+
+    let total_expected_bytes: u64 = reused_bytes.saturating_add(
+        pending_files
+            .iter()
+            .filter_map(|f| f.expected_size)
+            .sum::<u64>(),
+    );
+    jobs.set_download_progress(
+        &job_id,
+        DownloadProgressUpdate {
+            progress_pct: Some(if total_expected_bytes > 0 {
+                (reused_bytes as f64 / total_expected_bytes as f64) * 100.0
+            } else {
+                0.0
+            }),
+            bytes_done: Some(reused_bytes),
+            bytes_total: (total_expected_bytes > 0).then_some(total_expected_bytes),
+            speed_bps: Some(0),
+            eta_secs: None,
+            phase: Some("queued".to_string()),
+            step_info: Some(format!(
+                "preparing {} file(s) for {repo_or_url}",
+                pending_files.len()
+            )),
+        },
+    );
+
+    // Probe Rayburst RPC availability up front (fast loopback check, <=1.5s)
+    let rayburst_client = match runtime.rayburst.clone() {
+        Some(rb_cfg) => match RayburstClient::new(rb_cfg) {
+            Ok(client) => match client.probe_version().await {
+                Ok(ver) => {
+                    info!(job_id = %job_id, aria2_version = %ver, "Rayburst RPC detected for Mac download");
+                    jobs.push_log(
+                        &job_id,
+                        format!("[mira-dl] using Rayburst aria2 RPC (v{ver}) -> {target_dir_str}"),
+                    );
+                    Some(Arc::new(client))
+                }
+                Err(_) => {
+                    jobs.push_log(
+                        &job_id,
+                        format!("[mira-dl] Rayburst RPC offline; falling back to native HTTP resume -> {target_dir_str}"),
+                    );
+                    None
+                }
+            },
+            Err(_) => None,
+        },
+        None => None,
+    };
+    let backend_label = if rayburst_client.is_some() {
+        "rayburst"
+    } else {
+        "http"
+    };
+
+    let job_id_bg = job_id.clone();
+    let repo_bg = repo_or_url.clone();
+    let name_bg = req.name.clone();
+    let modality_bg = modality.clone();
+    let target_dir_bg = target_dir.clone();
+    let reused_files_out = reused_files.clone();
+
+    tokio::spawn(async move {
+        let created_at = Utc::now().to_rfc3339();
+        let started = Instant::now();
+        let mut guard = JobTaskGuard::new(
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            job_id_bg.clone(),
+            "download".to_string(),
+            "mac_local".to_string(),
+            repo_bg.clone(),
+            created_at.clone(),
+            started,
+        );
+
+        let result = run_mac_download_batch(
+            &job_id_bg,
+            &target_dir_bg,
+            pending_files,
+            reused_bytes,
+            total_expected_bytes,
+            rayburst_client,
+            &runtime,
+            &jobs,
+            &mut cancel_rx,
+            &mut pause_rx,
+        )
+        .await;
+
+        let (status, artifacts, error) = match result {
+            Ok(BatchOutcome::Completed(paths)) => {
+                register_completed_mac_download(
+                    &catalog,
+                    &arbiter,
+                    &repo_bg,
+                    name_bg.as_deref(),
+                    &modality_bg,
+                    &target_dir_bg,
+                )
+                .await;
+                ("succeeded".to_string(), paths, None)
+            }
+            Ok(BatchOutcome::Cancelled) => (
+                "cancelled".to_string(),
+                Vec::new(),
+                Some("cancelled by user".to_string()),
+            ),
+            Err(err) => ("failed".to_string(), Vec::new(), Some(err.to_string())),
+        };
+
+        if let Err(commit_err) = ledger
+            .record_job_commit(JobRecord {
+                id: job_id_bg.clone(),
+                modality: "download".to_string(),
+                node: "mac_local".to_string(),
+                model: repo_bg,
+                status: status.clone(),
+                created_at,
+                finished_at: Some(Utc::now().to_rfc3339()),
+                duration_ms: Some(started.elapsed().as_millis() as i64),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: None,
+                estimated_cu: None,
+                artifact_path: Some(target_dir_bg.to_string_lossy().into_owned()),
+                summary: Some(format!("mac-download-{backend_label}")),
+                error: error.clone(),
+                delivery_state: None,
+                remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
+            })
+            .await
+        {
+            warn!(job_id = %job_id_bg, %commit_err, "failed to commit Mac unified download job record");
+        }
+        jobs.finish_job_with_cleanup(&job_id_bg, &status, artifacts, error, true);
+        guard.disarm();
+    });
+
+    Ok(DownloadExecuteResponse {
+        ok: true,
+        already_installed: false,
+        target_dir: target_dir_str,
+        files_reused: reused_files_out,
+        job_id: Some(job_id),
+        backend: Some(backend_label.to_string()),
+        message: Some(format!("Started Mac local download via {backend_label}")),
+    })
+}
+
+enum BatchOutcome {
+    Completed(Vec<String>),
+    Cancelled,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_mac_download_batch(
+    job_id: &str,
+    target_dir: &Path,
+    pending_files: Vec<PlannedDownloadFile>,
+    reused_bytes: u64,
+    mut total_expected_bytes: u64,
+    rayburst: Option<Arc<RayburstClient>>,
+    runtime: &DownloadRuntimeConfig,
+    jobs: &Arc<JobRegistry>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    pause_rx: &mut watch::Receiver<bool>,
+) -> Result<BatchOutcome> {
+    fs::create_dir_all(target_dir)
+        .with_context(|| format!("failed to create target directory {}", target_dir.display()))?;
+
+    let mut completed_prior_bytes = reused_bytes;
+    let mut completed_paths: Vec<String> = Vec::with_capacity(pending_files.len());
+    let total_files = pending_files.len();
+
+    for (idx, file) in pending_files.into_iter().enumerate() {
+        if *cancel_rx.borrow() {
+            return Ok(BatchOutcome::Cancelled);
+        }
+        if let Some(parent) = file.dest_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create subdirectory {}", parent.display()))?;
+        }
+
+        jobs.push_log(
+            job_id,
+            format!(
+                "[mira-dl] ({}/{}) downloading {}",
+                idx + 1,
+                total_files,
+                file.rfilename
+            ),
+        );
+
+        let file_outcome = if let Some(ref rb) = rayburst {
+            download_file_via_rayburst(
+                job_id,
+                rb,
+                &file,
+                completed_prior_bytes,
+                &mut total_expected_bytes,
+                jobs,
+                cancel_rx,
+                pause_rx,
+            )
+            .await
+        } else {
+            download_file_via_http(
+                job_id,
+                &file,
+                completed_prior_bytes,
+                &mut total_expected_bytes,
+                runtime,
+                jobs,
+                cancel_rx,
+                pause_rx,
+            )
+            .await
+        }?;
+
+        match file_outcome {
+            FileTransferOutcome::Cancelled => return Ok(BatchOutcome::Cancelled),
+            FileTransferOutcome::Finished(actual_bytes) => {
+                // Phase: verifying (SEEK_HOLE + expected size + SHA256 when provided)
+                jobs.set_download_progress(
+                    job_id,
+                    DownloadProgressUpdate {
+                        bytes_done: Some(completed_prior_bytes.saturating_add(actual_bytes)),
+                        bytes_total: (total_expected_bytes > 0).then_some(total_expected_bytes),
+                        speed_bps: Some(0),
+                        eta_secs: Some(0),
+                        phase: Some("verifying".to_string()),
+                        step_info: Some(format!("verifying {}", file.rfilename)),
+                        progress_pct: None,
+                    },
+                );
+                let dest_verify = file.dest_path.clone();
+                let exp_size = file.expected_size;
+                let exp_sha = file.expected_sha256.clone();
+                let verify_res = tokio::task::spawn_blocking(move || {
+                    verify_file_complete(&dest_verify, exp_size, exp_sha.as_deref(), false)
+                })
+                .await
+                .context("file verification task panicked")?;
+                if let Err(reason) = verify_res {
+                    return Err(anyhow!(
+                        "integrity verification failed for '{}': {reason}",
+                        file.rfilename
+                    ));
+                }
+                completed_prior_bytes = completed_prior_bytes.saturating_add(actual_bytes);
+                completed_paths.push(file.dest_path.to_string_lossy().into_owned());
+                jobs.push_log(job_id, format!("[mira-dl] verified {}", file.rfilename));
+            }
+        }
+    }
+
+    Ok(BatchOutcome::Completed(completed_paths))
+}
+
+enum FileTransferOutcome {
+    Finished(u64),
+    Cancelled,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_file_via_rayburst(
+    job_id: &str,
+    rb: &Arc<RayburstClient>,
+    file: &PlannedDownloadFile,
+    completed_prior_bytes: u64,
+    total_expected_bytes: &mut u64,
+    jobs: &Arc<JobRegistry>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    pause_rx: &mut watch::Receiver<bool>,
+) -> Result<FileTransferOutcome> {
+    let dir = file
+        .dest_path
+        .parent()
+        .ok_or_else(|| anyhow!("missing parent dir for {}", file.rfilename))?;
+    let out_name = file
+        .dest_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow!("invalid output filename for {}", file.rfilename))?;
+
+    let gid = rb.add_uri(&file.urls, dir, out_name).await?;
+    jobs.push_log(
+        job_id,
+        format!("[mira-dl] Rayburst queued gid={gid} -> {out_name}"),
+    );
+
+    // Apply initial pause state if user paused before enqueue completed
+    if *pause_rx.borrow() {
+        let _ = rb.pause(&gid).await;
+    }
+
+    let poll_interval = rb.cfg.poll_interval;
+    loop {
+        if *cancel_rx.borrow() {
+            let _ = rb.force_remove(&gid).await;
+            return Ok(FileTransferOutcome::Cancelled);
+        }
+
+        match rb.tell_status(&gid).await {
+            Ok(st) => {
+                let file_total = st.total_length.max(file.expected_size.unwrap_or(0));
+                if *total_expected_bytes < completed_prior_bytes.saturating_add(file_total) {
+                    *total_expected_bytes = completed_prior_bytes.saturating_add(file_total);
+                }
+                let agg_done = completed_prior_bytes.saturating_add(st.completed_length);
+                let remaining = total_expected_bytes.saturating_sub(agg_done);
+                let eta_secs = (st.download_speed > 0).then(|| remaining / st.download_speed);
+                let phase = if st.status == "paused" {
+                    "paused"
+                } else {
+                    "downloading"
+                };
+
+                jobs.set_download_progress(
+                    job_id,
+                    DownloadProgressUpdate {
+                        bytes_done: Some(agg_done),
+                        bytes_total: (*total_expected_bytes > 0).then_some(*total_expected_bytes),
+                        speed_bps: Some(st.download_speed),
+                        eta_secs,
+                        phase: Some(phase.to_string()),
+                        step_info: Some(format!("{} ({})", file.rfilename, st.status)),
+                        progress_pct: None,
+                    },
+                );
+
+                match st.status.as_str() {
+                    "complete" => {
+                        let actual_size = fs::metadata(&file.dest_path)
+                            .map(|m| m.len())
+                            .unwrap_or(st.completed_length);
+                        return Ok(FileTransferOutcome::Finished(actual_size));
+                    }
+                    "error" => {
+                        let msg = st
+                            .error_message
+                            .unwrap_or_else(|| "Rayburst download failed".to_string());
+                        return Err(anyhow!(
+                            "Rayburst error for '{}': {}",
+                            file.rfilename,
+                            sanitize_secret_text(&msg, rb.cfg.secret.as_ref())
+                        ));
+                    }
+                    "removed" => {
+                        if *cancel_rx.borrow() {
+                            return Ok(FileTransferOutcome::Cancelled);
+                        }
+                        return Err(anyhow!(
+                            "Rayburst task for '{}' was removed externally",
+                            file.rfilename
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.to_ascii_lowercase().contains("not found") {
+                    // Rayburst may auto-purge completed tasks; ONLY accept if no active/waiting task targets dest AND file passes strict proof!
+                    let still_active = rb
+                        .has_active_or_waiting_task_for_path(&file.dest_path)
+                        .await
+                        .unwrap_or(true);
+                    if !still_active && file.dest_path.is_file() {
+                        let actual_size =
+                            fs::metadata(&file.dest_path).map(|m| m.len()).unwrap_or(0);
+                        return Ok(FileTransferOutcome::Finished(actual_size));
+                    }
+                }
+                return Err(err);
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(poll_interval) => {}
+            res = cancel_rx.changed() => {
+                if res.is_ok() && *cancel_rx.borrow() {
+                    let _ = rb.force_remove(&gid).await;
+                    return Ok(FileTransferOutcome::Cancelled);
+                }
+            }
+            res = pause_rx.changed() => {
+                if res.is_ok() {
+                    if *pause_rx.borrow() {
+                        let _ = rb.pause(&gid).await;
+                    } else {
+                        let _ = rb.unpause(&gid).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_file_via_http(
+    job_id: &str,
+    file: &PlannedDownloadFile,
+    completed_prior_bytes: u64,
+    total_expected_bytes: &mut u64,
+    runtime: &DownloadRuntimeConfig,
+    jobs: &Arc<JobRegistry>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    pause_rx: &mut watch::Receiver<bool>,
+) -> Result<FileTransferOutcome> {
+    let mut b = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(15));
+    if runtime.no_proxy_downloads || runtime.preview.no_proxy {
+        b = b.no_proxy();
+    }
+    let client = b
+        .build()
+        .context("failed to build native HTTP download client")?;
+
+    let part_path = PathBuf::from(format!("{}.part", file.dest_path.to_string_lossy()));
+
+    // Wait if paused before starting
+    loop {
+        if *cancel_rx.borrow() {
+            return Ok(FileTransferOutcome::Cancelled);
+        }
+        if !*pause_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = pause_rx.changed() => {}
+            _ = cancel_rx.changed() => {}
+        }
+    }
+
+    let mut url_idx = 0usize;
+    loop {
+        if *cancel_rx.borrow() {
+            return Ok(FileTransferOutcome::Cancelled);
+        }
+        if *pause_rx.borrow() {
+            tokio::select! {
+                _ = pause_rx.changed() => {}
+                _ = cancel_rx.changed() => {}
+            }
+            continue;
+        }
+
+        let current_url = file
+            .urls
+            .get(url_idx)
+            .ok_or_else(|| anyhow!("all download URLs failed for '{}'", file.rfilename))?;
+
+        let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        if let Some(exp) = file.expected_size
+            && existing_len == exp
+            && exp > 0
+        {
+            fs::rename(&part_path, &file.dest_path).with_context(|| {
+                format!(
+                    "failed to move completed partial file {} -> {}",
+                    part_path.display(),
+                    file.dest_path.display()
+                )
+            })?;
+            return Ok(FileTransferOutcome::Finished(existing_len));
+        }
+
+        let mut req = client.get(current_url);
+        if let Some(ref tok) = runtime.preview.hf_token {
+            req = req.bearer_auth(tok.expose());
+        }
+        if existing_len > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
+        }
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(err) => {
+                if url_idx + 1 < file.urls.len() {
+                    url_idx += 1;
+                    continue;
+                }
+                return Err(anyhow!(
+                    "HTTP request failed for '{}': {err}",
+                    file.rfilename
+                ));
+            }
+        };
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            if let Some(exp) = file.expected_size
+                && existing_len == exp
+            {
+                fs::rename(&part_path, &file.dest_path)?;
+                return Ok(FileTransferOutcome::Finished(existing_len));
+            }
+            // Stale oversized .part file: restart cleanly from byte 0
+            let _ = fs::remove_file(&part_path);
+            continue;
+        }
+        if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+            if url_idx + 1 < file.urls.len() {
+                url_idx += 1;
+                continue;
+            }
+            return Err(anyhow!(
+                "HTTP download for '{}' returned status {status}",
+                file.rfilename
+            ));
+        }
+
+        let is_partial = status == reqwest::StatusCode::PARTIAL_CONTENT;
+        let start_offset = if is_partial { existing_len } else { 0 };
+        let resp_total = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|cr| cr.rsplit('/').next())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| {
+                resp.content_length()
+                    .map(|cl| start_offset.saturating_add(cl))
+            })
+            .or(file.expected_size)
+            .unwrap_or(0);
+
+        if *total_expected_bytes < completed_prior_bytes.saturating_add(resp_total) {
+            *total_expected_bytes = completed_prior_bytes.saturating_add(resp_total);
+        }
+
+        let mut out_file = if is_partial {
+            let mut f = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&part_path)
+                .await
+                .with_context(|| format!("failed to open {} for resume", part_path.display()))?;
+            f.flush().await?;
+            f
+        } else {
+            tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_path)
+                .await
+                .with_context(|| format!("failed to create {}", part_path.display()))?
+        };
+
+        let mut written = start_offset;
+        let mut window_bytes: u64 = 0;
+        let mut window_start = Instant::now();
+        let mut stream = resp.bytes_stream();
+        let mut paused_mid_stream = false;
+
+        loop {
+            tokio::select! {
+                chunk_opt = stream.next() => {
+                    match chunk_opt {
+                        Some(Ok(chunk)) => {
+                            out_file.write_all(&chunk).await.with_context(|| {
+                                format!("write failed for {}", part_path.display())
+                            })?;
+                            let n = chunk.len() as u64;
+                            written = written.saturating_add(n);
+                            window_bytes = window_bytes.saturating_add(n);
+                            let elapsed = window_start.elapsed();
+                            if elapsed >= Duration::from_millis(200) || (resp_total > 0 && written >= resp_total) {
+                                let secs = elapsed.as_secs_f64().max(0.001);
+                                let speed_bps = (window_bytes as f64 / secs) as u64;
+                                let agg_done = completed_prior_bytes.saturating_add(written);
+                                let rem = total_expected_bytes.saturating_sub(agg_done);
+                                let eta = (speed_bps > 0).then(|| rem / speed_bps);
+                                jobs.set_download_progress(
+                                    job_id,
+                                    DownloadProgressUpdate {
+                                        bytes_done: Some(agg_done),
+                                        bytes_total: (*total_expected_bytes > 0).then_some(*total_expected_bytes),
+                                        speed_bps: Some(speed_bps),
+                                        eta_secs: eta,
+                                        phase: Some("downloading".to_string()),
+                                        step_info: Some(format!("downloading {}", file.rfilename)),
+                                        progress_pct: None,
+                                    },
+                                );
+                                window_bytes = 0;
+                                window_start = Instant::now();
+                            }
+                        }
+                        Some(Err(err)) => {
+                            let _ = out_file.flush().await;
+                            return Err(anyhow!("stream error while downloading '{}': {err}", file.rfilename));
+                        }
+                        None => {
+                            out_file.flush().await?;
+                            out_file.sync_all().await?;
+                            break;
+                        }
+                    }
+                }
+                res = cancel_rx.changed() => {
+                    if res.is_ok() && *cancel_rx.borrow() {
+                        let _ = out_file.flush().await;
+                        return Ok(FileTransferOutcome::Cancelled);
+                    }
+                }
+                res = pause_rx.changed() => {
+                    if res.is_ok() && *pause_rx.borrow() {
+                        let _ = out_file.flush().await;
+                        paused_mid_stream = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if paused_mid_stream {
+            // Stream closed cleanly with partial bytes preserved on disk; outer loop waits until resumed and uses Range!
+            continue;
+        }
+
+        drop(out_file);
+        fs::rename(&part_path, &file.dest_path).with_context(|| {
+            format!(
+                "failed to finalize downloaded file {} -> {}",
+                part_path.display(),
+                file.dest_path.display()
+            )
+        })?;
+        return Ok(FileTransferOutcome::Finished(written));
+    }
+}
+
+async fn register_completed_mac_download(
+    catalog: &Arc<CatalogStore>,
+    arbiter: &Arc<Arbiter>,
+    repo_or_url: &str,
+    explicit_name: Option<&str>,
+    modality: &str,
+    target_dir: &Path,
+) {
+    let target_clone = target_dir.to_path_buf();
+    let inspection = tokio::task::spawn_blocking(move || inspect_local_import_path(&target_clone))
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+
+    let id = strip_repo_prefix(repo_or_url).to_string();
+    let name = explicit_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            id.rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&id)
+                .to_string()
+        });
+    let entry = CustomModelEntry {
+        id,
+        name,
+        node: "mac_local".to_string(),
+        modality: modality.to_string(),
+        repo_or_url: repo_or_url.to_string(),
+        default_steps: None,
+        default_guidance: None,
+        added_at: Utc::now().to_rfc3339(),
+        source: Some("custom".to_string()),
+        managed_path: Some(target_dir.to_string_lossy().into_owned()),
+        endpoint_url: None,
+        format: inspection.as_ref().map(|i| i.format.clone()),
+        quantization: inspection.and_then(|i| i.quantization),
+    };
+    if let Err(err) = catalog.upsert_custom(entry) {
+        warn!(error = %err, "failed to register completed Mac download in catalog");
+    }
+    let _ = arbiter.refresh_models_async(true).await;
+}
+
+/// Route WSL / remote SSH downloads cleanly using existing node config (`ssh_host`, `model_cache_dir`, `hf_endpoint`, `uv_bin`)
+/// without reinstalling downloaders or overriding proxy.
+#[allow(clippy::too_many_arguments)]
+async fn start_remote_ssh_download(
+    req: DownloadExecuteRequest,
+    node: String,
+    repo_or_url: String,
+    modality: String,
+    explicit_revision: Option<String>,
+    cfg: MiraConfig,
+    catalog: Arc<CatalogStore>,
+    wsl: Arc<WslRunner>,
+    jobs: Arc<JobRegistry>,
+    ledger: Arc<Ledger>,
+) -> Result<DownloadExecuteResponse> {
+    let node_cfg: NodeConfig = cfg
+        .nodes
+        .get(&node)
+        .cloned()
+        .ok_or_else(|| anyhow!("remote SSH node '{node}' is not configured"))?;
+    if !node_cfg.enabled {
+        return Err(anyhow!("remote SSH node '{node}' is disabled"));
+    }
+    let cache_dir = node_cfg
+        .model_cache_dir
+        .clone()
+        .unwrap_or_else(|| "~/.cache/mira/models".to_string());
+    let target_dir = format!(
+        "{}/{}",
+        cache_dir.trim_end_matches('/'),
+        strip_repo_prefix(&repo_or_url)
+    );
+
+    let selected_files: Vec<String> = match req.files.as_ref() {
+        Some(list) if !list.is_empty() => {
+            let mut out = Vec::with_capacity(list.len());
+            for f in list {
+                out.push(validate_relative_rfilename(f)?);
+            }
+            out
+        }
+        _ => Vec::new(),
+    };
+
+    let prefixed_repo = match req.source.as_deref().map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("hf") && !repo_or_url.starts_with("hf:") => {
+            format!("hf:{repo_or_url}")
+        }
+        Some(s)
+            if s.eq_ignore_ascii_case("modelscope") && !repo_or_url.starts_with("modelscope:") =>
+        {
+            format!("modelscope:{repo_or_url}")
+        }
+        _ => repo_or_url.clone(),
+    };
+
+    // Upsert catalog registration for remote node
+    let id = strip_repo_prefix(&repo_or_url).to_string();
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| id.rsplit('/').next().unwrap_or(&id).to_string());
+    let _ = catalog.upsert_custom(CustomModelEntry {
+        id,
+        name,
+        node: node.clone(),
+        modality,
+        repo_or_url: repo_or_url.clone(),
+        default_steps: None,
+        default_guidance: None,
+        added_at: Utc::now().to_rfc3339(),
+        source: Some("custom".to_string()),
+        managed_path: None,
+        endpoint_url: None,
+        format: None,
+        quantization: None,
+    });
+
+    // When no specific file patterns or revision are specified, delegate directly to WslRunner::spawn_download_job_on_node
+    let job_id = if selected_files.is_empty() && explicit_revision.is_none() {
+        wsl.spawn_download_job_on_node(Some(&node), prefixed_repo)?
+    } else {
+        spawn_filtered_remote_ssh_download(
+            node.clone(),
+            node_cfg,
+            prefixed_repo,
+            explicit_revision,
+            selected_files,
+            wsl,
+            Arc::clone(&jobs),
+            ledger,
+        )?
+    };
+
+    if let Ok(val) = serde_json::to_value(&DownloadExecuteRequest {
+        node: node.clone(),
+        repo_or_url,
+        confirm: true,
+        ..req
+    }) {
+        jobs.set_retry_spec(&job_id, val);
+    }
+
+    Ok(DownloadExecuteResponse {
+        ok: true,
+        already_installed: false,
+        target_dir,
+        files_reused: Vec::new(),
+        job_id: Some(job_id),
+        backend: Some("remote_ssh".to_string()),
+        message: Some(format!("Started download on remote node '{node}'")),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_filtered_remote_ssh_download(
+    node_id: String,
+    node_cfg: NodeConfig,
+    repo_or_url: String,
+    revision: Option<String>,
+    allow_patterns: Vec<String>,
+    wsl: Arc<WslRunner>,
+    jobs: Arc<JobRegistry>,
+    ledger: Arc<Ledger>,
+) -> Result<String> {
+    let host = node_cfg
+        .ssh_host
+        .clone()
+        .filter(|h| !h.trim().is_empty())
+        .ok_or_else(|| anyhow!("remote node '{node_id}' missing ssh_host"))?;
+    let cache_dir = node_cfg
+        .model_cache_dir
+        .clone()
+        .unwrap_or_else(|| "~/.cache/mira/models".to_string());
+    let hf_endpoint = node_cfg
+        .hf_endpoint
+        .clone()
+        .unwrap_or_else(|| DEFAULT_HF_MIRROR.to_string());
+
+    let job_id = format!("dl-{}", &Uuid::new_v4().to_string()[..8]);
+    let mut cancel_rx = jobs.create_job(
+        job_id.clone(),
+        "download".to_string(),
+        node_id.clone(),
+        repo_or_url.clone(),
+    );
+    let job_id_bg = job_id.clone();
+
+    tokio::spawn(async move {
+        let created_at = Utc::now().to_rfc3339();
+        let started = Instant::now();
+        let mut guard = JobTaskGuard::new(
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+            job_id_bg.clone(),
+            "download".to_string(),
+            node_id.clone(),
+            repo_or_url.clone(),
+            created_at.clone(),
+            started,
+        );
+
+        jobs.set_download_progress(
+            &job_id_bg,
+            DownloadProgressUpdate {
+                progress_pct: Some(5.0),
+                phase: Some("downloading".to_string()),
+                step_info: Some(format!(
+                    "downloading {} file(s) on {node_id}",
+                    allow_patterns.len()
+                )),
+                ..Default::default()
+            },
+        );
+
+        let payload = serde_json::json!({
+            "repo": repo_or_url,
+            "cache_dir": cache_dir,
+            "hf_endpoint": hf_endpoint,
+            "revision": revision,
+            "allow_patterns": allow_patterns,
+        })
+        .to_string();
+
+        let script = r#"import json, os, sys
+from pathlib import Path
+
+req = json.loads(sys.stdin.read())
+raw = req["repo"].strip()
+root = Path(os.path.expanduser(req["cache_dir"]))
+ms_cache = root / "modelscope"
+hf_cache = root / "hf"
+ms_cache.mkdir(parents=True, exist_ok=True)
+hf_cache.mkdir(parents=True, exist_ok=True)
+os.environ["MODELSCOPE_CACHE"] = str(ms_cache)
+os.environ["HF_HOME"] = str(hf_cache)
+if req.get("hf_endpoint") and not os.environ.get("HF_ENDPOINT"):
+    os.environ["HF_ENDPOINT"] = req["hf_endpoint"]
+
+repo_id = raw.removeprefix("modelscope:").removeprefix("hf:")
+explicit_ms = raw.startswith("modelscope:")
+patterns = req.get("allow_patterns") or None
+rev = req.get("revision") or None
+
+if explicit_ms:
+    from modelscope import snapshot_download
+    kw = {"cache_dir": str(ms_cache)}
+    if rev:
+        kw["revision"] = rev
+    if patterns:
+        kw["allow_patterns"] = patterns
+    p = snapshot_download(repo_id, **kw)
+    print(f"[mira-dl] ModelScope ready -> {p}", flush=True)
+else:
+    from huggingface_hub import snapshot_download
+    kw = {"cache_dir": str(hf_cache / "hub")}
+    if rev:
+        kw["revision"] = rev
+    if patterns:
+        kw["allow_patterns"] = patterns
+    p = snapshot_download(repo_id, **kw)
+    print(f"[mira-dl] HF ready -> {p}", flush=True)
+"#;
+
+        let remote_pid = format!("/tmp/mira-dl-{job_id_bg}.pgid");
+        let uv_bin = node_cfg
+            .uv_bin
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("uv");
+        let remote_cmd = format!(
+            "UV_BIN=$(command -v {uv} 2>/dev/null || echo ''); \
+             if [ -n \"$UV_BIN\" ]; then \
+               setsid -w bash -c 'echo $$ > {remote_pid}; exec \"$@\"' _ \"$UV_BIN\" run --with huggingface_hub --with modelscope python3 -c {py}; \
+             else \
+               setsid -w bash -c 'echo $$ > {remote_pid}; exec \"$@\"' _ python3 -c {py}; \
+             fi; \
+             rc=$?; rm -f {remote_pid}; exit $rc",
+            uv = crate::wsl::shell_quote(uv_bin),
+            py = crate::wsl::shell_quote(script),
+        );
+
+        let mut cmd = tokio::process::Command::new("ssh");
+        cmd.args(crate::wsl::ssh_base_args(&host, 10));
+        cmd.arg(&remote_cmd);
+        let child_res = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn();
+
+        let mut child = match child_res {
+            Ok(c) => c,
+            Err(err) => {
+                let msg = format!("failed to launch remote SSH download: {err}");
+                jobs.finish_job_with_cleanup(&job_id_bg, "failed", Vec::new(), Some(msg), true);
+                guard.disarm();
+                return;
+            }
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let j_out = Arc::clone(&jobs);
+        let id_out = job_id_bg.clone();
+        let t_out = tokio::spawn(async move {
+            if let Some(s) = stdout {
+                let mut lines = BufReader::new(s).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    j_out.push_log(&id_out, line);
+                }
+            }
+        });
+        let j_err = Arc::clone(&jobs);
+        let id_err = job_id_bg.clone();
+        let t_err = tokio::spawn(async move {
+            if let Some(s) = stderr {
+                let mut lines = BufReader::new(s).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    j_err.push_log(&id_err, line);
+                }
+            }
+        });
+
+        let mut cancelled = false;
+        let mut cleanup_ok = true;
+        let exit_ok = tokio::select! {
+            st = child.wait() => st.map(|s| s.success()).unwrap_or(false),
+            _ = cancel_rx.changed() => {
+                cancelled = true;
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let kill_cmd = format!(
+                    "if [ -f {remote_pid} ]; then PGID=$(cat {remote_pid}); kill -TERM -$PGID 2>/dev/null || true; sleep 1; kill -KILL -$PGID 2>/dev/null || true; rm -f {remote_pid}; fi"
+                );
+                let mut kill_ssh = tokio::process::Command::new("ssh");
+                kill_ssh.args(crate::wsl::ssh_base_args(&host, 5));
+                kill_ssh.arg(&kill_cmd);
+                cleanup_ok = matches!(kill_ssh.output().await, Ok(o) if o.status.success());
+                false
+            }
+        };
+        let _ = t_out.await;
+        let _ = t_err.await;
+        if !cancelled && *cancel_rx.borrow() {
+            cancelled = true;
+        }
+
+        let (status, err) = if cancelled {
+            (
+                "cancelled".to_string(),
+                Some("cancelled by user".to_string()),
+            )
+        } else if exit_ok {
+            let _ = wsl.inspect_cache_for_node(Some(&node_id), false).await;
+            ("succeeded".to_string(), None)
+        } else {
+            (
+                "failed".to_string(),
+                Some("remote SSH filtered model download failed".to_string()),
+            )
+        };
+
+        let _ = ledger
+            .record_job_commit(JobRecord {
+                id: job_id_bg.clone(),
+                modality: "download".to_string(),
+                node: node_id,
+                model: repo_or_url,
+                status: status.clone(),
+                created_at,
+                finished_at: Some(Utc::now().to_rfc3339()),
+                duration_ms: Some(started.elapsed().as_millis() as i64),
+                ttft_ms: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                tok_per_sec: None,
+                rtf: None,
+                peak_vram_mb: None,
+                avg_power_w: None,
+                gpu_seconds: None,
+                estimated_cu: None,
+                artifact_path: None,
+                summary: Some("remote-download".to_string()),
+                error: err.clone(),
+                delivery_state: None,
+                remote_handle: None,
+                request_mode: None,
+                queue_load_ms: None,
+                first_visible_ms: None,
+                output_chars: None,
+            })
+            .await;
+        jobs.finish_job_with_cleanup(&job_id_bg, &status, Vec::new(), err, cleanup_ok);
+        guard.disarm();
+    });
+
+    Ok(job_id)
+}
+
+/// Helper to create a sparse preallocated file in tests (matching ftruncate/aria2 preallocation).
+#[cfg(test)]
+fn write_sparse_preallocated_file(path: &Path, total_bytes: u64) {
+    use std::io::Write;
+    let mut f = File::create(path).unwrap();
+    f.write_all(&[0x47, 0x47, 0x55, 0x46]).unwrap(); // "GGUF" magic at offset 0
+    f.flush().unwrap();
+    f.set_len(total_bytes).unwrap();
+    f.sync_all().unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::Response;
+    use axum::routing::{get, post};
+    use parking_lot::Mutex;
+
+    use super::*;
+    use crate::jobs::PauseOutcome;
+
+    fn make_test_wsl(
+        cfg: &MiraConfig,
+        arbiter: &Arc<Arbiter>,
+        jobs: &Arc<JobRegistry>,
+        ledger: &Arc<Ledger>,
+    ) -> Arc<WslRunner> {
+        let live_cfg = Arc::new(std::sync::RwLock::new(cfg.clone()));
+        let telemetry = crate::telemetry::TelemetryHub::new(
+            Arc::clone(arbiter),
+            Arc::clone(ledger),
+            false,
+            false,
+        );
+        WslRunner::new(live_cfg, Arc::clone(jobs), Arc::clone(ledger), telemetry)
+    }
+
+    fn make_test_cfg(dir: &Path) -> MiraConfig {
+        let mut cfg = MiraConfig::default();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("hf").to_string_lossy().into_owned();
+        cfg
+    }
+
+    #[tokio::test]
+    async fn preview_multi_quant_hf_repo_selects_single_quant_detects_custom_code_and_never_downloads_weights()
+     {
+        let dir = std::env::temp_dir().join(format!("mira-dl-prev-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = make_test_cfg(&dir);
+
+        let weight_download_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&weight_download_hits);
+
+        let mock_hf = Router::new()
+            .route(
+                "/api/models/acme/MultiQuant-GGUF",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "id": "acme/MultiQuant-GGUF",
+                        "sha": "deadbeef1234567890",
+                        "gated": false,
+                        "cardData": { "license": "apache-2.0" },
+                        "config": { "auto_map": { "AutoModel": "modeling_custom.CustomModel" } },
+                        "siblings": [
+                            { "rfilename": "README.md", "size": 1024 },
+                            { "rfilename": "modeling_custom.py", "size": 2048 },
+                            { "rfilename": "config.json", "size": 512 },
+                            { "rfilename": "tokenizer.json", "size": 4096 },
+                            { "rfilename": "Model-Q2_K.gguf", "lfs": { "size": 8_000_000_000u64, "sha256": "1111111111111111111111111111111111111111111111111111111111111111" } },
+                            { "rfilename": "Model-Q4_K_M.gguf", "lfs": { "size": 16_000_000_000u64, "sha256": "2222222222222222222222222222222222222222222222222222222222222222" } },
+                            { "rfilename": "Model-Q6_K.gguf", "lfs": { "size": 22_000_000_000u64, "sha256": "3333333333333333333333333333333333333333333333333333333333333333" } },
+                            { "rfilename": "Model-Q8_0.gguf", "lfs": { "size": 30_000_000_000u64, "sha256": "4444444444444444444444444444444444444444444444444444444444444444" } },
+                            { "rfilename": "mmproj-Model-BF16.gguf", "lfs": { "size": 900_000_000u64 } },
+                            { "rfilename": "mmproj-Model-INT4.gguf", "lfs": { "size": 300_000_000u64 } }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/acme/MultiQuant-GGUF/resolve/{*rest}",
+                get(move || {
+                    let c = Arc::clone(&hits_clone);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_hf).await;
+        });
+
+        let preview_cfg = PreviewConfig {
+            hf_endpoints: vec![format!("http://{addr}")],
+            modelscope_base: format!("http://{addr}"),
+            hf_token: None,
+            timeout: Duration::from_secs(5),
+            allow_http_urls: true,
+            no_proxy: true,
+        };
+        let req = DownloadPreviewRequest {
+            source: Some("hf".to_string()),
+            repo_or_url: "acme/MultiQuant-GGUF".to_string(),
+            node: "mac_local".to_string(),
+            revision: None,
+            modality: Some("chat".to_string()),
+        };
+
+        let resp = preview_download_with_config(&req, &cfg, &preview_cfg)
+            .await
+            .unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.source, "hf");
+        assert_eq!(resp.revision, "deadbeef1234567890");
+        assert_eq!(resp.license.as_deref(), Some("apache-2.0"));
+        assert!(!resp.gated);
+        assert!(resp.requires_custom_code);
+        assert_eq!(resp.custom_code_files, vec!["modeling_custom.py"]);
+        assert!(resp.target_dir.ends_with("/models/acme/MultiQuant-GGUF"));
+        assert!(resp.disk_free_bytes.unwrap_or(0) > 0);
+        assert_eq!(
+            weight_download_hits.load(Ordering::SeqCst),
+            0,
+            "preview must NEVER download weights"
+        );
+
+        let selected_targets: Vec<&str> = resp
+            .files
+            .iter()
+            .filter(|f| f.role == "target" && f.selected_default)
+            .map(|f| f.rfilename.as_str())
+            .collect();
+        assert_eq!(
+            selected_targets,
+            vec!["Model-Q4_K_M.gguf"],
+            "multi-quant repo must select ONLY the single recommended quant"
+        );
+        let selected_mmproj: Vec<&str> = resp
+            .files
+            .iter()
+            .filter(|f| f.role == "mmproj" && f.selected_default)
+            .map(|f| f.rfilename.as_str())
+            .collect();
+        assert_eq!(
+            selected_mmproj,
+            vec!["mmproj-Model-BF16.gguf"],
+            "mmproj selection should pick highest-priority BF16 projector"
+        );
+        // .py custom code must NOT be selected by default
+        assert!(
+            !resp
+                .files
+                .iter()
+                .find(|f| f.rfilename == "modeling_custom.py")
+                .unwrap()
+                .selected_default
+        );
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn idempotent_download_reuses_verified_complete_files_and_rejects_sparse_preallocated() {
+        let dir = std::env::temp_dir().join(format!("mira-dl-idem-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = make_test_cfg(&dir);
+        let target_dir = PathBuf::from(&cfg.llm.models_root)
+            .join("acme")
+            .join("Tiny-GGUF");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        let payload = vec![0x42u8; 256 * 1024]; // 256 KiB dense file
+        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+        let dest = target_dir.join("Tiny-Q4_K_M.gguf");
+        fs::write(&dest, &payload).unwrap();
+
+        let expected_sha_srv = expected_sha.clone();
+        let payload_len = payload.len() as u64;
+        let download_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&download_hits);
+
+        let mock_hf = Router::new()
+            .route(
+                "/api/models/acme/Tiny-GGUF",
+                get(move || {
+                    let sha = expected_sha_srv.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "id": "acme/Tiny-GGUF",
+                            "sha": "rev001",
+                            "siblings": [
+                                { "rfilename": "Tiny-Q4_K_M.gguf", "lfs": { "size": payload_len, "sha256": sha } }
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/acme/Tiny-GGUF/resolve/{*rest}",
+                get(move || {
+                    let c = Arc::clone(&hits_clone);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_hf).await;
+        });
+
+        let runtime = DownloadRuntimeConfig {
+            preview: PreviewConfig {
+                hf_endpoints: vec![format!("http://{addr}")],
+                modelscope_base: format!("http://{addr}"),
+                hf_token: None,
+                timeout: Duration::from_secs(5),
+                allow_http_urls: true,
+                no_proxy: true,
+            },
+            rayburst: None,
+            allow_http_urls: true,
+            no_proxy_downloads: true,
+        };
+        let catalog = Arc::new(CatalogStore::new(dir.join("models.json"), dir.join("mlx")));
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let jobs = JobRegistry::new();
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let wsl = make_test_wsl(&cfg, &arbiter, &jobs, &ledger);
+
+        // 1) Complete file with matching size + SHA256 -> reused immediately without job or HTTP download!
+        let res = start_unified_download_with_runtime(
+            DownloadExecuteRequest {
+                node: "mac_local".to_string(),
+                repo_or_url: "acme/Tiny-GGUF".to_string(),
+                source: Some("hf".to_string()),
+                confirm: true,
+                ..Default::default()
+            },
+            cfg.clone(),
+            runtime.clone(),
+            Arc::clone(&catalog),
+            Arc::clone(&arbiter),
+            Arc::clone(&wsl),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        assert!(res.ok);
+        assert!(res.already_installed);
+        assert!(res.job_id.is_none());
+        assert_eq!(res.files_reused, vec!["Tiny-Q4_K_M.gguf"]);
+        assert_eq!(download_hits.load(Ordering::SeqCst), 0);
+
+        // 2) Replace file with a sparse preallocated file of the EXACT same logical size!
+        //    SEEK_HOLE MUST reject it as incomplete (never treat preallocated size as valid!).
+        let sparse_path = dir.join("sparse-prealloc.gguf");
+        write_sparse_preallocated_file(&sparse_path, 4 * 1024 * 1024);
+        let sparse_res = verify_file_complete(&sparse_path, Some(4 * 1024 * 1024), None, true);
+        if cfg!(unix) {
+            assert!(
+                sparse_res.is_err(),
+                "sparse preallocated file MUST be rejected even when logical size matches: {:?}",
+                sparse_res
+            );
+        }
+
+        ledger.shutdown().await;
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mock_rayburst_rpc_e2e_progress_pause_resume_complete_verify_and_no_secret_leak() {
+        let dir = std::env::temp_dir().join(format!("mira-dl-rb-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = make_test_cfg(&dir);
+        let secret_str = "super-secret-rayburst-token-xyz-999";
+
+        // Write a Rayburst config.json matching the real macOS preferences schema
+        let rb_cfg_path = dir.join("rayburst-config.json");
+        let file_bytes = vec![0x5Au8; 128 * 1024]; // 128 KiB
+        let file_sha = format!("{:x}", Sha256::digest(&file_bytes));
+        let file_len = file_bytes.len() as u64;
+
+        #[derive(Clone)]
+        struct MockAria2State {
+            expected_token: String,
+            file_bytes: Vec<u8>,
+            tasks: Arc<Mutex<HashMap<String, MockTask>>>,
+            saw_pause: Arc<AtomicBool>,
+            saw_unpause: Arc<AtomicBool>,
+        }
+        struct MockTask {
+            dest: PathBuf,
+            status: String,
+            completed: u64,
+            polls: usize,
+        }
+
+        let aria_state = MockAria2State {
+            expected_token: format!("token:{secret_str}"),
+            file_bytes: file_bytes.clone(),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            saw_pause: Arc::new(AtomicBool::new(false)),
+            saw_unpause: Arc::new(AtomicBool::new(false)),
+        };
+
+        let file_sha_hf = file_sha.clone();
+        let mock_app = Router::new()
+            .route(
+                "/api/models/acme/Ray-GGUF",
+                get(move || {
+                    let sha = file_sha_hf.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "id": "acme/Ray-GGUF",
+                            "sha": "rev-ray-1",
+                            "siblings": [
+                                { "rfilename": "Ray-Q4_K_M.gguf", "lfs": { "size": file_len, "sha256": sha } }
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/jsonrpc",
+                post(|State(st): State<MockAria2State>, axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let id = body["id"].clone();
+                    let method = body["method"].as_str().unwrap_or("");
+                    let params = body["params"].as_array().cloned().unwrap_or_default();
+                    if params.first().and_then(|v| v.as_str()) != Some(st.expected_token.as_str()) {
+                        return axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": 1, "message": "Unauthorized" }
+                        }));
+                    }
+                    match method {
+                        "aria2.getVersion" => axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "version": "1.37.0" }
+                        })),
+                        "aria2.addUri" => {
+                            let opts = &params[2];
+                            let d = opts["dir"].as_str().unwrap();
+                            let out = opts["out"].as_str().unwrap();
+                            let gid = "gid-0001".to_string();
+                            st.tasks.lock().insert(
+                                gid.clone(),
+                                MockTask {
+                                    dest: PathBuf::from(d).join(out),
+                                    status: "active".to_string(),
+                                    completed: 0,
+                                    polls: 0,
+                                },
+                            );
+                            axum::Json(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": gid
+                            }))
+                        }
+                        "aria2.pause" | "aria2.forcePause" => {
+                            let gid = params[1].as_str().unwrap();
+                            st.saw_pause.store(true, Ordering::SeqCst);
+                            if let Some(t) = st.tasks.lock().get_mut(gid) {
+                                t.status = "paused".to_string();
+                            }
+                            axum::Json(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": gid }))
+                        }
+                        "aria2.unpause" => {
+                            let gid = params[1].as_str().unwrap();
+                            st.saw_unpause.store(true, Ordering::SeqCst);
+                            if let Some(t) = st.tasks.lock().get_mut(gid) {
+                                t.status = "active".to_string();
+                            }
+                            axum::Json(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": gid }))
+                        }
+                        "aria2.tellStatus" => {
+                            let gid = params[1].as_str().unwrap();
+                            let mut map = st.tasks.lock();
+                            let t = map.get_mut(gid).unwrap();
+                            t.polls += 1;
+                            if t.status == "active" {
+                                if !st.saw_unpause.load(Ordering::SeqCst) {
+                                    // Stay active at 50% until test exercises pause -> resume
+                                    t.completed = (st.file_bytes.len() / 2) as u64;
+                                } else {
+                                    fs::create_dir_all(t.dest.parent().unwrap()).unwrap();
+                                    fs::write(&t.dest, &st.file_bytes).unwrap();
+                                    t.completed = st.file_bytes.len() as u64;
+                                    t.status = "complete".to_string();
+                                }
+                            }
+                            axum::Json(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "gid": gid,
+                                    "status": t.status,
+                                    "totalLength": st.file_bytes.len().to_string(),
+                                    "completedLength": t.completed.to_string(),
+                                    "downloadSpeed": if t.status == "active" { "65536" } else { "0" },
+                                    "files": [{ "path": t.dest.to_string_lossy() }]
+                                }
+                            }))
+                        }
+                        "aria2.forceRemove" => {
+                            let gid = params[1].as_str().unwrap();
+                            if let Some(t) = st.tasks.lock().get_mut(gid) {
+                                t.status = "removed".to_string();
+                            }
+                            axum::Json(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": gid }))
+                        }
+                        _ => axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "Method not found" }
+                        })),
+                    }
+                }),
+            )
+            .with_state(aria_state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        fs::write(
+            &rb_cfg_path,
+            serde_json::json!({
+                "preferences": {
+                    "rpcListenPort": addr.port(),
+                    "rpcSecret": secret_str
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut rb_cfg = RayburstConfig::from_config_path(&rb_cfg_path).unwrap();
+        rb_cfg.poll_interval = Duration::from_millis(25);
+        // Debug representation must NEVER expose secret
+        let debug_str = format!("{rb_cfg:?}");
+        assert!(
+            !debug_str.contains(secret_str),
+            "RayburstConfig Debug must redact secret!"
+        );
+
+        let runtime = DownloadRuntimeConfig {
+            preview: PreviewConfig {
+                hf_endpoints: vec![format!("http://{addr}")],
+                modelscope_base: format!("http://{addr}"),
+                hf_token: None,
+                timeout: Duration::from_secs(5),
+                allow_http_urls: true,
+                no_proxy: true,
+            },
+            rayburst: Some(rb_cfg),
+            allow_http_urls: true,
+            no_proxy_downloads: true,
+        };
+        let catalog = Arc::new(CatalogStore::new(dir.join("models.json"), dir.join("mlx")));
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let jobs = JobRegistry::new();
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let wsl = make_test_wsl(&cfg, &arbiter, &jobs, &ledger);
+
+        let started = start_unified_download_with_runtime(
+            DownloadExecuteRequest {
+                node: "mac_local".to_string(),
+                repo_or_url: "acme/Ray-GGUF".to_string(),
+                source: Some("hf".to_string()),
+                confirm: true,
+                ..Default::default()
+            },
+            cfg.clone(),
+            runtime,
+            Arc::clone(&catalog),
+            Arc::clone(&arbiter),
+            Arc::clone(&wsl),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.backend.as_deref(), Some("rayburst"));
+        let job_id = started.job_id.expect("job_id must be present");
+
+        // Wait for progress update (~50%)
+        for _ in 0..80 {
+            if let Some(j) = jobs.get(&job_id)
+                && j.bytes_done.unwrap_or(0) > 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(jobs.get(&job_id).unwrap().bytes_done.unwrap_or(0) > 0);
+
+        // Exercise pause -> verify aria2.pause called -> resume -> verify aria2.unpause called
+        assert_eq!(jobs.pause_job(&job_id), PauseOutcome::Updated);
+        for _ in 0..80 {
+            if aria_state.saw_pause.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(aria_state.saw_pause.load(Ordering::SeqCst));
+        assert!(jobs.get(&job_id).unwrap().paused);
+
+        assert_eq!(jobs.resume_job(&job_id), PauseOutcome::Updated);
+        for _ in 0..120 {
+            if let Some(j) = jobs.get(&job_id)
+                && j.status == "succeeded"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let done = jobs.get(&job_id).unwrap();
+        assert_eq!(done.status, "succeeded", "error: {:?}", done.error);
+        assert_eq!(done.phase.as_deref(), Some("installed"));
+        assert!(aria_state.saw_unpause.load(Ordering::SeqCst));
+
+        // Verify secret NEVER leaked into job JSON snapshot or retry spec!
+        let snap_json = serde_json::to_string(&done).unwrap();
+        assert!(
+            !snap_json.contains(secret_str),
+            "rpcSecret MUST NEVER appear in job logs or snapshot"
+        );
+        let retry_json = serde_json::to_string(&jobs.get_retry_spec(&job_id)).unwrap();
+        assert!(!retry_json.contains(secret_str));
+
+        // Verify file is installed under models_root/<owner>/<repo>
+        let dest_file = PathBuf::from(&cfg.llm.models_root)
+            .join("acme")
+            .join("Ray-GGUF")
+            .join("Ray-Q4_K_M.gguf");
+        assert!(dest_file.is_file());
+        assert_eq!(fs::read(&dest_file).unwrap(), file_bytes);
+
+        ledger.shutdown().await;
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_native_http_range_resume_when_rayburst_unreachable() {
+        let dir = std::env::temp_dir().join(format!("mira-dl-http-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = make_test_cfg(&dir);
+
+        let full_payload: Vec<u8> = (0..(192 * 1024)).map(|i| (i % 251) as u8).collect();
+        let full_sha = format!("{:x}", Sha256::digest(&full_payload));
+        let full_len = full_payload.len() as u64;
+
+        // Pre-seed a 64 KiB .part file so we prove byte-level Range resume works!
+        let target_dir = PathBuf::from(&cfg.llm.models_root)
+            .join("acme")
+            .join("Fallback-GGUF");
+        fs::create_dir_all(&target_dir).unwrap();
+        let part_path = target_dir.join("Fallback-Q4_K_M.gguf.part");
+        fs::write(&part_path, &full_payload[..65536]).unwrap();
+
+        let saw_range_header = Arc::new(AtomicBool::new(false));
+        let range_flag = Arc::clone(&saw_range_header);
+        let payload_srv = full_payload.clone();
+        let sha_srv = full_sha.clone();
+
+        let mock_hf = Router::new()
+            .route(
+                "/api/models/acme/Fallback-GGUF",
+                get(move || {
+                    let sha = sha_srv.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "id": "acme/Fallback-GGUF",
+                            "sha": "rev-http-1",
+                            "siblings": [
+                                { "rfilename": "Fallback-Q4_K_M.gguf", "lfs": { "size": full_len, "sha256": sha } }
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/acme/Fallback-GGUF/resolve/rev-http-1/Fallback-Q4_K_M.gguf",
+                get(move |headers: HeaderMap| {
+                    let data = payload_srv.clone();
+                    let flag = Arc::clone(&range_flag);
+                    async move {
+                        if let Some(r) = headers.get("range").and_then(|v| v.to_str().ok())
+                            && let Some(start_str) = r
+                                .strip_prefix("bytes=")
+                                .and_then(|s| s.strip_suffix('-'))
+                            && let Ok(start) = start_str.parse::<usize>()
+                            && start < data.len()
+                        {
+                            flag.store(true, Ordering::SeqCst);
+                            let slice = data[start..].to_vec();
+                            let total = data.len();
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header("content-range", format!("bytes {start}-{}/{total}", total - 1))
+                                .header("content-length", slice.len().to_string())
+                                .body(Body::from(slice))
+                                .unwrap();
+                        }
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-length", data.len().to_string())
+                            .body(Body::from(data))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_hf).await;
+        });
+
+        // Point Rayburst at a closed port (127.0.0.1:1) to trigger automatic fallback
+        let dead_rb = RayburstConfig {
+            rpc_url: "http://127.0.0.1:1/jsonrpc".to_string(),
+            secret: None,
+            poll_interval: Duration::from_millis(20),
+            probe_timeout: Duration::from_millis(200),
+        };
+        let runtime = DownloadRuntimeConfig {
+            preview: PreviewConfig {
+                hf_endpoints: vec![format!("http://{addr}")],
+                modelscope_base: format!("http://{addr}"),
+                hf_token: None,
+                timeout: Duration::from_secs(5),
+                allow_http_urls: true,
+                no_proxy: true,
+            },
+            rayburst: Some(dead_rb),
+            allow_http_urls: true,
+            no_proxy_downloads: true,
+        };
+        let catalog = Arc::new(CatalogStore::new(dir.join("models.json"), dir.join("mlx")));
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let jobs = JobRegistry::new();
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let wsl = make_test_wsl(&cfg, &arbiter, &jobs, &ledger);
+
+        let started = start_unified_download_with_runtime(
+            DownloadExecuteRequest {
+                node: "mac_local".to_string(),
+                repo_or_url: "acme/Fallback-GGUF".to_string(),
+                source: Some("hf".to_string()),
+                confirm: true,
+                ..Default::default()
+            },
+            cfg.clone(),
+            runtime,
+            Arc::clone(&catalog),
+            Arc::clone(&arbiter),
+            Arc::clone(&wsl),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.backend.as_deref(), Some("http"));
+        let job_id = started.job_id.unwrap();
+
+        for _ in 0..120 {
+            if let Some(j) = jobs.get(&job_id)
+                && crate::jobs::is_terminal_status(&j.status)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let done = jobs.get(&job_id).unwrap();
+        assert_eq!(done.status, "succeeded", "error: {:?}", done.error);
+        assert_eq!(done.phase.as_deref(), Some("installed"));
+        assert!(
+            saw_range_header.load(Ordering::SeqCst),
+            "native HTTP fallback must send Range header to resume .part file"
+        );
+        let final_file = target_dir.join("Fallback-Q4_K_M.gguf");
+        assert!(final_file.is_file());
+        assert!(!part_path.exists());
+        assert_eq!(fs::read(&final_file).unwrap(), full_payload);
+
+        ledger.shutdown().await;
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn preview_supports_direct_url_head_modelscope_and_rejects_path_traversal() {
+        let dir = std::env::temp_dir().join(format!("mira-dl-ms-url-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = make_test_cfg(&dir);
+
+        let get_body_hits = Arc::new(AtomicUsize::new(0));
+        let get_hits_srv = Arc::clone(&get_body_hits);
+
+        let mock_srv = Router::new()
+            .route(
+                "/weights/Sample-Q4_K_M.gguf",
+                axum::routing::head(|| async {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-length", "12345678")
+                        .body(Body::empty())
+                        .unwrap()
+                })
+                .get(move || {
+                    let c = Arc::clone(&get_hits_srv);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/models/acme/MsModel",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "Code": 200,
+                        "Data": { "License": "MIT", "Revision": "v1.0" }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/models/acme/MsModel/repo/files",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "Code": 200,
+                        "Data": {
+                            "Files": [
+                                { "Type": "blob", "Path": "config.json", "Size": 256 },
+                                { "Type": "blob", "Path": "model.safetensors", "Size": 4096 }
+                            ]
+                        }
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_srv).await;
+        });
+
+        let preview_cfg = PreviewConfig {
+            hf_endpoints: vec![format!("http://{addr}")],
+            modelscope_base: format!("http://{addr}"),
+            hf_token: None,
+            timeout: Duration::from_secs(5),
+            allow_http_urls: true,
+            no_proxy: true,
+        };
+
+        // 1) Direct URL HEAD preview (NEVER hits GET!)
+        let url_prev = preview_download_with_config(
+            &DownloadPreviewRequest {
+                source: Some("url".to_string()),
+                repo_or_url: format!("http://{addr}/weights/Sample-Q4_K_M.gguf"),
+                node: "mac_local".to_string(),
+                revision: None,
+                modality: None,
+            },
+            &cfg,
+            &preview_cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(url_prev.source, "url");
+        assert_eq!(url_prev.files.len(), 1);
+        assert_eq!(url_prev.files[0].rfilename, "Sample-Q4_K_M.gguf");
+        assert_eq!(url_prev.files[0].size_bytes, Some(12_345_678));
+        assert_eq!(get_body_hits.load(Ordering::SeqCst), 0);
+
+        // 2) ModelScope preview
+        let ms_prev = preview_download_with_config(
+            &DownloadPreviewRequest {
+                source: Some("modelscope".to_string()),
+                repo_or_url: "acme/MsModel".to_string(),
+                node: "mac_local".to_string(),
+                revision: None,
+                modality: None,
+            },
+            &cfg,
+            &preview_cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ms_prev.source, "modelscope");
+        assert_eq!(ms_prev.license.as_deref(), Some("MIT"));
+        assert_eq!(ms_prev.revision, "v1.0");
+        assert_eq!(ms_prev.recommended_files.len(), 2);
+
+        // 3) Path traversal rejection
+        assert!(validate_relative_rfilename("../evil.gguf").is_err());
+        assert!(validate_relative_rfilename("/etc/passwd").is_err());
+        assert!(validate_target_subdir("../../escape").is_err());
+        assert!(validate_revision("main;rm -rf /").is_err());
+
+        // 4) SHA256 mismatch fails verification
+        let bad_file = dir.join("bad-hash.gguf");
+        fs::write(&bad_file, vec![1u8; 4096]).unwrap();
+        let bad_sha = "0".repeat(64);
+        assert!(verify_file_complete(&bad_file, Some(4096), Some(&bad_sha), false).is_err());
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rayburst_sparse_preallocated_complete_is_rejected_and_cancel_calls_force_remove() {
+        let dir = std::env::temp_dir().join(format!("mira-dl-rb-guard-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = make_test_cfg(&dir);
+        let sparse_len = 2 * 1024 * 1024u64;
+
+        let saw_force_remove = Arc::new(AtomicBool::new(false));
+        let force_rm_srv = Arc::clone(&saw_force_remove);
+        let dest_map: Arc<Mutex<HashMap<String, PathBuf>>> = Arc::new(Mutex::new(HashMap::new()));
+        let dest_map_srv = Arc::clone(&dest_map);
+
+        let mock_app = Router::new()
+            .route(
+                "/api/models/acme/Sparse-GGUF",
+                get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "id": "acme/Sparse-GGUF",
+                        "sha": "rev-sparse",
+                        "siblings": [
+                            { "rfilename": "Sparse-Q4_K_M.gguf", "lfs": { "size": sparse_len } }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/api/models/acme/Cancel-GGUF",
+                get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "id": "acme/Cancel-GGUF",
+                        "sha": "rev-cancel",
+                        "siblings": [
+                            { "rfilename": "Cancel-Q4_K_M.gguf", "lfs": { "size": sparse_len } }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/jsonrpc",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let frm = Arc::clone(&force_rm_srv);
+                    let dm = Arc::clone(&dest_map_srv);
+                    async move {
+                        let id = body["id"].clone();
+                        let method = body["method"].as_str().unwrap_or("");
+                        let params = body["params"].as_array().cloned().unwrap_or_default();
+                        match method {
+                            "aria2.getVersion" => axum::Json(serde_json::json!({
+                                "jsonrpc": "2.0", "id": id, "result": { "version": "1.37.0" }
+                            })),
+                            "aria2.addUri" => {
+                                let opts = &params[1];
+                                let out = opts["out"].as_str().unwrap();
+                                let d = opts["dir"].as_str().unwrap();
+                                let gid = if out.contains("Sparse") { "gid-sparse" } else { "gid-cancel" };
+                                dm.lock().insert(gid.to_string(), PathBuf::from(d).join(out));
+                                axum::Json(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": gid }))
+                            }
+                            "aria2.tellStatus" => {
+                                let gid = params[0].as_str().unwrap();
+                                let dest = dm.lock().get(gid).cloned().unwrap();
+                                if gid == "gid-sparse" {
+                                    // Write a SPARSE preallocated file of exact logical size and falsely claim "complete"!
+                                    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                                    write_sparse_preallocated_file(&dest, sparse_len);
+                                    axum::Json(serde_json::json!({
+                                        "jsonrpc": "2.0", "id": id,
+                                        "result": {
+                                            "gid": gid, "status": "complete",
+                                            "totalLength": sparse_len.to_string(),
+                                            "completedLength": sparse_len.to_string(),
+                                            "downloadSpeed": "0",
+                                            "files": [{ "path": dest.to_string_lossy() }]
+                                        }
+                                    }))
+                                } else {
+                                    axum::Json(serde_json::json!({
+                                        "jsonrpc": "2.0", "id": id,
+                                        "result": {
+                                            "gid": gid, "status": "active",
+                                            "totalLength": sparse_len.to_string(),
+                                            "completedLength": "1024",
+                                            "downloadSpeed": "1024",
+                                            "files": [{ "path": dest.to_string_lossy() }]
+                                        }
+                                    }))
+                                }
+                            }
+                            "aria2.forceRemove" => {
+                                frm.store(true, Ordering::SeqCst);
+                                let gid = params[0].as_str().unwrap();
+                                axum::Json(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": gid }))
+                            }
+                            _ => axum::Json(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": "ok" })),
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let runtime = DownloadRuntimeConfig {
+            preview: PreviewConfig {
+                hf_endpoints: vec![format!("http://{addr}")],
+                modelscope_base: format!("http://{addr}"),
+                hf_token: None,
+                timeout: Duration::from_secs(5),
+                allow_http_urls: true,
+                no_proxy: true,
+            },
+            rayburst: Some(RayburstConfig {
+                rpc_url: format!("http://{addr}/jsonrpc"),
+                secret: None,
+                poll_interval: Duration::from_millis(20),
+                probe_timeout: Duration::from_millis(500),
+            }),
+            allow_http_urls: true,
+            no_proxy_downloads: true,
+        };
+        let catalog = Arc::new(CatalogStore::new(dir.join("models.json"), dir.join("mlx")));
+        let arbiter = Arbiter::new(cfg.llm.clone());
+        let jobs = JobRegistry::new();
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let wsl = make_test_wsl(&cfg, &arbiter, &jobs, &ledger);
+
+        // 1) Sparse preallocated file reported "complete" by aria2 MUST fail completion proof on Unix!
+        #[cfg(unix)]
+        {
+            let res = start_unified_download_with_runtime(
+                DownloadExecuteRequest {
+                    node: "mac_local".to_string(),
+                    repo_or_url: "acme/Sparse-GGUF".to_string(),
+                    source: Some("hf".to_string()),
+                    confirm: true,
+                    ..Default::default()
+                },
+                cfg.clone(),
+                runtime.clone(),
+                Arc::clone(&catalog),
+                Arc::clone(&arbiter),
+                Arc::clone(&wsl),
+                Arc::clone(&jobs),
+                Arc::clone(&ledger),
+            )
+            .await
+            .unwrap();
+            let jid = res.job_id.unwrap();
+            for _ in 0..100 {
+                if let Some(j) = jobs.get(&jid)
+                    && crate::jobs::is_terminal_status(&j.status)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let snap = jobs.get(&jid).unwrap();
+            assert_eq!(
+                snap.status, "failed",
+                "sparse preallocated file MUST fail integrity verification"
+            );
+            assert!(
+                snap.error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("integrity verification failed")
+            );
+        }
+
+        // 2) Cancelling an active Rayburst download MUST invoke aria2.forceRemove and finish cancelled!
+        let res2 = start_unified_download_with_runtime(
+            DownloadExecuteRequest {
+                node: "mac_local".to_string(),
+                repo_or_url: "acme/Cancel-GGUF".to_string(),
+                source: Some("hf".to_string()),
+                confirm: true,
+                ..Default::default()
+            },
+            cfg.clone(),
+            runtime,
+            Arc::clone(&catalog),
+            Arc::clone(&arbiter),
+            Arc::clone(&wsl),
+            Arc::clone(&jobs),
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let jid2 = res2.job_id.unwrap();
+        for _ in 0..80 {
+            if let Some(j) = jobs.get(&jid2)
+                && j.bytes_done.unwrap_or(0) > 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(jobs.cancel_job(&jid2));
+        for _ in 0..100 {
+            if let Some(j) = jobs.get(&jid2)
+                && crate::jobs::is_terminal_status(&j.status)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(jobs.get(&jid2).unwrap().status, "cancelled");
+        assert!(
+            saw_force_remove.load(Ordering::SeqCst),
+            "cancelling Rayburst job must invoke aria2.forceRemove"
+        );
+
+        ledger.shutdown().await;
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
