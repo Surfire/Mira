@@ -2,7 +2,7 @@
 
 # Installation & Quick Start
 
-This guide covers **Mira v0.3.0** on Apple Silicon macOS.
+This guide covers **Mira v0.3.1** on Apple Silicon macOS.
 
 ---
 
@@ -44,7 +44,7 @@ Ideal for terminal-first workflows or headless API serving:
 ```sh
 git clone https://github.com/Surfire/Mira.git
 cd Mira
-git switch --detach v0.3.0
+git switch --detach v0.3.1
 cargo build --release --locked
 # Optional: build native SwiftUI MenuBar app & WidgetKit bundle
 MIRA_EMBED_DAEMON=1 bash scripts/build-macos-app.sh
@@ -92,6 +92,35 @@ To add a widget, right-click the desktop, choose **Edit Widgets**, and search fo
 1. Let active requests and jobs finish and quit Mira.app. Stop a foreground gateway in its terminal. For a background service, identify the service label, executable, and listening process before stopping it. Confirm the port is free.
 2. Replace the app or CLI through its original installation channel. Keep your `mira.toml`, model paths, and data directory. If you use `local.mira.gateway`, reinstall it with the new CLI using `mira daemon install --bin /Applications/Mira.app/Contents/Helpers/mira`. Keep the original label of a custom LaunchAgent and point it at the new executable.
 3. Run `mira --version`, `mira diagnose --json`, and `mira status --json` to check the CLI and the running gateway. For a LaunchAgent, also use `mira daemon status` to match the service to the listening process. If you installed the Agent Skill, run `mira skill install --target all` to refresh the local copies.
+
+### Rotate an Existing API Key
+
+1. Let active requests and jobs finish, then stop the gateway. Generate a new random key in your password manager and replace only `[server].api_key` in the configuration the gateway actually uses. Keep the file private with mode `0600`. Keep both keys in the password manager until verification is complete.
+2. Restart the gateway using the same configuration. The CLI reads that file on its next invocation. In Mira.app, choose **Settings → Reload Config** or relaunch the app. Reload the local Web Studio to obtain a fresh session cookie. If you previously entered an API Bearer Token in Studio settings, clear it for local automatic authentication or replace it if you need explicit authentication. Update other API clients and scripts through their usual secret storage.
+3. From an interactive terminal, run this check against the local gateway. Change the port if yours differs. The prompts hide both keys and the check prints HTTP statuses only. It sends no cookies, so an active browser session cannot mask an invalid key.
+
+   ```sh
+   python3 - <<'PY'
+   from getpass import getpass
+   from http.client import HTTPConnection
+
+   def probe(key=None):
+       conn = HTTPConnection("127.0.0.1", 8003, timeout=5)
+       try:
+           headers = {"Authorization": f"Bearer {key}"} if key else {}
+           conn.request("GET", "/api/version", headers=headers)
+           return conn.getresponse().status
+       finally:
+           conn.close()
+
+   statuses = (probe(), probe(getpass('Old key: ')), probe(getpass('New key: ')))
+   print(*statuses)
+   if statuses != (401, 401, 200):
+       raise SystemExit(1)
+   PY
+   ```
+
+   Expected output: `401 401 200` (no key, old key, new key). Remove the retired key from your password manager after verification.
 
 ## 4. Directory Layout
 

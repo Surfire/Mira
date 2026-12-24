@@ -44,7 +44,7 @@
   </picture>
 </p>
 
-> **Mira v0.3.0** unifies model management across the Mac, SSH nodes, and optional Colab. Preview downloads or weight deletion before confirming, and evaluate models by node. This release also supports native GGUF in Splash 1.9 and streaming ASR. For build reports, include the version, commit, Web digest, and local changes indicator from About Mira. [Changelog](CHANGELOG.md#v030)
+> **Mira v0.3.1** improves Studio error recovery and explains how to [rotate API keys](wiki/en-Getting-Started.md) and [compare performance after a restart](wiki/en-Mac-Splash-and-Models.md). For build reports, include the version, commit, Web digest, and local changes indicator from About Mira. [Changelog](CHANGELOG.md#v031)
 
 ---
 
@@ -259,7 +259,7 @@ cargo test --locked
 python3 -B scripts/test-asr-worker.py -v  # Requires NumPy
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
-python3 -B scripts/check-release-readiness.py --version 0.3.0
+python3 -B scripts/check-release-readiness.py --version 0.3.1
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```
 
