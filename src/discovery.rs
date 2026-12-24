@@ -6,6 +6,11 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::gguf::{
+    self, GgufRole, detect_gguf_family, expected_projector_type, gguf_target_stem,
+    parse_split_gguf_name, read_gguf_header, weight_file_incomplete_reason,
+};
+
 fn is_python_venv(dir: &Path) -> bool {
     dir.join("pyvenv.cfg").is_file()
         || dir.join("bin").join("python").exists()
@@ -16,17 +21,122 @@ fn should_skip_root_dir(name: &str, path: &Path) -> bool {
     name.starts_with('.') || name == "huggingface" || is_python_venv(path)
 }
 
+fn default_model_format() -> String {
+    "mlx".to_string()
+}
+
+fn default_vision_status() -> String {
+    "ready".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelSpec {
     pub model_id: String,
     pub port: u16,
     pub service: String,
     pub family: String,
+    /// MLX checkpoint directory or GGUF target file path (first shard for split GGUF)
+    /// passed directly to `splash serve --model-dir`.
     pub model_dir: String,
     pub draft_dir: Option<String>,
     pub max_memory: String,
     pub extra_args: Vec<String>,
     pub weight_key: String,
+    /// Model format: `"mlx"` or `"gguf"`.
+    #[serde(default = "default_model_format")]
+    pub format: String,
+    /// Quantization tag (e.g. `"INT4-Q4_K"`, `"Q6_K"`, `"4bit"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantization: Option<String>,
+    /// Optional validated GGUF vision projector (`--mmproj`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj_path: Option<String>,
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default)]
+    pub supports_video: bool,
+    /// Vision availability: `"ready"`, `"missing_mmproj"`, `"mmproj_incomplete"`,
+    /// `"incompatible_mmproj"`, `"text_only"`, or `"unsupported"`.
+    #[serde(default = "default_vision_status")]
+    pub vision_status: String,
+    /// Draft checkpoint precision/kind when present (e.g. `"BF16"`, `"INT4"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_kind: Option<String>,
+    /// Exact byte size of target weight file(s) (plus attached mmproj for GGUF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size_bytes: Option<u64>,
+    /// Shard count when the model is a split GGUF (`None` for single-file GGUF or MLX).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_count: Option<u16>,
+}
+
+impl Default for ModelSpec {
+    fn default() -> Self {
+        Self {
+            model_id: String::new(),
+            port: 0,
+            service: String::new(),
+            family: String::new(),
+            model_dir: String::new(),
+            draft_dir: None,
+            max_memory: String::new(),
+            extra_args: Vec::new(),
+            weight_key: String::new(),
+            format: default_model_format(),
+            quantization: None,
+            mmproj_path: None,
+            supports_vision: false,
+            supports_video: false,
+            vision_status: default_vision_status(),
+            draft_kind: None,
+            file_size_bytes: None,
+            shard_count: None,
+        }
+    }
+}
+
+impl ModelSpec {
+    /// Official `reasoning_effort` tiers supported by this model family.
+    pub fn supported_reasoning_efforts(&self) -> &'static [&'static str] {
+        family_supported_reasoning_efforts(&self.family)
+    }
+
+    /// Default `reasoning_effort` injected by Mira when a caller omits it.
+    /// Qwen families default to `"none"` for fast direct answers; Muse Glimmer 1.5
+    /// defaults to `"low"` (its lowest official reasoning tier) instead of forcing `"none"`.
+    pub fn default_reasoning_effort(&self) -> &'static str {
+        family_default_reasoning_effort(&self.family)
+    }
+
+    pub fn draft_status(&self) -> &'static str {
+        if self.draft_dir.is_some() {
+            "ready"
+        } else {
+            "missing"
+        }
+    }
+}
+
+pub fn family_supported_reasoning_efforts(family: &str) -> &'static [&'static str] {
+    match family {
+        "Muse-Glimmer-1.5-30B" => &["low", "medium", "high", "xhigh"],
+        _ => &["none", "low", "medium", "high"],
+    }
+}
+
+pub fn family_default_reasoning_effort(family: &str) -> &'static str {
+    match family {
+        "Muse-Glimmer-1.5-30B" => "low",
+        _ => "none",
+    }
+}
+
+pub fn family_supports_vision(family: &str) -> bool {
+    !matches!(family, "Flint")
+}
+
+pub fn family_supports_video(family: &str) -> bool {
+    matches!(family, "Muse-Glimmer-1.5-30B")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,11 +207,23 @@ fn family_spec(family: &str) -> Option<FamilySpec> {
             max_memory: "44G",
             extra_args: &[],
         }),
+        "Muse-Glimmer-1.5-30B" => Some(FamilySpec {
+            draft_repo_dirs: &[
+                "models--meta-models--Muse-Glimmer-1.5-30B-assistant",
+                "models--meta-models--Muse-Glimmer-1.5-30B-INT4-assistant",
+            ],
+            max_memory: "44G",
+            // Keep Glimmer free of Qwen4-only PLE / NVFP4 flags; Splash defaults stay clean.
+            extra_args: &[],
+        }),
         _ => None,
     }
 }
 
-fn detect_family(config: &serde_json::Value) -> Option<&'static str> {
+pub fn detect_family(config: &serde_json::Value) -> Option<&'static str> {
+    if is_draft_config(config) {
+        return None;
+    }
     let tc = config
         .get("text_config")
         .filter(|v| v.is_object())
@@ -132,8 +254,97 @@ fn detect_family(config: &serde_json::Value) -> Option<&'static str> {
         }
         "flint" => Some("Flint"),
         "inkling2_loop" | "inkling2" => Some("Inkling-2-Mini"),
+        "muse_glimmer" | "muse_glimmer_text" if hidden == Some(6656) && layers == Some(52) => {
+            Some("Muse-Glimmer-1.5-30B")
+        }
         _ => None,
     }
+}
+
+fn is_draft_config(config: &serde_json::Value) -> bool {
+    if config.get("dflash_config").is_some() {
+        return true;
+    }
+    config
+        .get("architectures")
+        .and_then(|a| a.as_array())
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .any(|s| s.to_ascii_lowercase().contains("dflash"))
+        })
+}
+
+fn infer_draft_kind(dir: &Path, cfg: Option<&serde_json::Value>) -> String {
+    if let Some(cfg) = cfg {
+        if cfg.get("quantization_config").is_some() || cfg.get("quantization").is_some() {
+            return "INT4".to_string();
+        }
+        if let Some(dtype) = cfg
+            .get("dtype")
+            .or_else(|| cfg.get("torch_dtype"))
+            .and_then(|v| v.as_str())
+        {
+            let lower = dtype.to_ascii_lowercase();
+            if lower.contains("bfloat16") || lower == "bf16" {
+                return "BF16".to_string();
+            }
+            if lower.contains("float16") || lower == "fp16" || lower == "f16" {
+                return "FP16".to_string();
+            }
+        }
+    }
+    let name_lower = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name_lower.contains("int4") || name_lower.contains("4bit") || name_lower.contains("q4") {
+        "INT4".to_string()
+    } else {
+        "BF16".to_string()
+    }
+}
+
+fn detect_local_draft_family(dir: &Path, cfg: &serde_json::Value) -> Option<&'static str> {
+    if !is_draft_config(cfg) {
+        return None;
+    }
+    let hidden = cfg.get("hidden_size").and_then(|v| v.as_u64());
+    let target_layers = cfg.get("num_target_layers").and_then(|v| v.as_u64());
+    if hidden == Some(6656) && target_layers == Some(52) {
+        return Some("Muse-Glimmer-1.5-30B");
+    }
+    let dir_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if dir_name.contains("muse-glimmer-1.5-30b") || dir_name.contains("muse_glimmer_1_5_30b") {
+        return Some("Muse-Glimmer-1.5-30B");
+    }
+    if dir_name.contains("qwen4-35b-a3b") {
+        return Some("Qwen4-35B-A3B");
+    }
+    if dir_name.contains("qwen3.8-flash-next") {
+        return Some("Qwen3.8-Flash-Next");
+    }
+    if dir_name.contains("qwen3.8-27b") {
+        return Some("Qwen3.8-27B");
+    }
+    if dir_name.contains("qwen3.6-35b-a3b") {
+        return Some("Qwen3.6-35B-A3B");
+    }
+    if dir_name.contains("ornith-1.5-122b") || dir_name.contains("qwen3.5-122b") {
+        return Some("Qwen3.5-122B-A10B");
+    }
+    if dir_name.contains("flint") {
+        return Some("Flint");
+    }
+    if dir_name.contains("inkling-2-mini") {
+        return Some("Inkling-2-Mini");
+    }
+    None
 }
 
 fn dir_mtime(path: &Path) -> SystemTime {
@@ -146,15 +357,22 @@ fn is_valid_draft_dir(dir: &Path) -> bool {
     if !dir.join("config.json").is_file() {
         return false;
     }
-    fs::read_dir(dir)
-        .ok()
-        .into_iter()
-        .flatten()
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let safetensors: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .any(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("safetensors"))
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("safetensors"))
+        .collect();
+    if safetensors.is_empty() {
+        return false;
+    }
+    safetensors
+        .iter()
+        .all(|p| weight_file_incomplete_reason(p).is_none())
 }
 
-fn find_draft_snapshot(hf_cache: &Path, repo_dir_name: &str) -> Option<String> {
+fn find_draft_snapshot(hf_cache: &Path, repo_dir_name: &str) -> Option<(String, String)> {
     let snaps = hf_cache.join(repo_dir_name).join("snapshots");
     if !snaps.is_dir() {
         return None;
@@ -168,7 +386,11 @@ fn find_draft_snapshot(hf_cache: &Path, repo_dir_name: &str) -> Option<String> {
 
     for snap in candidates {
         if is_valid_draft_dir(&snap) {
-            return Some(snap.to_string_lossy().into_owned());
+            let cfg = fs::read_to_string(snap.join("config.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            let kind = infer_draft_kind(&snap, cfg.as_ref());
+            return Some((snap.to_string_lossy().into_owned(), kind));
         }
     }
     None
@@ -176,21 +398,70 @@ fn find_draft_snapshot(hf_cache: &Path, repo_dir_name: &str) -> Option<String> {
 
 fn find_draft_in_caches(
     hf_caches: &[&Path],
+    local_drafts: &HashMap<String, (u8, String, String)>,
     selection_drafts: &HashMap<String, String>,
     family: &str,
     repo_dir_names: &[&str],
-) -> Option<String> {
+) -> (Option<String>, Option<String>) {
     for repo_dir_name in repo_dir_names {
         for cache in hf_caches {
-            if let Some(found) = find_draft_snapshot(cache, repo_dir_name) {
-                return Some(found);
+            if let Some((found, kind)) = find_draft_snapshot(cache, repo_dir_name) {
+                return (Some(found), Some(kind));
             }
         }
     }
-    selection_drafts.get(family).cloned()
+    if let Some((_, path, kind)) = local_drafts.get(family) {
+        return (Some(path.clone()), Some(kind.clone()));
+    }
+    if let Some(sel) = selection_drafts.get(family) {
+        let p = Path::new(sel);
+        let cfg = fs::read_to_string(p.join("config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let kind = infer_draft_kind(p, cfg.as_ref());
+        return (Some(sel.clone()), Some(kind));
+    }
+    (None, None)
+}
+
+fn first_valid_safetensors_weight(model_dir: &Path) -> Result<Option<(String, u64)>, String> {
+    let Ok(entries) = fs::read_dir(model_dir) else {
+        return Ok(None);
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("safetensors"))
+        .collect();
+    paths.sort();
+    if paths.is_empty() {
+        return Ok(None);
+    }
+
+    let mut total_bytes: u64 = 0;
+    let mut first_real: Option<String> = None;
+    for p in &paths {
+        if let Some(reason) = weight_file_incomplete_reason(p) {
+            return Err(reason);
+        }
+        if let Ok(meta) = fs::metadata(p)
+            && meta.is_file()
+            && meta.len() > 0
+        {
+            total_bytes = total_bytes.saturating_add(meta.len());
+            if first_real.is_none() {
+                let real = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                first_real = Some(real.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Ok(first_real.map(|k| (k, total_bytes)))
 }
 
 fn first_valid_weight(model_dir: &Path) -> Option<String> {
+    if model_dir.is_file() {
+        let real = fs::canonicalize(model_dir).unwrap_or_else(|_| model_dir.to_path_buf());
+        return Some(real.to_string_lossy().into_owned());
+    }
     let entries = fs::read_dir(model_dir).ok()?;
     let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
     paths.sort();
@@ -231,6 +502,24 @@ fn has_standard_tokenizer(model_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn infer_mlx_quantization(cfg: &serde_json::Value, basename: &str) -> Option<String> {
+    if let Some(bits) = cfg
+        .get("quantization")
+        .or_else(|| cfg.get("quantization_config"))
+        .and_then(|q| q.get("bits"))
+        .and_then(|b| b.as_u64())
+    {
+        return Some(format!("{bits}bit"));
+    }
+    let lower = basename.to_ascii_lowercase();
+    for tag in ["4bit", "6bit", "8bit", "bf16", "fp16", "oq4e", "mxfp4"] {
+        if lower.contains(tag) {
+            return Some(tag.to_string());
+        }
+    }
+    None
+}
+
 fn sha256_prefix_u32(key: &str) -> (u32, String) {
     let digest = Sha256::digest(key.as_bytes());
     let num = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
@@ -253,7 +542,106 @@ fn deterministic_port(key: &str, used: &HashSet<u16>) -> Option<u16> {
     None
 }
 
-fn scan_model_root(root: &Path, raw_candidates: &mut Vec<(String, PathBuf)>) {
+fn is_valid_splash_id_segment(s: &str, max_len: usize) -> bool {
+    if s.is_empty()
+        || s.len() > max_len
+        || s.contains("--")
+        || s.contains("..")
+        || s.ends_with(".git")
+    {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let edge_ok = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    edge_ok(bytes[0])
+        && edge_ok(bytes[bytes.len() - 1])
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn sanitize_splash_segment(raw: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_len));
+    let mut prev_dash = false;
+    let mut prev_dot = false;
+    for ch in raw.chars() {
+        let c = if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            ch
+        } else {
+            '-'
+        };
+        if c == '-' && prev_dash {
+            continue;
+        }
+        if c == '.' && prev_dot {
+            continue;
+        }
+        prev_dash = c == '-';
+        prev_dot = c == '.';
+        out.push(c);
+        if out.len() >= max_len {
+            break;
+        }
+    }
+    let trimmed = out
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .to_string();
+    if trimmed.is_empty() {
+        "model".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Construct a stable, collision-free, Splash-compatible `OWNER/REPO[:VARIANT]` ID for a GGUF target.
+fn build_gguf_model_id(owner: Option<&str>, repo_dir: &str, target_stem: &str) -> String {
+    let repo_prefix = repo_dir
+        .strip_suffix("-GGUF")
+        .or_else(|| repo_dir.strip_suffix("-gguf"))
+        .or_else(|| repo_dir.strip_suffix("_GGUF"))
+        .or_else(|| repo_dir.strip_suffix("_gguf"))
+        .unwrap_or(repo_dir);
+
+    let stripped_variant = if target_stem.len() > repo_prefix.len() + 1
+        && target_stem[..repo_prefix.len()].eq_ignore_ascii_case(repo_prefix)
+        && matches!(
+            target_stem.as_bytes()[repo_prefix.len()],
+            b'-' | b'.' | b'_'
+        ) {
+        Some(&target_stem[repo_prefix.len() + 1..])
+    } else {
+        None
+    };
+
+    if let Some(own) = owner
+        && is_valid_splash_id_segment(own, 96)
+        && is_valid_splash_id_segment(repo_dir, 96)
+    {
+        if let Some(var) = stripped_variant {
+            let safe_var = sanitize_splash_segment(var, 64);
+            if !safe_var.is_empty() && safe_var.as_bytes()[0].is_ascii_alphanumeric() {
+                return format!("{own}/{repo_dir}:{safe_var}");
+            }
+        }
+        let fallback_var = sanitize_splash_segment(target_stem, 64);
+        if !fallback_var.is_empty() && fallback_var.as_bytes()[0].is_ascii_alphanumeric() {
+            return format!("{own}/{repo_dir}:{fallback_var}");
+        }
+        return format!("{own}/{repo_dir}");
+    }
+
+    let safe_stem = sanitize_splash_segment(target_stem, 96);
+    format!("local/{safe_stem}")
+}
+
+#[derive(Debug, Clone)]
+struct CandidateDir {
+    owner: Option<String>,
+    basename: String,
+    path: PathBuf,
+}
+
+fn scan_model_root(root: &Path, raw_candidates: &mut Vec<CandidateDir>) {
     if !root.is_dir() {
         return;
     }
@@ -272,8 +660,18 @@ fn scan_model_root(root: &Path, raw_candidates: &mut Vec<(String, PathBuf)>) {
         if should_skip_root_dir(name, &owner_dir) {
             continue;
         }
-        if owner_dir.join("config.json").is_file() {
-            raw_candidates.push((name.to_string(), owner_dir));
+        let has_top_gguf = fs::read_dir(&owner_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .any(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("gguf"));
+        if owner_dir.join("config.json").is_file() || has_top_gguf {
+            raw_candidates.push(CandidateDir {
+                owner: None,
+                basename: name.to_string(),
+                path: owner_dir,
+            });
             continue;
         }
         if let Ok(sub_entries) = fs::read_dir(&owner_dir) {
@@ -289,14 +687,18 @@ fn scan_model_root(root: &Path, raw_candidates: &mut Vec<(String, PathBuf)>) {
                     continue;
                 };
                 if !mname.starts_with('.') {
-                    raw_candidates.push((mname.to_string(), model_dir));
+                    raw_candidates.push(CandidateDir {
+                        owner: Some(name.to_string()),
+                        basename: mname.to_string(),
+                        path: model_dir,
+                    });
                 }
             }
         }
     }
 }
 
-fn scan_hf_cache(hf_cache: &Path, raw_candidates: &mut Vec<(String, PathBuf)>) {
+fn scan_hf_cache(hf_cache: &Path, raw_candidates: &mut Vec<CandidateDir>) {
     if !hf_cache.is_dir() {
         return;
     }
@@ -312,7 +714,11 @@ fn scan_hf_cache(hf_cache: &Path, raw_candidates: &mut Vec<(String, PathBuf)>) {
         let Some(name) = repo_dir.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.starts_with("models--") || name.contains("DFlash") || name.contains("Dflash") {
+        if !name.starts_with("models--")
+            || name.contains("DFlash")
+            || name.contains("Dflash")
+            || name.ends_with("-assistant")
+        {
             continue;
         }
         let snaps = repo_dir.join("snapshots");
@@ -327,8 +733,16 @@ fn scan_hf_cache(hf_cache: &Path, raw_candidates: &mut Vec<(String, PathBuf)>) {
             snap_dirs.sort_by_key(|b| std::cmp::Reverse(dir_mtime(b)));
             if let Some(latest) = snap_dirs.into_iter().next() {
                 let parts: Vec<&str> = name.splitn(3, "--").collect();
-                let basename = if parts.len() == 3 { parts[2] } else { name };
-                raw_candidates.push((basename.to_string(), latest));
+                let (owner, basename) = if parts.len() == 3 {
+                    (Some(parts[1].to_string()), parts[2].to_string())
+                } else {
+                    (None, name.to_string())
+                };
+                raw_candidates.push(CandidateDir {
+                    owner,
+                    basename,
+                    path: latest,
+                });
             }
         }
     }
@@ -336,7 +750,7 @@ fn scan_hf_cache(hf_cache: &Path, raw_candidates: &mut Vec<(String, PathBuf)>) {
 
 fn scan_splash_native_dir(
     splash_dir: &Path,
-    raw_candidates: &mut Vec<(String, PathBuf)>,
+    raw_candidates: &mut Vec<CandidateDir>,
     selection_drafts: &mut HashMap<String, String>,
 ) {
     if !splash_dir.is_dir() {
@@ -428,8 +842,110 @@ fn scan_splash_native_dir(
                     .map(ToString::to_string)
             });
         if let Some(base) = basename {
-            raw_candidates.push((base, target_dir));
+            raw_candidates.push(CandidateDir {
+                owner: None,
+                basename: base,
+                path: target_dir,
+            });
         }
+    }
+}
+
+struct MmprojMatch {
+    path: Option<String>,
+    size_bytes: u64,
+    vision_status: String,
+}
+
+fn find_compatible_mmproj(dir_ggufs: &[PathBuf], family: &str) -> MmprojMatch {
+    let Some(expected_proj) = expected_projector_type(family) else {
+        return MmprojMatch {
+            path: None,
+            size_bytes: 0,
+            vision_status: "unsupported".to_string(),
+        };
+    };
+
+    let mut saw_incomplete = false;
+    let mut saw_incompatible = false;
+    let mut compatible: Vec<(u8, String, u64)> = Vec::new();
+
+    for path in dir_ggufs {
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_named_mmproj = gguf::is_projector_filename(fname);
+        if !is_named_mmproj {
+            // Also check metadata if file is complete and might be an unlabeled clip projector.
+            if weight_file_incomplete_reason(path).is_some() {
+                continue;
+            }
+        }
+
+        if let Some(_reason) = weight_file_incomplete_reason(path) {
+            if is_named_mmproj {
+                saw_incomplete = true;
+            }
+            continue;
+        }
+
+        let Ok(hdr) = read_gguf_header(path) else {
+            if is_named_mmproj {
+                saw_incomplete = true;
+            }
+            continue;
+        };
+        if hdr.role(fname) != GgufRole::VisionProjector {
+            continue;
+        }
+
+        if hdr.projector_type.as_deref() == Some(expected_proj) {
+            let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let upper = fname.to_ascii_uppercase();
+            // Prefer BF16/F16/Q8_0/INT4 in deterministic order.
+            let pref = if upper.contains("BF16") {
+                0
+            } else if upper.contains("F16") || upper.contains("FP16") {
+                1
+            } else if upper.contains("Q8_0") {
+                2
+            } else if upper.contains("INT4") || upper.contains("Q4") {
+                3
+            } else {
+                4
+            };
+            compatible.push((pref, path.to_string_lossy().into_owned(), size));
+        } else {
+            saw_incompatible = true;
+        }
+    }
+
+    compatible.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if let Some((_, best_path, size)) = compatible.into_iter().next() {
+        return MmprojMatch {
+            path: Some(best_path),
+            size_bytes: size,
+            vision_status: "ready".to_string(),
+        };
+    }
+    if saw_incomplete {
+        return MmprojMatch {
+            path: None,
+            size_bytes: 0,
+            vision_status: "mmproj_incomplete".to_string(),
+        };
+    }
+    if saw_incompatible {
+        return MmprojMatch {
+            path: None,
+            size_bytes: 0,
+            vision_status: "incompatible_mmproj".to_string(),
+        };
+    }
+    MmprojMatch {
+        path: None,
+        size_bytes: 0,
+        vision_status: "missing_mmproj".to_string(),
     }
 }
 
@@ -439,7 +955,7 @@ pub fn discover_models_with_roots(
     hf_caches: &[&Path],
     splash_models_dirs: &[&Path],
 ) -> DiscoveryResult {
-    let mut raw_candidates: Vec<(String, PathBuf)> = Vec::new();
+    let mut raw_candidates: Vec<CandidateDir> = Vec::new();
     let mut selection_drafts: HashMap<String, String> = HashMap::new();
 
     for root in model_roots {
@@ -452,91 +968,377 @@ pub fn discover_models_with_roots(
         scan_splash_native_dir(splash_dir, &mut raw_candidates, &mut selection_drafts);
     }
 
+    // Pass 1: collect valid local DFlash2 draft directories under scanned candidate dirs
+    // (prefer BF16 drafts over INT4 drafts by default, matching Splash 1.9.0/1.9.1 defaults).
+    let mut local_drafts: HashMap<String, (u8, String, String)> = HashMap::new();
+    for cand in &raw_candidates {
+        let cfg_path = cand.path.join("config.json");
+        if !cfg_path.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&cfg_path) else {
+            continue;
+        };
+        let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(family) = detect_local_draft_family(&cand.path, &cfg) else {
+            continue;
+        };
+        if !is_valid_draft_dir(&cand.path) {
+            continue;
+        }
+        let kind = infer_draft_kind(&cand.path, Some(&cfg));
+        let prio: u8 = if kind == "BF16" { 2 } else { 1 };
+        let replace = local_drafts
+            .get(family)
+            .map(|(prev_prio, _, _)| prio > *prev_prio)
+            .unwrap_or(true);
+        if replace {
+            local_drafts.insert(
+                family.to_string(),
+                (prio, cand.path.to_string_lossy().into_owned(), kind),
+            );
+        }
+    }
+
     let mut by_weight_key: HashMap<String, (u8, ModelSpec)> = HashMap::new();
     let mut skipped: Vec<SkippedModel> = Vec::new();
     let mut used_ports: HashSet<u16> = [8007, 8001, 8004].into_iter().collect();
 
-    for (basename, model_dir) in raw_candidates {
+    // Pass 2: discover MLX checkpoints and GGUF targets.
+    for cand in raw_candidates {
+        let model_dir = &cand.path;
+        let basename = &cand.basename;
         let cfg_path = model_dir.join("config.json");
-        if !cfg_path.is_file() {
+
+        // 2a. MLX / Safetensors checkpoint path (existing behavior, extended for Muse Glimmer + completeness)
+        let mut handled_as_mlx = false;
+        if cfg_path.is_file() {
+            match first_valid_safetensors_weight(model_dir) {
+                Err(reason) => {
+                    // Check if this is actually a draft directory (incomplete drafts shouldn't appear as broken chat models).
+                    let is_draft = fs::read_to_string(&cfg_path)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                        .is_some_and(|v| is_draft_config(&v));
+                    if !is_draft {
+                        skipped.push(SkippedModel {
+                            path: model_dir.to_string_lossy().into_owned(),
+                            reason,
+                        });
+                    }
+                    handled_as_mlx = true;
+                }
+                Ok(Some((weight_key, total_bytes))) => {
+                    handled_as_mlx = true;
+                    let cfg: serde_json::Value = match fs::read_to_string(&cfg_path)
+                        .ok()
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                    {
+                        Some(v) => v,
+                        None => {
+                            skipped.push(SkippedModel {
+                                path: model_dir.to_string_lossy().into_owned(),
+                                reason: "invalid config.json".to_string(),
+                            });
+                            continue;
+                        }
+                    };
+                    let Some(family) = detect_family(&cfg) else {
+                        continue;
+                    };
+                    let Some(fspec) = family_spec(family) else {
+                        continue;
+                    };
+                    if !has_standard_tokenizer(model_dir) {
+                        skipped.push(SkippedModel {
+                            path: model_dir.to_string_lossy().into_owned(),
+                            reason: "missing standard tokenizer.json (or custom auto_map)"
+                                .to_string(),
+                        });
+                        continue;
+                    }
+                    let (draft_dir, draft_kind) = find_draft_in_caches(
+                        hf_caches,
+                        &local_drafts,
+                        &selection_drafts,
+                        family,
+                        fspec.draft_repo_dirs,
+                    );
+
+                    let dir_str = model_dir.to_string_lossy().into_owned();
+                    let (model_id, port, service, priority) =
+                        if let Some((id, port, svc)) = known_by_basename(basename) {
+                            (id.to_string(), port, svc.to_string(), 2u8)
+                        } else {
+                            let Some(port) = deterministic_port(&dir_str, &used_ports) else {
+                                skipped.push(SkippedModel {
+                                    path: dir_str,
+                                    reason: "no free dynamic port in 8010..8094".to_string(),
+                                });
+                                continue;
+                            };
+                            used_ports.insert(port);
+                            let (_, short_hash) = sha256_prefix_u32(&dir_str);
+                            (
+                                format!("local/{basename}"),
+                                port,
+                                format!("dyn_{short_hash}"),
+                                1u8,
+                            )
+                        };
+
+                    let has_vision_cfg = cfg.get("vision_config").is_some();
+                    let fam_vision = family_supports_vision(family);
+                    let supports_vision = fam_vision
+                        && (has_vision_cfg
+                            || matches!(
+                                family,
+                                "Qwen4-35B-A3B"
+                                    | "Qwen3.8-Flash-Next"
+                                    | "Qwen3.8-27B"
+                                    | "Qwen3.6-35B-A3B"
+                                    | "Qwen3.5-122B-A10B"
+                            ));
+                    let supports_video = supports_vision && family_supports_video(family);
+                    let vision_status = if !fam_vision {
+                        "unsupported".to_string()
+                    } else if supports_vision {
+                        "ready".to_string()
+                    } else {
+                        "text_only".to_string()
+                    };
+
+                    let spec = ModelSpec {
+                        model_id,
+                        port,
+                        service,
+                        family: family.to_string(),
+                        model_dir: dir_str,
+                        draft_dir,
+                        max_memory: fspec.max_memory.to_string(),
+                        extra_args: fspec.extra_args.iter().map(|s| (*s).to_string()).collect(),
+                        weight_key: weight_key.clone(),
+                        format: "mlx".to_string(),
+                        quantization: infer_mlx_quantization(&cfg, basename),
+                        mmproj_path: None,
+                        supports_vision,
+                        supports_video,
+                        vision_status,
+                        draft_kind,
+                        file_size_bytes: Some(total_bytes),
+                        shard_count: None,
+                    };
+
+                    let replace = by_weight_key
+                        .get(&weight_key)
+                        .map(|(prev_prio, _)| priority > *prev_prio)
+                        .unwrap_or(true);
+                    if replace {
+                        by_weight_key.insert(weight_key, (priority, spec));
+                    }
+                }
+                Ok(None) => {}
+            }
+        }
+
+        if handled_as_mlx {
             continue;
         }
-        let Some(weight_key) = first_valid_weight(&model_dir) else {
-            skipped.push(SkippedModel {
-                path: model_dir.to_string_lossy().into_owned(),
-                reason: "no valid weights".to_string(),
-            });
+
+        // 2b. Native GGUF target discovery (single files and split shards; no fake config/tokenizer required)
+        let Ok(dir_entries) = fs::read_dir(model_dir) else {
             continue;
         };
-        let cfg: serde_json::Value = match fs::read_to_string(&cfg_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-        {
-            Some(v) => v,
-            None => {
+        let mut dir_ggufs: Vec<PathBuf> = dir_entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+            })
+            .collect();
+        dir_ggufs.sort();
+
+        if dir_ggufs.is_empty() {
+            if cfg_path.is_file() {
                 skipped.push(SkippedModel {
                     path: model_dir.to_string_lossy().into_owned(),
-                    reason: "invalid config.json".to_string(),
+                    reason: "no valid weights".to_string(),
+                });
+            }
+            continue;
+        }
+
+        // Partition GGUF files into split groups and single files, excluding filename-obvious companions.
+        // Key: (target_stem, is_split) -> Vec<(part_no, total_parts, PathBuf)>
+        type GgufGroupMap = BTreeMap<(String, bool), Vec<(u32, u32, PathBuf)>>;
+        let mut groups: GgufGroupMap = BTreeMap::new();
+        for gpath in &dir_ggufs {
+            let Some(fname) = gpath.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if gguf::is_projector_filename(fname)
+                || gguf::is_draft_filename(fname)
+                || gguf::is_other_companion_filename(fname)
+            {
+                continue;
+            }
+            if let Some((base, part, total)) = parse_split_gguf_name(fname) {
+                groups
+                    .entry((base, true))
+                    .or_default()
+                    .push((part, total, gpath.clone()));
+            } else {
+                let stem = gguf_target_stem(fname);
+                groups
+                    .entry((stem, false))
+                    .or_default()
+                    .push((1, 1, gpath.clone()));
+            }
+        }
+
+        for ((target_stem, is_split), mut parts) in groups {
+            parts.sort_by_key(|(p, _, _)| *p);
+            let expected_total = parts[0].1;
+            let primary_path = &parts[0].2;
+
+            // Validate split completeness (exact 1..=N present and consistent totals).
+            if is_split {
+                let valid_parts = parts.len() == expected_total as usize
+                    && parts.iter().enumerate().all(|(idx, (part, total, _))| {
+                        *part == (idx as u32 + 1) && *total == expected_total
+                    });
+                if !valid_parts {
+                    skipped.push(SkippedModel {
+                        path: primary_path.to_string_lossy().into_owned(),
+                        reason: format!(
+                            "incomplete split GGUF (found {} of {} parts)",
+                            parts.len(),
+                            expected_total
+                        ),
+                    });
+                    continue;
+                }
+            }
+
+            // Validate every shard/file is completely downloaded (no sparse holes, no .aria2/.part markers).
+            let mut incomplete_reason: Option<String> = None;
+            let mut total_target_bytes: u64 = 0;
+            for (_, _, p) in &parts {
+                if let Some(reason) = weight_file_incomplete_reason(p) {
+                    incomplete_reason = Some(reason);
+                    break;
+                }
+                total_target_bytes = total_target_bytes
+                    .saturating_add(fs::metadata(p).map(|m| m.len()).unwrap_or(0));
+            }
+            if let Some(reason) = incomplete_reason {
+                skipped.push(SkippedModel {
+                    path: primary_path.to_string_lossy().into_owned(),
+                    reason,
                 });
                 continue;
             }
-        };
-        let Some(family) = detect_family(&cfg) else {
-            continue;
-        };
-        let Some(fspec) = family_spec(family) else {
-            continue;
-        };
-        if !has_standard_tokenizer(&model_dir) {
-            skipped.push(SkippedModel {
-                path: model_dir.to_string_lossy().into_owned(),
-                reason: "missing standard tokenizer.json (or custom auto_map)".to_string(),
-            });
-            continue;
-        }
-        let draft_dir =
-            find_draft_in_caches(hf_caches, &selection_drafts, family, fspec.draft_repo_dirs);
 
-        let dir_str = model_dir.to_string_lossy().into_owned();
-        let (model_id, port, service, priority) =
-            if let Some((id, port, svc)) = known_by_basename(&basename) {
-                (id.to_string(), port, svc.to_string(), 2u8)
-            } else {
-                let Some(port) = deterministic_port(&dir_str, &used_ports) else {
+            let primary_fname = primary_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&target_stem);
+            let header = match read_gguf_header(primary_path) {
+                Ok(h) => h,
+                Err(err) => {
                     skipped.push(SkippedModel {
-                        path: dir_str,
-                        reason: "no free dynamic port in 8010..8094".to_string(),
+                        path: primary_path.to_string_lossy().into_owned(),
+                        reason: format!("invalid GGUF header: {err}"),
                     });
                     continue;
-                };
-                used_ports.insert(port);
-                let (_, short_hash) = sha256_prefix_u32(&dir_str);
-                (
-                    format!("local/{basename}"),
-                    port,
-                    format!("dyn_{short_hash}"),
-                    1u8,
-                )
+                }
             };
 
-        let spec = ModelSpec {
-            model_id,
-            port,
-            service,
-            family: family.to_string(),
-            model_dir: dir_str,
-            draft_dir,
-            max_memory: fspec.max_memory.to_string(),
-            extra_args: fspec.extra_args.iter().map(|s| (*s).to_string()).collect(),
-            weight_key: weight_key.clone(),
-        };
+            // Metadata-authoritative check: never register clip projectors or dflash drafts as chat models.
+            if header.role(primary_fname) != GgufRole::TargetModel {
+                continue;
+            }
 
-        let replace = by_weight_key
-            .get(&weight_key)
-            .map(|(prev_prio, _)| priority > *prev_prio)
-            .unwrap_or(true);
-        if replace {
-            by_weight_key.insert(weight_key, (priority, spec));
+            // Validate GGUF split metadata if present on a single file (catches renamed single shard of a split).
+            if !is_split
+                && let Some(sc) = header.split_count
+                && sc > 1
+            {
+                skipped.push(SkippedModel {
+                    path: primary_path.to_string_lossy().into_owned(),
+                    reason: format!("incomplete split GGUF (header declares {sc} parts)"),
+                });
+                continue;
+            }
+
+            let Some(family) = detect_gguf_family(&header) else {
+                continue;
+            };
+            let Some(fspec) = family_spec(family) else {
+                continue;
+            };
+
+            let mmproj = find_compatible_mmproj(&dir_ggufs, family);
+            let supports_vision = mmproj.path.is_some();
+            let supports_video = supports_vision && family_supports_video(family);
+            let (draft_dir, draft_kind) = find_draft_in_caches(
+                hf_caches,
+                &local_drafts,
+                &selection_drafts,
+                family,
+                fspec.draft_repo_dirs,
+            );
+
+            let primary_str = primary_path.to_string_lossy().into_owned();
+            let weight_key = fs::canonicalize(primary_path)
+                .unwrap_or_else(|_| primary_path.clone())
+                .to_string_lossy()
+                .into_owned();
+            let model_id = build_gguf_model_id(cand.owner.as_deref(), basename, &target_stem);
+
+            let Some(port) = deterministic_port(&weight_key, &used_ports) else {
+                skipped.push(SkippedModel {
+                    path: primary_str,
+                    reason: "no free dynamic port in 8010..8094".to_string(),
+                });
+                continue;
+            };
+            used_ports.insert(port);
+            let (_, short_hash) = sha256_prefix_u32(&weight_key);
+
+            let spec = ModelSpec {
+                model_id,
+                port,
+                service: format!("dyn_{short_hash}"),
+                family: family.to_string(),
+                model_dir: primary_str,
+                draft_dir,
+                max_memory: fspec.max_memory.to_string(),
+                extra_args: fspec.extra_args.iter().map(|s| (*s).to_string()).collect(),
+                weight_key: weight_key.clone(),
+                format: "gguf".to_string(),
+                quantization: header.quantization_label(primary_fname),
+                mmproj_path: mmproj.path,
+                supports_vision,
+                supports_video,
+                vision_status: mmproj.vision_status,
+                draft_kind,
+                file_size_bytes: Some(total_target_bytes.saturating_add(mmproj.size_bytes)),
+                shard_count: is_split.then_some(expected_total as u16),
+            };
+
+            let priority = 1u8;
+            let replace = by_weight_key
+                .get(&weight_key)
+                .map(|(prev_prio, _)| priority > *prev_prio)
+                .unwrap_or(true);
+            if replace {
+                by_weight_key.insert(weight_key, (priority, spec));
+            }
         }
     }
 
@@ -621,6 +1423,7 @@ pub fn discover_models(models_root: &Path, hf_cache: &Path) -> DiscoveryResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gguf::test_util::{TestGgufVal, write_test_gguf};
 
     #[test]
     fn discovers_valid_qwen4_and_skips_missing_tokenizer() {
@@ -894,6 +1697,205 @@ mod tests {
         assert_eq!(
             detect_family(&serde_json::json!({"model_type": "qwen4_exp"})),
             Some("Qwen3.8-Flash-Next")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn discovers_muse_glimmer_official_and_community_ggufs_with_mmproj_draft_and_companions() {
+        let tmp = std::env::temp_dir().join(format!("mira_disc_glimmer_{}", uuid::Uuid::new_v4()));
+        let models = tmp.join("models");
+        let hf = tmp.join("hf");
+        fs::create_dir_all(&hf).unwrap();
+
+        // 1. Official GGUF repo with main weight, compatible mmproj, and companion dflash GGUF
+        let official_dir = models.join("meta-models").join("Muse-Glimmer-1.5-30B-GGUF");
+        fs::create_dir_all(&official_dir).unwrap();
+        let official_gguf = official_dir.join("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
+        write_test_gguf(
+            &official_gguf,
+            &[
+                ("general.architecture", TestGgufVal::Str("muse-glimmer")),
+                ("general.file_type", TestGgufVal::U32(14)),
+                ("muse-glimmer.embedding_length", TestGgufVal::U64(6656)),
+                ("muse-glimmer.block_count", TestGgufVal::U64(52)),
+            ],
+        );
+        let mmproj_gguf = official_dir.join("mmproj-Muse-Glimmer-1.5-30B-INT4.gguf");
+        write_test_gguf(
+            &mmproj_gguf,
+            &[
+                ("general.architecture", TestGgufVal::Str("clip")),
+                ("general.type", TestGgufVal::Str("mmproj")),
+                (
+                    "clip.vision.projector_type",
+                    TestGgufVal::Str("muse-glimmer-1.5"),
+                ),
+            ],
+        );
+        let dflash_gguf = official_dir.join("dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
+        write_test_gguf(
+            &dflash_gguf,
+            &[("general.architecture", TestGgufVal::Str("dflash"))],
+        );
+
+        // 2. Community abliterated GGUF repo WITHOUT mmproj (text-only available)
+        let comm_dir = models
+            .join("mrfakename")
+            .join("Muse-Glimmer-1.5-30B-abliterated-GGUF");
+        fs::create_dir_all(&comm_dir).unwrap();
+        let comm_gguf = comm_dir.join("Muse-Glimmer-1.5-30B-abliterated-INT4-Q4_K.gguf");
+        write_test_gguf(
+            &comm_gguf,
+            &[
+                ("general.architecture", TestGgufVal::Str("muse-glimmer")),
+                ("general.file_type", TestGgufVal::U32(14)),
+                ("muse-glimmer.embedding_length", TestGgufVal::U64(6656)),
+                ("muse-glimmer.block_count", TestGgufVal::U64(52)),
+            ],
+        );
+
+        // 3. Official BF16 DFlash2 draft directory inside models_root
+        let draft_dir = models
+            .join("meta-models")
+            .join("Muse-Glimmer-1.5-30B-assistant");
+        fs::create_dir_all(&draft_dir).unwrap();
+        fs::write(
+            draft_dir.join("config.json"),
+            r#"{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","hidden_size":6656,"num_hidden_layers":5,"num_target_layers":52,"dtype":"bfloat16","dflash_config":{"block_size":16}}"#,
+        )
+        .unwrap();
+        fs::write(draft_dir.join("model.safetensors"), b"bf16-draft").unwrap();
+
+        let res = discover_models(&models, &hf);
+        assert_eq!(
+            res.specs.len(),
+            2,
+            "only the 2 main GGUFs must be registered (never mmproj/dflash/assistant)"
+        );
+
+        let official = res
+            .specs
+            .get("meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K")
+            .expect("official ID");
+        assert_eq!(official.family, "Muse-Glimmer-1.5-30B");
+        assert_eq!(official.format, "gguf");
+        assert_eq!(official.quantization.as_deref(), Some("INT4-Q4_K"));
+        assert_eq!(official.model_dir, official_gguf.to_string_lossy().as_ref());
+        assert_eq!(
+            official.mmproj_path.as_deref(),
+            Some(mmproj_gguf.to_string_lossy().as_ref())
+        );
+        assert!(official.supports_vision);
+        assert!(official.supports_video);
+        assert_eq!(official.vision_status, "ready");
+        assert_eq!(
+            official.draft_dir.as_deref(),
+            Some(draft_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(official.draft_kind.as_deref(), Some("BF16"));
+        assert_eq!(official.default_reasoning_effort(), "low");
+        assert_eq!(
+            official.supported_reasoning_efforts(),
+            &["low", "medium", "high", "xhigh"]
+        );
+        assert!(official.extra_args.is_empty());
+
+        let comm = res
+            .specs
+            .get("mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF:INT4-Q4_K")
+            .expect("community ID");
+        assert_eq!(comm.family, "Muse-Glimmer-1.5-30B");
+        assert_eq!(comm.format, "gguf");
+        assert!(comm.mmproj_path.is_none());
+        assert!(!comm.supports_vision);
+        assert!(!comm.supports_video);
+        assert_eq!(comm.vision_status, "missing_mmproj");
+        assert_eq!(
+            comm.draft_dir.as_deref(),
+            Some(draft_dir.to_string_lossy().as_ref())
+        );
+        assert_ne!(official.port, comm.port);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn skips_incomplete_gguf_split_and_handles_missing_draft_and_mlx_glimmer() {
+        let tmp =
+            std::env::temp_dir().join(format!("mira_disc_glimmer_edge_{}", uuid::Uuid::new_v4()));
+        let models = tmp.join("models");
+        let hf = tmp.join("hf");
+        fs::create_dir_all(&hf).unwrap();
+
+        // 1. Incomplete split GGUF (only part 1 of 2 present)
+        let split_dir = models.join("org").join("Muse-Glimmer-1.5-30B-Split-GGUF");
+        fs::create_dir_all(&split_dir).unwrap();
+        let part1 = split_dir.join("Muse-Glimmer-1.5-30B-Q6_K-00001-of-00002.gguf");
+        write_test_gguf(
+            &part1,
+            &[
+                ("general.architecture", TestGgufVal::Str("muse-glimmer")),
+                ("muse-glimmer.embedding_length", TestGgufVal::U64(6656)),
+                ("muse-glimmer.block_count", TestGgufVal::U64(52)),
+            ],
+        );
+
+        // 2. Preallocated sparse GGUF (downloading)
+        #[cfg(unix)]
+        {
+            let dl_dir = models.join("org").join("Muse-Glimmer-Downloading-GGUF");
+            fs::create_dir_all(&dl_dir).unwrap();
+            let dl_file = dl_dir.join("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
+            write_test_gguf(
+                &dl_file,
+                &[
+                    ("general.architecture", TestGgufVal::Str("muse-glimmer")),
+                    ("muse-glimmer.embedding_length", TestGgufVal::U64(6656)),
+                    ("muse-glimmer.block_count", TestGgufVal::U64(52)),
+                ],
+            );
+            let f = fs::OpenOptions::new().write(true).open(&dl_file).unwrap();
+            f.set_len(2 * 1024 * 1024).unwrap();
+        }
+
+        // 3. Compatible MLX Muse Glimmer checkpoint WITHOUT any local draft
+        let mlx_dir = models
+            .join("mlx-community")
+            .join("Muse-Glimmer-1.5-30B-4bit");
+        fs::create_dir_all(&mlx_dir).unwrap();
+        fs::write(
+            mlx_dir.join("config.json"),
+            r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text","hidden_size":6656,"num_hidden_layers":52},"vision_config":{"model_type":"muse_glimmer_vision"},"quantization":{"bits":4}}"#,
+        )
+        .unwrap();
+        fs::write(mlx_dir.join("model.safetensors"), b"mlx-glimmer").unwrap();
+        fs::write(mlx_dir.join("tokenizer.json"), "{}").unwrap();
+        fs::write(mlx_dir.join("tokenizer_config.json"), "{}").unwrap();
+
+        let res = discover_models(&models, &hf);
+        assert_eq!(res.ordered_ids, vec!["local/Muse-Glimmer-1.5-30B-4bit"]);
+        let mlx = &res.specs["local/Muse-Glimmer-1.5-30B-4bit"];
+        assert_eq!(mlx.family, "Muse-Glimmer-1.5-30B");
+        assert_eq!(mlx.format, "mlx");
+        assert_eq!(mlx.quantization.as_deref(), Some("4bit"));
+        assert!(mlx.supports_vision);
+        assert!(mlx.supports_video);
+        assert!(mlx.draft_dir.is_none());
+        assert_eq!(mlx.draft_status(), "missing");
+        assert!(
+            res.skipped
+                .iter()
+                .any(|s| s.reason.contains("incomplete split GGUF")),
+            "incomplete split GGUF must be reported in skipped"
+        );
+        #[cfg(unix)]
+        assert!(
+            res.skipped
+                .iter()
+                .any(|s| s.reason.contains("incomplete download")),
+            "sparse downloading GGUF must be reported in skipped"
         );
 
         let _ = fs::remove_dir_all(&tmp);

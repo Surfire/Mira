@@ -299,7 +299,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "system": { "type": "string", "description": "Optional system instruction" },
                     "image_path": { "type": "string", "description": "Optional local image path for vision input" },
                     "temperature": { "type": "number" },
-                    "max_tokens": { "type": "integer" }
+                    "max_tokens": { "type": "integer" },
+                    "reasoning_effort": { "type": "string", "description": "Optional reasoning effort tier (e.g. low, medium, high, xhigh; or none for Qwen)" }
                 }
             }
         }),
@@ -626,6 +627,7 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                 .get("max_tokens")
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u32);
+            let reasoning_effort = opt_str(args, "reasoning_effort");
             execute_chat(
                 client,
                 prompt,
@@ -634,6 +636,7 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                 image,
                 temperature,
                 max_tokens,
+                reasoning_effort,
             )
             .await
         }

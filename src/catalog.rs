@@ -1027,16 +1027,46 @@ pub async fn build_unified_catalog(
         tokio::task::spawn_blocking(move || {
             let mut local_models: Vec<CatalogModel> = Vec::with_capacity(splash_snaps.len() + 8);
             for snap in splash_snaps {
-                let dir_path = PathBuf::from(&snap.model_dir);
-                let size_gb = if dir_path.is_dir() {
-                    let bytes = dir_size_bytes(&dir_path, 2);
-                    if bytes > 0 {
-                        Some(round2(bytes as f64 / (1024.0 * 1024.0 * 1024.0)))
+                let size_gb = if let Some(bytes) = snap.size_bytes {
+                    (bytes > 0).then(|| round2(bytes as f64 / (1024.0 * 1024.0 * 1024.0)))
+                } else {
+                    let dir_path = PathBuf::from(&snap.model_dir);
+                    if dir_path.is_dir() {
+                        let bytes = dir_size_bytes(&dir_path, 2);
+                        (bytes > 0).then(|| round2(bytes as f64 / (1024.0 * 1024.0 * 1024.0)))
+                    } else if let Ok(meta) = fs::metadata(&dir_path)
+                        && meta.is_file()
+                        && meta.len() > 0
+                    {
+                        Some(round2(meta.len() as f64 / (1024.0 * 1024.0 * 1024.0)))
                     } else {
                         None
                     }
+                };
+                let backend = snap.backend_version.as_deref().unwrap_or("Splash");
+                let fmt_quant = match snap.quantization.as_deref() {
+                    Some(q) => format!("{} {}", snap.format.to_ascii_uppercase(), q),
+                    None => snap.format.to_ascii_uppercase(),
+                };
+                let cap_str = if snap.supports_vision && snap.supports_video {
+                    "Vision+Video"
+                } else if snap.supports_vision {
+                    "Vision"
                 } else {
-                    None
+                    match snap.vision_status.as_str() {
+                        "missing_mmproj" => "Text only (no mmproj)",
+                        "mmproj_incomplete" => "Text only (mmproj incomplete)",
+                        "incompatible_mmproj" => "Text only (incompatible mmproj)",
+                        _ => "Text only",
+                    }
+                };
+                let draft_str = if snap.draft_status == "ready" {
+                    match snap.draft_kind.as_deref() {
+                        Some(k) => format!("Draft {k}"),
+                        None => "Draft ready".to_string(),
+                    }
+                } else {
+                    "No draft".to_string()
                 };
                 local_models.push(CatalogModel {
                     id: snap.model_id.clone(),
@@ -1051,7 +1081,10 @@ pub async fn build_unified_catalog(
                     deletable: false,
                     default_steps: None,
                     default_guidance: None,
-                    detail: format!("Splash · {} · max {}", snap.family, snap.max_memory),
+                    detail: format!(
+                        "{backend} · {} · {fmt_quant} · {cap_str} · {draft_str} · max {}",
+                        snap.family, snap.max_memory
+                    ),
                 });
             }
             local_models.extend(scan_mac_mlx_cache(&mac_cache_dir));

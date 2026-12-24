@@ -341,12 +341,50 @@ function buildModelRowCells(m, splashById) {
   const displayName = m.name || m.id || m.repo_or_url || "--";
   const repoLine = m.repo_or_url && m.repo_or_url !== displayName ? m.repo_or_url : "";
   const splashDetail = splash
-    ? [splash.family, splash.port ? `:${splash.port}` : "", splash.inflight ? `inflight ${splash.inflight}` : ""]
+    ? [
+        splash.backend_version || "Splash",
+        splash.family,
+        splash.format ? `${String(splash.format).toUpperCase()}${splash.quantization ? ` ${splash.quantization}` : ""}` : "",
+        splash.max_memory ? `max ${splash.max_memory}` : "",
+        splash.port ? `:${splash.port}` : "",
+        splash.inflight ? `inflight ${splash.inflight}` : "",
+      ]
         .filter(Boolean)
         .join(" · ")
     : "";
   const detailLine = m.detail || splashDetail;
-  const sizeTxt = m.size_gb != null && Number.isFinite(Number(m.size_gb)) ? `${Number(m.size_gb).toFixed(2)} GB` : "--";
+  const effectiveBytes = splash?.size_bytes;
+  const computedSizeGb =
+    m.size_gb != null && Number.isFinite(Number(m.size_gb))
+      ? Number(m.size_gb)
+      : effectiveBytes != null && Number(effectiveBytes) > 0
+      ? Number(effectiveBytes) / (1024 * 1024 * 1024)
+      : null;
+  const sizeTxt = computedSizeGb != null ? `${computedSizeGb.toFixed(2)} GB` : "--";
+
+  const capPills = [];
+  if (splash) {
+    if (splash.quantization) {
+      capPills.push(`<span class="pill">${escapeHtml(splash.quantization)}</span>`);
+    }
+    if (splash.supports_vision && splash.supports_video) {
+      capPills.push(`<span class="pill">${escapeHtml(t("catalog.cap_vision_video", "视觉+视频"))}</span>`);
+    } else if (splash.supports_vision) {
+      capPills.push(`<span class="pill">${escapeHtml(t("catalog.cap_vision", "视觉"))}</span>`);
+    } else if (splash.vision_status === "missing_mmproj") {
+      capPills.push(`<span class="pill">${escapeHtml(t("catalog.cap_text_no_mmproj", "仅文本 · 缺 mmproj"))}</span>`);
+    } else if (splash.vision_status === "mmproj_incomplete") {
+      capPills.push(`<span class="pill">${escapeHtml(t("catalog.cap_text_mmproj_incomplete", "仅文本 · mmproj 未完成"))}</span>`);
+    } else if (splash.vision_status === "incompatible_mmproj") {
+      capPills.push(`<span class="pill">${escapeHtml(t("catalog.cap_text_mmproj_incompat", "仅文本 · mmproj 不兼容"))}</span>`);
+    }
+    if (splash.draft_status === "ready") {
+      const dk = splash.draft_kind ? ` ${splash.draft_kind}` : "";
+      capPills.push(`<span class="pill">${escapeHtml(t("catalog.cap_draft_ready", { kind: dk }, `Draft${dk}`))}</span>`);
+    } else if (splash.draft_status === "missing") {
+      capPills.push(`<span class="pill">${escapeHtml(t("catalog.cap_draft_missing", "无 Draft"))}</span>`);
+    }
+  }
 
   const actions = [];
   if (isSplash) {
@@ -386,6 +424,7 @@ function buildModelRowCells(m, splashById) {
           <span>${escapeHtml(displayName)}</span>
           ${isPinned ? '<span class="pill pill-amber">PIN</span>' : ""}
           ${m.source === "custom" ? `<span class="pill">${escapeHtml(t("catalog.badge_custom", "自定义"))}</span>` : ""}
+          ${capPills.join("")}
         </div>
         ${repoLine ? `<div class="catalog-model-repo">${escapeHtml(repoLine)}</div>` : ""}
         ${detailLine ? `<div class="catalog-model-detail">${escapeHtml(detailLine)}</div>` : ""}

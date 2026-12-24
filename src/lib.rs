@@ -6,6 +6,7 @@ pub mod config;
 pub mod diagnose;
 pub mod discovery;
 pub mod gateway;
+pub mod gguf;
 pub mod jobs;
 pub mod ledger;
 pub mod mac_mlx;
