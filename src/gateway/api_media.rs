@@ -1574,6 +1574,12 @@ pub(crate) async fn api_list_jobs(
     )
 }
 
+fn job_history_unavailable(headers: &HeaderMap) -> Response {
+    MiraError::service_unavailable("Could not load job details from task history")
+        .with_code("ledger_unavailable")
+        .into_response_with_cors(headers)
+}
+
 pub(crate) async fn api_get_job(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1586,7 +1592,10 @@ pub(crate) async fn api_get_job(
             serde_json::to_value(job).unwrap_or_default(),
         );
     }
-    if let Ok(Some(rec)) = state.ledger.get_job_async(id.clone()).await {
+    let Ok(record) = state.ledger.get_job_async(id.clone()).await else {
+        return job_history_unavailable(&headers);
+    };
+    if let Some(rec) = record {
         let outputs_dir = state.outputs_dir.clone();
         let payload = tokio::task::spawn_blocking(move || {
             let resolved = resolve_job_artifact_readonly(&outputs_dir, &rec);
@@ -1668,15 +1677,14 @@ pub(crate) async fn api_get_job(
             obj
         })
         .await;
-        if let Ok(body) = payload {
-            return json_with_cors(&headers, StatusCode::OK, body);
-        }
+        return match payload {
+            Ok(body) => json_with_cors(&headers, StatusCode::OK, body),
+            Err(_) => job_history_unavailable(&headers),
+        };
     }
-    json_error(
-        &headers,
-        StatusCode::NOT_FOUND,
-        format!("job '{id}' not found"),
-    )
+    MiraError::not_found(format!("job '{id}' not found"))
+        .with_code("job_not_found")
+        .into_response_with_cors(&headers)
 }
 
 pub(crate) async fn api_cancel_job(
@@ -2434,7 +2442,10 @@ pub(crate) async fn api_job_events(
     }
 
     // Evicted from in-memory JobRegistry or post-restart: fall back to SQLite ledger.
-    if let Ok(Some(rec)) = state.ledger.get_job_async(id.clone()).await {
+    let Ok(record) = state.ledger.get_job_async(id.clone()).await else {
+        return job_history_unavailable(&headers);
+    };
+    if let Some(rec) = record {
         let outputs_dir = state.outputs_dir.clone();
         let rec_for_art = rec.clone();
         let artifacts = tokio::task::spawn_blocking(move || {
@@ -2496,11 +2507,9 @@ pub(crate) async fn api_job_events(
         return Sse::new(stream).into_response();
     }
 
-    json_error(
-        &headers,
-        StatusCode::NOT_FOUND,
-        format!("job '{id}' not found"),
-    )
+    MiraError::not_found(format!("job '{id}' not found"))
+        .with_code("job_not_found")
+        .into_response_with_cors(&headers)
 }
 
 pub(crate) async fn api_list_workflows(

@@ -8,15 +8,16 @@ import { showToast, confirmDialog } from "./modal.js";
 const LEGACY_SESSIONS_KEY = "mira.chatSessions.v2";
 const MIGRATED_FLAG_KEY = "mira.chatMigrated.v1";
 const ACTIVE_SESSION_KEY = "mira.activeChatSessionId";
-const SIDEBAR_COLLAPSED_KEY = "mira.chatSidebarCollapsed";
+const MODEL_PREF_KEY = "mira.chatModelA";
+const RAIL_COLLAPSED_KEY = "mira.chatRailCollapsed";
 const MAX_CONTEXT_MESSAGES = 48;
 const MAX_HISTORY_IMAGES = 2;
 const MAX_THUMB_CHARS = 160_000;
 
 let activeControllers = [];
 let autoScrollLocked = false;
-let isSyncingModelSelect = false;
 let pendingComposerFocusOnReturn = false;
+let modelPickerTarget = "A"; // "A" | "B"
 
 let activeSessionData = {
   session: makeDraftSession(),
@@ -27,7 +28,6 @@ let sidebarSearchQuery = "";
 let sidebarSearchTimer = null;
 let systemPromptSaveTimer = null;
 let renamingSessionId = null;
-let exportingSessionId = null;
 let chatInitPromise = null;
 
 function makeDraftSession() {
@@ -50,11 +50,37 @@ export function hasActiveStream() {
   return activeControllers.length > 0;
 }
 
-function hasAvailableChatModel(selA = $("chat-model-a")) {
-  if (!selA || !selA.options) return false;
-  return Array.from(selA.options).some(
-    (opt) => Boolean(String(opt.value || "").trim()) && !opt.dataset?.emptyPlaceholder
+// The Mac app may discard a hidden WebView when this returns false.
+export function hasPendingChatWork() {
+  return hasActiveStream() || Boolean(systemPromptSaveTimer);
+}
+
+function getSelectedModelMeta(modelId) {
+  if (!modelId) return null;
+  return state.models.find((m) => m.model_id === modelId) || null;
+}
+
+function getChatEntry(modelId) {
+  if (!modelId) return null;
+  return (state.chatModelEntries || []).find((e) => e.id === modelId) || null;
+}
+
+function hasAvailableChatModel() {
+  return Array.isArray(state.chatModelEntries) && state.chatModelEntries.length > 0;
+}
+
+// Discovery may report Colab before local models. Never infer consent to send history off-device.
+function defaultLocalChatModel(exclude = "") {
+  const local = (state.chatModelEntries || []).filter(
+    (e) => e.group === "local" && !e.id.startsWith("colab/") && e.id !== exclude
   );
+  return (local.find((e) => e.isDefault) || local.find((e) => e.state === "ready") || local[0])?.id || "";
+}
+
+function shortModelName(modelId) {
+  const entry = getChatEntry(modelId);
+  if (entry?.label) return entry.label;
+  return String(modelId || "").split("/").pop();
 }
 
 export function validateChatPreflight({
@@ -68,18 +94,30 @@ export function validateChatPreflight({
     return { ok: false, reason: "empty_input", message: "" };
   }
 
-  const selA = $("chat-model-a");
-  const selB = $("chat-model-b");
   const resolvedA =
-    modelA !== undefined ? String(modelA || "").trim() : String(selA?.value || "").trim();
+    modelA !== undefined ? String(modelA || "").trim() : String(state.chatModelA || "").trim();
   const resolvedB =
-    modelB !== undefined ? String(modelB || "").trim() : String(selB?.value || "").trim();
+    modelB !== undefined
+      ? String(modelB || "").trim()
+      : state.chatCompareMode
+        ? String(state.chatModelB || "").trim()
+        : "";
 
-  if (!resolvedA) {
+  if (!resolvedA || (modelA === undefined && !getChatEntry(resolvedA))) {
     return {
       ok: false,
       reason: "no_model",
-      message: t("chat.no_model", "请先选择一个对话模型"),
+      message: resolvedA
+        ? t("chat.model_unavailable", { model: resolvedA }, `模型 ${resolvedA} 暂不可用。请选择其他模型。`)
+        : t("chat.no_model", "请先选择一个对话模型"),
+    };
+  }
+
+  if (modelB === undefined && state.chatCompareMode && !resolvedB) {
+    return {
+      ok: false,
+      reason: "invalid_compare_model",
+      message: t("chat.pick_compare_model", "选择对比模型"),
     };
   }
 
@@ -94,17 +132,12 @@ export function validateChatPreflight({
         ),
       };
     }
-    if (modelB === undefined && selB?.options) {
-      const hasOptionB = Array.from(selB.options).some(
-        (opt) => String(opt.value || "").trim() === resolvedB
-      );
-      if (!hasOptionB) {
-        return {
-          ok: false,
-          reason: "invalid_compare_model",
-          message: t("chat.no_model", "请先选择一个对话模型"),
-        };
-      }
+    if (modelB === undefined && !getChatEntry(resolvedB)) {
+      return {
+        ok: false,
+        reason: "invalid_compare_model",
+        message: t("chat.model_unavailable", { model: resolvedB }, `模型 ${resolvedB} 暂不可用。请选择其他模型。`),
+      };
     }
   }
 
@@ -127,115 +160,366 @@ function handlePreflightFailure(check) {
   }
 }
 
-function getSelectedModelMeta(modelId) {
-  if (!modelId) return null;
-  return state.models.find((m) => m.model_id === modelId) || null;
-}
-
-export function syncChatReasoningOptions() {
-  const select = $("chat-reasoning");
-  if (!select) return;
-  const activeModelId = String($("chat-model-a")?.value || "").trim();
-  const meta = getSelectedModelMeta(activeModelId);
+function getReasoningSpec(modelId = state.chatModelA) {
+  const meta = getSelectedModelMeta(modelId);
   const supported =
     Array.isArray(meta?.reasoning_efforts) && meta.reasoning_efforts.length > 0
       ? meta.reasoning_efforts
       : ["none", "low", "medium", "high"];
   const defaultEffort = meta?.default_reasoning_effort || supported[0] || "none";
   const supportsNone = supported.includes("none");
-  const prevValue = select.value;
+  return { supported, defaultEffort, supportsNone };
+}
 
-  const labelFor = (effort) => {
-    switch (effort) {
-      case "none":
-        return t("chat.reasoning_none", "快速直出");
-      case "low":
-        return supportsNone
-          ? t("chat.reasoning_low", "轻度思考")
-          : t("chat.reasoning_low_fast", "快速 · 低思考");
-      case "medium":
-        return t("chat.reasoning_medium", "中度思考");
-      case "high":
-        return t("chat.reasoning_high", "深度思考");
-      case "xhigh":
-        return t("chat.reasoning_xhigh", "极深思考");
-      default:
-        return effort;
-    }
-  };
+function reasoningLabel(effort, supportsNone) {
+  switch (effort) {
+    case "none":
+      return t("chat.reasoning_none", "快速直出");
+    case "low":
+      return supportsNone
+        ? t("chat.reasoning_low", "轻度思考")
+        : t("chat.reasoning_low_fast", "低思考 · 快速");
+    case "medium":
+      return t("chat.reasoning_medium", "中度思考");
+    case "high":
+      return t("chat.reasoning_high", "深度思考");
+    case "xhigh":
+      return t("chat.reasoning_xhigh", "极深思考");
+    default:
+      return effort;
+  }
+}
 
-  const choices = supported.map((effort) => [effort, labelFor(effort)]);
-  const nextSignature = JSON.stringify(choices);
-  if (select.dataset.effortSig !== nextSignature) {
-    select.innerHTML = "";
-    for (const [effort, label] of choices) {
-      const opt = document.createElement("option");
-      opt.value = effort;
-      opt.textContent = label;
-      select.appendChild(opt);
-    }
-    select.dataset.effortSig = nextSignature;
+function reasoningDesc(effort, supportsNone) {
+  switch (effort) {
+    case "none":
+      return t("chat.reasoning_desc_none", "不启用思考链，响应最快");
+    case "low":
+      return supportsNone
+        ? t("chat.reasoning_desc_low", "简短推理，兼顾速度与质量")
+        : t("chat.reasoning_desc_low_fast", "默认快速档（保留轻度思考）");
+    case "medium":
+      return t("chat.reasoning_desc_medium", "均衡推理，适合日常复杂任务");
+    case "high":
+      return t("chat.reasoning_desc_high", "深度推理，适合编程与数学");
+    case "xhigh":
+      return t("chat.reasoning_desc_xhigh", "极限思考预算，复杂难题专用");
+    default:
+      return "";
+  }
+}
+
+export function syncChatReasoningOptions() {
+  const { supported, defaultEffort, supportsNone } = getReasoningSpec(state.chatModelA);
+  if (!state.chatReasoning || !supported.includes(state.chatReasoning)) {
+    state.chatReasoning = defaultEffort;
+  }
+  const labelEl = $("chat-reasoning-label");
+  if (labelEl) {
+    labelEl.textContent = reasoningLabel(state.chatReasoning, supportsNone);
+  }
+  const pop = $("chat-reasoning-popover");
+  if (pop && !pop.classList.contains("hidden")) {
+    renderReasoningPopover();
+  }
+}
+
+function renderReasoningPopover() {
+  const pop = $("chat-reasoning-popover");
+  if (!pop) return;
+  const { supported, supportsNone } = getReasoningSpec(state.chatModelA);
+  pop.innerHTML = supported
+    .map((effort) => {
+      const active = state.chatReasoning === effort;
+      return `<button type="button" class="chat-popover-item${active ? " is-selected" : ""}" role="option" aria-selected="${active ? "true" : "false"}" data-pick-reasoning="${escapeAttr(effort)}">
+        <span class="chat-reasoning-opt-copy">
+          <span>${escapeHtml(reasoningLabel(effort, supportsNone))}</span>
+          <span class="chat-reasoning-opt-desc">${escapeHtml(reasoningDesc(effort, supportsNone))}</span>
+        </span>
+        ${active ? `<span class="chat-popover-check" aria-hidden="true">✓</span>` : ""}
+      </button>`;
+    })
+    .join("");
+}
+
+function syncModelButtonsUi() {
+  const entries = state.chatModelEntries || [];
+  const hasModels = entries.length > 0;
+  const entryA = getChatEntry(state.chatModelA);
+  const labelA = $("chat-model-a-label");
+  const dotA = $("chat-model-a-dot");
+  if (labelA) {
+    labelA.textContent =
+      entryA?.label ||
+      (state.chatModelA ? shortModelName(state.chatModelA) : hasModels ? t("chat.choose_model", "请选择对话模型") : t("chat.no_models_option", "暂无可用对话模型"));
+  }
+  if (dotA) {
+    dotA.classList.toggle("is-ready", entryA?.state === "ready");
+    dotA.classList.toggle("is-loading", entryA?.state === "loading");
   }
 
-  if (prevValue && supported.includes(prevValue)) {
-    select.value = prevValue;
-  } else {
-    select.value = defaultEffort;
+  const compareToggle = $("btn-chat-compare-toggle");
+  if (compareToggle) {
+    compareToggle.classList.toggle("is-active", Boolean(state.chatCompareMode));
+    compareToggle.setAttribute("aria-pressed", state.chatCompareMode ? "true" : "false");
+    compareToggle.disabled = !hasModels;
+  }
+  const comparePill = $("chat-compare-pill");
+  if (comparePill) {
+    comparePill.classList.toggle("hidden", !state.chatCompareMode);
+  }
+  const labelB = $("chat-model-b-label");
+  if (labelB) {
+    const entryB = getChatEntry(state.chatModelB);
+    labelB.textContent =
+      entryB?.label ||
+      (state.chatModelB ? shortModelName(state.chatModelB) : t("chat.pick_compare_model", "选择对比模型"));
   }
 }
 
 export function syncChatModelReadiness() {
-  if (isSyncingModelSelect) return;
+  syncModelButtonsUi();
   syncChatReasoningOptions();
-  const selA = $("chat-model-a");
+  const check = validateChatPreflight();
   const notice = $("chat-empty-model-notice");
-  if (!selA) return;
+  if (notice) notice.classList.toggle("hidden", check.ok);
+  const noticeText = $("chat-empty-model-notice-text");
+  if (!check.ok && noticeText) {
+    noticeText.textContent =
+      state.chatModelA || hasAvailableChatModel()
+        ? check.message
+        : t("chat.no_model_notice", "配置对话模型后即可发送。草稿会保留。");
+  }
+  const reasoningBtn = $("btn-chat-reasoning");
+  if (reasoningBtn) reasoningBtn.disabled = check.reason === "no_model";
+  setStreamingUi(hasActiveStream(), check.ok);
+  syncWelcomeText();
+}
 
-  isSyncingModelSelect = true;
+export function syncChatModels() {
+  if (!state.chatModelA) state.chatModelA = defaultLocalChatModel(state.chatModelB);
+  syncChatModelReadiness();
+  const pop = $("chat-model-popover");
+  if (pop && !pop.classList.contains("hidden")) {
+    renderModelPopover(modelPickerTarget);
+  }
+}
+
+export function selectChatModel(preferredId, fallbackId = "") {
+  const entries = state.chatModelEntries || [];
+  let chosen = "";
+  if (preferredId && entries.some((e) => e.id === preferredId)) chosen = preferredId;
+  else if (fallbackId && entries.some((e) => e.id === fallbackId)) chosen = fallbackId;
+  if (!chosen) return;
+
+  state.chatModelA = chosen;
   try {
-    const hasModels = hasAvailableChatModel(selA);
-    const placeholderText = t("chat.no_models_option", "暂无可用对话模型");
-    if (!hasModels) {
-      const existing = selA.querySelector("option[data-empty-placeholder='1']");
-      if (!existing || selA.options.length !== 1) {
-        selA.innerHTML = "";
-        const opt = document.createElement("option");
-        opt.value = "";
-        opt.disabled = true;
-        opt.selected = true;
-        opt.dataset.emptyPlaceholder = "1";
-        opt.textContent = placeholderText;
-        selA.appendChild(opt);
-      } else if (existing.textContent !== placeholderText) {
-        existing.textContent = placeholderText;
-      }
-      selA.value = "";
-      selA.dataset.empty = "true";
-    } else {
-      selA.querySelectorAll("option[data-empty-placeholder='1']").forEach((opt) => opt.remove());
-      delete selA.dataset.empty;
-    }
+    localStorage.setItem(MODEL_PREF_KEY, chosen);
+  } catch {
+    // noop
+  }
+  if (state.chatModelB === chosen) {
+    state.chatModelB = defaultLocalChatModel(chosen);
+  }
+  syncChatModelReadiness();
+  persistSelectedModels();
+}
 
-    const modelSelected = Boolean(selA.value);
-    notice?.classList.toggle("hidden", modelSelected);
-    const reasoning = $("chat-reasoning");
-    if (reasoning) reasoning.disabled = !modelSelected;
-    setStreamingUi(hasActiveStream());
-  } finally {
-    isSyncingModelSelect = false;
+function renderModelPopover(target = "A") {
+  const pop = $("chat-model-popover");
+  if (!pop) return;
+  const entries = state.chatModelEntries || [];
+  const selectedId = target === "B" ? state.chatModelB : state.chatModelA;
+  const disabledId = target === "B" ? state.chatModelA : "";
+
+  const groups = [
+    { key: "local", title: t("chat.model_group_local", "本机 Mac") },
+    { key: "colab", title: t("chat.model_group_colab", "Colab 云端") },
+    { key: "custom", title: t("chat.model_group_custom", "自定义") },
+  ];
+
+  let html = "";
+  for (const g of groups) {
+    const list = entries.filter((e) => e.group === g.key);
+    if (!list.length) continue;
+    html += `<div class="chat-popover-group">${escapeHtml(g.title)}</div>`;
+    for (const entry of list) {
+      const isSelected = entry.id === selectedId;
+      const isDisabled = Boolean(disabledId && entry.id === disabledId);
+      const dotCls =
+        entry.state === "ready" ? "is-ready" : entry.state === "loading" ? "is-loading" : "";
+      const tags = [];
+      if (entry.state === "ready") {
+        tags.push(`<span class="chat-cap-tag is-ready">${escapeHtml(t("chat.model_state_loaded", "已加载"))}</span>`);
+      } else if (entry.state === "loading") {
+        tags.push(`<span class="chat-cap-tag">${escapeHtml(t("chat.model_state_loading", "加载中"))}</span>`);
+      } else {
+        tags.push(`<span class="chat-cap-tag">${escapeHtml(t("chat.model_state_cold", "按需加载"))}</span>`);
+      }
+      if (entry.quant) tags.push(`<span class="chat-cap-tag">${escapeHtml(entry.quant)}</span>`);
+      if (entry.supportsVision) tags.push(`<span class="chat-cap-tag">${escapeHtml(t("chat.cap_vision", "视觉"))}</span>`);
+      if (entry.supportsVideo) tags.push(`<span class="chat-cap-tag">${escapeHtml(t("chat.cap_video", "视频"))}</span>`);
+
+      html += `<button type="button" class="chat-popover-item${isSelected ? " is-selected" : ""}" role="option" aria-selected="${isSelected ? "true" : "false"}" data-pick-model="${escapeAttr(entry.id)}"${isDisabled ? " disabled" : ""}>
+        <span class="chat-model-opt-main">
+          <span class="c-model-dot ${dotCls}" aria-hidden="true"></span>
+          <span class="chat-model-opt-copy">
+            <span class="chat-model-opt-name">${escapeHtml(entry.label)}</span>
+            <span class="chat-model-opt-tags">${tags.join("")}</span>
+          </span>
+        </span>
+        ${isSelected ? `<span class="chat-popover-check" aria-hidden="true">✓</span>` : ""}
+      </button>`;
+    }
   }
 
-  const feed = $("chat-feed");
-  if (feed?.querySelector(".empty-canvas") && !hasActiveStream()) {
-    renderEmptyFeed();
+  if (!entries.length) {
+    html += `<div class="chat-session-empty">${escapeHtml(t("chat.no_models_option", "暂无可用对话模型"))}</div>`;
+  }
+
+  html += `<div class="chat-popover-sep"></div>
+    <button type="button" class="chat-popover-item" data-open-model-center="1">
+      <span>${escapeHtml(t("chat.manage_models", "前往模型中心"))}</span>
+      <span aria-hidden="true">→</span>
+    </button>`;
+
+  pop.innerHTML = html;
+}
+
+function closeAllChatPopovers({ blurTrigger = false } = {}) {
+  const map = [
+    ["chat-model-popover", "btn-chat-model-a"],
+    ["chat-model-popover", "btn-chat-model-b"],
+    ["chat-reasoning-popover", "btn-chat-reasoning"],
+    ["chat-opts-popover", "btn-chat-opts"],
+    ["chat-more-popover", "btn-chat-more-menu"],
+  ];
+  for (const [popId, btnId] of map) {
+    $(popId)?.classList.add("hidden");
+    const btn = $(btnId);
+    if (btn) {
+      btn.classList.remove("is-open");
+      btn.setAttribute("aria-expanded", "false");
+      if (blurTrigger && document.activeElement === btn) btn.blur();
+    }
+  }
+}
+
+function toggleModelPopover(target) {
+  const pop = $("chat-model-popover");
+  const btn = target === "B" ? $("btn-chat-model-b") : $("btn-chat-model-a");
+  if (!pop || !btn) return;
+  const wasOpenSame = !pop.classList.contains("hidden") && modelPickerTarget === target;
+  closeAllChatPopovers();
+  if (wasOpenSame) return;
+
+  modelPickerTarget = target;
+  renderModelPopover(target);
+  pop.classList.remove("hidden");
+  btn.classList.add("is-open");
+  btn.setAttribute("aria-expanded", "true");
+}
+
+function toggleReasoningPopover() {
+  const pop = $("chat-reasoning-popover");
+  const btn = $("btn-chat-reasoning");
+  if (!pop || !btn) return;
+  const wasOpen = !pop.classList.contains("hidden");
+  closeAllChatPopovers();
+  if (wasOpen) return;
+
+  renderReasoningPopover();
+  pop.classList.remove("hidden");
+  btn.classList.add("is-open");
+  btn.setAttribute("aria-expanded", "true");
+}
+
+function toggleOptsPopover() {
+  const pop = $("chat-opts-popover");
+  const btn = $("btn-chat-opts");
+  if (!pop || !btn) return;
+  const wasOpen = !pop.classList.contains("hidden");
+  closeAllChatPopovers();
+  if (wasOpen) return;
+
+  pop.classList.remove("hidden");
+  btn.classList.add("is-open");
+  btn.setAttribute("aria-expanded", "true");
+}
+
+function toggleMorePopover() {
+  const pop = $("chat-more-popover");
+  const btn = $("btn-chat-more-menu");
+  if (!pop || !btn) return;
+  const wasOpen = !pop.classList.contains("hidden");
+  closeAllChatPopovers();
+  if (wasOpen) return;
+
+  const session = activeSessionData.session;
+  const hasSaved = !isDraftSession && Boolean(session?.id);
+  const hasMsgs = activeSessionData.messages.length > 0;
+  const pinBtn = $("btn-chat-menu-pin");
+  if (pinBtn) {
+    pinBtn.textContent = session?.pinned
+      ? t("chat.unpin_session", "取消置顶")
+      : t("chat.pin_session", "置顶");
+    pinBtn.disabled = !hasSaved;
+  }
+  const delBtn = $("btn-chat-menu-delete");
+  if (delBtn) delBtn.disabled = !hasSaved;
+  const renBtn = $("btn-chat-menu-rename");
+  if (renBtn) renBtn.disabled = !hasSaved;
+  for (const expId of ["btn-chat-menu-export", "btn-chat-menu-export-json", "btn-chat-menu-export-txt"]) {
+    const el = $(expId);
+    if (el) el.disabled = !hasSaved || !hasMsgs;
+  }
+  const clrBtn = $("btn-chat-clear");
+  if (clrBtn) clrBtn.disabled = !hasMsgs || hasActiveStream();
+
+  pop.classList.remove("hidden");
+  btn.classList.add("is-open");
+  btn.setAttribute("aria-expanded", "true");
+}
+
+function syncOptsOverrideIndicator() {
+  const temp = String($("chat-temp")?.value || "0.7").trim();
+  const maxTok = String($("chat-max-tokens")?.value || "").trim();
+  const sys = String($("chat-system")?.value || "").trim();
+  const hasOverride = (temp !== "" && temp !== "0.7") || Boolean(maxTok) || Boolean(sys);
+  $("chat-opts-dot")?.classList.toggle("hidden", !hasOverride);
+}
+
+function toggleCompareMode() {
+  closeAllChatPopovers();
+  if (!hasAvailableChatModel()) return;
+  if (state.chatCompareMode) {
+    state.chatCompareMode = false;
+    state.chatModelB = "";
+    syncChatModelReadiness();
+    persistSelectedModels();
+    return;
+  }
+  state.chatCompareMode = true;
+  if (!state.chatModelB || state.chatModelB === state.chatModelA) {
+    state.chatModelB = defaultLocalChatModel(state.chatModelA);
+  }
+  syncChatModelReadiness();
+  persistSelectedModels();
+  if (!state.chatModelB) {
+    toggleModelPopover("B");
   }
 }
 
 function openModelCatalogFromChat() {
+  closeAllChatPopovers();
   pendingComposerFocusOnReturn = true;
   hooks.switchView("models");
   const localTab = document.querySelector('#models-tabs .seg-tab[data-mtab="local"]');
   if (localTab) localTab.click();
+}
+
+export function retryChatSessionList() {
+  refreshChatSessions(sidebarSearchQuery).catch(() => {});
 }
 
 async function createLightThumbnail(dataUrl, maxDim = 640, quality = 0.78) {
@@ -523,22 +807,21 @@ function syncSessionInputsFromActive() {
   if (sysInput) {
     sysInput.value = activeSessionData.session?.system_prompt || "";
   }
-  const selA = $("chat-model-a");
   const modelA = activeSessionData.session?.model_a;
-  if (selA && modelA) {
-    const hasA = Array.from(selA.options).some((o) => o.value === modelA);
-    if (hasA) {
-      selA.value = modelA;
-      syncChatReasoningOptions();
-    }
+  if (modelA && getChatEntry(modelA)) {
+    state.chatModelA = modelA;
   }
-  const selB = $("chat-model-b");
-  if (selB) {
-    const modelB = activeSessionData.session?.model_b || "";
-    const hasB = Array.from(selB.options).some((o) => o.value === modelB);
-    if (hasB) selB.value = modelB;
-    else if (!modelB) selB.value = "";
+  const modelB = activeSessionData.session?.model_b || "";
+  if (modelB && getChatEntry(modelB) && modelB !== state.chatModelA) {
+    state.chatModelB = modelB;
+    state.chatCompareMode = true;
+  } else if (!modelB) {
+    state.chatModelB = "";
+    state.chatCompareMode = false;
   }
+  syncChatModelReadiness();
+  syncOptsOverrideIndicator();
+  syncTopbarTitle();
 }
 
 async function loadChatSessionById(id) {
@@ -561,8 +844,8 @@ async function ensureActiveSessionOnServer({ title = "" } = {}) {
     return activeSessionData.session;
   }
   const sys = $("chat-system")?.value || activeSessionData.session?.system_prompt || "";
-  const modelA = String($("chat-model-a")?.value || "").trim() || null;
-  const modelB = String($("chat-model-b")?.value || "").trim() || null;
+  const modelA = String(state.chatModelA || "").trim() || null;
+  const modelB = state.chatCompareMode ? String(state.chatModelB || "").trim() || null : null;
   const data = await apiJson("/api/chats", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -580,6 +863,7 @@ async function ensureActiveSessionOnServer({ title = "" } = {}) {
   isDraftSession = false;
   state.activeChatSessionId = data.session.id;
   saveActiveSessionIdLocal(data.session.id);
+  syncTopbarTitle();
   await refreshChatSessions();
   return data.session;
 }
@@ -612,72 +896,87 @@ async function initChatSessions() {
   return chatInitPromise;
 }
 
-function formatRelativeDate(isoStr) {
-  if (!isoStr) return "";
-  const ts = Date.parse(isoStr);
-  if (!Number.isFinite(ts)) return "";
-  const d = new Date(ts);
-  const now = new Date();
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) {
-    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  }
-  return d.toLocaleDateString([], { month: "short", day: "numeric" });
+function classifySessionGroup(session, startOfTodayMs, sevenDaysAgoMs) {
+  if (session.pinned) return "pinned";
+  const ts = Date.parse(session.updated_at || session.created_at || "") || 0;
+  if (ts >= startOfTodayMs) return "today";
+  if (ts >= sevenDaysAgoMs) return "7d";
+  return "earlier";
+}
+
+function syncTopbarTitle() {
+  const titleEl = $("chat-active-title");
+  if (!titleEl) return;
+  const label = activeSessionData.session?.title || t("chat.new_session", "新对话");
+  titleEl.textContent = label;
+  const btn = $("btn-chat-title");
+  if (btn) btn.title = label;
 }
 
 export function renderChatSidebar() {
-  const listEl = $("chat-sidebar-list");
+  const listEl = $("chat-session-list");
   if (!listEl) return;
   const sessions = Array.isArray(state.chatSessions) ? state.chatSessions : [];
   if (!sessions.length) {
     const emptyText = sidebarSearchQuery.trim()
       ? t("chat.search_empty", "未找到匹配的会话")
       : t("chat.no_sessions", "暂无已保存会话");
-    listEl.innerHTML = `<div class="chat-sidebar-empty">${escapeHtml(emptyText)}</div>`;
+    listEl.innerHTML = `<div class="chat-session-empty">${escapeHtml(emptyText)}</div>`;
+    syncTopbarTitle();
     return;
   }
 
-  listEl.innerHTML = sessions
-    .map((s, idx) => {
+  const now = new Date();
+  const startOfTodayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const sevenDaysAgoMs = startOfTodayMs - 7 * 86_400_000;
+
+  const groupOrder = [
+    { key: "pinned", label: t("chat.group_pinned", "已置顶") },
+    { key: "today", label: t("chat.group_today", "今天") },
+    { key: "7d", label: t("chat.group_7d", "近 7 天") },
+    { key: "earlier", label: t("chat.group_earlier", "更早") },
+  ];
+  const buckets = { pinned: [], today: [], "7d": [], earlier: [] };
+  for (const s of sessions) {
+    buckets[classifySessionGroup(s, startOfTodayMs, sevenDaysAgoMs)].push(s);
+  }
+
+  let html = "";
+  let globalIdx = 0;
+  for (const g of groupOrder) {
+    const rows = buckets[g.key];
+    if (!rows.length) continue;
+    html += `<div class="chat-session-group-label">${escapeHtml(g.label)}</div>`;
+    for (const s of rows) {
+      globalIdx += 1;
       const isActive = !isDraftSession && s.id === state.activeChatSessionId;
-      const title = s.title || t("chat.untitled_session", { n: idx + 1 }, `会话 ${idx + 1}`);
+      const title = s.title || t("chat.untitled_session", { n: globalIdx }, `会话 ${globalIdx}`);
       const isRenaming = renamingSessionId === s.id;
-      const isExporting = exportingSessionId === s.id;
-      const countText = t("chat.msgs_count", { n: s.message_count ?? 0 }, `${s.message_count ?? 0} 条消息`);
-      const timeText = formatRelativeDate(s.updated_at);
-      return `<div class="chat-session-item${isActive ? " active" : ""}" role="listitem" data-session-id="${escapeAttr(s.id)}">
-        <div class="chat-session-row-top">
-          ${
-            isRenaming
-              ? `<input type="text" class="chat-session-rename-input" data-rename-input="${escapeAttr(s.id)}" value="${escapeAttr(s.title || "")}" placeholder="${escapeAttr(t("chat.rename_placeholder", "输入会话标题..."))}" />`
-              : `<span class="chat-session-title" title="${escapeAttr(title)}">${escapeHtml(title)}</span>`
-          }
-          ${s.pinned ? `<span class="chat-session-pin-badge" title="${escapeAttr(t("chat.unpin", "取消置顶"))}">★</span>` : ""}
-        </div>
-        <div class="chat-session-meta">
-          <span>${escapeHtml(countText)}${timeText ? ` · ${escapeHtml(timeText)}` : ""}</span>
-        </div>
+      const pinTitle = s.pinned ? t("chat.unpin_session", "取消置顶") : t("chat.pin_session", "置顶");
+      const renTitle = t("chat.rename_session", "重命名");
+      const delTitle = t("chat.delete_session", "删除会话");
+      html += `<div class="chat-session-item${isActive ? " is-active" : ""}" role="listitem" data-session-id="${escapeAttr(s.id)}">
+        <span class="chat-session-title" title="${escapeAttr(title)}">${
+          isRenaming
+            ? `<input type="text" class="chat-session-rename-input" data-rename-input="${escapeAttr(s.id)}" value="${escapeAttr(s.title || "")}" placeholder="${escapeAttr(t("chat.rename_placeholder", "输入会话标题..."))}" />`
+            : escapeHtml(title)
+        }</span>
         <div class="chat-session-actions">
-          <button type="button" class="chat-sess-btn${s.pinned ? " is-pinned" : ""}" data-sess-pin="${escapeAttr(s.id)}">${escapeHtml(s.pinned ? t("chat.unpin", "取消置顶") : t("chat.pin", "置顶"))}</button>
-          <button type="button" class="chat-sess-btn" data-sess-rename="${escapeAttr(s.id)}">${escapeHtml(t("chat.rename", "重命名"))}</button>
-          <button type="button" class="chat-sess-btn" data-sess-export-toggle="${escapeAttr(s.id)}">${escapeHtml(t("chat.export", "导出"))}</button>
-          <button type="button" class="chat-sess-btn is-danger" data-sess-delete="${escapeAttr(s.id)}">${escapeHtml(t("chat.delete_session", "删除"))}</button>
+          <button type="button" class="chat-session-act-btn${s.pinned ? " is-pinned" : ""}" data-sess-pin="${escapeAttr(s.id)}" title="${escapeAttr(pinTitle)}" aria-label="${escapeAttr(pinTitle)}">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="${s.pinned ? "currentColor" : "none"}" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+          </button>
+          <button type="button" class="chat-session-act-btn" data-sess-rename="${escapeAttr(s.id)}" title="${escapeAttr(renTitle)}" aria-label="${escapeAttr(renTitle)}">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          </button>
+          <button type="button" class="chat-session-act-btn is-danger" data-sess-delete="${escapeAttr(s.id)}" title="${escapeAttr(delTitle)}" aria-label="${escapeAttr(delTitle)}">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+          </button>
         </div>
-        ${
-          isExporting
-            ? `<div class="chat-session-export-row">
-                <button type="button" class="chat-sess-btn" data-sess-export="${escapeAttr(s.id)}" data-export-fmt="json">${escapeHtml(t("chat.export_json", "JSON"))}</button>
-                <button type="button" class="chat-sess-btn" data-sess-export="${escapeAttr(s.id)}" data-export-fmt="md">${escapeHtml(t("chat.export_md", "Markdown"))}</button>
-                <button type="button" class="chat-sess-btn" data-sess-export="${escapeAttr(s.id)}" data-export-fmt="txt">${escapeHtml(t("chat.export_txt", "纯文本"))}</button>
-              </div>`
-            : ""
-        }
       </div>`;
-    })
-    .join("");
+    }
+  }
+  listEl.innerHTML = html;
+  syncTopbarTitle();
 
   if (renamingSessionId) {
     const inp = listEl.querySelector(`input[data-rename-input="${CSS.escape(renamingSessionId)}"]`);
@@ -693,39 +992,44 @@ export function renderSessionSelect() {
   renderChatSidebar();
 }
 
-function applySidebarCollapsedUi(collapsed) {
+function isNarrowChatViewport() {
+  return window.innerWidth <= 1120;
+}
+
+function applyChatRailState() {
   const ws = $("chat-workspace");
-  const btn = $("btn-chat-sidebar-toggle");
+  const toggleBtn = $("btn-chat-rail-toggle");
   if (!ws) return;
-  ws.classList.toggle("is-sidebar-collapsed", collapsed);
-  btn?.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  const mobile = isNarrowChatViewport();
+  const open = mobile ? ws.classList.contains("is-rail-open-mobile") : !state.chatRailCollapsed;
+  ws.classList.toggle("is-rail-open-mobile", mobile && open);
+  ws.classList.toggle("is-rail-collapsed", !mobile && !open);
+  $("chat-rail-backdrop")?.classList.toggle("hidden", !mobile || !open);
+  toggleBtn?.setAttribute("aria-expanded", String(open));
+  const rail = $("chat-rail");
+  if (rail) {
+    if (!open && rail.contains(document.activeElement)) toggleBtn?.focus();
+    rail.inert = !open;
+  }
 }
 
 function closeMobileChatSidebar() {
-  const ws = $("chat-workspace");
-  const backdrop = $("chat-sidebar-backdrop");
-  ws?.classList.remove("is-mobile-sidebar-open");
-  backdrop?.classList.add("hidden");
+  $("chat-workspace")?.classList.remove("is-rail-open-mobile");
+  applyChatRailState();
 }
 
 function toggleChatSidebar() {
-  const ws = $("chat-workspace");
-  const backdrop = $("chat-sidebar-backdrop");
-  if (!ws) return;
-  const isMobile = window.matchMedia("(max-width: 820px)").matches;
-  if (isMobile) {
-    const open = ws.classList.toggle("is-mobile-sidebar-open");
-    backdrop?.classList.toggle("hidden", !open);
-    $("btn-chat-sidebar-toggle")?.setAttribute("aria-expanded", open ? "true" : "false");
-    return;
+  if (isNarrowChatViewport()) {
+    $("chat-workspace")?.classList.toggle("is-rail-open-mobile");
+  } else {
+    state.chatRailCollapsed = !state.chatRailCollapsed;
+    try {
+      localStorage.setItem(RAIL_COLLAPSED_KEY, String(state.chatRailCollapsed));
+    } catch {
+      // noop
+    }
   }
-  const nextCollapsed = !ws.classList.contains("is-sidebar-collapsed");
-  applySidebarCollapsedUi(nextCollapsed);
-  try {
-    localStorage.setItem(SIDEBAR_COLLAPSED_KEY, nextCollapsed ? "1" : "0");
-  } catch {
-    // noop
-  }
+  applyChatRailState();
 }
 
 async function downloadExportUrl(url, fallbackFilename, formatLabel) {
@@ -781,22 +1085,40 @@ function scrollFeedToBottom(force = false) {
   }
 }
 
+function syncWelcomeText() {
+  const titleEl = $("chat-welcome-title");
+  const subEl = $("chat-welcome-sub");
+  if (!titleEl || !subEl) return;
+  const hasModels = hasAvailableChatModel();
+  if (hasModels) {
+    titleEl.textContent = t("chat.welcome_heading", "有什么可以帮你的？");
+    subEl.textContent = t(
+      "chat.empty_sub",
+      "输入问题、粘贴或拖入图片开始对话，可在下方直接切换模型与思考深度。"
+    );
+  } else {
+    titleEl.textContent = t("chat.empty_title_unconfigured", "尚未加载可用对话模型");
+    subEl.textContent = t(
+      "chat.empty_sub_unconfigured",
+      "请先前往「模型中心」加载本地模型或配置远端对话节点，返回后即可开始对话。"
+    );
+  }
+}
+
+function setEmptyLayoutState(isEmpty) {
+  $("chat-main")?.classList.toggle("is-empty", Boolean(isEmpty));
+  $("chat-welcome")?.classList.toggle("hidden", !isEmpty);
+  $("chat-starter-row")?.classList.toggle("hidden", !isEmpty);
+  if (isEmpty) {
+    $("btn-chat-jump")?.classList.add("hidden");
+  }
+}
+
 function renderEmptyFeed() {
   const feed = $("chat-feed");
-  if (!feed) return;
-  const selA = $("chat-model-a");
-  const activeModel = hasAvailableChatModel(selA) ? String(selA?.value || "").trim() : "";
-  const shortModel = activeModel ? activeModel.split("/").pop() : "";
-  const title = activeModel
-    ? t("chat.empty_title_ready", { model: shortModel }, `对话已就绪 · ${shortModel}`)
-    : t("chat.empty_title", "本地多模态对话与识图");
-  const sub = activeModel
-    ? t("chat.empty_sub", "输入问题、粘贴或拖入图片开始对话，也可在右上角选择第二个模型并行测速对比。")
-    : "";
-  feed.innerHTML = `<div class="empty-canvas">
-    <div class="empty-title">${escapeHtml(title)}</div>
-    ${sub ? `<div class="empty-sub">${escapeHtml(sub)}</div>` : ""}
-  </div>`;
+  if (feed) feed.innerHTML = "";
+  setEmptyLayoutState(true);
+  syncWelcomeText();
 }
 
 export function refreshChatLocale() {
@@ -1057,6 +1379,7 @@ function renderActiveSessionFeed() {
     return;
   }
 
+  setEmptyLayoutState(false);
   feed.innerHTML = "";
   for (const node of path) {
     const pKey = node.parent_id || "__root__";
@@ -1229,7 +1552,7 @@ export async function streamCompletion(
 
   try {
     const modelMeta = getSelectedModelMeta(model);
-    const chosenEffort = $("chat-reasoning")?.value;
+    const chosenEffort = state.chatReasoning;
     const supportedEfforts = modelMeta?.reasoning_efforts;
     const effectiveReasoning =
       chosenEffort && (!Array.isArray(supportedEfforts) || supportedEfforts.includes(chosenEffort))
@@ -1377,9 +1700,9 @@ export async function streamCompletion(
   };
 }
 
-function setStreamingUi(isStreaming) {
+function setStreamingUi(isStreaming, modelReady = validateChatPreflight().ok) {
   const send = $("btn-chat-send");
-  if (send) send.disabled = isStreaming || !$("chat-model-a")?.value;
+  if (send) send.disabled = isStreaming || !modelReady;
   $("btn-chat-stop")?.classList.toggle("hidden", !isStreaming);
 }
 
@@ -1982,8 +2305,8 @@ async function persistSystemPromptNow() {
 
 async function persistSelectedModels() {
   if (isDraftSession || !activeSessionData.session?.id) return;
-  const modelA = String($("chat-model-a")?.value || "").trim() || null;
-  const modelB = String($("chat-model-b")?.value || "").trim() || null;
+  const modelA = String(state.chatModelA || "").trim() || null;
+  const modelB = state.chatCompareMode ? String(state.chatModelB || "").trim() || null : null;
   try {
     const updated = await apiJson(
       `/api/chats/${encodeURIComponent(activeSessionData.session.id)}`,
@@ -2046,17 +2369,19 @@ async function deleteSessionById(sessionId) {
   }
 }
 
-export function bindChatEvents() {
-  syncChatModelReadiness();
+function autoResizeChatInput() {
+  const input = $("chat-input");
+  if (!input) return;
+  input.style.height = "auto";
+  input.style.height = `${Math.min(200, Math.max(44, input.scrollHeight))}px`;
+}
 
-  // Restore desktop sidebar collapsed preference
-  try {
-    if (localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1") {
-      applySidebarCollapsedUi(true);
-    }
-  } catch {
-    // noop
-  }
+export function bindChatEvents() {
+  applyChatRailState();
+  syncChatModelReadiness();
+  syncOptsOverrideIndicator();
+  renderChatSidebar();
+  renderActiveSessionFeed();
 
   initChatSessions();
 
@@ -2065,14 +2390,19 @@ export function bindChatEvents() {
   $("btn-chat-jump")?.addEventListener("click", () => scrollFeedToBottom(true));
   $("chat-feed")?.addEventListener("scroll", updateJumpPill, { passive: true });
   $("btn-chat-configure-models")?.addEventListener("click", openModelCatalogFromChat);
-  $("btn-chat-sidebar-toggle")?.addEventListener("click", toggleChatSidebar);
-  $("chat-sidebar-backdrop")?.addEventListener("click", closeMobileChatSidebar);
+
+  // Sidebar & topbar controls
+  $("btn-chat-new-session")?.addEventListener("click", startNewChatSession);
+  $("btn-chat-rail-toggle")?.addEventListener("click", toggleChatSidebar);
+  $("btn-chat-rail-close")?.addEventListener("click", toggleChatSidebar);
+  $("chat-rail-backdrop")?.addEventListener("click", closeMobileChatSidebar);
+  window.addEventListener("resize", applyChatRailState);
 
   $("btn-chat-export-all")?.addEventListener("click", () => {
     downloadExportUrl("/api/chats/export", "mira-chats-backup.json", "JSON");
   });
 
-  $("chat-sidebar-search")?.addEventListener("input", (e) => {
+  $("chat-session-search")?.addEventListener("input", (e) => {
     sidebarSearchQuery = e.target.value || "";
     if (sidebarSearchTimer) clearTimeout(sidebarSearchTimer);
     sidebarSearchTimer = setTimeout(() => {
@@ -2080,8 +2410,141 @@ export function bindChatEvents() {
     }, 220);
   });
 
+  $("btn-chat-title")?.addEventListener("click", () => {
+    if (!isDraftSession && activeSessionData.session?.id) {
+      renamingSessionId = activeSessionData.session.id;
+      renderChatSidebar();
+    }
+  });
+
+  $("btn-chat-compare-toggle")?.addEventListener("click", toggleCompareMode);
+  $("btn-chat-compare-exit")?.addEventListener("click", () => {
+    state.chatCompareMode = false;
+    state.chatModelB = "";
+    syncChatModelReadiness();
+    persistSelectedModels();
+  });
+
+  // Popover triggers
+  $("btn-chat-model-a")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleModelPopover("A");
+  });
+  $("btn-chat-model-b")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleModelPopover("B");
+  });
+  $("btn-chat-reasoning")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleReasoningPopover();
+  });
+  $("btn-chat-opts")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleOptsPopover();
+  });
+  $("btn-chat-more-menu")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleMorePopover();
+  });
+
+  // Model popover selection
+  $("chat-model-popover")?.addEventListener("click", (e) => {
+    const openCenter = e.target.closest("button[data-open-model-center]");
+    if (openCenter) {
+      openModelCatalogFromChat();
+      return;
+    }
+    const pick = e.target.closest("button[data-pick-model]");
+    if (!pick || pick.disabled) return;
+    const id = pick.dataset.pickModel;
+    if (modelPickerTarget === "B") {
+      state.chatModelB = id;
+      state.chatCompareMode = true;
+      syncChatModelReadiness();
+      persistSelectedModels();
+    } else {
+      selectChatModel(id);
+    }
+    closeAllChatPopovers();
+  });
+
+  // Reasoning popover selection
+  $("chat-reasoning-popover")?.addEventListener("click", (e) => {
+    const pick = e.target.closest("button[data-pick-reasoning]");
+    if (!pick) return;
+    state.chatReasoning = pick.dataset.pickReasoning;
+    closeAllChatPopovers();
+    syncChatReasoningOptions();
+  });
+
+  // Params popover inputs & reset
+  for (const id of ["chat-temp", "chat-max-tokens", "chat-system"]) {
+    $(id)?.addEventListener("input", syncOptsOverrideIndicator);
+  }
+  $("btn-chat-opts-reset")?.addEventListener("click", () => {
+    if ($("chat-temp")) $("chat-temp").value = "0.7";
+    if ($("chat-max-tokens")) $("chat-max-tokens").value = "";
+    if ($("chat-system")) $("chat-system").value = "";
+    syncOptsOverrideIndicator();
+    persistSystemPromptNow();
+  });
+
+  // Topbar More menu actions
+  $("btn-chat-menu-rename")?.addEventListener("click", () => {
+    closeAllChatPopovers();
+    if (!isDraftSession && activeSessionData.session?.id) {
+      renamingSessionId = activeSessionData.session.id;
+      renderChatSidebar();
+    }
+  });
+  $("btn-chat-menu-pin")?.addEventListener("click", async () => {
+    closeAllChatPopovers();
+    if (isDraftSession || !activeSessionData.session?.id) return;
+    const sid = activeSessionData.session.id;
+    try {
+      const updated = await apiJson(`/api/chats/${encodeURIComponent(sid)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pinned: !activeSessionData.session.pinned }),
+      });
+      if (updated?.session) activeSessionData.session = updated.session;
+      await refreshChatSessions();
+    } catch (err) {
+      showToast({ message: err?.message || "Pin failed", type: "error" });
+    }
+  });
+  const exportActiveFormat = (fmt) => {
+    closeAllChatPopovers();
+    if (isDraftSession || !activeSessionData.session?.id) return;
+    const sid = activeSessionData.session.id;
+    downloadExportUrl(
+      `/api/chats/${encodeURIComponent(sid)}/export?format=${encodeURIComponent(fmt)}`,
+      `mira-chat-${sid}.${fmt}`,
+      fmt.toUpperCase()
+    );
+  };
+  $("btn-chat-menu-export")?.addEventListener("click", () => exportActiveFormat("md"));
+  $("btn-chat-menu-export-json")?.addEventListener("click", () => exportActiveFormat("json"));
+  $("btn-chat-menu-export-txt")?.addEventListener("click", () => exportActiveFormat("txt"));
+  $("btn-chat-menu-delete")?.addEventListener("click", async () => {
+    closeAllChatPopovers();
+    if (!isDraftSession && activeSessionData.session?.id) {
+      await deleteSessionById(activeSessionData.session.id);
+    }
+  });
+
+  $("btn-chat-clear")?.addEventListener("click", async () => {
+    closeAllChatPopovers();
+    if (hasActiveStream()) stopActiveStreams();
+    if (!isDraftSession && activeSessionData.session?.id) {
+      await deleteSessionById(activeSessionData.session.id);
+    } else {
+      startNewChatSession();
+    }
+  });
+
   // Sidebar delegated click & rename key handling
-  $("chat-sidebar-list")?.addEventListener("click", async (e) => {
+  $("chat-session-list")?.addEventListener("click", async (e) => {
     const pinBtn = e.target.closest("button[data-sess-pin]");
     if (pinBtn) {
       e.stopPropagation();
@@ -2112,30 +2575,6 @@ export function bindChatEvents() {
       return;
     }
 
-    const expToggle = e.target.closest("button[data-sess-export-toggle]");
-    if (expToggle) {
-      e.stopPropagation();
-      const sid = expToggle.dataset.sessExportToggle;
-      exportingSessionId = exportingSessionId === sid ? null : sid;
-      renderChatSidebar();
-      return;
-    }
-
-    const expBtn = e.target.closest("button[data-sess-export]");
-    if (expBtn) {
-      e.stopPropagation();
-      const sid = expBtn.dataset.sessExport;
-      const fmt = expBtn.dataset.exportFmt || "json";
-      exportingSessionId = null;
-      renderChatSidebar();
-      await downloadExportUrl(
-        `/api/chats/${encodeURIComponent(sid)}/export?format=${encodeURIComponent(fmt)}`,
-        `mira-chat-${sid}.${fmt}`,
-        fmt.toUpperCase()
-      );
-      return;
-    }
-
     const delBtn = e.target.closest("button[data-sess-delete]");
     if (delBtn) {
       e.stopPropagation();
@@ -2152,13 +2591,12 @@ export function bindChatEvents() {
     if (item?.dataset.sessionId) {
       if (hasActiveStream()) stopActiveStreams();
       renamingSessionId = null;
-      exportingSessionId = null;
       await loadChatSessionById(item.dataset.sessionId);
       closeMobileChatSidebar();
     }
   });
 
-  $("chat-sidebar-list")?.addEventListener("keydown", async (e) => {
+  $("chat-session-list")?.addEventListener("keydown", async (e) => {
     const inp = e.target.closest("input[data-rename-input]");
     if (!inp) return;
     if (e.key === "Enter") {
@@ -2171,7 +2609,7 @@ export function bindChatEvents() {
     }
   });
 
-  $("chat-sidebar-list")?.addEventListener(
+  $("chat-session-list")?.addEventListener(
     "blur",
     async (e) => {
       const inp = e.target.closest("input[data-rename-input]");
@@ -2181,42 +2619,84 @@ export function bindChatEvents() {
     true
   );
 
+  // Welcome starter chips
+  $("chat-starter-row")?.addEventListener("click", (e) => {
+    const chip = e.target.closest("button[data-starter]");
+    if (!chip) return;
+    const key = chip.dataset.starter;
+    const promptMap = {
+      summarize: t(
+        "chat.starter_summarize_prompt",
+        "请帮我提炼下面这段内容的 3 个核心要点，并指出潜在风险：\n"
+      ),
+      code: t(
+        "chat.starter_code_prompt",
+        "请审查下面这段代码，指出潜在 bug、边界条件和更简洁的改写方案：\n"
+      ),
+      translate: t(
+        "chat.starter_translate_prompt",
+        "请将下面内容翻译成自然地道的英文/中文，保留专业术语准确性：\n"
+      ),
+      vision: t(
+        "chat.starter_vision_prompt",
+        "请详细描述这张图片的内容，并提取关键文字与信息。"
+      ),
+    };
+    const input = $("chat-input");
+    if (!input) return;
+    const prompt = promptMap[key] || "";
+    input.setRangeText(prompt, input.selectionStart, input.selectionEnd, "end");
+    autoResizeChatInput();
+    input.focus();
+    if (key === "vision") {
+      $("chat-image-file")?.click();
+    }
+  });
+
+  // Dismiss popovers on outside click / Escape; ⌘B toggles chat rail
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".chat-popover, .chat-popover-anchor, .chat-menu-anchor")) {
+      closeAllChatPopovers();
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeAllChatPopovers({ blurTrigger: true });
+      closeMobileChatSidebar();
+    } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && state.activeView === "chat") {
+      e.preventDefault();
+      toggleChatSidebar();
+    }
+  });
+
   // Per-session System Prompt persistence
   const sysInput = $("chat-system");
   if (sysInput) {
     sysInput.addEventListener("input", () => {
       if (systemPromptSaveTimer) clearTimeout(systemPromptSaveTimer);
       systemPromptSaveTimer = setTimeout(() => {
+        systemPromptSaveTimer = null;
         persistSystemPromptNow();
       }, 400);
     });
     sysInput.addEventListener("change", () => {
-      if (systemPromptSaveTimer) clearTimeout(systemPromptSaveTimer);
+      if (systemPromptSaveTimer) {
+        clearTimeout(systemPromptSaveTimer);
+        systemPromptSaveTimer = null;
+      }
       persistSystemPromptNow();
     });
   }
 
-  const selA = $("chat-model-a");
-  if (selA) {
-    selA.addEventListener("change", () => {
-      syncChatModelReadiness();
-      persistSelectedModels();
-    });
-    if (typeof MutationObserver !== "undefined") {
-      const modelObserver = new MutationObserver(() => {
-        syncChatModelReadiness();
-        syncSessionInputsFromActive();
-      });
-      modelObserver.observe(selA, { childList: true });
-    }
-  }
-  $("chat-model-b")?.addEventListener("change", persistSelectedModels);
-
   const chatViewEl = $("view-chat");
   if (chatViewEl && typeof MutationObserver !== "undefined") {
     const viewObserver = new MutationObserver(() => {
-      if (!chatViewEl.classList.contains("active")) return;
+      if (!chatViewEl.classList.contains("active")) {
+        closeAllChatPopovers();
+        return;
+      }
       syncChatModelReadiness();
+      applyChatRailState();
       if (pendingComposerFocusOnReturn) {
         pendingComposerFocusOnReturn = false;
         requestAnimationFrame(() => $("chat-input")?.focus());
@@ -2225,33 +2705,9 @@ export function bindChatEvents() {
     viewObserver.observe(chatViewEl, { attributes: true, attributeFilter: ["class"] });
   }
 
-  $("btn-chat-new-session")?.addEventListener("click", startNewChatSession);
-
-  $("btn-chat-clear")?.addEventListener("click", async () => {
-    if (hasActiveStream()) stopActiveStreams();
-    if (!isDraftSession && activeSessionData.session?.id) {
-      await deleteSessionById(activeSessionData.session.id);
-    } else {
-      startNewChatSession();
-    }
-  });
-
-  $("btn-chat-opts")?.addEventListener("click", () => {
-    const drawer = $("chat-opts-drawer");
-    if (!drawer) return;
-    const isNowHidden = drawer.classList.toggle("hidden");
-    $("btn-chat-opts")?.setAttribute("aria-expanded", isNowHidden ? "false" : "true");
-  });
-
-  $("btn-chat-mobile-controls")?.addEventListener("click", () => {
-    const extra = $("chat-secondary-controls");
-    const btn = $("btn-chat-mobile-controls");
-    if (!extra || !btn) return;
-    const open = extra.classList.toggle("is-mobile-open");
-    btn.setAttribute("aria-expanded", open ? "true" : "false");
-  });
-
-  $("chat-input")?.addEventListener("keydown", (e) => {
+  const chatInput = $("chat-input");
+  chatInput?.addEventListener("input", autoResizeChatInput);
+  chatInput?.addEventListener("keydown", (e) => {
     if (e.isComposing || $("btn-chat-send")?.disabled) return;
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();

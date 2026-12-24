@@ -1531,6 +1531,11 @@ pub(crate) fn save_initial_eval_batch(data_dir: &Path, runs: &[EvalRun]) -> Resu
     Ok(())
 }
 
+/// Recovery replaces only the matching report and must never prune unrelated history.
+pub(crate) fn replace_eval_report(data_dir: &Path, run: &EvalRun) -> Result<PathBuf> {
+    write_eval_run(&evals_dir(data_dir), run, false)
+}
+
 fn write_eval_run(dir: &Path, run: &EvalRun, new_only: bool) -> Result<PathBuf> {
     validate_safe_run_id(&run.id)?;
     let final_path = dir.join(format!("{}.json", run.id));

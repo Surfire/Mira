@@ -318,7 +318,7 @@ pub(crate) async fn api_list_chats(
     let offset = query.offset.unwrap_or(0);
     match state
         .ledger
-        .list_chat_sessions(query.q.as_deref(), limit, offset)
+        .list_chat_tree_sessions(query.q.as_deref(), limit, offset)
     {
         Ok(list) => json_with_cors(&headers, StatusCode::OK, serde_json::json!(list)),
         Err(err) => MiraError::from_status(
@@ -439,7 +439,7 @@ pub(crate) async fn api_get_chat(
         Ok(v) => v,
         Err(e) => return e.into_response_with_cors(&headers),
     };
-    match state.ledger.get_chat_session(&id) {
+    match state.ledger.get_chat_tree_session(&id) {
         Ok(Some(data)) => {
             let active_path: Vec<String> =
                 active_branch_messages(&data.messages, data.session.active_leaf_id.as_deref())
@@ -531,7 +531,7 @@ pub(crate) async fn api_delete_chat(
         Ok(v) => v,
         Err(e) => return e.into_response_with_cors(&headers),
     };
-    match state.ledger.delete_chat_session(&id).await {
+    match state.ledger.delete_chat_tree_session(&id).await {
         Ok(true) => json_with_cors(
             &headers,
             StatusCode::OK,
@@ -748,7 +748,7 @@ pub(crate) async fn api_export_chat(
         .into_response_with_cors(&headers);
     }
 
-    let data = match state.ledger.get_chat_session(&session_id) {
+    let data = match state.ledger.get_chat_tree_session(&session_id) {
         Ok(Some(d)) => d,
         Ok(None) => {
             return MiraError::not_found(format!("chat session '{session_id}' not found"))

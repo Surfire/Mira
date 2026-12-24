@@ -1,4 +1,5 @@
 mod api_catalog;
+mod api_chat;
 mod api_chats;
 mod api_eval;
 mod api_media;
@@ -194,6 +195,18 @@ fn build_router_with_shutdown(
         .route("/eval/runs", get(api_eval::api_eval_runs))
         .route("/eval/runs/{id}", get(api_eval::api_eval_get_run))
         .route("/eval/compare", post(api_eval::api_eval_compare))
+        .route("/chat/sessions", get(api_chat::api_list_chat_sessions))
+        .route(
+            "/chat/sessions/import",
+            post(api_chat::api_import_chat_sessions),
+        )
+        .route(
+            "/chat/sessions/{id}",
+            get(api_chat::api_get_chat_session)
+                .put(api_chat::api_upsert_chat_session)
+                .patch(api_chat::api_patch_chat_session)
+                .delete(api_chat::api_delete_chat_session),
+        )
         .route(
             "/voices",
             get(api_media::api_list_voices).post(api_media::api_create_voice),
@@ -392,7 +405,14 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     cfg.ensure_storage_dirs()?;
     let outputs_dir = expand_tilde(&cfg.storage.outputs_dir);
-    let ledger = Ledger::open(expand_tilde(&cfg.storage.ledger_db))?;
+    let (ledger, interrupted_evals) =
+        Ledger::open_with_recovery(expand_tilde(&cfg.storage.ledger_db))?;
+    api_eval::reconcile_eval_reports(
+        &ledger,
+        &expand_tilde(&cfg.storage.data_dir),
+        interrupted_evals,
+    )
+    .await?;
     let arbiter = Arbiter::new(cfg.llm.clone());
     arbiter.set_logs_dir(expand_tilde(&cfg.storage.data_dir).join("logs"));
     let wsl_enabled = nodes::has_enabled_remote_ssh(&cfg);
@@ -5507,14 +5527,37 @@ mod tests {
             "body={ev_body}"
         );
 
-        // 4. Unknown job returns 404 on /events
-        let missing_resp = client
-            .get(format!("{base}/api/jobs/no-such-job/events"))
-            .bearer_auth(&cfg.server.api_key)
-            .send()
-            .await
+        // 4. Only confirmed absence may end Studio's polling. An unreadable row is retryable.
+        let db = rusqlite::Connection::open(ledger_ref.db_path()).unwrap();
+        db.execute_batch(
+            "INSERT INTO jobs (id,modality,node,model,status,created_at)
+                VALUES ('unreadable','eval','local','test',X'FF','2026-01-01')",
+        )
+        .unwrap();
+        for (id, status, code) in [
+            ("no-such-job", StatusCode::NOT_FOUND, "job_not_found"),
+            (
+                "unreadable",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ledger_unavailable",
+            ),
+        ] {
+            for suffix in ["", "/events"] {
+                let response = client
+                    .get(format!("{base}/api/jobs/{id}{suffix}"))
+                    .bearer_auth(&cfg.server.api_key)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status);
+                let body: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(body["error"]["code"], code);
+            }
+        }
+
+        db.execute_batch("DELETE FROM jobs WHERE id = 'unreadable'")
             .unwrap();
-        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+        drop(db);
 
         // 5. Active job SSE emits initial status snapshot, then live done event, and closes cleanly
         let _rx_live = jobs_ref.create_job(
