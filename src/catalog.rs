@@ -63,17 +63,15 @@ pub struct RemoteDeleteTarget {
     pub path: String,
     pub canonical_path: String,
     pub size_bytes: u64,
-    pub mtime: i64,
     pub is_symlink: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteDeletePreview {
-    pub node: String,
+    pub snapshot: String,
     pub cache_dir: String,
     pub targets: Vec<RemoteDeleteTarget>,
     pub total_bytes: u64,
-    pub recoverable: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -257,6 +255,8 @@ pub struct CatalogDeleteFileEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogDeletePlanResponse {
+    #[serde(skip)]
+    remote_snapshot: Option<String>,
     pub ok: bool,
     pub plan_token: String,
     pub node: String,
@@ -2577,40 +2577,19 @@ pub fn import_local_model(
     Ok((model, inspection))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_delete_plan_token(
-    node: &str,
-    id: &str,
-    delete_files: bool,
-    permanent: bool,
-    blocked: bool,
-    block_reasons: &[String],
-    files_to_delete: &[(CatalogDeleteFileEntry, i128)],
-    shared_kept_files: &[CatalogDeleteFileEntry],
-    reclaimable_bytes: u64,
-) -> String {
+fn compute_delete_plan_token(plan: &CatalogDeletePlanResponse) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!(
-        "v1|node={node}|id={id}|df={delete_files}|perm={permanent}|blk={blocked}|reclaim={reclaimable_bytes}\n"
+        "v1|node={}|id={}|df={}|perm={}|blk={}|reclaim={}\n",
+        plan.node, plan.id, plan.delete_files, plan.permanent, plan.blocked, plan.reclaimable_bytes,
     ));
-    let mut sorted_reasons = block_reasons.to_vec();
+    let mut sorted_reasons = plan.block_reasons.clone();
     sorted_reasons.sort();
     for r in &sorted_reasons {
         hasher.update(format!("R:{r}\n"));
     }
-    for (f, mtime) in files_to_delete {
-        hasher.update(format!(
-            "D:{}|{}|{}|{}|{}\n",
-            f.path, f.canonical_path, f.size_bytes, mtime, f.is_symlink
-        ));
-    }
-    for f in shared_kept_files {
-        hasher.update(format!(
-            "K:{}|{}|{}\n",
-            f.canonical_path,
-            f.size_bytes,
-            f.shared_by.join(",")
-        ));
+    if let Some(snapshot) = &plan.remote_snapshot {
+        hasher.update(snapshot.as_bytes());
     }
     let digest = hasher.finalize();
     let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
@@ -2634,23 +2613,13 @@ pub async fn build_catalog_delete_plan(
         .map_err(|e| CatalogDeleteError::BadRequest(e.to_string()))?;
 
     let mut block_reasons: Vec<String> = Vec::new();
-    let mut files_to_delete_timed: Vec<(CatalogDeleteFileEntry, i128)> = Vec::new();
+    let mut files_to_delete = Vec::new();
+    let mut remote_snapshot = None;
     let shared_kept_files: Vec<CatalogDeleteFileEntry> = Vec::new();
     let mut logical_size_bytes: u64 = 0;
     let mut reclaimable_bytes: u64 = 0;
     let mut recoverable = !req.permanent;
     let mut warning: Option<String> = None;
-
-    // Check active jobs referencing this model on this node
-    for job in jobs.list_summaries() {
-        if is_active_status(&job.status) && job.node == node && delete_job_matches(&job.model, &id)
-        {
-            block_reasons.push(format!(
-                "Active job '{}' is currently using this model",
-                job.id
-            ));
-        }
-    }
 
     let custom_entries = store
         .list_custom()
@@ -2677,36 +2646,7 @@ pub async fn build_catalog_delete_plan(
                 .push("External provider: unregister only (set delete_files=false)".to_string());
             recoverable = false;
         }
-        let plan_token = compute_delete_plan_token(
-            &node,
-            &id,
-            req.delete_files,
-            req.permanent,
-            !block_reasons.is_empty(),
-            &block_reasons,
-            &files_to_delete_timed,
-            &shared_kept_files,
-            0,
-        );
-        return Ok(CatalogDeletePlanResponse {
-            ok: true,
-            plan_token,
-            node,
-            id,
-            delete_files: req.delete_files,
-            permanent: req.permanent,
-            blocked: !block_reasons.is_empty(),
-            block_reasons,
-            files_to_delete: Vec::new(),
-            shared_kept_files,
-            logical_size_bytes: 0,
-            reclaimable_bytes: 0,
-            recoverable,
-            warning,
-        });
-    }
-
-    if node == "colab" || resolved_kind == Some(crate::nodes::KIND_COLAB_GATE) {
+    } else if node == "colab" || resolved_kind == Some(crate::nodes::KIND_COLAB_GATE) {
         if req.delete_files {
             block_reasons.push(
                 "Colab Drive weights cannot be deleted from Mira; unregister custom entry only (set delete_files=false)".to_string(),
@@ -2718,36 +2658,7 @@ pub async fn build_catalog_delete_plan(
                     .to_string(),
             );
         }
-        let plan_token = compute_delete_plan_token(
-            &node,
-            &id,
-            req.delete_files,
-            req.permanent,
-            !block_reasons.is_empty(),
-            &block_reasons,
-            &files_to_delete_timed,
-            &shared_kept_files,
-            0,
-        );
-        return Ok(CatalogDeletePlanResponse {
-            ok: true,
-            plan_token,
-            node,
-            id,
-            delete_files: req.delete_files,
-            permanent: req.permanent,
-            blocked: !block_reasons.is_empty(),
-            block_reasons,
-            files_to_delete: Vec::new(),
-            shared_kept_files,
-            logical_size_bytes: 0,
-            reclaimable_bytes: 0,
-            recoverable,
-            warning,
-        });
-    }
-
-    if node == "mac_local" {
+    } else if node == "mac_local" {
         let splash_snaps = arbiter.model_snapshots_async(req.delete_files).await;
         let (specs_map, _) = arbiter.current_specs();
         let loaded_models: HashSet<String> = splash_snaps
@@ -2787,6 +2698,7 @@ pub async fn build_catalog_delete_plan(
             })?;
 
             return Ok(CatalogDeletePlanResponse {
+                remote_snapshot: None,
                 ok: true,
                 plan_token: plan.plan_token,
                 node: plan.node,
@@ -2845,22 +2757,20 @@ pub async fn build_catalog_delete_plan(
                 Ok(preview) => {
                     logical_size_bytes = preview.total_bytes;
                     reclaimable_bytes = preview.total_bytes;
-                    recoverable = preview.recoverable;
-                    for t in preview.targets {
-                        files_to_delete_timed.push((
-                            CatalogDeleteFileEntry {
-                                path: t.path,
-                                canonical_path: t.canonical_path,
-                                role: "target".to_string(),
-                                size_bytes: t.size_bytes,
-                                is_symlink: t.is_symlink,
-                                shared_by: Vec::new(),
-                            },
-                            i128::from(t.mtime),
-                        ));
-                    }
-                    files_to_delete_timed.sort_by(|a, b| a.0.path.cmp(&b.0.path));
-                    if files_to_delete_timed.is_empty() {
+                    remote_snapshot = Some(preview.snapshot);
+                    files_to_delete = preview
+                        .targets
+                        .into_iter()
+                        .map(|t| CatalogDeleteFileEntry {
+                            path: t.path,
+                            canonical_path: t.canonical_path,
+                            role: "target".to_string(),
+                            size_bytes: t.size_bytes,
+                            is_symlink: t.is_symlink,
+                            shared_by: Vec::new(),
+                        })
+                        .collect();
+                    if files_to_delete.is_empty() {
                         warning = Some(format!(
                             "No cached files found under authorized model_cache_dir on '{node}'."
                         ));
@@ -2878,7 +2788,7 @@ pub async fn build_catalog_delete_plan(
                 }
                 Err(err) => {
                     block_reasons.push(format!(
-                        "Remote SSH node '{node}' is offline or unreachable; refusing offline deletion ({err})"
+                        "Cannot safely inspect the model on remote SSH node '{node}' ({err})"
                     ));
                 }
             }
@@ -2887,28 +2797,26 @@ pub async fn build_catalog_delete_plan(
         block_reasons.push(format!("Unsupported node '{node}' for delete-plan"));
     }
 
-    let blocked = !block_reasons.is_empty();
-    let plan_token = compute_delete_plan_token(
-        &node,
-        &id,
-        req.delete_files,
-        req.permanent,
-        blocked,
-        &block_reasons,
-        &files_to_delete_timed,
-        &shared_kept_files,
-        reclaimable_bytes,
-    );
-    let files_to_delete = files_to_delete_timed.into_iter().map(|(f, _)| f).collect();
+    // Check active jobs referencing this model on this node
+    for job in jobs.list_summaries() {
+        if is_active_status(&job.status) && job.node == node && delete_job_matches(&job.model, &id)
+        {
+            block_reasons.push(format!(
+                "Active job '{}' is currently using this model",
+                job.id
+            ));
+        }
+    }
 
-    Ok(CatalogDeletePlanResponse {
+    let mut plan = CatalogDeletePlanResponse {
+        remote_snapshot,
         ok: true,
-        plan_token,
+        plan_token: String::new(),
         node,
         id,
         delete_files: req.delete_files,
         permanent: req.permanent,
-        blocked,
+        blocked: !block_reasons.is_empty(),
         block_reasons,
         files_to_delete,
         shared_kept_files,
@@ -2916,7 +2824,9 @@ pub async fn build_catalog_delete_plan(
         reclaimable_bytes,
         recoverable,
         warning,
-    })
+    };
+    plan.plan_token = compute_delete_plan_token(&plan);
+    Ok(plan)
 }
 
 /// Phase 2 of two-phase safe deletion:
@@ -3080,8 +2990,11 @@ pub async fn execute_catalog_delete_plan(
     if req.delete_files
         && (node == "wsl_cuda" || resolved_kind == Some(crate::nodes::KIND_REMOTE_SSH))
     {
+        let snapshot = fresh_plan.remote_snapshot.as_deref().ok_or_else(|| {
+            CatalogDeleteError::IoOrRemote("missing remote cache snapshot".to_string())
+        })?;
         let outcome = wsl
-            .delete_cached_model_for_node_with_mode(Some(&node), &id, req.permanent)
+            .execute_remote_delete(&node, &id, req.permanent, snapshot)
             .await
             .map_err(|e| CatalogDeleteError::IoOrRemote(e.to_string()))?;
         deleted_files = outcome.deleted_files;
