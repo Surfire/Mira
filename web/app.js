@@ -569,14 +569,7 @@ onLocaleChange(() => {
   renderAboutModal();
   refreshChatLocale();
   if (state.updateInfo) renderUpdateStatus(state.updateInfo);
-  if (
-    state.models.length ||
-    state.catalog.length ||
-    getLoadState("catalog").error ||
-    getLoadState("models").error
-  ) {
-    renderModelsTable();
-  }
+  renderModelsTable();
   if (state.workflows.length || getLoadState("workflows").error) {
     renderWorkflowsTable();
   }

@@ -1,10 +1,10 @@
 import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, getLoadState, beginLoad } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
-import { apiJson, authHeaders, safeUrl, buildAudioDownloadUrl, watchJobEvents } from "./api.js";
+import { apiJson, isActiveJobStatus, authHeaders, safeUrl, buildAudioDownloadUrl, watchJobEvents } from "./api.js";
 import { renderLoadNotice } from "./errors.js";
 import { openModal, closeModal, isModalOpen, showToast } from "./modal.js";
 import { renderMusicStage } from "./music.js";
-import { findNodeRecord, getNodeReadiness } from "./models_nodes.js";
+import { findNodeRecord, getNodeReadiness, watchCatalogJob } from "./models_nodes.js";
 
 const MAX_REF_IMAGES = 9;
 const MIN_RECOMMENDED_REF_SHORT_EDGE = 768;
@@ -501,7 +501,7 @@ export async function refreshGallery(modality) {
   const finish = beginLoad(resource);
   let items;
   try {
-    const data = await apiJson(`/api/gallery?modality=${encodeURIComponent(modality)}&limit=24`);
+    const data = await apiJson(`/api/gallery?modality=${encodeURIComponent(modality)}&limit=24&compact=true`);
     if (!Array.isArray(data?.items)) throw new Error("Invalid gallery items");
     items = data.items.filter((it) => !state.pendingDeletedJobIds.has(it.job_id));
   } catch (error) {
@@ -892,7 +892,7 @@ export function openJobDetailModal(job) {
   const statusNorm = normalizeStatusKey(job.status || "failed");
   const delivery = job.delivery_state ? normalizeStatusKey(job.delivery_state) : "";
   const isRetryable = Boolean(job.fetch_retryable || delivery === "fetch_failed");
-  const isActive = ["queued", "running", "cancelling"].includes(statusNorm);
+  const isActive = isActiveJobStatus(statusNorm);
   const artifacts = Array.isArray(job.artifacts)
     ? job.artifacts
     : job.artifact_path
@@ -1089,11 +1089,19 @@ export async function openJobById(jobId) {
   const st = normalizeStatusKey(job?.status || "");
   const delivery = normalizeStatusKey(job?.delivery_state || "");
 
+  if (mod === "download" && isActiveJobStatus(st)) {
+    hooks.switchView("models");
+    document.querySelector('#models-tabs .seg-tab[data-mtab="local"]')?.click();
+    watchCatalogJob(jobId, { isDownload: true });
+    $("catalog-job-monitor")?.scrollIntoView({ block: "nearest" });
+    return;
+  }
+
   if (
     delivery === "fetch_failed" ||
     st === "failed" ||
     st === "cancelled" ||
-    ["queued", "running", "cancelling"].includes(st) ||
+    isActiveJobStatus(st) ||
     job?.artifact_missing
   ) {
     openJobDetailModal(job);

@@ -202,6 +202,9 @@ pub(crate) async fn api_catalog_download(
             StatusCode::OK,
             serde_json::to_value(resp).unwrap_or_default(),
         ),
+        Err(err) if err.is::<catalog::ModelBusy>() => {
+            json_error(&headers, StatusCode::CONFLICT, err.to_string())
+        }
         Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     }
 }
@@ -211,36 +214,7 @@ pub(crate) async fn api_catalog_download_pause(
     Path(job_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_access(&state, &headers) {
-        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    match state.jobs.pause_job(&job_id) {
-        PauseOutcome::Updated | PauseOutcome::AlreadyInState => json_with_cors(
-            &headers,
-            StatusCode::OK,
-            serde_json::json!({
-                "ok": true,
-                "job_id": job_id,
-                "status": "paused",
-                "paused": true,
-            }),
-        ),
-        PauseOutcome::NotPausable => json_error(
-            &headers,
-            StatusCode::CONFLICT,
-            format!("job '{job_id}' does not support pause/resume"),
-        ),
-        PauseOutcome::AlreadyTerminal(st) => json_error(
-            &headers,
-            StatusCode::CONFLICT,
-            format!("job '{job_id}' cannot be paused (status: {st})"),
-        ),
-        PauseOutcome::NotFound => json_error(
-            &headers,
-            StatusCode::NOT_FOUND,
-            format!("download job '{job_id}' not found"),
-        ),
-    }
+    download_control(state, job_id, headers, true).await
 }
 
 pub(crate) async fn api_catalog_download_resume(
@@ -248,18 +222,25 @@ pub(crate) async fn api_catalog_download_resume(
     Path(job_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    download_control(state, job_id, headers, false).await
+}
+
+async fn download_control(
+    state: Arc<AppState>,
+    job_id: String,
+    headers: HeaderMap,
+    paused: bool,
+) -> Response {
     if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match state.jobs.resume_job(&job_id) {
+    match state.jobs.set_download_paused(&job_id, paused).await {
         PauseOutcome::Updated | PauseOutcome::AlreadyInState => json_with_cors(
             &headers,
             StatusCode::OK,
             serde_json::json!({
-                "ok": true,
-                "job_id": job_id,
-                "status": "running",
-                "paused": false,
+                "ok": true, "job_id": job_id, "paused": paused,
+                "status": if paused { "paused" } else { "running" },
             }),
         ),
         PauseOutcome::NotPausable => json_error(
@@ -267,10 +248,16 @@ pub(crate) async fn api_catalog_download_resume(
             StatusCode::CONFLICT,
             format!("job '{job_id}' does not support pause/resume"),
         ),
+        PauseOutcome::Busy => json_error(
+            &headers,
+            StatusCode::CONFLICT,
+            "A download control request is pending. Refresh the job before retrying.",
+        ),
+        PauseOutcome::Failed(msg) => json_error(&headers, StatusCode::BAD_GATEWAY, msg),
         PauseOutcome::AlreadyTerminal(st) => json_error(
             &headers,
             StatusCode::CONFLICT,
-            format!("job '{job_id}' cannot be resumed (status: {st})"),
+            format!("job '{job_id}' cannot be paused or resumed (status: {st})"),
         ),
         PauseOutcome::NotFound => json_error(
             &headers,
@@ -289,13 +276,13 @@ pub(crate) async fn api_catalog_download_retry(
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     if let Some(job) = state.jobs.get(&job_id)
-        && is_active_status(&job.status)
+        && (is_active_status(&job.status) || crate::jobs::is_cleanup_pending(&job))
     {
         return json_error(
             &headers,
             StatusCode::CONFLICT,
             format!(
-                "download job '{job_id}' is still active (status: {}); cancel before retrying",
+                "download job '{job_id}' is active or cleanup is unconfirmed (status: {}); check the transfer before retrying",
                 job.status
             ),
         );
@@ -345,6 +332,9 @@ pub(crate) async fn api_catalog_download_retry(
                 "message": resp.message,
             }),
         ),
+        Err(err) if err.is::<catalog::ModelBusy>() => {
+            json_error(&headers, StatusCode::CONFLICT, err.to_string())
+        }
         Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     }
 }
@@ -589,6 +579,10 @@ pub(crate) async fn api_catalog_delete_item(
         Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     };
 
+    let _operation = match state.catalog.reserve_model(&state.jobs, &node, &id) {
+        Ok(operation) => operation,
+        Err(err) => return json_error(&headers, StatusCode::CONFLICT, err.to_string()),
+    };
     let removed_custom = match state.catalog.remove_custom(&node, &id) {
         Ok(r) => r,
         Err(err) => {
@@ -883,6 +877,25 @@ mod tests {
             "mac_local".into(),
             "models--official--glimmer".into(),
         );
+        assert_eq!(
+            execute(false).send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert!(official_gguf.is_file());
+        jobs.finish_job_with_cleanup("busy", "cancelled", vec![], None, false);
+        let pending_plan: serde_json::Value = client
+            .post(format!("{base}/api/catalog/delete-plan"))
+            .bearer_auth(key)
+            .json(&serde_json::json!({
+                "node": "mac_local", "id": "official/glimmer", "delete_files": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pending_plan["blocked"], true);
         assert_eq!(
             execute(false).send().await.unwrap().status(),
             StatusCode::CONFLICT
@@ -1303,26 +1316,7 @@ mod tests {
         let jobs_ref = Arc::clone(&state.jobs);
         let catalog = Arc::clone(&state.catalog);
 
-        let app = Router::new()
-            .route("/api/catalog/add", post(super::api_catalog_add))
-            .route(
-                "/api/catalog/download-preview",
-                post(super::api_catalog_download_preview),
-            )
-            .route("/api/catalog/download", post(super::api_catalog_download))
-            .route(
-                "/api/catalog/download/{job_id}/pause",
-                post(super::api_catalog_download_pause),
-            )
-            .route(
-                "/api/catalog/download/{job_id}/resume",
-                post(super::api_catalog_download_resume),
-            )
-            .route(
-                "/api/catalog/download/{job_id}/retry",
-                post(super::api_catalog_download_retry),
-            )
-            .with_state(state);
+        let app = build_router(state);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1377,7 +1371,36 @@ mod tests {
             "mac_local".into(),
             "acme/m".into(),
         );
-        let _pause_rx = jobs_ref.set_pausable("dl-ctrl-1", true).unwrap();
+        let _remote = jobs_ref.create_job(
+            "dl-ssh".into(),
+            "download".into(),
+            "wsl_cuda".into(),
+            "acme/m".into(),
+        );
+        for action in ["pause", "resume"] {
+            let response = client
+                .post(format!("{base}/api/catalog/download/dl-ssh/{action}"))
+                .bearer_auth(key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+        }
+        let mut pause_rx = jobs_ref.enable_download_control("dl-ctrl-1");
+        let transfer = Arc::clone(&jobs_ref);
+        tokio::spawn(async move {
+            for phase in ["paused", "downloading"] {
+                pause_rx.changed().await.unwrap();
+                transfer.set_download_progress(
+                    "dl-ctrl-1",
+                    crate::jobs::DownloadProgressUpdate {
+                        phase: Some(phase.into()),
+                        bytes_done: Some(42),
+                        ..Default::default()
+                    },
+                );
+            }
+        });
 
         let p_resp: serde_json::Value = client
             .post(format!("{base}/api/catalog/download/dl-ctrl-1/pause"))
@@ -1391,6 +1414,27 @@ mod tests {
         assert_eq!(p_resp["ok"], true);
         assert_eq!(p_resp["status"], "paused");
         assert_eq!(p_resp["paused"], true);
+
+        // A reconnect must reconstruct the same job without waiting for more bytes.
+        let mut events = client
+            .get(format!("{base}/api/jobs/dl-ctrl-1/events"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap();
+        let event = events.chunk().await.unwrap().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(
+            std::str::from_utf8(&event)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(payload["data"]["status"], "paused");
+        assert_eq!(payload["data"]["pausable"], true);
+        assert_eq!(payload["data"]["bytes_done"], 42);
+        drop(events);
 
         // Active (paused) job cannot be retried -> 409 Conflict
         let retry_active = client
@@ -1413,6 +1457,41 @@ mod tests {
         assert_eq!(r_resp["ok"], true);
         assert_eq!(r_resp["status"], "running");
         assert_eq!(r_resp["paused"], false);
+
+        // Retrying an older attempt must not bypass the current transfer or
+        // its unresolved cleanup. Rejection happens before network preview.
+        let _old = jobs_ref.create_job(
+            "original".into(),
+            "download".into(),
+            "mac_local".into(),
+            "acme/m".into(),
+        );
+        jobs_ref.set_retry_spec(
+            "original",
+            serde_json::json!({
+                "node": "mac_local", "repo_or_url": "hf:acme/m"
+            }),
+        );
+        jobs_ref.finish_job("original", "failed", vec![], None);
+        let retry = || {
+            client
+                .post(format!("{base}/api/catalog/download/original/retry"))
+                .bearer_auth(key)
+                .send()
+        };
+        assert_eq!(retry().await.unwrap().status(), StatusCode::CONFLICT);
+        assert!(jobs_ref.begin_download_commit("dl-ctrl-1"));
+        let late_cancel = client
+            .post(format!("{base}/api/jobs/dl-ctrl-1/cancel"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(late_cancel.status(), StatusCode::CONFLICT);
+        assert!(!*_cancel_rx.borrow());
+        jobs_ref.finish_job_with_cleanup("dl-ctrl-1", "failed", vec![], None, false);
+        assert_eq!(retry().await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(jobs_ref.list_summaries().len(), 3);
 
         // 4) Unknown job returns 404
         let missing = client

@@ -41,22 +41,26 @@ pub(crate) struct UpdateCheckQuery {
 }
 
 #[derive(Deserialize, Default)]
-pub(crate) struct HealthQuery {
+pub(crate) struct RefreshQuery {
     #[serde(default)]
     refresh: Option<String>,
 }
 
+impl RefreshQuery {
+    pub(super) fn force(&self) -> bool {
+        self.refresh
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    }
+}
+
 pub(crate) async fn health_handler(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<HealthQuery>,
+    Query(q): Query<RefreshQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let force = q
-        .refresh
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    let snap = state.arbiter.health_snapshot(force).await;
+    let snap = state.arbiter.health_snapshot(q.force()).await;
     json_with_cors(
         &headers,
         StatusCode::OK,
@@ -65,11 +69,12 @@ pub(crate) async fn health_handler(
 }
 
 pub(crate) async fn api_overview(
+    Query(q): Query<RefreshQuery>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
     let cfg_snap = state.cfg_snapshot();
-    let telemetry = state.telemetry.display_snapshot().await;
+    let telemetry = state.telemetry.display_snapshot(q.force()).await;
     let (bundle, voices) = tokio::join!(
         state.ledger.overview_bundle_async(15),
         state.voice.voice_count()
@@ -167,7 +172,7 @@ pub(crate) async fn api_update_check(
 
 pub(crate) async fn api_telemetry_stream(State(state): State<Arc<AppState>>) -> Response {
     let rx: broadcast::Receiver<_> = state.telemetry.subscribe();
-    let initial = state.telemetry.display_snapshot().await;
+    let initial = state.telemetry.display_snapshot(false).await;
 
     let first = futures_util::stream::once(async move {
         let payload = serde_json::to_string(&initial).unwrap_or_default();

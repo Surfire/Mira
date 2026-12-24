@@ -157,7 +157,10 @@
             <h1 data-i18n="overview.title">算力总览</h1>
             <p data-i18n="overview.desc">Mac 统一内存、WSL 按需独显与 Colab 弹性算力实时状态及消耗账本。</p>
           </div>
-          <button type="button" class="btn-soft" id="btn-refresh-overview" data-i18n="action.refresh">刷新</button>
+          <div class="inline-actions">
+            <time class="node-foot" id="overview-sampled-at"></time>
+            <button type="button" class="btn-soft" id="btn-refresh-overview" data-i18n="action.refresh">刷新</button>
+          </div>
         </header>
 
         <section class="surface onboarding-banner hidden" id="overview-onboarding-banner">
@@ -342,13 +345,13 @@
           </div>
           <div class="chat-controls-bar">
             <div class="chat-primary-controls">
-              <select class="pill-select" id="chat-model-a" aria-label="Primary model"><option value="" disabled selected data-empty-placeholder="1" data-i18n="chat.no_models_option">暂无可用对话模型</option></select>
+              <select class="pill-select" id="chat-model-a" data-i18n-aria-label="chat.primary_model_label" aria-label="主模型"><option value="" disabled selected data-empty-placeholder="1" data-i18n="chat.no_models_option">暂无可用对话模型</option></select>
               <button type="button" class="btn-soft" id="btn-chat-new-session" data-i18n="chat.new_session">新对话</button>
               <button type="button" class="btn-soft chat-mobile-more-btn" id="btn-chat-mobile-controls" aria-expanded="false" aria-controls="chat-secondary-controls" data-i18n-aria-label="chat.more_controls" aria-label="更多对话选项">⋯</button>
             </div>
             <div class="chat-secondary-controls" id="chat-secondary-controls">
-              <select class="pill-select subtle" id="chat-session-select" aria-label="Chat session"></select>
-              <select class="pill-select subtle" id="chat-model-b" aria-label="Compare model"><option value="" data-i18n="chat.single_model">单模型</option></select>
+              <select class="pill-select subtle" id="chat-session-select" data-i18n-aria-label="chat.session_label" aria-label="对话会话"></select>
+              <select class="pill-select subtle" id="chat-model-b" data-i18n-aria-label="chat.compare_model_label" aria-label="对比模型"><option value="" data-i18n="chat.single_model">单模型</option></select>
               <button type="button" class="btn-soft" id="btn-chat-clear" data-i18n="action.clear">清空</button>
             </div>
           </div>
@@ -366,16 +369,13 @@
 
         <div id="chat-image-preview" class="attach-bar hidden"></div>
 
-        <div id="chat-empty-model-notice" class="chat-inline-notice hidden" role="alert" aria-live="polite">
-          <div class="chat-inline-notice-body">
-            <svg class="chat-inline-notice-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r="0.8" fill="currentColor"/></svg>
-            <span id="chat-empty-model-notice-text" data-i18n="chat.no_model_notice">当前暂无可用对话模型，暂时无法发送消息。请先前往模型中心加载或添加模型。</span>
-          </div>
+        <div id="chat-empty-model-notice" class="chat-inline-notice hidden" role="status">
+          <span data-i18n="chat.no_model_notice">配置对话模型后即可发送。草稿会保留。</span>
           <button type="button" class="btn-soft chat-notice-cta" id="btn-chat-configure-models" data-i18n="chat.configure_models">配置模型</button>
         </div>
 
         <form class="composer-shell" id="chat-form" novalidate>
-          <textarea id="chat-input" rows="2" data-i18n-placeholder="chat.input_placeholder" placeholder="输入问题、粘贴 (⌘V) 或拖入图片... (Enter 发送，Shift+Enter 换行)"></textarea>
+          <textarea id="chat-input" rows="2" data-i18n-aria-label="chat.input_label" aria-label="消息草稿" data-i18n-placeholder="chat.input_placeholder" placeholder="输入问题、粘贴 (⌘V) 或拖入图片... (Enter 发送，Shift+Enter 换行)"></textarea>
           <div class="composer-bar">
             <div class="composer-tools">
               <label class="chip-btn">
@@ -383,16 +383,16 @@
                 <span data-i18n="chat.attach_image">图片</span>
                 <input type="file" id="chat-image-file" accept="image/*" hidden />
               </label>
-              <select class="chip-select" id="chat-reasoning" data-i18n-title="chat.reasoning_title" title="思考深度">
+              <select class="chip-select" id="chat-reasoning" data-i18n-aria-label="chat.reasoning_title" aria-label="思考深度" disabled data-i18n-title="chat.reasoning_title" title="思考深度">
                 <option value="none" data-i18n="chat.reasoning_none">快速直出</option>
                 <option value="low" data-i18n="chat.reasoning_low">轻度思考</option>
-                <option value="medium" data-i18n="chat.reasoning_medium">深度思考</option>
+                <option value="medium" data-i18n="chat.reasoning_medium">中度思考</option>
               </select>
               <button type="button" class="chip-btn" id="btn-chat-opts" aria-expanded="false" aria-controls="chat-opts-drawer" data-i18n="action.advanced">参数</button>
             </div>
             <div class="inline-actions">
               <button type="button" class="btn-soft hidden" id="btn-chat-stop" data-i18n="chat.stop">停止生成</button>
-              <button class="btn-cta" type="submit" id="btn-chat-send" data-i18n="action.send">发送</button>
+              <button class="btn-cta" type="submit" id="btn-chat-send" disabled data-i18n="action.send">发送</button>
             </div>
           </div>
           <div class="inline-drawer hidden" id="chat-opts-drawer">
@@ -1069,7 +1069,7 @@
             <div class="catalog-storage-strip hidden" id="catalog-storage-strip"></div>
 
             <div class="catalog-toolbar">
-              <div class="catalog-filter-pills" id="catalog-filter-pills" role="tablist">
+              <div class="catalog-filter-pills hidden" id="catalog-filter-pills" role="tablist" data-i18n-aria-label="col.node" aria-label="节点">
                 <button type="button" class="chip active" role="tab" aria-selected="true" data-catalog-filter="all">
                   <span data-i18n="catalog.filter_all">全部</span>
                   <span class="filter-count" id="catalog-count-all">0</span>
@@ -1089,17 +1089,17 @@
               </div>
               <div class="inline-actions">
                 <button type="button" class="btn-soft hidden" id="btn-compare-selected" data-i18n="catalog.compare_selected">对比已选模型</button>
-                <button type="button" class="btn-soft" id="btn-catalog-refresh-wsl" data-i18n="catalog.refresh_wsl">刷新 WSL 缓存</button>
-                <button type="button" class="btn-soft" id="btn-colab-prepare" data-i18n="catalog.sync_gdrive">同步 GDrive 权重</button>
-                <button type="button" class="btn-soft" id="btn-refresh-models" data-i18n="action.refresh">刷新</button>
+                <button type="button" class="btn-soft hidden" id="btn-catalog-refresh-wsl" disabled data-i18n="catalog.refresh_wsl">刷新 WSL 缓存</button>
+                <button type="button" class="btn-soft hidden" id="btn-colab-prepare" disabled data-i18n="catalog.sync_gdrive">同步 GDrive 权重</button>
+                <button type="button" class="btn-soft hidden" id="btn-refresh-models" data-i18n="action.refresh">刷新</button>
                 <button type="button" class="btn-cta" id="btn-add-model" data-i18n="catalog.add_model">+ 添加新模型</button>
               </div>
             </div>
 
             <!-- Modality, State & Instant Search Bar -->
-            <div class="catalog-search-bar" id="catalog-search-bar">
+            <div class="catalog-search-bar hidden" id="catalog-search-bar">
               <div class="catalog-search-filters">
-                <select id="catalog-modality-filter" class="catalog-filter-select" aria-label="Modality">
+                <select id="catalog-modality-filter" class="catalog-filter-select" data-i18n-aria-label="col.modality" aria-label="模态">
                   <option value="all" data-i18n="catalog.filter_modality_all">全部模态</option>
                   <option value="chat" data-i18n="catalog.filter_modality_chat">对话</option>
                   <option value="vision" data-i18n="catalog.filter_modality_vision">视觉</option>
@@ -1108,7 +1108,7 @@
                   <option value="video" data-i18n="catalog.filter_modality_video">生视频</option>
                   <option value="music" data-i18n="catalog.filter_modality_music">音乐</option>
                 </select>
-                <select id="catalog-state-filter" class="catalog-filter-select" aria-label="State">
+                <select id="catalog-state-filter" class="catalog-filter-select" data-i18n-aria-label="col.status" aria-label="状态">
                   <option value="all" data-i18n="catalog.filter_state_all">全部状态</option>
                   <option value="installed" data-i18n="catalog.filter_state_installed">已安装</option>
                   <option value="running" data-i18n="catalog.filter_state_running">运行中</option>
@@ -1119,6 +1119,8 @@
               <input
                 type="search"
                 id="catalog-search-input"
+                data-i18n-aria-label="catalog.search_label"
+                aria-label="搜索模型"
                 class="catalog-search-input"
                 data-i18n-placeholder="catalog.search_placeholder"
                 placeholder="搜索模型名称、仓库、格式或量化..."
@@ -1127,12 +1129,12 @@
             </div>
 
             <!-- Integrated Mac Splash Energy Mode strip (visible on all / mac_local filter) -->
-            <div class="mac-energy-inline" id="mac-energy-inline">
+            <div class="mac-energy-inline hidden" id="mac-energy-inline">
               <div class="mac-energy-meta">
                 <strong class="mac-energy-label" data-i18n="catalog.energy_label">Splash GPU 占比</strong>
                 <span class="node-foot" data-i18n="catalog.energy_hint">实时调节本地能耗与风扇噪音</span>
               </div>
-              <div class="seg-mini" id="mac-energy-pills" role="radiogroup" aria-label="Energy Mode">
+              <div class="seg-mini" id="mac-energy-pills" role="radiogroup" data-i18n-aria-label="catalog.energy_label" aria-label="Splash GPU 占比">
                 <button type="button" class="seg-btn active" data-gpu-share="100" aria-pressed="true" data-i18n="catalog.energy_full">全速 100%</button>
                 <button type="button" class="seg-btn" data-gpu-share="75" aria-pressed="false" data-i18n="catalog.energy_balanced">均衡 75%</button>
                 <button type="button" class="seg-btn" data-gpu-share="50" aria-pressed="false" data-i18n="catalog.energy_quiet">静音 50%</button>
@@ -1182,7 +1184,7 @@
               <table>
                 <thead>
                   <tr>
-                    <th class="catalog-select-col"><input type="checkbox" id="catalog-select-all" class="catalog-row-check" aria-label="Select models for comparison" /></th>
+                    <th class="catalog-select-col"><input type="checkbox" id="catalog-select-all" class="catalog-row-check" data-i18n-aria-label="catalog.select_for_comparison" aria-label="选择要对比的模型" /></th>
                     <th data-i18n="catalog.col_model">模型 / 仓库</th>
                     <th data-i18n="catalog.col_node">节点</th>
                     <th data-i18n="catalog.col_modality">模态</th>

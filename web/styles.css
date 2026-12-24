@@ -1636,16 +1636,6 @@ input[type="file"]::file-selector-button {
   font-size: 12.5px;
   line-height: 1.45;
 }
-.chat-inline-notice-body {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.chat-inline-notice-icon {
-  flex-shrink: 0;
-  color: var(--amber);
-}
 .chat-notice-cta {
   flex-shrink: 0;
   border-color: var(--amber-border-strong);

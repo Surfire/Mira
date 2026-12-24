@@ -285,6 +285,22 @@ struct StoredVoiceProfile {
     styles: Vec<StoredVoiceStyle>,
 }
 
+fn builtin_profile(speaker: &str) -> VoiceProfile {
+    VoiceProfile {
+        id: speaker.to_string(),
+        name: format!("{speaker} (CustomVoice)"),
+        mode: "custom".to_string(),
+        language: "chinese".to_string(),
+        ref_audio: None,
+        ref_text: None,
+        description: None,
+        default_style: None,
+        default_temperature: None,
+        ready: Some(true),
+        styles: Vec::new(),
+    }
+}
+
 pub fn is_builtin_custom_voice(id: &str) -> bool {
     let trimmed = id.trim();
     CUSTOM_VOICES
@@ -709,21 +725,7 @@ impl VoiceManager {
                 }
             }
             out.sort_by(|a, b| a.id.cmp(&b.id));
-            for speaker in CUSTOM_VOICES {
-                out.push(VoiceProfile {
-                    id: (*speaker).to_string(),
-                    name: format!("{speaker} (CustomVoice)"),
-                    mode: "custom".to_string(),
-                    language: "chinese".to_string(),
-                    ref_audio: None,
-                    ref_text: None,
-                    description: None,
-                    default_style: None,
-                    default_temperature: None,
-                    ready: Some(true),
-                    styles: Vec::new(),
-                });
-            }
+            out.extend(CUSTOM_VOICES.iter().map(|speaker| builtin_profile(speaker)));
             Ok(out)
         })
         .await?
@@ -1538,24 +1540,30 @@ impl VoiceManager {
         if text.is_empty() {
             return Err(anyhow!("input text cannot be empty"));
         }
-        let voices = self.list_voices().await?;
-        let profile = voices
+        let profile = if let Some(speaker) = CUSTOM_VOICES
             .iter()
-            .find(|v| v.id.eq_ignore_ascii_case(&req.voice))
-            .cloned()
-            .unwrap_or_else(|| VoiceProfile {
-                id: req.voice.clone(),
-                name: req.voice.clone(),
-                mode: "custom".to_string(),
-                language: req.language.clone(),
-                ref_audio: None,
-                ref_text: None,
-                description: None,
-                default_style: None,
-                default_temperature: None,
-                ready: Some(true),
-                styles: Vec::new(),
-            });
+            .find(|v| v.eq_ignore_ascii_case(req.voice.trim()))
+        {
+            builtin_profile(speaker)
+        } else {
+            self.list_voices()
+                .await?
+                .into_iter()
+                .find(|v| v.id.eq_ignore_ascii_case(&req.voice))
+                .unwrap_or_else(|| VoiceProfile {
+                    id: req.voice.clone(),
+                    name: req.voice.clone(),
+                    mode: "custom".to_string(),
+                    language: req.language.clone(),
+                    ref_audio: None,
+                    ref_text: None,
+                    description: None,
+                    default_style: None,
+                    default_temperature: None,
+                    ready: Some(true),
+                    styles: Vec::new(),
+                })
+        };
 
         let cfg = self.cfg_snapshot();
         let (effective_model, use_moss) =
@@ -4270,7 +4278,10 @@ mod tests {
             .unwrap();
         assert_eq!(res1.style.as_deref(), Some("enthusiastic"));
 
-        // 4) Synthesize CustomVoice with instruct + explicit overrides
+        // 4) Built-ins remain available if the clone library is unavailable.
+        fs::rename(dir.join("voices"), dir.join("moved-voices")).unwrap();
+        fs::write(dir.join("voices"), "not a directory").unwrap();
+        assert!(vm.list_voices().await.is_err());
         let res2 = vm
             .synthesize(SpeechRequest {
                 input: "晚上好各位听众".into(),

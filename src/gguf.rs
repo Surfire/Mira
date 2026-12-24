@@ -368,8 +368,17 @@ impl GgufScan {
 /// from preallocated downloaders such as Rayburst/aria2, or truncated binary structure).
 /// Returns `Some(reason)` if incomplete, `None` if complete.
 pub fn weight_file_incomplete_reason(path: &Path) -> Option<String> {
+    check_weight_file(path, false)
+}
+
+pub(crate) fn check_weight_file(path: &Path, staged: bool) -> Option<String> {
     let file_name = path.file_name().and_then(|n| n.to_str())?;
-    let lower_name = file_name.to_ascii_lowercase();
+    let lower_name = if staged {
+        file_name.strip_suffix(".part").unwrap_or(file_name)
+    } else {
+        file_name
+    }
+    .to_ascii_lowercase();
     for bad_ext in [".aria2", ".part", ".tmp", ".incomplete", ".download"] {
         if lower_name.ends_with(bad_ext) {
             return Some(format!("temporary download file ({bad_ext})"));

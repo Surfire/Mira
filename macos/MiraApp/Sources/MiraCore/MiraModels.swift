@@ -307,7 +307,11 @@ public struct ActiveJob: Codable, Sendable, Equatable, Identifiable {
 
     public var isActive: Bool {
         let s = status.lowercased()
-        return s == "running" || s == "queued" || s == "cancelling"
+        return s == "running" || s == "queued" || s == "paused" || s == "cancelling"
+    }
+
+    public var isPaused: Bool {
+        status.lowercased() == "paused"
     }
 
     public var isCancelling: Bool {
