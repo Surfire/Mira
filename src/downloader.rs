@@ -1738,6 +1738,8 @@ pub async fn start_unified_download_with_runtime(
         ));
     }
 
+    let _operation = catalog.reserve_model(&jobs, &node, &repo_or_url)?;
+
     // Resolve the exact same manifest for local and SSH transfers. A stale or empty
     // selection must never turn into an unfiltered repository download.
     let preview = preview_download_with_config(
@@ -1878,6 +1880,20 @@ async fn start_mac_local_download(
         });
     }
 
+    // A disconnected caller can abort this probe. Do not expose a running
+    // job until we can spawn its owner without another await.
+    let rayburst = match runtime
+        .rayburst
+        .clone()
+        .and_then(|cfg| RayburstClient::new(cfg).ok())
+    {
+        Some(client) => {
+            let version = client.probe_version().await;
+            Some((client, version))
+        }
+        None => None,
+    };
+
     // Create tracked pausable download job & save sanitized retry payload
     let job_id = format!("dl-{}", &Uuid::new_v4().to_string()[..8]);
     let mut cancel_rx = jobs.create_job(
@@ -1916,28 +1932,22 @@ async fn start_mac_local_download(
         },
     );
 
-    // Probe Rayburst RPC availability up front (fast loopback check, <=1.5s)
-    let rayburst_client = match runtime.rayburst.clone() {
-        Some(rb_cfg) => match RayburstClient::new(rb_cfg) {
-            Ok(client) => match client.probe_version().await {
-                Ok(ver) => {
-                    info!(job_id = %job_id, aria2_version = %ver, "Rayburst RPC detected for Mac download");
-                    jobs.push_log(
-                        &job_id,
-                        format!("[mira-dl] using Rayburst aria2 RPC (v{ver}) -> {target_dir_str}"),
-                    );
-                    Some(Arc::new(client))
-                }
-                Err(_) => {
-                    jobs.push_log(
-                        &job_id,
-                        format!("[mira-dl] Rayburst RPC offline; falling back to native HTTP resume -> {target_dir_str}"),
-                    );
-                    None
-                }
-            },
-            Err(_) => None,
-        },
+    let rayburst_client = match rayburst {
+        Some((client, Ok(ver))) => {
+            info!(job_id = %job_id, aria2_version = %ver, "Rayburst RPC detected for Mac download");
+            jobs.push_log(
+                &job_id,
+                format!("[mira-dl] using Rayburst aria2 RPC (v{ver}) -> {target_dir_str}"),
+            );
+            Some(Arc::new(client))
+        }
+        Some((_, Err(_))) => {
+            jobs.push_log(
+                &job_id,
+                format!("[mira-dl] Rayburst RPC offline; falling back to native HTTP resume -> {target_dir_str}"),
+            );
+            None
+        }
         None => None,
     };
     let backend_label = if rayburst_client.is_some() {
@@ -1979,27 +1989,23 @@ async fn start_mac_local_download(
         .await;
 
         let cleanup_ok = !matches!(&result, Ok(BatchOutcome::CleanupPending(_)));
-        let (status, artifacts, error) = match result {
-            Ok(BatchOutcome::CleanupPending(msg)) => (
-                if *cancel_rx.borrow() {
-                    "cancelled"
-                } else {
-                    "failed"
-                }
-                .to_string(),
+        let cancelled = !jobs.begin_download_commit(&job_id_bg);
+        let (status, artifacts, error) = match (result, cancelled) {
+            (Ok(BatchOutcome::CleanupPending(msg)), _) => (
+                if cancelled { "cancelled" } else { "failed" }.to_string(),
                 Vec::new(),
                 Some(msg),
             ),
-            Ok(BatchOutcome::Completed(paths)) => {
-                register_completed_mac_download(&catalog, &arbiter, &req, &target_dir_bg).await;
-                ("succeeded".to_string(), paths, None)
-            }
-            Ok(BatchOutcome::Cancelled) => (
+            (_, true) | (Ok(BatchOutcome::Cancelled), _) => (
                 "cancelled".to_string(),
                 Vec::new(),
                 Some("cancelled by user".to_string()),
             ),
-            Err(err) => ("failed".to_string(), Vec::new(), Some(err.to_string())),
+            (Ok(BatchOutcome::Completed(paths)), false) => {
+                register_completed_mac_download(&catalog, &arbiter, &req, &target_dir_bg).await;
+                ("succeeded".to_string(), paths, None)
+            }
+            (Err(err), false) => ("failed".to_string(), Vec::new(), Some(err.to_string())),
         };
 
         if let Err(commit_err) = ledger
@@ -2833,9 +2839,7 @@ fn spawn_filtered_remote_ssh_download(
             Ok(())
         }
         .await;
-        if !cancelled && *cancel_rx.borrow() {
-            cancelled = true;
-        }
+        cancelled |= !jobs.begin_download_commit(&job_id_bg);
 
         let (status, err) = if cancelled {
             (
@@ -3544,23 +3548,41 @@ mod tests {
             PauseOutcome::Failed(_)
         ));
         assert_eq!(jobs.get(&job_id).unwrap().status, "paused");
+        let mut events = jobs.subscribe(&job_id).unwrap();
         aria_state.reject_control.store(false, Ordering::SeqCst);
         assert_eq!(
             jobs.set_download_paused(&job_id, false).await,
             PauseOutcome::Updated
         );
-        for _ in 0..120 {
-            if let Some(j) = jobs.get(&job_id)
-                && j.status == "succeeded"
-            {
-                break;
+        // On this single-threaded runtime the worker next yields during catalog
+        // registration. A late cancel must not reverse the verified installation.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.kind == "log" && event.message.starts_with("[mira-dl] verified ") {
+                    assert!(!jobs.cancel_job(&job_id));
+                    break;
+                }
+                assert_ne!(event.kind, "error", "{}", event.message);
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+            loop {
+                let event = events.recv().await.unwrap();
+                assert_ne!(event.kind, "error", "{}", event.message);
+                if event.kind == "done" {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
 
         let done = jobs.get(&job_id).unwrap();
         assert_eq!(done.status, "succeeded", "error: {:?}", done.error);
         assert_eq!(done.phase.as_deref(), Some("installed"));
+        assert_eq!(
+            ledger.get_job(&job_id).unwrap().unwrap().status,
+            done.status
+        );
         assert!(aria_state.saw_unpause.load(Ordering::SeqCst));
 
         // Verify secret NEVER leaked into job JSON snapshot or retry spec!
@@ -4308,24 +4330,27 @@ mod tests {
         }
 
         // 2) Cancelling an active Rayburst download MUST invoke aria2.forceRemove and finish cancelled!
-        let res2 = start_unified_download_with_runtime(
-            DownloadExecuteRequest {
-                node: "mac_local".to_string(),
-                repo_or_url: "acme/Cancel-GGUF".to_string(),
-                source: Some("hf".to_string()),
-                confirm: true,
-                ..Default::default()
-            },
-            cfg.clone(),
-            runtime,
-            Arc::clone(&catalog),
-            Arc::clone(&arbiter),
-            Arc::clone(&wsl),
-            Arc::clone(&jobs),
-            Arc::clone(&ledger),
-        )
-        .await
-        .unwrap();
+        let start = || {
+            start_unified_download_with_runtime(
+                DownloadExecuteRequest {
+                    node: "mac_local".to_string(),
+                    repo_or_url: "acme/Cancel-GGUF".to_string(),
+                    source: Some("hf".to_string()),
+                    confirm: true,
+                    ..Default::default()
+                },
+                cfg.clone(),
+                runtime.clone(),
+                Arc::clone(&catalog),
+                Arc::clone(&arbiter),
+                Arc::clone(&wsl),
+                Arc::clone(&jobs),
+                Arc::clone(&ledger),
+            )
+        };
+        let (res2, duplicate) = tokio::join!(biased; start(), start());
+        assert!(duplicate.unwrap_err().is::<crate::catalog::ModelBusy>());
+        let res2 = res2.unwrap();
         let jid2 = res2.job_id.unwrap();
         for _ in 0..80 {
             if let Some(j) = jobs.get(&jid2)
@@ -4348,6 +4373,11 @@ mod tests {
         assert_eq!(cancelled.status, "cancelled");
         // This RPC fixture acknowledges forceRemove but keeps reporting an active task.
         assert_eq!(cancelled.cleanup_state.as_deref(), Some("pending_confirm"));
+        assert_eq!(
+            ledger.get_job(&jid2).unwrap().unwrap().status,
+            cancelled.status
+        );
+        assert!(start().await.unwrap_err().is::<crate::catalog::ModelBusy>());
         assert!(
             saw_force_remove.load(Ordering::SeqCst),
             "cancelling Rayburst job must invoke aria2.forceRemove"

@@ -682,7 +682,32 @@ pub fn validate_add_request_with_config(
     })
 }
 
+#[derive(Debug)]
+pub(crate) struct ModelBusy;
+
+impl std::fmt::Display for ModelBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This model has a pending download, deletion or unconfirmed transfer. Check the operation before retrying.")
+    }
+}
+
+impl std::error::Error for ModelBusy {}
+
+type ModelOperations = Arc<parking_lot::Mutex<HashSet<(String, String)>>>;
+
+pub(crate) struct ModelOperation {
+    operations: ModelOperations,
+    key: (String, String),
+}
+
+impl Drop for ModelOperation {
+    fn drop(&mut self) {
+        self.operations.lock().remove(&self.key);
+    }
+}
+
 pub struct CatalogStore {
+    operations: ModelOperations,
     path: PathBuf,
     mac_mlx_cache_dir: PathBuf,
     lock: Mutex<()>,
@@ -692,11 +717,39 @@ pub struct CatalogStore {
 impl CatalogStore {
     pub fn new(path: PathBuf, mac_mlx_cache_dir: PathBuf) -> Arc<Self> {
         Arc::new(Self {
+            operations: Default::default(),
             path,
             mac_mlx_cache_dir,
             lock: Mutex::new(()),
             colab_overview_cache: Mutex::new(None),
         })
+    }
+
+    // Cover download preflight until the live job takes over, and deletion
+    // through the actual file operation. Never hold the set lock across I/O.
+    pub(crate) fn reserve_model(
+        &self,
+        jobs: &JobRegistry,
+        node: &str,
+        id: &str,
+    ) -> Result<ModelOperation, ModelBusy> {
+        let key = (node.to_owned(), model_repo_key(id));
+        if !self.operations.lock().insert(key.clone()) {
+            return Err(ModelBusy);
+        }
+        let operation = ModelOperation {
+            operations: Arc::clone(&self.operations),
+            key,
+        };
+        if jobs.list_summaries().iter().any(|job| {
+            job.modality == "download"
+                && job.node == node
+                && blocks_model_change(job)
+                && model_repo_key(&job.model) == operation.key.1
+        }) {
+            return Err(ModelBusy);
+        }
+        Ok(operation)
     }
 
     pub fn cached_colab_overview(&self, base_url: &str) -> Option<serde_json::Value> {
@@ -1635,12 +1688,17 @@ fn find_mac_mlx_cache_target(cache_root: &Path, id: &str) -> Option<PathBuf> {
     .find(|c| fs::symlink_metadata(c).is_ok())
 }
 
+fn model_repo_key(model: &str) -> String {
+    let clean = canonical_custom_id(model);
+    normalize_cache_key_to_repo(&clean).unwrap_or(clean)
+}
+
 fn delete_job_matches(job_model: &str, id: &str) -> bool {
-    let repo = |model: &str| {
-        let clean = canonical_custom_id(model);
-        normalize_cache_key_to_repo(&clean).unwrap_or(clean)
-    };
-    job_model == id || repo(job_model) == repo(id)
+    job_model == id || model_repo_key(job_model) == model_repo_key(id)
+}
+
+fn blocks_model_change(job: &crate::jobs::ActiveJobSummary) -> bool {
+    is_active_status(&job.status) || job.cleanup_state.as_deref() == Some("pending_confirm")
 }
 
 fn build_mac_delete_context(
@@ -1667,7 +1725,7 @@ fn build_mac_delete_context(
         .list_summaries()
         .into_iter()
         .filter(|j| {
-            is_active_status(&j.status) && j.node == "mac_local" && delete_job_matches(&j.model, id)
+            blocks_model_change(j) && j.node == "mac_local" && delete_job_matches(&j.model, id)
         })
         .map(|_| id.to_string())
         .collect();
@@ -1725,9 +1783,6 @@ pub async fn build_unified_catalog_with_context(
         .filter_map(|r| fs::canonicalize(&r).ok())
         .collect();
 
-    let active_jobs = jobs.map(|j| j.list_summaries()).unwrap_or_default();
-    let active_jobs_mac = active_jobs.clone();
-
     let mac_fut = async move {
         let splash_snaps = arbiter.model_snapshots(false).await;
         tokio::task::spawn_blocking(move || {
@@ -1758,9 +1813,6 @@ pub async fn build_unified_catalog_with_context(
                 });
 
                 let mmproj_shared = snap.mmproj_shared || snap.vision_status == "shared_mmproj";
-                let has_active_job = active_jobs_mac.iter().any(|j| {
-                    is_active_status(&j.status) && j.node == "mac_local" && j.model == snap.model_id
-                });
                 let model_path = Path::new(&snap.model_dir);
                 let in_roots = {
                     let check_path = match fs::symlink_metadata(model_path) {
@@ -1783,8 +1835,6 @@ pub async fn build_unified_catalog_with_context(
                     Some("Pinned model: unpin before deleting".to_string())
                 } else if snap.inflight > 0 {
                     Some("Model has active in-flight requests".to_string())
-                } else if has_active_job {
-                    Some("Model has an active job running".to_string())
                 } else if snap.state == ResidencyState::Loaded {
                     Some("Model is loaded in memory: release before deleting files".to_string())
                 } else if !in_roots {
@@ -2262,23 +2312,28 @@ pub async fn build_unified_catalog_with_context(
         }
     }
 
-    // Reflect active download/generation jobs accurately in install_state & delete blockers
+    // Read the job state after collecting models, once for all nodes.
+    let active_jobs = jobs.map(|j| j.list_summaries()).unwrap_or_default();
     for job in &active_jobs {
-        if !is_active_status(&job.status) {
+        if !blocks_model_change(job) {
             continue;
         }
         for m in &mut models {
-            let matches_model = m.node == job.node
-                && (m.id == job.model
-                    || m.repo_or_url == job.model
-                    || normalize_cache_key_to_repo(&job.model).as_deref() == Some(m.id.as_str()));
-            if matches_model {
-                if job.modality == "download" {
-                    m.install_state = Some("downloading".to_string());
-                }
+            if m.node == job.node
+                && (m.repo_or_url == job.model || delete_job_matches(&job.model, &m.id))
+            {
+                m.deletable = false;
                 m.can_delete_files = Some(false);
-                m.delete_block_reason =
-                    Some(format!("Active job '{}' is currently running", job.id));
+                if is_active_status(&job.status) {
+                    if job.modality == "download" {
+                        m.install_state = Some("downloading".to_string());
+                    }
+                    m.delete_block_reason =
+                        Some(format!("Active job '{}' is currently running", job.id));
+                } else {
+                    m.delete_block_reason =
+                        Some(format!("Cleanup for job '{}' is unconfirmed", job.id));
+                }
             }
         }
     }
@@ -2799,10 +2854,9 @@ pub async fn build_catalog_delete_plan(
 
     // Check active jobs referencing this model on this node
     for job in jobs.list_summaries() {
-        if is_active_status(&job.status) && job.node == node && delete_job_matches(&job.model, &id)
-        {
+        if blocks_model_change(&job) && job.node == node && delete_job_matches(&job.model, &id) {
             block_reasons.push(format!(
-                "Active job '{}' is currently using this model",
+                "Job '{}' is active or cleanup is unconfirmed",
                 job.id
             ));
         }
@@ -2857,6 +2911,13 @@ pub async fn execute_catalog_delete_plan(
     let clean_id = validate_catalog_item_id(&req.id)
         .map_err(|e| CatalogDeleteError::BadRequest(e.to_string()))?;
 
+    let operation = store
+        .reserve_model(jobs, &norm_node, &clean_id)
+        .map_err(|err| CatalogDeleteError::Conflict {
+            message: err.to_string(),
+            block_reasons: vec![err.to_string()],
+        })?;
+
     // Single source of truth for mac_local physical deletion: delegate directly to `model_assets::execute_mac_delete_plan`.
     if norm_node == "mac_local" && req.delete_files {
         let splash_snaps = arbiter.model_snapshots_async(req.delete_files).await;
@@ -2893,7 +2954,8 @@ pub async fn execute_catalog_delete_plan(
         let permanent = req.permanent;
         let confirm = req.confirm;
 
-        let outcome = tokio::task::spawn_blocking(move || {
+        // A disconnected HTTP client cannot cancel a blocking filesystem operation.
+        let (outcome, _operation) = tokio::task::spawn_blocking(move || {
             crate::model_assets::execute_mac_delete_plan(
                 &expected_token,
                 &id_for_exec,
@@ -2902,7 +2964,7 @@ pub async fn execute_catalog_delete_plan(
                 &ctx,
                 permanent,
                 confirm,
-            )
+            ).map(|outcome| (outcome, operation))
         })
         .await
         .map_err(|e| CatalogDeleteError::IoOrRemote(format!("delete worker panicked: {e}")))?

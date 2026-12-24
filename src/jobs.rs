@@ -24,6 +24,7 @@ pub fn is_cleanup_pending(job: &ActiveJob) -> bool {
 pub enum CancelOutcome {
     Requested,
     AlreadyCancelling,
+    Finalizing,
     AlreadyTerminal(String),
     NotFound,
 }
@@ -698,6 +699,20 @@ impl JobRegistry {
         true
     }
 
+    /// Decide cancellation under the same lock as cancel_job_detailed, before
+    /// catalog registration or ledger I/O. The job stays active until both finish.
+    pub(crate) fn begin_download_commit(&self, job_id: &str) -> bool {
+        let mut map = self.jobs.write();
+        let entry = map.get_mut(job_id).expect("download is still registered");
+        if entry.info.status == "cancelling" {
+            return false;
+        }
+        entry.info.phase = Some("finalizing".into());
+        entry.info.pausable = false;
+        entry.pause_ack.take();
+        true
+    }
+
     pub fn cancel_job_detailed(&self, job_id: &str) -> CancelOutcome {
         let mut map = self.jobs.write();
         let Some(entry) = map.get_mut(job_id) else {
@@ -705,6 +720,9 @@ impl JobRegistry {
         };
         if is_terminal_status(&entry.info.status) {
             return CancelOutcome::AlreadyTerminal(entry.info.status.clone());
+        }
+        if entry.info.phase.as_deref() == Some("finalizing") {
+            return CancelOutcome::Finalizing;
         }
         if entry.info.status == "cancelling" {
             let _ = entry.cancel_tx.send(true);

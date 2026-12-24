@@ -202,6 +202,9 @@ pub(crate) async fn api_catalog_download(
             StatusCode::OK,
             serde_json::to_value(resp).unwrap_or_default(),
         ),
+        Err(err) if err.is::<catalog::ModelBusy>() => {
+            json_error(&headers, StatusCode::CONFLICT, err.to_string())
+        }
         Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     }
 }
@@ -329,6 +332,9 @@ pub(crate) async fn api_catalog_download_retry(
                 "message": resp.message,
             }),
         ),
+        Err(err) if err.is::<catalog::ModelBusy>() => {
+            json_error(&headers, StatusCode::CONFLICT, err.to_string())
+        }
         Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     }
 }
@@ -573,6 +579,10 @@ pub(crate) async fn api_catalog_delete_item(
         Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     };
 
+    let _operation = match state.catalog.reserve_model(&state.jobs, &node, &id) {
+        Ok(operation) => operation,
+        Err(err) => return json_error(&headers, StatusCode::CONFLICT, err.to_string()),
+    };
     let removed_custom = match state.catalog.remove_custom(&node, &id) {
         Ok(r) => r,
         Err(err) => {
@@ -867,6 +877,25 @@ mod tests {
             "mac_local".into(),
             "models--official--glimmer".into(),
         );
+        assert_eq!(
+            execute(false).send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert!(official_gguf.is_file());
+        jobs.finish_job_with_cleanup("busy", "cancelled", vec![], None, false);
+        let pending_plan: serde_json::Value = client
+            .post(format!("{base}/api/catalog/delete-plan"))
+            .bearer_auth(key)
+            .json(&serde_json::json!({
+                "node": "mac_local", "id": "official/glimmer", "delete_files": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pending_plan["blocked"], true);
         assert_eq!(
             execute(false).send().await.unwrap().status(),
             StatusCode::CONFLICT
@@ -1428,6 +1457,41 @@ mod tests {
         assert_eq!(r_resp["ok"], true);
         assert_eq!(r_resp["status"], "running");
         assert_eq!(r_resp["paused"], false);
+
+        // Retrying an older attempt must not bypass the current transfer or
+        // its unresolved cleanup. Rejection happens before network preview.
+        let _old = jobs_ref.create_job(
+            "original".into(),
+            "download".into(),
+            "mac_local".into(),
+            "acme/m".into(),
+        );
+        jobs_ref.set_retry_spec(
+            "original",
+            serde_json::json!({
+                "node": "mac_local", "repo_or_url": "hf:acme/m"
+            }),
+        );
+        jobs_ref.finish_job("original", "failed", vec![], None);
+        let retry = || {
+            client
+                .post(format!("{base}/api/catalog/download/original/retry"))
+                .bearer_auth(key)
+                .send()
+        };
+        assert_eq!(retry().await.unwrap().status(), StatusCode::CONFLICT);
+        assert!(jobs_ref.begin_download_commit("dl-ctrl-1"));
+        let late_cancel = client
+            .post(format!("{base}/api/jobs/dl-ctrl-1/cancel"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(late_cancel.status(), StatusCode::CONFLICT);
+        assert!(!*_cancel_rx.borrow());
+        jobs_ref.finish_job_with_cleanup("dl-ctrl-1", "failed", vec![], None, false);
+        assert_eq!(retry().await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(jobs_ref.list_summaries().len(), 3);
 
         // 4) Unknown job returns 404
         let missing = client

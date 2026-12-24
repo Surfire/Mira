@@ -1666,6 +1666,11 @@ pub(crate) async fn api_cancel_job(
                 }),
             )
         }
+        crate::jobs::CancelOutcome::Finalizing => json_error(
+            &headers,
+            StatusCode::CONFLICT,
+            "The download is finalizing and can no longer be cancelled.",
+        ),
         crate::jobs::CancelOutcome::AlreadyTerminal(status) => json_with_cors(
             &headers,
             StatusCode::OK,
