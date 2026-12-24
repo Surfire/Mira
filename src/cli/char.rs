@@ -65,10 +65,10 @@ pub enum CharAction {
         /// Immediately lock the generated 1024x1024 portrait as this character's unique face anchor
         #[arg(long)]
         apply: bool,
-        /// Target compute node (default: wsl_cuda)
+        /// Target compute node (omit to use configured image routing)
         #[arg(long)]
         node: Option<String>,
-        /// Model ID override (default: wsl/minimax-h3-image)
+        /// Image model ID (omit to use the target node default)
         #[arg(long)]
         model: Option<String>,
         /// Deterministic random seed

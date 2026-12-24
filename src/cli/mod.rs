@@ -125,14 +125,14 @@ pub enum Commands {
     },
     /// Enhance an image or video prompt using a warm local Splash LLM
     Enhance(EnhanceArgs),
-    /// Generate or edit an image (defaults to local WSL CUDA MiniMax-H3; pass --node colab only to wake Colab)
+    /// Generate or edit an image using the configured compute routing
     Image(ImageArgs),
     /// Manage local character profiles (unique face anchor, hard constraints, and one-step 1024x1024 head anchor)
     Char {
         #[command(subcommand)]
         action: Option<CharAction>,
     },
-    /// Generate a video with native stereo audio (defaults to local WSL CUDA MiniMax-H3; pass --node colab only to wake Colab)
+    /// Generate a video using the configured compute routing (native audio on supported models)
     Video(VideoArgs),
     /// Generate music locally on Apple Silicon MLX (MiniMax-Music3)
     Music(MusicArgs),
@@ -318,7 +318,7 @@ _mira() {
   )
   daemon_cmds=('install:Install and start LaunchAgent' 'uninstall:Stop and remove LaunchAgent' 'status:Show LaunchAgent and health status' 'logs:Show or follow daemon logs')
   nodes_cmds=('list:List compute nodes' 'probe:Probe a compute node')
-  models_cmds=('list:List unified model catalog' 'add:Register a custom model' 'delete:Delete a custom model')
+  models_cmds=('list:List unified model catalog' 'add:Register a custom model' 'import:Import local weights' 'delete-plan:Preview a deletion plan' 'delete:Unregister a model or delete weights' 'default:Set the default local LLM' 'download-preview:Preview available files' 'download:Download model weights' 'test:Evaluate a model' 'compare:Compare models on one node')
   colab_cmds=('status:Show Colab gate status' 'wake:Wake Colab GPU VM' 'stop:Stop Colab GPU VM' 'vlm:Control Colab VLM' 'prepare:Sync 0-CU Colab Drive cache')
   char_cmds=('list:List saved characters' 'show:Inspect a character profile' 'save:Create or update a character profile' 'anchor:Generate a 1024x1024 head face anchor' 'delete:Delete a saved character')
   jobs_cmds=('list:List active and recent jobs' 'get:Inspect a single job' 'wait:Wait for job completion and optionally save artifact' 'cancel:Request job cancellation' 'fetch:Retry remote artifact fetch for a fetch_failed job')
@@ -341,7 +341,18 @@ _mira() {
       case "$words[1]" in
         daemon) _describe -t daemon_cmds 'daemon subcommands' daemon_cmds ;;
         nodes) _describe -t nodes_cmds 'nodes subcommands' nodes_cmds ;;
-        models) _describe -t models_cmds 'models subcommands' models_cmds ;;
+        models)
+          if (( CURRENT <= 2 )); then
+            _describe -t models_cmds 'models subcommands' models_cmds
+          else
+            words=("${(@)words[2,-1]}")
+            (( CURRENT-- ))
+            case "$words[1]" in
+              delete) _arguments '--node[Target compute node]:node:' '--delete-files[Remove exclusive weight files]' '--plan-token[Token from the reviewed deletion plan]:token:' '--yes[Confirm deletion]' '1:model ID:' ;;
+              delete-plan) _arguments '--node[Target compute node]:node:' '--delete-files[Include exclusive weight files in the plan]' '1:model ID:' ;;
+            esac
+          fi
+          ;;
         colab) _describe -t colab_cmds 'colab subcommands' colab_cmds ;;
         char) _describe -t char_cmds 'char subcommands' char_cmds ;;
         jobs) _describe -t jobs_cmds 'jobs subcommands' jobs_cmds ;;
@@ -383,7 +394,12 @@ _mira_completions() {
       COMPREPLY=( $(compgen -W "list probe ${global_flags}" -- "${cur}") )
       ;;
     models)
-      COMPREPLY=( $(compgen -W "list add delete --node --refresh-wsl --modality --download --delete-files ${global_flags}" -- "${cur}") )
+      local model_options="list add import delete-plan delete default download-preview download test compare --node --refresh-wsl --modality"
+      case "${COMP_WORDS[2]}" in
+        delete) model_options="--node --delete-files --plan-token --yes" ;;
+        delete-plan) model_options="--node --delete-files" ;;
+      esac
+      COMPREPLY=( $(compgen -W "${model_options} ${global_flags}" -- "${cur}") )
       ;;
     colab)
       COMPREPLY=( $(compgen -W "status wake stop vlm prepare --accelerator-order --fallback-timeout-secs --idle-timeout-min --profile ${global_flags}" -- "${cur}") )
@@ -451,7 +467,12 @@ complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a skill -d 'In
 
 complete -c mira -n "__fish_seen_subcommand_from daemon" -a "install uninstall status logs"
 complete -c mira -n "__fish_seen_subcommand_from nodes" -a "list probe"
-complete -c mira -n "__fish_seen_subcommand_from models" -a "list add delete"
+set -l model_cmds list add import delete-plan delete default download-preview download test compare
+complete -c mira -n "__fish_seen_subcommand_from models; and not __fish_seen_subcommand_from $model_cmds" -a "$model_cmds"
+complete -c mira -n "__fish_seen_subcommand_from models; and __fish_seen_subcommand_from delete delete-plan" -l node -r -d 'Target compute node'
+complete -c mira -n "__fish_seen_subcommand_from models; and __fish_seen_subcommand_from delete delete-plan" -l delete-files -d 'Include exclusive model weight files'
+complete -c mira -n "__fish_seen_subcommand_from models; and __fish_seen_subcommand_from delete" -l plan-token -x -d 'Token from the reviewed deletion plan'
+complete -c mira -n "__fish_seen_subcommand_from models; and __fish_seen_subcommand_from delete" -l yes -d 'Confirm deletion'
 complete -c mira -n "__fish_seen_subcommand_from colab" -a "status wake stop vlm prepare"
 complete -c mira -n "__fish_seen_subcommand_from char" -a "list show save anchor delete"
 complete -c mira -n "__fish_seen_subcommand_from jobs" -a "list get wait cancel fetch"

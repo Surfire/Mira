@@ -1,10 +1,11 @@
-import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, modelsFingerprint } from "./state.js";
+import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, applyModelSnapshot, getLoadState, beginLoad } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson, safeUrl, watchJobEvents } from "./api.js";
+import { renderLoadNotice } from "./errors.js";
 import { openModal, closeModal, showToast, confirmDialog } from "./modal.js";
 
 let pendingSelectRefresh = false;
-let currentGpuShare = 100;
+let gpuShare = { target: 100, actual: null, mixed: false };
 let gpuShareBusy = false;
 let catalogModalityFilter = "all";
 let catalogStateFilter = "all";
@@ -12,10 +13,10 @@ let catalogSearchQuery = "";
 let addModelMode = "repo";
 let activeDetailTarget = null;
 let activeDeleteTarget = null;
-let latestEvalByModel = {};
+let latestEvalByTarget = new Map();
 const selectedCompareModels = new Map();
 let activeDownloadPreview = null;
-let activeCatalogJobIsDownload = false;
+let previewRequest = null;
 let activeEvalTarget = { mode: "single", node: "mac_local", modelId: "", runId: null };
 let activeEvalWatch = null;
 let activeEvalJobId = null;
@@ -53,7 +54,31 @@ function formatEtaSecs(secs) {
   return `${h}h ${m % 60}m`;
 }
 
+function evalKey(node, modelId) {
+  return JSON.stringify([String(node || "mac_local").toLowerCase(), modelId]);
+}
+
+function selectEvalTarget(cb) {
+  const id = cb.dataset.selectModelId;
+  const node = cb.dataset.selectModelNode || "mac_local";
+  const key = evalKey(node, id);
+  if (cb.checked) selectedCompareModels.set(key, { id, node });
+  else selectedCompareModels.delete(key);
+}
+
+function evalSuiteLabel(run) {
+  return run.modality === "asr" ? t("eval.asr_check", "ASR 连通性检查") : run.suite || "--";
+}
+
 function syncCompareSelectedButton() {
+  const toggle = $("catalog-select-all");
+  if (toggle) {
+    const rows = document.querySelectorAll("#models-tbody input[data-select-model-id]");
+    const checked = Array.from(rows).filter((cb) => cb.checked).length;
+    toggle.disabled = !rows.length;
+    toggle.checked = checked > 0 && checked === rows.length;
+    toggle.indeterminate = checked > 0 && checked < rows.length;
+  }
   const btn = $("btn-compare-selected");
   if (!btn) return;
   const count = selectedCompareModels.size;
@@ -66,13 +91,14 @@ function syncCompareSelectedButton() {
 }
 
 function renderEvalBadgeHtml(modelId, node) {
-  const ev = latestEvalByModel[modelId];
+  const ev = latestEvalByTarget.get(evalKey(node, modelId));
   if (!ev) return "";
   const passed = Number(ev.passed_cases ?? 0);
   const total = Number(ev.total_cases ?? 0);
   const tps = Number(ev.median_decode_tok_per_sec);
   const ttft = Number(ev.median_ttft_ms);
   const parts = [];
+  if (ev.modality === "asr") parts.push(evalSuiteLabel(ev));
   if (total > 0) parts.push(`${passed}/${total}`);
   if (Number.isFinite(tps) && tps > 0) parts.push(`${Math.round(tps)} tok/s`);
   else if (Number.isFinite(ttft) && ttft > 0) parts.push(`${Math.round(ttft)} ms`);
@@ -99,17 +125,18 @@ function normalizeGpuShare(raw) {
   return Math.max(50, Math.min(100, Math.round(n)));
 }
 
-function activeEnergyPreset(share) {
-  const v = normalizeGpuShare(share);
-  if (v >= 88) return 100;
-  if (v >= 63) return 75;
-  return 50;
-}
-
-function syncGpuSharePills(share = currentGpuShare) {
+function syncGpuSharePills() {
   const group = $("mac-energy-pills");
   if (!group) return;
-  const preset = activeEnergyPreset(share);
+  const { target, actual, mixed } = gpuShare;
+  const preset = mixed ? null : actual;
+  const hint = $("mac-energy-hint");
+  if (hint) {
+    if (mixed) hint.textContent = t("catalog.energy_mixed", { target });
+    else if (actual != null && actual !== target) hint.textContent = t("catalog.energy_live", { actual, target });
+    else if (actual == null || ![50, 75, 100].includes(actual)) hint.textContent = t("catalog.energy_target", { target });
+    else hint.textContent = t("catalog.energy_hint");
+  }
   group.querySelectorAll("button[data-gpu-share]").forEach((btn) => {
     const val = Number(btn.dataset.gpuShare);
     const active = val === preset;
@@ -253,6 +280,7 @@ export function syncCatalogToolbarButtons() {
 
   const wslRefreshBtn = $("btn-catalog-refresh-wsl");
   if (wslRefreshBtn) {
+    wslRefreshBtn.classList.toggle("hidden", !wslEnabled);
     wslRefreshBtn.disabled = !wslEnabled;
     wslRefreshBtn.title = wslEnabled
       ? ""
@@ -268,6 +296,7 @@ export function syncCatalogToolbarButtons() {
   }
   const colabBtn = $("btn-colab-prepare");
   if (colabBtn) {
+    colabBtn.classList.toggle("hidden", !colabEnabled);
     colabBtn.disabled = !colabEnabled;
     colabBtn.title = colabEnabled
       ? t("catalog.sync_gdrive_tip", "免算力单元同步模型权重至 Google Drive")
@@ -563,7 +592,7 @@ function buildModelRowCells(m, splashById) {
   const isSplash = Boolean(splash) || (nMeta.filterKey === "mac_local" && m.source === "discovered" && m.modality === "chat");
   const status = normalizeStatusKey(splash ? splash.state : m.runtime_state || m.status || "stopped");
   const isPinned = splash ? Boolean(splash.pinned) : Boolean(m.pinned);
-  const isDefault = Boolean(m.is_default || splash?.is_default);
+  const isDefault = Boolean(splash?.is_default ?? m.is_default);
   const displayName = m.name || m.id || m.repo_or_url || "--";
   const repoLine = m.repo_or_url && m.repo_or_url !== displayName ? m.repo_or_url : "";
 
@@ -721,7 +750,7 @@ function buildModelRowCells(m, splashById) {
     <div class="row-more-popover">${moreItems.join("")}</div>
   </details>`;
 
-  const isSelected = selectedCompareModels.has(mid);
+  const isSelected = selectedCompareModels.has(evalKey(m.node, mid));
   const evalBadgeHtml = renderEvalBadgeHtml(mid, m.node);
 
   return `<td class="catalog-select-col">
@@ -768,25 +797,44 @@ export function renderModelsTable({ patchOnly = false } = {}) {
   renderStorageStrip();
 
   const filter = state.catalogFilter || "all";
-  $("wsl-cache-inline")?.classList.toggle("hidden", filter !== "wsl_cuda");
-  $("mac-energy-inline")?.classList.toggle("hidden", filter !== "all" && filter !== "mac_local");
+  const empty = !items.length;
+  tbody.closest("table")?.tHead?.classList.toggle("hidden", empty);
+  $("catalog-filter-pills")?.classList.toggle("hidden", empty);
+  $("catalog-search-bar")?.classList.toggle("hidden", empty);
+  $("btn-refresh-models")?.classList.toggle("hidden", empty);
+  $("wsl-cache-inline")?.classList.toggle("hidden", empty || filter !== "wsl_cuda" || !hasEnabledRemoteSshNode());
+  $("mac-energy-inline")?.classList.toggle("hidden", empty || (filter !== "all" && filter !== "mac_local"));
   syncCatalogToolbarButtons();
+  syncGpuSharePills();
 
   // Skip offscreen table rebuild if patchOnly and Models view isn't visible
   if (patchOnly && state.activeView !== "models") return;
 
   const visible = items.filter((m) => matchesCatalogFilters(m, splashById));
 
+  const catalogLoad = getLoadState("catalog");
+  const modelsLoad = getLoadState("models");
+  const error = catalogLoad.error || modelsLoad.error;
+  renderLoadNotice($("models-error-banner"), error, {
+    resource: "models",
+    title: t("error.models_title", "无法加载模型目录"),
+    cached: Boolean(items.length || catalogLoad.hasValue || modelsLoad.hasValue),
+  });
+
   if (!visible.length) {
+    if (!items.length && (error || catalogLoad.pending || modelsLoad.pending)) {
+      tbody.innerHTML = error
+        ? ""
+        : `<tr><td colspan="7" class="empty-row">${escapeHtml(t("status.loading", "加载中"))}</td></tr>`;
+      return;
+    }
     if (items.length === 0) {
       tbody.innerHTML = `<tr><td colspan="7" class="empty-row">
         <div class="catalog-empty-state">
           <div class="catalog-empty-title">${escapeHtml(t("catalog.empty_no_models", "尚未发现本机或远端模型"))}</div>
-          <div class="catalog-empty-sub">${escapeHtml(t("catalog.empty_no_models_sub", "扫描本机已缓存的 MLX / Splash 权重，或直接添加新模型后即可开始对话与创作。"))}</div>
           <div class="inline-actions catalog-empty-actions">
-            <button type="button" class="btn-cta" data-empty-act="scan">${escapeHtml(t("catalog.action_scan_local", "扫描本机模型"))}</button>
-            <button type="button" class="btn-soft" data-empty-act="add">${escapeHtml(t("catalog.add_model", "+ 添加新模型"))}</button>
-            <button type="button" class="btn-soft" data-empty-act="chat">${escapeHtml(t("catalog.action_back_chat", "返回对话"))}</button>
+            <button type="button" class="btn-soft" data-empty-act="scan">${escapeHtml(t("catalog.action_scan_local", "扫描本机模型"))}</button>
+            <button type="button" class="btn-soft" data-empty-act="import">${escapeHtml(t("catalog.add_mode_import", "导入本机已有路径"))}</button>
           </div>
         </div>
       </td></tr>`;
@@ -796,21 +844,21 @@ export function renderModelsTable({ patchOnly = false } = {}) {
           <div class="catalog-empty-title">${escapeHtml(t("catalog.empty", "当前筛选下暂无模型"))}</div>
           <div class="inline-actions catalog-empty-actions">
             <button type="button" class="btn-soft" data-empty-act="show-all">${escapeHtml(t("catalog.action_show_all", "查看全部模型"))}</button>
-            <button type="button" class="btn-soft" data-empty-act="add">${escapeHtml(t("catalog.add_model", "+ 添加新模型"))}</button>
           </div>
         </div>
       </td></tr>`;
     }
+    syncCompareSelectedButton();
     return;
   }
 
   if (patchOnly) {
     const existingRows = new Map(
-      Array.from(tbody.querySelectorAll("tr[data-mid]")).map((tr) => [tr.dataset.mid, tr])
+      Array.from(tbody.querySelectorAll("tr[data-mid]")).map((tr) => [evalKey(tr.dataset.node, tr.dataset.mid), tr])
     );
-    if (existingRows.size === visible.length && visible.every((m) => existingRows.has(String(m.id)))) {
+    if (existingRows.size === visible.length && visible.every((m) => existingRows.has(evalKey(m.node, m.id)))) {
       for (const m of visible) {
-        const tr = existingRows.get(String(m.id));
+        const tr = existingRows.get(evalKey(m.node, m.id));
         if (!tr) continue;
         const nextHtml = buildModelRowCells(m, splashById);
         if (tr.dataset.rowHash !== nextHtml) {
@@ -818,6 +866,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
           tr.dataset.rowHash = nextHtml;
         }
       }
+      syncCompareSelectedButton();
       return;
     }
   }
@@ -825,9 +874,10 @@ export function renderModelsTable({ patchOnly = false } = {}) {
   tbody.innerHTML = visible
     .map((m) => {
       const cells = buildModelRowCells(m, splashById);
-      return `<tr data-mid="${escapeAttr(m.id)}">${cells}</tr>`;
+      return `<tr data-mid="${escapeAttr(m.id)}" data-node="${escapeAttr(m.node || "mac_local")}">${cells}</tr>`;
     })
     .join("");
+  syncCompareSelectedButton();
 }
 
 export function renderCustomStudioChips() {
@@ -895,41 +945,68 @@ export function renderCustomStudioChips() {
 }
 
 export async function refreshV1Models() {
+  const finish = beginLoad("v1Models");
   try {
     const data = await apiJson("/v1/models");
-    state.v1Models = Array.isArray(data?.data) ? data.data : [];
+    if (!Array.isArray(data?.data)) throw new Error("Invalid model list");
+    if (!finish()) return;
+    state.v1Models = data.data;
     populateModelSelects();
+    hooks.syncOverviewOnboarding?.();
   } catch (e) {
+    if (!finish(e)) return;
     console.warn("v1/models fetch failed", e);
+    hooks.syncOverviewOnboarding?.();
   }
 }
 
-export async function refreshModels() {
+export async function refreshModels({ force = false } = {}) {
+  const finish = beginLoad("models");
+  if (!getLoadState("models").hasValue) renderModelsTable();
   try {
-    const data = await apiJson("/api/models");
-    state.models = data.models || [];
-    currentGpuShare = normalizeGpuShare(data.gpu_share ?? 100);
-    syncGpuSharePills(currentGpuShare);
-    state.lastModelsFingerprint = modelsFingerprint(state.models);
+    const data = await apiJson(force ? "/api/models?refresh=true" : "/api/models");
+    if (!Array.isArray(data?.models)) throw new Error("Invalid model list");
+    if (!finish()) return false;
+    applyModelSnapshot(data.models, data.sampled_at);
+    if (!gpuShareBusy) {
+      gpuShare = {
+        target: normalizeGpuShare(data.gpu_share),
+        actual: "effective_gpu_share" in data ? data.effective_gpu_share : normalizeGpuShare(data.gpu_share),
+        mixed: data.gpu_share_mixed === true,
+      };
+    }
     populateModelSelects();
     renderModelsTable();
+    hooks.syncOverviewOnboarding?.();
+    return true;
   } catch (e) {
-    console.error(e);
+    if (!finish(e)) return false;
+    renderModelsTable();
+    hooks.syncOverviewOnboarding?.();
+    return false;
   }
+}
+
+// Both catalog and /v1/models consult discovery. Wait for the forced scan first.
+async function rescanModels() {
+  if (!(await refreshModels({ force: true }))) return false;
+  await Promise.all([refreshCatalog(false), refreshV1Models()]);
+  return !getLoadState("catalog").error;
 }
 
 export async function refreshEvalSummary() {
   try {
     const data = await apiJson("/api/eval/runs?limit=50");
-    if (data?.latest_by_model && typeof data.latest_by_model === "object") {
-      latestEvalByModel = data.latest_by_model;
-    } else if (Array.isArray(data?.runs)) {
-      const map = {};
-      for (const r of data.runs) {
-        if (r?.model_id && !map[r.model_id]) map[r.model_id] = r;
-      }
-      latestEvalByModel = map;
+    const summaries = data?.latest_by_node
+      ? Object.values(data.latest_by_node).flatMap((models) => Object.values(models))
+      : [...Object.values(data?.latest_by_model || {}), ...(data?.runs || [])];
+    const latest = new Map();
+    for (const run of summaries) {
+      if (!run?.node || !run.model_id) continue;
+      const key = evalKey(run.node, run.model_id);
+      if (!latest.has(key)) latest.set(key, run);
     }
+    latestEvalByTarget = latest;
     if (state.activeView === "models") {
       renderModelsTable({ patchOnly: true });
     }
@@ -941,19 +1018,35 @@ export async function refreshEvalSummary() {
 export async function refreshCatalog(refreshWsl = false) {
   const wslBtn = $("btn-catalog-refresh-wsl");
   if (refreshWsl && wslBtn) wslBtn.disabled = true;
+  const finish = beginLoad("catalog");
+  if (!getLoadState("catalog").hasValue) renderModelsTable();
   try {
     const url = refreshWsl ? "/api/catalog?refresh_wsl=true" : "/api/catalog";
     const data = await apiJson(url);
-    state.catalog = Array.isArray(data.models) ? data.models : [];
+    if (!Array.isArray(data?.models)) throw new Error("Invalid model catalog");
+    if (!finish()) return;
+    state.catalog = data.models;
+    if (selectedCompareModels.size) {
+      const present = new Set();
+      for (const m of data.models) {
+        present.add(evalKey(m.node, m.id));
+        if (m.repo_or_url) present.add(evalKey(m.node, m.repo_or_url));
+      }
+      for (const key of selectedCompareModels.keys()) {
+        if (!present.has(key)) selectedCompareModels.delete(key);
+      }
+    }
     state.catalogSummary = data.summary || null;
     state.catalogLoaded = true;
     renderModelsTable();
     renderCustomStudioChips();
     populateModelSelects();
+    hooks.syncOverviewOnboarding?.();
     refreshEvalSummary();
   } catch (e) {
-    console.warn("catalog fetch failed", e);
+    if (!finish(e)) return;
     renderModelsTable();
+    hooks.syncOverviewOnboarding?.();
   } finally {
     if (refreshWsl && wslBtn) wslBtn.disabled = false;
   }
@@ -1003,7 +1096,7 @@ export async function refreshWslCache(prune = false) {
   }
 }
 
-function watchCatalogJob(jobId, opts = {}) {
+export function watchCatalogJob(jobId, opts = {}) {
   const showInModal = Boolean(opts.showInModal);
   const isDownload = Boolean(opts.isDownload);
   if (state.activeCatalogWatch) {
@@ -1011,8 +1104,6 @@ function watchCatalogJob(jobId, opts = {}) {
     state.activeCatalogWatch = null;
   }
   state.activeCatalogJobId = jobId;
-  activeCatalogJobIsDownload = isDownload;
-  hooks.updateGlobalJobsBadge?.();
 
   const targets = [
     {
@@ -1043,7 +1134,7 @@ function watchCatalogJob(jobId, opts = {}) {
     });
   }
 
-  const syncDownloadButtons = (phaseStr, paused, finished, failed) => {
+  const syncDownloadButtons = (phaseStr, paused, finished, retryable, pausable = false) => {
     for (const el of targets) {
       if (el.phase) {
         if (phaseStr) {
@@ -1061,9 +1152,9 @@ function watchCatalogJob(jobId, opts = {}) {
           el.phase.classList.add("hidden");
         }
       }
-      el.pauseBtn?.classList.toggle("hidden", !isDownload || finished || paused);
-      el.resumeBtn?.classList.toggle("hidden", !isDownload || finished || !paused);
-      el.retryBtn?.classList.toggle("hidden", !isDownload || !failed);
+      el.pauseBtn?.classList.toggle("hidden", !pausable || paused);
+      el.resumeBtn?.classList.toggle("hidden", !pausable || !paused);
+      el.retryBtn?.classList.toggle("hidden", !isDownload || !retryable);
       el.cancelBtn?.classList.toggle("hidden", finished);
     }
   };
@@ -1094,8 +1185,9 @@ function watchCatalogJob(jobId, opts = {}) {
       const bytesTotal = Number(payload.bytes_total);
       const speed = formatSpeedBps(payload.speed_bps);
       const eta = formatEtaSecs(payload.eta_secs);
-      const paused = Boolean(payload.paused || String(payload.phase || "").toLowerCase() === "paused");
-      const phaseStr = paused ? "paused" : payload.phase || (isDownload ? "downloading" : "");
+      const paused = payload.status === "paused" || payload.paused === true;
+      const phaseStr = payload.connection_lost ? "" : paused ? "paused" : payload.status === "cancelling"
+        ? t("status.cancelling", "取消中") : payload.phase || (isDownload ? "downloading" : "");
 
       let pct = payload.progress_pct != null ? Number(payload.progress_pct) : null;
       if ((pct == null || !Number.isFinite(pct)) && Number.isFinite(bytesDone) && Number.isFinite(bytesTotal) && bytesTotal > 0) {
@@ -1124,7 +1216,13 @@ function watchCatalogJob(jobId, opts = {}) {
         }
       }
       if (isDownload) {
-        syncDownloadButtons(phaseStr, paused, false, false);
+        syncDownloadButtons(phaseStr, paused, false, false, payload.pausable === true);
+        const previous = state.lastOverviewActiveJobs.find((j) => j.id === jobId);
+        if (payload.status && previous?.status !== payload.status) {
+          if (previous) Object.assign(previous, payload);
+          else state.lastOverviewActiveJobs.push({ ...payload, id: jobId, modality: "download" });
+          hooks.updateGlobalJobsBadge?.();
+        }
       }
     },
     onFinish(d) {
@@ -1138,18 +1236,23 @@ function watchCatalogJob(jobId, opts = {}) {
         if (el.step) el.step.textContent = `${t(`status.${st}`, st)} · ${d.message || ""}`;
         if (el.bar && !failed) el.bar.style.width = "100%";
       }
-      syncDownloadButtons(st, false, true, failed);
-      refreshCatalog(false);
+      state.lastOverviewActiveJobs = state.lastOverviewActiveJobs.filter((job) => job.id !== jobId);
+      syncDownloadButtons(st, false, true, failed && d.data?.cleanup_state !== "pending_confirm");
+      if (isDownload && !failed) void rescanModels();
+      else void refreshCatalog(false);
       hooks.markOverviewDirty();
       hooks.updateGlobalJobsBadge?.();
       if (typeof opts.onDone === "function") opts.onDone(d);
     },
   });
+  hooks.updateGlobalJobsBadge?.();
 }
 
 async function controlDownloadJob(action) {
   const jobId = state.activeCatalogJobId;
   if (!jobId) return;
+  const buttons = document.querySelectorAll(`#btn-catalog-job-${action}, #btn-add-model-job-${action}`);
+  buttons.forEach((button) => { button.disabled = true; });
   try {
     const res = await apiJson(`/api/catalog/download/${encodeURIComponent(jobId)}/${encodeURIComponent(action)}`, {
       method: "POST",
@@ -1160,9 +1263,11 @@ async function controlDownloadJob(action) {
       const nextJobId = res?.job_id || jobId;
       watchCatalogJob(nextJobId, { showInModal: !$("add-model-modal")?.classList.contains("hidden"), isDownload: true });
     }
-    showToast({ message: `${action}: ${jobId}`, type: "ok" });
+    hooks.markOverviewDirty();
   } catch (err) {
     showToast({ message: err?.message || String(err), type: "error" });
+  } finally {
+    buttons.forEach((button) => { button.disabled = false; });
   }
 }
 
@@ -1233,7 +1338,7 @@ function useModelInStudio(id, modality, node) {
 
 function openModelDetailDrawer(node, id) {
   const m = findCatalogModel(node, id);
-  if (!m) return;
+  if (!m || (node && evalKey(node, id) !== evalKey(m.node, m.id))) return;
   activeDetailTarget = { node: m.node, id: m.id };
   const splashById = new Map(state.models.map((x) => [x.model_id, x]));
   const nMeta = catalogNodeMeta(m.node);
@@ -1343,8 +1448,9 @@ async function loadModelDetailEvalHistory(modelId, node) {
   const box = $("model-detail-eval-history");
   if (!box) return;
   try {
-    const data = await apiJson(`/api/eval/runs?model_id=${encodeURIComponent(modelId)}&limit=10`);
-    const runs = Array.isArray(data?.runs) ? data.runs : [];
+    const params = new URLSearchParams({ node: node || "mac_local", model_id: modelId, limit: "10" });
+    const data = await apiJson(`/api/eval/runs?${params}`);
+    const runs = (data?.runs || []).filter((r) => evalKey(r.node, r.model_id) === evalKey(node, modelId));
     if (!runs.length) {
       box.innerHTML = `<div class="node-foot">${escapeHtml(t("catalog.detail_eval_empty", "暂无该模型的实测记录，可点击下方「测试」立即验证。"))}</div>`;
       return;
@@ -1368,7 +1474,7 @@ async function loadModelDetailEvalHistory(modelId, node) {
           modelId
         )}" data-detail-eval-node="${escapeAttr(node || "mac_local")}">
           <div>
-            <strong>${escapeHtml(r.suite || "quick")}</strong>
+            <strong>${escapeHtml(evalSuiteLabel(r))}</strong>
             ${when ? `<div class="node-foot">${escapeHtml(String(when).slice(0, 19).replace("T", " "))}</div>` : ""}
           </div>
           <div class="inline-actions">
@@ -1378,9 +1484,22 @@ async function loadModelDetailEvalHistory(modelId, node) {
         </div>`;
       })
       .join("");
-  } catch {
-    box.innerHTML = `<div class="node-foot">${escapeHtml(t("catalog.detail_eval_empty", "暂无该模型的实测记录，可点击下方「测试」立即验证。"))}</div>`;
+  } catch (err) {
+    showEvalRetry(box, err, () => loadModelDetailEvalHistory(modelId, node));
   }
+}
+
+function showEvalRetry(container, err, retry) {
+  if (!container) return;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn-soft";
+  btn.textContent = t("eval.retry", "重试");
+  btn.onclick = () => {
+    btn.disabled = true;
+    retry();
+  };
+  container.replaceChildren(`${err?.message || err} `, btn);
 }
 
 function formatDeleteFileEntryHtml(entry) {
@@ -1573,7 +1692,7 @@ async function executeDeletePlan() {
       message: t("catalog.delete_done", { files: deletedCount, reclaimed }, `已完成移除（删除 ${deletedCount} 个文件，释放 ${reclaimed}）`),
       type: "ok",
     });
-    await Promise.all([refreshModels(), refreshCatalog(false), refreshV1Models()]);
+    await rescanModels();
   } catch (err) {
     showToast({ message: err?.message || String(err), type: "error" });
     await fetchDeletePlan();
@@ -1719,6 +1838,7 @@ function setAddModelNode(node) {
     c.classList.toggle("active", c.dataset.addNode === normalized);
   });
   renderAddModelExamples();
+  resetDownloadPreview();
 }
 
 function setAddModelMode(mode) {
@@ -1732,23 +1852,34 @@ function setAddModelMode(mode) {
   $("add-model-repo-group")?.classList.toggle("hidden", isImport);
   $("add-model-import-group")?.classList.toggle("hidden", !isImport);
   $("add-model-adv")?.classList.toggle("hidden", isImport);
-  $("add-model-download-wrap")?.classList.toggle("hidden", isImport);
-  if (isImport) {
-    $("download-preview-panel")?.classList.add("hidden");
-  }
-  const submitBtn = $("btn-add-model-submit");
-  if (submitBtn) {
-    submitBtn.textContent = isImport
-      ? t("catalog.import_submit", "原位导入")
-      : t("catalog.add_submit", "添加模型");
-  }
-  $("add-model-feedback")?.classList.add("hidden");
+  resetDownloadPreview();
+}
+
+function wantsDownload() {
+  return addModelMode === "repo" && $("add-model-node").value !== "colab" && $("add-model-download").checked;
+}
+
+function resetDownloadPreview() {
+  previewRequest?.abort();
+  previewRequest = null;
+  activeDownloadPreview = null;
+  $("download-preview-panel").classList.add("hidden");
+  $("add-model-feedback").classList.add("hidden");
+  $("add-model-download-wrap").classList.toggle("hidden", addModelMode === "import" || $("add-model-node").value === "colab");
+  $("add-model-source-fields").classList.toggle("hidden", !wantsDownload());
+  const btn = $("btn-add-model-submit");
+  btn.disabled = false;
+  btn.textContent = addModelMode === "import"
+    ? t("catalog.import_submit", "原位导入")
+    : wantsDownload()
+    ? t("catalog.dl_preview_btn", "预览文件")
+    : t("catalog.add_submit", "仅登记");
 }
 
 function updateDownloadPreviewSelectedSummary() {
   const listEl = $("download-preview-files");
   const sumEl = $("download-preview-selected-summary");
-  const confirmBtn = $("btn-confirm-download");
+  const confirmBtn = $("btn-add-model-submit");
   if (!listEl || !activeDownloadPreview) return;
   const checks = Array.from(listEl.querySelectorAll("input[type='checkbox'][data-dl-file]"));
   const selected = checks.filter((c) => c.checked);
@@ -1841,7 +1972,9 @@ function renderDownloadPreview(data) {
         .join("")
     : `<div class="node-foot">--</div>`;
 
+  $("btn-add-model-submit").textContent = t("catalog.dl_confirm_btn", "确认开始下载");
   updateDownloadPreviewSelectedSummary();
+  panel.scrollIntoView({ block: "nearest" });
 }
 
 async function previewCatalogDownload() {
@@ -1851,7 +1984,9 @@ async function previewCatalogDownload() {
     $("add-model-repo")?.focus();
     return;
   }
-  const btn = $("btn-preview-download");
+  const request = new AbortController();
+  previewRequest = request;
+  const btn = $("btn-add-model-submit");
   const orig = btn?.textContent || "";
   if (btn) {
     btn.disabled = true;
@@ -1872,20 +2007,21 @@ async function previewCatalogDownload() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+      signal: request.signal,
     });
-    renderDownloadPreview(data);
+    if (!request.signal.aborted) renderDownloadPreview(data);
   } catch (err) {
+    if (request.signal.aborted) return;
     showAddModelFeedback(false, err?.message || String(err));
+    btn.disabled = false;
+    btn.textContent = orig;
   } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = orig;
-    }
+    if (previewRequest === request) previewRequest = null;
   }
 }
 
-async function confirmCatalogDownload() {
-  if (!activeDownloadPreview) return;
+async function confirmCatalogDownload(payload) {
+  const preview = activeDownloadPreview;
   const listEl = $("download-preview-files");
   const files = Array.from(listEl?.querySelectorAll("input[type='checkbox'][data-dl-file]:checked") || []).map(
     (c) => c.dataset.dlFile
@@ -1894,7 +2030,7 @@ async function confirmCatalogDownload() {
     showAddModelFeedback(false, t("catalog.dl_need_files", "请至少勾选一个需要下载的文件"));
     return;
   }
-  const btn = $("btn-confirm-download");
+  const btn = $("btn-add-model-submit");
   const orig = btn?.textContent || "";
   if (btn) {
     btn.disabled = true;
@@ -1905,21 +2041,23 @@ async function confirmCatalogDownload() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        node: activeDownloadPreview.node || $("add-model-node")?.value || "mac_local",
-        repo_or_url: activeDownloadPreview.repo_or_url || $("add-model-repo")?.value.trim(),
-        source: activeDownloadPreview.source || $("add-model-source")?.value || null,
-        revision: activeDownloadPreview.revision || $("add-model-revision")?.value.trim() || null,
+        ...payload,
+        node: preview.node,
+        repo_or_url: preview.repo_or_url,
+        source: preview.source,
+        revision: preview.revision,
+        manifest_digest: preview.manifest_digest,
         files,
-        modality: $("add-model-modality")?.value || null,
-        name: $("add-model-name")?.value.trim() || null,
         confirm: true,
       }),
     });
-    await refreshCatalog(false);
+    void refreshCatalog(false);
+    if (preview !== activeDownloadPreview) return;
+    resetDownloadPreview();
     if (res?.already_installed) {
       const msg = t(
         "catalog.dl_already_installed",
-        { dir: res.target_dir || activeDownloadPreview.target_dir || "" },
+        { dir: res.target_dir || preview.target_dir || "" },
         `目标文件已完整存在，已直接复用：${res.target_dir || ""}`
       );
       showAddModelFeedback(true, msg);
@@ -1931,12 +2069,13 @@ async function confirmCatalogDownload() {
       showAddModelFeedback(true, res?.message || t("catalog.add_saved", "模型已添加到模型中心"));
     }
   } catch (err) {
-    showAddModelFeedback(false, err?.message || String(err));
-  } finally {
-    if (btn) {
-      btn.disabled = false;
+    if (preview !== activeDownloadPreview) return;
+    if (err.status === 400) resetDownloadPreview();
+    else {
       btn.textContent = orig;
+      updateDownloadPreviewSelectedSummary();
     }
+    showAddModelFeedback(false, err?.message || String(err));
   }
 }
 
@@ -1959,16 +2098,16 @@ function setEvalMode(mode) {
 function renderEvalCompareChips() {
   const wrap = $("eval-compare-chips");
   if (!wrap) return;
-  const entries = Array.from(selectedCompareModels.entries());
+  const entries = Array.from(selectedCompareModels.values());
   if (!entries.length) {
     wrap.innerHTML = `<span class="node-foot">${escapeHtml(t("catalog.compare_need_two", "请先勾选至少 2 个模型进行对比"))}</span>`;
     return;
   }
   wrap.innerHTML = entries
     .map(
-      ([id, node]) =>
+      ({ id, node }) =>
         `<span class="pill pill-amber">${escapeHtml(id.split("/").pop())} <span style="opacity:0.7">(${escapeHtml(
-          catalogNodeMeta(node).short
+          node
         )})</span></span>`
     )
     .join("");
@@ -1999,7 +2138,7 @@ function renderEvalRunResults(run) {
     const mem = run.peak_memory_mb != null ? `${(Number(run.peak_memory_mb) / 1024).toFixed(2)} GB` : "--";
     summaryEl.classList.remove("hidden");
     summaryEl.innerHTML = `
-      <div class="eval-kpi-card"><span class="eval-kpi-label">${escapeHtml(t("eval.kpi_pass", "通过率"))}</span><span class="eval-kpi-value">${passed}/${total}</span></div>
+      <div class="eval-kpi-card"><span class="eval-kpi-label">${escapeHtml(run.modality === "asr" ? evalSuiteLabel(run) : t("eval.kpi_pass", "通过率"))}</span><span class="eval-kpi-value">${passed}/${total}</span></div>
       <div class="eval-kpi-card"><span class="eval-kpi-label">${escapeHtml(t("eval.kpi_ttft", "中位 TTFT"))}</span><span class="eval-kpi-value">${escapeHtml(ttft)}</span></div>
       <div class="eval-kpi-card"><span class="eval-kpi-label">${escapeHtml(t("eval.kpi_decode", "中位解码速率"))}</span><span class="eval-kpi-value">${escapeHtml(decode)}</span></div>
       <div class="eval-kpi-card"><span class="eval-kpi-label">${escapeHtml(t("eval.kpi_memory", "峰值内存"))}</span><span class="eval-kpi-value">${escapeHtml(mem)}</span></div>
@@ -2025,24 +2164,29 @@ function renderEvalRunResults(run) {
       const tokStr = rTok || cTok ? `${rTok} / ${cTok}` : "--";
       const dur = c.duration_ms != null ? `${(Number(c.duration_ms) / 1000).toFixed(2)}s` : "--";
       const detail = c.error || c.preview || "";
+      const caseLabel = c.name === "asr" ? t("eval.asr_check", "ASR 连通性检查") : c.name;
+      const unknown = c.name === "asr" && !c.actual_model_returned ? t("eval.unknown_model", "实际模型未知") : "";
       return `<tr>
-        <td><strong>${escapeHtml(c.name || "--")}</strong></td>
+        <td><strong>${escapeHtml(caseLabel || "--")}</strong></td>
         <td>${stPill}</td>
         <td>${escapeHtml(ttft)}</td>
         <td>${escapeHtml(tps)}</td>
         <td>${escapeHtml(tokStr)}</td>
         <td>${escapeHtml(dur)}</td>
-        <td class="eval-case-detail">${escapeHtml(detail)}</td>
+        <td class="eval-case-detail">${escapeHtml([unknown, detail].filter(Boolean).join(" · "))}</td>
       </tr>`;
     })
     .join("");
 }
 
-async function loadEvalRunById(runId) {
-  if (!runId) return;
+async function loadEvalRunById(runId, target = activeEvalTarget) {
+  if (!runId || target !== activeEvalTarget) return;
+  target.runId = runId;
   try {
     const data = await apiJson(`/api/eval/runs/${encodeURIComponent(runId)}`);
     const run = data?.run || data;
+    if (target !== activeEvalTarget || target.runId !== runId) return;
+    if (evalKey(run.node, run.model_id) !== evalKey(target.node, target.modelId)) return;
     renderEvalRunResults(run);
   } catch (err) {
     showToast({ message: err?.message || String(err), type: "error" });
@@ -2055,35 +2199,36 @@ async function openEvalCenterModal({ mode = "single", node = "mac_local", modelI
   if ($("eval-center-subtitle")) {
     $("eval-center-subtitle").textContent =
       mode === "compare"
-        ? `${selectedCompareModels.size} models`
+        ? t("catalog.compare_selected_count", { count: selectedCompareModels.size }, `对比已选 (${selectedCompareModels.size})`)
         : `${activeEvalTarget.modelId} · ${nMeta.label}`;
   }
   $("eval-job-monitor")?.classList.add("hidden");
   $("eval-compare-feedback")?.classList.add("hidden");
+  renderEvalComparison(null);
+  renderEvalRunResults(null);
   setEvalMode(mode);
   openModal("eval-center-modal");
 
   if (mode === "single") {
-    const targetRunId = runId || latestEvalByModel[modelId]?.id || null;
-    if (targetRunId) {
-      await loadEvalRunById(targetRunId);
-    } else {
-      renderEvalRunResults(null);
-    }
-  } else {
-    renderEvalCompareChips();
+    const targetRunId = runId || latestEvalByTarget.get(evalKey(node, modelId))?.id;
+    if (targetRunId) await loadEvalRunById(targetRunId);
   }
 }
 
 async function runModelEval() {
-  const modelId = activeEvalTarget.modelId;
+  const target = activeEvalTarget;
+  const modelId = target.modelId;
   if (!modelId) return;
   const suite = $("eval-suite-select")?.value || "quick";
   const reasoningEffort = $("eval-reasoning-select")?.value || null;
   const scenarios =
     suite === "scenario"
       ? Array.from($("eval-scenarios-grid")?.querySelectorAll("input[type='checkbox']:checked") || []).map((c) => c.value)
-      : null;
+      : undefined;
+  if (scenarios?.length === 0) {
+    showToast({ message: t("eval.scenarios_required", "请选择至少一个验证场景。"), type: "error" });
+    return;
+  }
 
   const runBtn = $("btn-eval-run");
   const cancelBtn = $("btn-eval-cancel");
@@ -2109,7 +2254,7 @@ async function runModelEval() {
         node: activeEvalTarget.node || "mac_local",
         model_id: modelId,
         suite,
-        scenarios: scenarios && scenarios.length ? scenarios : null,
+        scenarios,
         reasoning_effort: reasoningEffort || null,
         allow_cloud_wake: false,
       }),
@@ -2148,12 +2293,12 @@ async function runModelEval() {
           }
           if (barEl && d.kind === "done") barEl.style.width = "100%";
           if (stepEl) stepEl.textContent = d.message || t("status.succeeded", "已完成");
-          if (runId) await loadEvalRunById(runId);
+          if (runId) await loadEvalRunById(runId, target);
           await refreshEvalSummary();
         },
       });
     } else if (runId) {
-      await loadEvalRunById(runId);
+      await loadEvalRunById(runId, target);
       await refreshEvalSummary();
       if (runBtn) {
         runBtn.disabled = false;
@@ -2223,14 +2368,16 @@ function renderEvalComparison(data) {
           const effort = r.params?.reasoning_effort ?? r.reasoning_effort ?? "";
           const params = [
             effort ? `effort=${effort}` : "",
-            r.backend_version || "",
+            r.modality === "asr" && !r.actual_model_returned ? t("eval.unknown_model", "实际模型未知") : r.backend_version || "",
             r.contended ? "⚠ contended" : "",
           ]
             .filter(Boolean)
             .join(" · ") || r.status || "--";
           return `<tr>
-            <td><strong>${escapeHtml(r.model_id || r.run_id || r.id || "--")}</strong></td>
-            <td>${escapeHtml(r.suite || "--")}</td>
+            <td><strong>${escapeHtml(r.model_id || "--")}</strong>
+              <div class="node-foot">${escapeHtml([r.node, r.run_id || r.id].filter(Boolean).join(" · "))}</div>
+            </td>
+            <td>${escapeHtml(evalSuiteLabel(r))}</td>
             <td>${escapeHtml(passStr)}</td>
             <td>${escapeHtml(ttft)}</td>
             <td>${escapeHtml(tps)}</td>
@@ -2245,13 +2392,24 @@ function renderEvalComparison(data) {
 }
 
 async function runEvalComparison() {
-  const entries = Array.from(selectedCompareModels.entries());
+  const entries = Array.from(selectedCompareModels.values());
   if (entries.length < 2) {
     showToast({ message: t("catalog.compare_need_two", "请先勾选至少 2 个模型进行对比"), type: "error" });
     return;
   }
-  const btn = $("btn-eval-compare-run");
+  const nodes = [...new Set(entries.map(({ node }) => node))];
   const fb = $("eval-compare-feedback");
+  if (nodes.length !== 1) {
+    const listed = nodes.join(", ");
+    const message = t("eval.mixed_nodes", { nodes: listed }, `请选择同一节点的模型。当前选择包含 ${listed}。`);
+    if (fb) {
+      fb.className = "probe-banner fail";
+      fb.textContent = message;
+    }
+    return;
+  }
+  const target = activeEvalTarget;
+  const btn = $("btn-eval-compare-run");
   const orig = btn?.textContent || "";
   if (btn) {
     btn.disabled = true;
@@ -2259,50 +2417,49 @@ async function runEvalComparison() {
   }
   fb?.classList.add("hidden");
   try {
-    const modelIds = entries.map(([id]) => id);
-    const node = entries[0]?.[1] || "mac_local";
+    const modelIds = entries.map(({ id }) => id);
+    const [node] = nodes;
     const suite = $("eval-compare-suite")?.value || "quick";
     const data = await apiJson("/api/eval/compare", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ node, model_ids: modelIds, suite }),
     });
-    renderEvalComparison(data);
-    const queuedIds = Array.isArray(data?.job_ids)
-      ? data.job_ids
-      : Array.isArray(data?.queued_job_ids)
-      ? data.queued_job_ids
-      : data?.job_id
-      ? [data.job_id]
-      : [];
-    if (queuedIds.length) {
-      if (fb) {
-        fb.className = "probe-banner ok";
-        fb.textContent =
-          data.message ||
-          `Queued comparison batch${data.batch_id ? ` ${data.batch_id}` : ""} (${queuedIds.join(", ")})`;
-      }
-      if (Array.isArray(data?.run_ids) && data.run_ids.length) {
-        const lastJobId = queuedIds[queuedIds.length - 1];
-        watchJobEvents(lastJobId, {
-          async onFinish() {
-            try {
-              const cmp = await apiJson("/api/eval/compare", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ run_ids: data.run_ids }),
-              });
-              renderEvalComparison(cmp);
-              await refreshEvalSummary();
-            } catch {
-              // noop
-            }
-          },
-        });
-      }
+    if (target !== activeEvalTarget) return;
+    const jobIds = data.job_ids || data.queued_job_ids || (data.job_id ? [data.job_id] : []);
+    if (!jobIds.length || !data.run_ids?.length) {
+      renderEvalComparison(data);
+      return;
     }
-  } catch (err) {
     if (fb) {
+      fb.className = "probe-banner ok";
+      fb.textContent = `${t("eval.compare_running", "正在生成对比...")} ${node} · ${data.batch_id || ""}`;
+    }
+    target.batch = data.run_ids;
+    const loadReport = async () => {
+      try {
+        const report = await apiJson("/api/eval/compare", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ run_ids: data.run_ids }),
+        });
+        if (target !== activeEvalTarget || target.batch !== data.run_ids) return;
+        fb?.classList.add("hidden");
+        renderEvalComparison(report);
+      } catch (err) {
+        if (target !== activeEvalTarget || target.batch !== data.run_ids || !fb) return;
+        fb.className = "probe-banner fail";
+        showEvalRetry(fb, err, loadReport);
+      }
+    };
+    watchJobEvents(jobIds[jobIds.length - 1], {
+      onFinish() {
+        refreshEvalSummary();
+        if (target === activeEvalTarget && target.batch === data.run_ids) loadReport();
+      },
+    });
+  } catch (err) {
+    if (target === activeEvalTarget && fb) {
       fb.className = "probe-banner fail";
       fb.textContent = err?.message || String(err);
     }
@@ -2325,7 +2482,7 @@ export function openAddModelModal() {
       : targets[0]?.id || "mac_local";
   setAddModelNode(initialNode);
   setAddModelMode("repo");
-  if ($("add-model-modality")) $("add-model-modality").value = "image";
+  if ($("add-model-modality")) $("add-model-modality").value = initialNode === "mac_local" ? "chat" : "image";
   if ($("add-model-repo")) $("add-model-repo").value = "";
   if ($("add-model-source")) $("add-model-source").value = "";
   if ($("add-model-revision")) $("add-model-revision").value = "";
@@ -2335,12 +2492,10 @@ export function openAddModelModal() {
   if ($("add-model-guidance")) $("add-model-guidance").value = "";
   if ($("add-model-download")) $("add-model-download").checked = true;
   if ($("add-model-adv")) $("add-model-adv").open = false;
-  activeDownloadPreview = null;
-  $("download-preview-panel")?.classList.add("hidden");
-  $("add-model-feedback")?.classList.add("hidden");
+  resetDownloadPreview();
   $("add-model-job-monitor")?.classList.add("hidden");
   renderAddModelExamples();
-  openModal("add-model-modal", { focusEl: $("add-model-repo") });
+  openModal("add-model-modal", { focusEl: $("add-model-repo"), onClose: resetDownloadPreview });
 }
 
 export function closeAddModelModal() {
@@ -2357,6 +2512,7 @@ function showAddModelFeedback(ok, text) {
 async function submitAddModel(e) {
   e.preventDefault();
   const btn = $("btn-add-model-submit");
+  if (btn.disabled) return;
   const origText = btn.textContent;
 
   if (addModelMode === "import") {
@@ -2383,7 +2539,7 @@ async function submitAddModel(e) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      await Promise.all([refreshModels(), refreshCatalog(false), refreshV1Models()]);
+      await rescanModels();
       showAddModelFeedback(true, t("catalog.import_saved", "模型已原位导入模型中心"));
       setTimeout(() => closeAddModelModal(), 650);
     } catch (err) {
@@ -2414,27 +2570,24 @@ async function submitAddModel(e) {
     name: name || null,
     default_steps: Number.isFinite(stepsNum) ? stepsNum : null,
     default_guidance: Number.isFinite(guidanceNum) ? guidanceNum : null,
-    download_now: Boolean($("add-model-download").checked),
   };
+  if (wantsDownload()) {
+    return activeDownloadPreview ? confirmCatalogDownload(payload) : previewCatalogDownload();
+  }
 
   btn.disabled = true;
   btn.textContent = t("catalog.add_submitting", "正在提交...");
   $("add-model-feedback")?.classList.add("hidden");
 
   try {
-    const res = await apiJson("/api/catalog/add", {
+    await apiJson("/api/catalog/add", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    await refreshCatalog(false);
-    if (res?.job_id) {
-      showAddModelFeedback(true, `${t("catalog.add_saved", "模型已添加到模型中心")} · ${res.job_id}`);
-      watchCatalogJob(res.job_id, { showInModal: true });
-    } else {
-      showAddModelFeedback(true, t("catalog.add_saved", "模型已添加到模型中心"));
-      setTimeout(() => closeAddModelModal(), 650);
-    }
+    void refreshCatalog(false);
+    showAddModelFeedback(true, t("catalog.add_saved", "模型已添加到模型中心"));
+    setTimeout(closeAddModelModal, 650);
   } catch (err) {
     showAddModelFeedback(false, err.message);
   } finally {
@@ -3124,28 +3277,47 @@ async function saveNodeDraft(e) {
 }
 
 /* --- Agent Workflows (stored cleanly in state.workflows) --- */
-export async function refreshWorkflows() {
-  try {
-    const data = await apiJson("/api/workflows");
-    const list = data.workflows || [];
-    state.workflows = list;
-    const tbody = $("workflows-tbody");
-    if (!tbody) return;
-    tbody.innerHTML = list.length
-      ? list
-          .map(
-            (w) => `<tr>
+export function renderWorkflowsTable() {
+  const tbody = $("workflows-tbody");
+  if (!tbody) return;
+  const list = Array.isArray(state.workflows) ? state.workflows : [];
+  const load = getLoadState("workflows");
+  renderLoadNotice($("workflows-error-banner"), load.error, {
+    resource: "workflows",
+    title: t("error.workflows_title", "无法加载历史工作流"),
+    cached: load.hasValue,
+  });
+  if (load.error && !load.hasValue) {
+    tbody.innerHTML = "";
+    return;
+  }
+
+  tbody.innerHTML = list.length
+    ? list
+        .map(
+          (w) => `<tr>
             <td class="mono-input">${escapeHtml(w.job_id)}</td>
             <td>${escapeHtml(w.name)}</td>
             <td>${pill(w.status)}</td>
             <td>${w.duration_ms ? `${(w.duration_ms / 1000).toFixed(1)}s` : "-"}</td>
             <td><button type="button" class="link-btn" data-wf-load="${escapeAttr(w.id)}">${escapeHtml(t("flows.load_script", "载入"))}</button></td>
           </tr>`
-          )
-          .join("")
-      : `<tr><td colspan="5" class="empty-row">${escapeHtml(t("flows.empty", "暂无历史工作流"))}</td></tr>`;
+        )
+        .join("")
+    : `<tr><td colspan="5" class="empty-row">${escapeHtml(t("flows.empty", "暂无历史工作流"))}</td></tr>`;
+}
+
+export async function refreshWorkflows() {
+  const finish = beginLoad("workflows");
+  try {
+    const data = await apiJson("/api/workflows");
+    if (!Array.isArray(data?.workflows)) throw new Error("Invalid workflow list");
+    if (!finish()) return;
+    state.workflows = data.workflows;
+    renderWorkflowsTable();
   } catch (e) {
-    console.error("workflows load failed", e);
+    if (!finish(e)) return;
+    renderWorkflowsTable();
   }
 }
 
@@ -3305,11 +3477,7 @@ export function bindModelsNodesEvents() {
   });
 
   // Model Center & Integrated WSL LRU Cache
-  $("btn-refresh-models")?.addEventListener("click", () => {
-    refreshModels();
-    refreshCatalog(false);
-    refreshV1Models();
-  });
+  $("btn-refresh-models")?.addEventListener("click", rescanModels);
   $("btn-catalog-refresh-wsl")?.addEventListener("click", () => refreshCatalog(true));
   $("btn-colab-prepare")?.addEventListener("click", runColabPrepare);
   $("btn-add-model")?.addEventListener("click", openAddModelModal);
@@ -3337,11 +3505,13 @@ export function bindModelsNodesEvents() {
   $("add-model-examples")?.addEventListener("click", (e) => {
     const ex = e.target.closest("button[data-example-repo]");
     if (!ex) return;
+    resetDownloadPreview();
     $("add-model-repo").value = ex.dataset.exampleRepo;
     $("add-model-repo").focus();
   });
-  $("btn-preview-download")?.addEventListener("click", previewCatalogDownload);
-  $("btn-confirm-download")?.addEventListener("click", confirmCatalogDownload);
+  for (const id of ["add-model-repo", "add-model-revision", "add-model-source", "add-model-modality", "add-model-download"]) {
+    $(id)?.addEventListener("input", resetDownloadPreview);
+  }
   $("download-preview-files")?.addEventListener("change", (e) => {
     if (e.target.matches("input[type='checkbox'][data-dl-file]")) {
       updateDownloadPreviewSelectedSummary();
@@ -3423,10 +3593,7 @@ export function bindModelsNodesEvents() {
     const checked = Boolean(e.target.checked);
     document.querySelectorAll("#models-tbody input.catalog-row-check[data-select-model-id]").forEach((cb) => {
       cb.checked = checked;
-      const id = cb.dataset.selectModelId;
-      const node = cb.dataset.selectModelNode || "mac_local";
-      if (checked) selectedCompareModels.set(id, node);
-      else selectedCompareModels.delete(id);
+      selectEvalTarget(cb);
     });
     syncCompareSelectedButton();
   });
@@ -3494,41 +3661,33 @@ export function bindModelsNodesEvents() {
     const btn = e.target.closest("button[data-gpu-share]");
     if (!btn || gpuShareBusy) return;
     const target = normalizeGpuShare(btn.dataset.gpuShare);
-    if (target === activeEnergyPreset(currentGpuShare) && target === currentGpuShare) return;
-
-    const prev = currentGpuShare;
     gpuShareBusy = true;
-    syncGpuSharePills(target);
+    syncGpuSharePills();
     try {
       const res = await apiJson("/api/llm/gpu-share", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ gpu_share: target }),
       });
-      currentGpuShare = normalizeGpuShare(res?.gpu_share ?? target);
-      showToast({
-        message: t("toast.gpu_share_updated", { pct: currentGpuShare }, `Splash GPU 占比已调整为 ${currentGpuShare}%`),
-        type: "ok",
-      });
+      if (res.failed?.length || res.persisted === false) {
+        showToast({ message: t("toast.gpu_share_incomplete"), type: "error" });
+      } else {
+        gpuShare = { target, actual: null, mixed: false };
+        showToast({ message: t("toast.gpu_share_saved", { target }), type: "ok" });
+      }
     } catch (err) {
-      currentGpuShare = prev;
-      showToast({
-        message: err?.message || t("toast.gpu_share_failed", "更新 GPU 占比失败"),
-        type: "error",
-      });
+      showToast({ message: err?.message || t("toast.gpu_share_failed"), type: "error" });
     } finally {
       gpuShareBusy = false;
-      syncGpuSharePills(currentGpuShare);
+      syncGpuSharePills();
+      await refreshModels();
     }
   });
 
   $("models-tbody")?.addEventListener("change", (e) => {
     const cb = e.target.closest("input.catalog-row-check[data-select-model-id]");
     if (!cb) return;
-    const id = cb.dataset.selectModelId;
-    const node = cb.dataset.selectModelNode || "mac_local";
-    if (cb.checked) selectedCompareModels.set(id, node);
-    else selectedCompareModels.delete(id);
+    selectEvalTarget(cb);
     syncCompareSelectedButton();
   });
 
@@ -3539,13 +3698,7 @@ export function bindModelsNodesEvents() {
       if (act === "scan") {
         emptyAct.disabled = true;
         try {
-          const data = await apiJson("/api/models?refresh=true");
-          state.models = data.models || [];
-          currentGpuShare = normalizeGpuShare(data.gpu_share ?? 100);
-          syncGpuSharePills(currentGpuShare);
-          state.lastModelsFingerprint = modelsFingerprint(state.models);
-          await Promise.all([refreshCatalog(false), refreshV1Models()]);
-          renderModelsTable();
+          if (!(await rescanModels())) return;
           showToast({
             message: t("catalog.scan_done", { count: state.models.length }, `扫描完成，发现 ${state.models.length} 个本机模型`),
             type: "ok",
@@ -3555,10 +3708,10 @@ export function bindModelsNodesEvents() {
         } finally {
           if (emptyAct.isConnected) emptyAct.disabled = false;
         }
-      } else if (act === "add") {
+      } else if (act === "import") {
         openAddModelModal();
-      } else if (act === "chat") {
-        hooks.switchView("chat");
+        setAddModelMode("import");
+        requestAnimationFrame(() => $("add-model-import-path")?.focus());
       } else if (act === "show-all") {
         state.catalogFilter = "all";
         catalogModalityFilter = "all";

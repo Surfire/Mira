@@ -345,7 +345,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "model_id": { "type": "string", "description": "Target model ID to test" },
                     "node": { "type": "string", "description": "Target compute node (default: mac_local)" },
                     "suite": { "type": "string", "enum": ["quick", "scenario", "standard"], "description": "Evaluation suite (default: quick)" },
-                    "scenarios": { "type": "array", "items": { "type": "string" }, "description": "Optional scenario list when suite='scenario'" },
+                    "scenarios": { "type": "array", "items": { "type": "string" }, "description": "Non-empty list for the scenario suite. Use reading, chinese, translation, json, arithmetic, logic, long_context, throughput, tool_calls, image_url, video_url, asr, tts, image_gen, video_gen, or music_gen." },
                     "reasoning_effort": { "type": "string", "description": "Optional reasoning effort tier (none, low, medium, high, xhigh)" },
                     "allow_cloud_wake": { "type": "boolean", "description": "Allow waking a sleeping cloud node (default: false)" }
                 }
@@ -412,13 +412,13 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "mira_image",
-            "description": "Generate or edit an image (defaults to local WSL CUDA wsl/minimax-h3-image, 6 steps). Supports character profiles (unique face anchor + hard constraints), explicit pose_reference_path isolation (<Picture 2>), and multi-reference editing.",
+            "description": "Generate or edit an image using the configured compute routing. Supports character profiles (unique face anchor + hard constraints), explicit pose_reference_path isolation (<Picture 2>), and multi-reference editing.",
             "inputSchema": {
                 "type": "object",
                 "required": ["prompt"],
                 "properties": {
                     "prompt": { "type": "string" },
-                    "node": { "type": "string", "description": "Target node (default: wsl_cuda; pass colab only if explicitly requested)" },
+                    "node": { "type": "string", "description": "Target node (omit to use configured routing; explicitly request Colab to wake it)" },
                     "model": { "type": "string" },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
@@ -471,7 +471,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "mira_video",
-            "description": "Generate a video with native stereo audio (defaults to local WSL CUDA wsl/minimax-h3-video). Supports I2V, Ref2V, character profiles, and --from-last-frame continuation.",
+            "description": "Generate a video using the configured compute routing, with native audio on supported models. Supports I2V, Ref2V, character profiles, and --from-last-frame continuation.",
             "inputSchema": {
                 "type": "object",
                 "required": ["prompt"],
@@ -774,23 +774,23 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
             let model_id = req_str(args, "model_id")?;
             let node = opt_str(args, "node").unwrap_or_else(|| "mac_local".to_string());
             let suite = opt_str(args, "suite").unwrap_or_else(|| "quick".to_string());
-            let scenarios = opt_str_list(args, "scenarios");
-            let scenarios_val = if scenarios.is_empty() {
-                Value::Null
-            } else {
-                json!(scenarios)
-            };
-            let body = json!({
-                "node": node,
-                "model_id": model_id,
-                "suite": suite,
-                "scenarios": scenarios_val,
-                "reasoning_effort": opt_str(args, "reasoning_effort"),
-                "allow_cloud_wake": opt_bool(args, "allow_cloud_wake", false),
-            });
-            client
-                .post_json("/api/eval/run", Some(&body), Duration::from_secs(60))
-                .await
+            let scenarios = args
+                .get("scenarios")
+                .map(|value| serde_json::from_value::<Option<Vec<String>>>(value.clone()))
+                .transpose()
+                .map_err(|_| CliError::Usage("'scenarios' must be an array of strings".into()))?
+                .flatten()
+                .unwrap_or_default();
+            super::nodes::run_model_eval(
+                client,
+                &node,
+                model_id,
+                &suite,
+                &scenarios,
+                opt_str(args, "reasoning_effort").as_deref(),
+                opt_bool(args, "allow_cloud_wake", false),
+            )
+            .await
         }
         "mira_eval_results" => {
             if let Some(run_id) = opt_str(args, "run_id")
@@ -2426,14 +2426,15 @@ mod tests {
             )
             .route(
                 "/api/eval/run",
-                post(|Json(body): Json<Value>| async move {
-                    assert_eq!(body["allow_cloud_wake"], false);
+                post(|Json(body): Json<mira::gateway::EvalRunRequest>| async move {
+                    assert_eq!(body.allow_cloud_wake, Some(false));
+                    assert_eq!(body.scenarios, ["reading", "arithmetic", "logic"]);
                     Json(json!({
                         "ok": true,
                         "run_id": "run-42",
                         "job_id": "job-42",
-                        "model_id": body["model_id"],
-                        "suite": body["suite"]
+                        "model_id": body.model_id,
+                        "suite": body.suite
                     }))
                 }),
             )
@@ -2514,7 +2515,11 @@ mod tests {
                 "method": "tools/call",
                 "params": {
                     "name": "mira_model_test",
-                    "arguments": { "model_id": "demo-model", "suite": "quick" }
+                    "arguments": {
+                        "model_id": "demo-model",
+                        "suite": "scenario",
+                        "scenarios": ["reading", "arithmetic", "logic"]
+                    }
                 }
             }),
         )

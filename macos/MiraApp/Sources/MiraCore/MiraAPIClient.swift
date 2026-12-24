@@ -27,21 +27,29 @@ private struct ErrorEnvelope: Decodable {
 public struct GpuShareStatus: Codable, Sendable, Equatable {
     public let ok: Bool
     public let gpuShare: Int
+    public let effectiveGpuShare: Int?
+    public let gpuShareMixed: Bool?
 
-    public init(ok: Bool = true, gpuShare: Int) {
+    public init(ok: Bool = true, gpuShare: Int, effectiveGpuShare: Int? = nil, gpuShareMixed: Bool? = nil) {
         self.ok = ok
         self.gpuShare = gpuShare
+        self.effectiveGpuShare = effectiveGpuShare
+        self.gpuShareMixed = gpuShareMixed
     }
 
     enum CodingKeys: String, CodingKey {
         case ok
         case gpuShare = "gpu_share"
+        case effectiveGpuShare = "effective_gpu_share"
+        case gpuShareMixed = "gpu_share_mixed"
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.ok = try container.decodeIfPresent(Bool.self, forKey: .ok) ?? true
         self.gpuShare = try container.decodeIfPresent(Int.self, forKey: .gpuShare) ?? 100
+        self.effectiveGpuShare = try container.decodeIfPresent(Int.self, forKey: .effectiveGpuShare)
+        self.gpuShareMixed = try container.decodeIfPresent(Bool.self, forKey: .gpuShareMixed)
     }
 }
 

@@ -964,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "mira"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -980,6 +980,7 @@ dependencies = [
  "rust-embed",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "tokio",
  "tokio-stream",

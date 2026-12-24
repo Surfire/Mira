@@ -303,6 +303,7 @@ pub struct Ledger {
     db_path: PathBuf,
     read_conn: Mutex<Connection>,
     tx: mpsc::Sender<LedgerCmd>,
+    _gateway_lock: std::fs::File,
 }
 
 impl Ledger {
@@ -314,6 +315,23 @@ impl Ledger {
 
         let write_conn = Connection::open(&db_path)
             .with_context(|| format!("failed to open SQLite ledger at {}", db_path.display()))?;
+        // Two gateways on different ports can share a DB. Only its owner may reconcile
+        // interrupted jobs. Use a sidecar so SQLite keeps its own DB and WAL locks.
+        let lock_path = db_path.canonicalize()?.with_added_extension("lock");
+        let gateway_lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open ledger lock {}", lock_path.display()))?;
+        match gateway_lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                anyhow::bail!("another Mira gateway is using ledger {}", db_path.display())
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
         configure_sqlite_pragmas(&write_conn, true)?;
         init_schema(&write_conn)?;
         let reconciled = reconcile_interrupted_jobs(&write_conn)?;
@@ -383,6 +401,7 @@ impl Ledger {
         Ok(Arc::new(Self {
             db_path,
             read_conn: Mutex::new(read_conn),
+            _gateway_lock: gateway_lock,
             tx,
         }))
     }
@@ -465,9 +484,13 @@ impl Ledger {
     pub fn list_workflows(&self, limit: usize) -> Result<Vec<WorkflowRecord>> {
         let conn = self.read_conn.lock();
         let limit = limit.clamp(1, 200) as i64;
+        // A fetch retry or restart can change the job after the script stopped.
+        // Preserve standalone workflow records from older ledgers.
         let mut stmt = conn.prepare_cached(
-            "SELECT id, job_id, name, node, script_source, args_json, status, created_at, duration_ms, artifact_dir \
-             FROM workflows ORDER BY created_at DESC LIMIT ?1",
+            "SELECT w.id, w.job_id, w.name, w.node, w.script_source, w.args_json, \
+                    COALESCE(j.status, w.status), w.created_at, w.duration_ms, w.artifact_dir \
+             FROM workflows w LEFT JOIN jobs j ON j.id = w.job_id \
+             ORDER BY w.created_at DESC LIMIT ?1",
         )?;
         let mut rows = stmt.query(params![limit])?;
         let mut out = Vec::new();
@@ -1658,17 +1681,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_job_is_linearizable_and_removes_associated_workflows() {
+    async fn workflow_history_reflects_fetch_recovery_and_job_deletion() {
         let tmp = std::env::temp_dir().join(format!("mira-del-lin-{}.db", uuid::Uuid::new_v4()));
         let ledger = Ledger::open(&tmp).unwrap();
         let now = Utc::now().to_rfc3339();
         ledger
-            .record_job(JobRecord {
+            .record_job_commit(JobRecord {
                 id: "wf-del-1".into(),
                 modality: "workflow".into(),
                 node: "wsl_cuda".into(),
                 model: "test.py".into(),
-                status: "succeeded".into(),
+                status: "failed".into(),
                 created_at: now.clone(),
                 finished_at: Some(now.clone()),
                 duration_ms: Some(250),
@@ -1684,14 +1707,15 @@ mod tests {
                 artifact_path: None,
                 summary: None,
                 error: None,
-                delivery_state: None,
+                delivery_state: Some("fetch_failed".into()),
                 remote_handle: None,
                 request_mode: None,
                 queue_load_ms: None,
                 first_visible_ms: None,
                 output_chars: None,
             })
-            .await;
+            .await
+            .unwrap();
         ledger
             .record_workflow(WorkflowRecord {
                 id: "wfr-del-1".into(),
@@ -1700,17 +1724,36 @@ mod tests {
                 node: "wsl_cuda".into(),
                 script_source: "print(1)".into(),
                 args_json: "[]".into(),
-                status: "succeeded".into(),
+                status: "failed".into(),
                 created_at: now,
                 duration_ms: Some(250),
                 artifact_dir: None,
             })
             .await;
 
-        // Synchronous delete_job waits for writer ack -> ZERO sleep needed for linearizable read!
+        // Fetch recovery updates the job without rerunning the original script.
+        let mut recovered = ledger.get_job("wf-del-1").unwrap().unwrap();
+        recovered.status = "succeeded".into();
+        recovered.delivery_state = Some("local".into());
+        ledger.record_job_commit(recovered).await.unwrap();
+        let history = ledger.list_workflows(10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, "succeeded");
+        assert_eq!(history[0].script_source, "print(1)");
+
+        let mut standalone = history[0].clone();
+        standalone.id = "wfr-legacy".into();
+        standalone.job_id = "wf-legacy".into();
+        standalone.status = "cancelled".into();
+        ledger.record_workflow(standalone).await;
+
+        // The acknowledged delete removes only the associated workflow.
         ledger.delete_job("wf-del-1").await;
         assert!(ledger.list_jobs(10, None).unwrap().is_empty());
-        assert!(ledger.list_workflows(10).unwrap().is_empty());
+        let remaining = ledger.list_workflows(10).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].job_id, "wf-legacy");
+        assert_eq!(remaining[0].status, "cancelled");
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
@@ -2170,6 +2213,14 @@ mod tests {
                     .await
                     .unwrap();
             }
+            let contender = Ledger::open(&tmp);
+            let live = ledger.get_job("j-run").unwrap().unwrap();
+            assert_eq!(live.status, "running");
+            assert!(live.finished_at.is_none() && live.error.is_none());
+            let err = contender
+                .err()
+                .expect("only one gateway may own the ledger");
+            assert!(err.to_string().contains("another Mira gateway"));
             ledger.shutdown().await;
         }
 

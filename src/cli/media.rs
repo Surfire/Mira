@@ -21,10 +21,10 @@ pub struct ImageArgs {
     /// Prompt describing the image to generate or edit
     #[arg(required = true)]
     pub prompt: Vec<String>,
-    /// Target compute node (default: wsl_cuda; pass colab only when explicitly requesting Colab)
+    /// Target compute node (omit to use configured routing; explicitly request Colab to wake it)
     #[arg(long)]
     pub node: Option<String>,
-    /// Model ID (default: wsl/minimax-h3-image; also Tongyi-MAI/Z-Image-Turbo or colab/minimax-h3-image)
+    /// Image model ID (omit to use the target node default)
     #[arg(long)]
     pub model: Option<String>,
     /// Image width in pixels
@@ -79,10 +79,10 @@ pub struct VideoArgs {
     /// Prompt describing the video and ambient audio to generate
     #[arg(required = true)]
     pub prompt: Vec<String>,
-    /// Target compute node (default: wsl_cuda; pass colab only when explicitly requesting Colab)
+    /// Target compute node (omit to use configured routing; explicitly request Colab to wake it)
     #[arg(long)]
     pub node: Option<String>,
-    /// Model ID (default: wsl/minimax-h3-video; also Wan-AI/Wan2.2-TI2V-5B-Diffusers or colab/minimax-h3-video)
+    /// Video model ID (omit to use the target node default)
     #[arg(long)]
     pub model: Option<String>,
     /// Video width in pixels

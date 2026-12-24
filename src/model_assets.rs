@@ -129,6 +129,8 @@ pub struct MacDeleteContext {
     /// Authorized roots within which physical deletions are permitted
     /// (`models_root`, `hf_cache`, `mac_mlx_cache_dir`, `managed_roots`).
     pub authorized_roots: Vec<PathBuf>,
+    /// An in-place import can share its directory with unrelated user files.
+    pub imported_in_place: bool,
     /// Mira data directory used for controlled quarantine trash (`<data_dir>/trash/<ts>-<id>/`).
     pub data_dir: PathBuf,
     /// Current default LLM model ID (blocks deletion when matched).
@@ -139,7 +141,7 @@ pub struct MacDeleteContext {
     pub inflight_counts: HashMap<String, usize>,
     /// Currently loaded model IDs in memory (blocks physical deletion until released).
     pub loaded_models: HashSet<String>,
-    /// Model IDs referenced by currently active jobs (blocks deletion when matched).
+    /// Model IDs referenced by active jobs or jobs whose cleanup is unconfirmed.
     pub active_job_models: HashSet<String>,
 }
 
@@ -198,8 +200,8 @@ struct RawAsset {
     is_symlink: bool,
     /// True if backing inode lies outside the model's owned directory (wrapper target, dir symlink, or HF blob).
     external_target: bool,
-    /// True if this entry is a companion draft or shared mmproj that must never be deleted with a target model.
-    companion_shared: bool,
+    /// References to shared companions or unrecognized weights do not confer ownership.
+    preserve: bool,
     /// True if this entry contributes to `logical_size_bytes` (target + attached mmproj + tokenizer + lora).
     counts_toward_logical: bool,
     phys_key: Option<PhysicalAssetKey>,
@@ -310,12 +312,9 @@ fn collect_dir_files_bounded(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf
             continue;
         };
         if sym_meta.file_type().is_symlink() {
-            if let Ok(target_meta) = fs::metadata(&p) {
-                if target_meta.is_file() {
-                    out.push(p);
-                } else if target_meta.is_dir() && max_depth > 0 {
-                    collect_dir_files_bounded(&p, max_depth - 1, out);
-                }
+            // Only the link itself can be a model asset. Never recurse into a linked directory.
+            if p.is_file() {
+                out.push(p);
             }
         } else if sym_meta.is_file() {
             out.push(p);
@@ -323,6 +322,37 @@ fn collect_dir_files_bounded(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf
             collect_dir_files_bounded(&p, max_depth - 1, out);
         }
     }
+}
+
+// MLX discovery reads a flat checkpoint. Its parent directory can also hold
+// adapters, datasets, notes and other models that do not belong to this checkpoint.
+fn is_mlx_checkpoint_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    matches!(
+        name,
+        "model.safetensors"
+            | "weights.safetensors"
+            | "model.safetensors.index.json"
+            | "config.json"
+            | "generation_config.json"
+            | "preprocessor_config.json"
+            | "video_preprocessor_config.json"
+            | "vocab.txt"
+            | "sentencepiece.bpe.model"
+            | "tiktoken.model"
+            | "spiece.model"
+    ) || classify_mlx_file_role(Path::new(name)) == "tokenizer"
+        || name
+            .strip_prefix("model-")
+            .and_then(|s| s.strip_suffix(".safetensors"))
+            .and_then(|s| s.split_once("-of-"))
+            .is_some_and(|(part, count)| {
+                [part, count]
+                    .iter()
+                    .all(|s| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit()))
+            })
 }
 
 fn collect_gguf_target_paths(primary_path: &Path, shard_count: Option<u16>) -> Vec<PathBuf> {
@@ -364,7 +394,7 @@ fn collect_raw_assets_for_spec(spec: &ModelSpec) -> (Vec<RawAsset>, Option<Strin
             size_bytes: 0,
             is_symlink: true,
             external_target: true,
-            companion_shared: false,
+            preserve: false,
             counts_toward_logical: false,
             phys_key: None,
         });
@@ -392,7 +422,7 @@ fn collect_raw_assets_for_spec(spec: &ModelSpec) -> (Vec<RawAsset>, Option<Strin
                 size_bytes,
                 is_symlink: is_link,
                 external_target: external,
-                companion_shared: false,
+                preserve: false,
                 counts_toward_logical: true,
                 phys_key,
             });
@@ -401,10 +431,16 @@ fn collect_raw_assets_for_spec(spec: &ModelSpec) -> (Vec<RawAsset>, Option<Strin
         let canon_model_dir =
             fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
         let mut files = Vec::new();
-        collect_dir_files_bounded(model_path, 2, &mut files);
+        collect_dir_files_bounded(model_path, 0, &mut files);
         let mut wrapper_target_dir: Option<PathBuf> = None;
 
         for f in files {
+            // Discovery can reference a nonstandard .safetensors name. Keep it
+            // in the inode graph so another checkpoint cannot delete its target.
+            let owned = is_mlx_checkpoint_file(&f);
+            if !owned && f.extension().is_none_or(|ext| ext != "safetensors") {
+                continue;
+            }
             let file_is_link = is_symlink_path(&f);
             let is_link = model_dir_is_symlink || file_is_link;
             let canon = fs::canonicalize(&f).unwrap_or_else(|_| f.clone());
@@ -422,7 +458,7 @@ fn collect_raw_assets_for_spec(spec: &ModelSpec) -> (Vec<RawAsset>, Option<Strin
                 size_bytes,
                 is_symlink: is_link,
                 external_target: external,
-                companion_shared: false,
+                preserve: !owned,
                 counts_toward_logical: true,
                 phys_key,
             });
@@ -440,7 +476,7 @@ fn collect_raw_assets_for_spec(spec: &ModelSpec) -> (Vec<RawAsset>, Option<Strin
                     size_bytes: 0,
                     is_symlink: true,
                     external_target: true,
-                    companion_shared: false,
+                    preserve: false,
                     counts_toward_logical: false,
                     phys_key: None,
                 });
@@ -468,7 +504,7 @@ fn collect_raw_assets_for_spec(spec: &ModelSpec) -> (Vec<RawAsset>, Option<Strin
                 size_bytes,
                 is_symlink: is_link,
                 external_target: external,
-                companion_shared: spec.mmproj_shared,
+                preserve: spec.mmproj_shared,
                 counts_toward_logical: true,
                 phys_key,
             });
@@ -494,7 +530,7 @@ fn collect_raw_assets_for_spec(spec: &ModelSpec) -> (Vec<RawAsset>, Option<Strin
                     size_bytes,
                     is_symlink: is_link,
                     external_target: true,
-                    companion_shared: true,
+                    preserve: true,
                     counts_toward_logical: false,
                     phys_key,
                 });
@@ -555,7 +591,7 @@ pub fn compute_mac_asset_graph(
             let is_exclusive = item.role != "draft"
                 && item.role != "wrapper_link"
                 && !item.external_target
-                && !item.companion_shared
+                && !item.preserve
                 && shared_by.len() == 1;
             if is_exclusive {
                 let first_excl = match &item.phys_key {
@@ -801,7 +837,7 @@ pub fn build_mac_delete_plan(
         );
     }
     if ctx.active_job_models.contains(id) {
-        block_reasons.push("model is referenced by an active background job".to_string());
+        block_reasons.push("model has an active job or unconfirmed job cleanup".to_string());
     }
 
     let canon_roots = canonicalize_authorized_roots(&ctx.authorized_roots);
@@ -928,15 +964,22 @@ pub fn build_mac_delete_plan(
                     continue;
                 }
 
-                if item.role == "mmproj" && (item.companion_shared || shared_by.len() > 1) {
+                if item.preserve || (item.role == "mmproj" && shared_by.len() > 1) {
                     if kept_seen.insert(canon_str.clone()) {
                         shared_kept_files.push(DeletePlanFile {
                             path: path_str,
                             canonical_path: canon_str,
-                            role: item.role,
+                            role: item.role.clone(),
                             size_bytes: item.size_bytes,
                             is_symlink: item.is_symlink,
-                            reason: Some("shared vision projector preserved".to_string()),
+                            reason: Some(
+                                if item.role == "mmproj" {
+                                    "shared vision projector preserved"
+                                } else {
+                                    "weight ownership unknown"
+                                }
+                                .to_string(),
+                            ),
                             shared_by,
                         });
                     }
@@ -1103,7 +1146,12 @@ pub fn build_mac_delete_plan(
                     }
                 } else if target_path.is_dir() {
                     let mut files = Vec::new();
-                    collect_dir_files_bounded(target_path, 4, &mut files);
+                    if ctx.imported_in_place {
+                        collect_dir_files_bounded(target_path, 0, &mut files);
+                        files.retain(|f| is_mlx_checkpoint_file(f));
+                    } else {
+                        collect_dir_files_bounded(target_path, 4, &mut files);
+                    }
                     let mut seen_inodes: HashSet<PhysicalAssetKey> = HashSet::new();
                     for f in files {
                         let is_link = is_symlink_path(&f);
@@ -1859,6 +1907,73 @@ mod tests {
     use crate::discovery::{DiscoveryOptions, discover_models_with_options};
     use crate::gguf::test_util::{TestGgufVal, write_test_gguf};
 
+    #[test]
+    fn mlx_delete_preserves_unrelated_files_and_linked_directories() {
+        for discovered in [true, false] {
+            let root = std::env::temp_dir().join(format!("mira-delete-{}", Uuid::new_v4()));
+            let model = root.join("checkpoint");
+            let sibling = root.join("sibling");
+            fs::create_dir_all(model.join("experiments")).unwrap();
+            fs::create_dir_all(&sibling).unwrap();
+            let own = [
+                "model-00001-of-00001.safetensors",
+                "config.json",
+                "tokenizer.json",
+            ];
+            for name in own {
+                fs::write(model.join(name), b"{}").unwrap();
+            }
+            let unrelated = [
+                model.join("notes.txt"),
+                model.join("sample.json"),
+                model.join("adapter.safetensors"),
+                model.join("experiments/model.safetensors"),
+                sibling.join("model.safetensors"),
+            ];
+            for path in &unrelated {
+                fs::write(path, b"keep").unwrap();
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&sibling, model.join("linked")).unwrap();
+            let id = "local/checkpoint";
+            let mut specs = BTreeMap::new();
+            if discovered {
+                specs.insert(
+                    id.to_string(),
+                    ModelSpec {
+                        model_id: id.to_string(),
+                        model_dir: model.to_string_lossy().into_owned(),
+                        format: "mlx".to_string(),
+                        ..Default::default()
+                    },
+                );
+            }
+            let ctx = MacDeleteContext {
+                authorized_roots: vec![root.clone()],
+                imported_in_place: true,
+                data_dir: root.join("data"),
+                ..Default::default()
+            };
+            let plan = build_mac_delete_plan(id, &specs, Some(&model), &ctx, true);
+            assert!(!plan.blocked, "{:?}", plan.block_reasons);
+            assert_eq!(
+                plan.files_to_delete.len(),
+                own.len(),
+                "{:?}",
+                plan.files_to_delete
+            );
+            execute_mac_delete_plan(&plan.plan_token, id, &specs, Some(&model), &ctx, true, true)
+                .unwrap();
+            for path in &unrelated {
+                assert_eq!(fs::read(path).unwrap(), b"keep");
+            }
+            for name in own {
+                assert!(!model.join(name).exists());
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn wrapper_symlinks_and_dir_symlinks_compute_accurate_logical_vs_exclusive_bytes() {
@@ -2289,6 +2404,7 @@ mod tests {
 
         let blocked_ctx = MacDeleteContext {
             authorized_roots: vec![auth_root.clone()],
+            imported_in_place: false,
             data_dir: data_dir.clone(),
             default_model: Some(model_id.clone()),
             pinned_models: pinned,
