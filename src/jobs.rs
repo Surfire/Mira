@@ -405,7 +405,7 @@ impl JobRegistry {
         let computed_pct =
             update
                 .progress_pct
-                .or_else(|| match (entry.info.bytes_done, entry.info.bytes_total) {
+                .or(match (entry.info.bytes_done, entry.info.bytes_total) {
                     (Some(done), Some(total)) if total > 0 => {
                         Some((done as f64 / total as f64) * 100.0)
                     }
