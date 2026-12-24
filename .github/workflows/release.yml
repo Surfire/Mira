@@ -16,23 +16,40 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-macos:
     runs-on: macos-15
     outputs:
-      tag: ${{ steps.meta.outputs.tag }}
-      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.release_tag.outputs.tag }}
+      version: ${{ steps.release_tag.outputs.version }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       signed: ${{ steps.meta.outputs.signed }}
       has_homebrew_tap_token: ${{ steps.meta.outputs.has_homebrew_tap_token }}
       has_homebrew_tap_deploy_key: ${{ steps.meta.outputs.has_homebrew_tap_deploy_key }}
     steps:
-      - name: Checkout repository
+      - name: Validate release tag
+        id: release_tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || ! git check-ref-format "refs/tags/$TAG"; then
+            echo "error: expected a release tag such as v0.2.3 or v0.2.3-rc.1" >&2
+            exit 1
+          fi
+          printf 'tag=%s\nversion=%s\n' "$TAG" "${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository at the validated tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: refs/tags/${{ steps.release_tag.outputs.tag }}
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -54,9 +71,16 @@ jobs:
         run: |
           command -v ffmpeg >/dev/null 2>&1 && command -v rsvg-convert >/dev/null 2>&1 || brew install ffmpeg librsvg
 
+      - name: Test the ASR worker
+        run: |
+          VENV="$RUNNER_TEMP/mira-worker-tests"
+          python3 -m venv "$VENV"
+          "$VENV/bin/python3" -m pip install --disable-pip-version-check --no-input --only-binary=:all: "numpy>=1.26,<3"
+          "$VENV/bin/python3" -B scripts/test-asr-worker.py -v
+
       - name: Run core verification gates and verify version parity
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          TARGET_VERSION: ${{ steps.release_tag.outputs.version }}
         run: |
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
@@ -75,11 +99,9 @@ jobs:
             exit 1
           fi
 
-          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          TARGET_VERSION="${TAG#v}"
           CARGO_VER="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
-          if [[ "$TARGET_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] && [ "$CARGO_VER" != "$TARGET_VERSION" ]; then
-            echo "error: release tag version '$TARGET_VERSION' (from '$TAG') does not match Cargo.toml version '$CARGO_VER'" >&2
+          if [ "$CARGO_VER" != "$TARGET_VERSION" ]; then
+            echo "error: release tag version '$TARGET_VERSION' does not match Cargo.toml version '$CARGO_VER'" >&2
             exit 1
           fi
           python3 -B scripts/check-release-readiness.py --version "$TARGET_VERSION"
@@ -87,7 +109,8 @@ jobs:
       - name: Prepare release metadata and signing mode
         id: meta
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ steps.release_tag.outputs.tag }}
+          VERSION: ${{ steps.release_tag.outputs.version }}
           INPUT_NOTES: ${{ inputs.release_notes }}
           HAS_CERT: ${{ secrets.APPLE_CERT_P12_BASE64 != '' }}
           HAS_PASS: ${{ secrets.APPLE_CERT_PASSWORD != '' }}
@@ -95,14 +118,6 @@ jobs:
           HAS_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
           HAS_HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
         run: |
-          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          if [[ ! "$TAG" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-            printf 'error: invalid release tag %q (allowed characters: A-Za-z0-9._/-)\n' "$TAG" >&2
-            exit 1
-          fi
-          VERSION="${TAG#v}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           if [[ "$VERSION" == *-* ]]; then
             echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
           else
@@ -165,7 +180,7 @@ jobs:
         env:
           MIRA_SIGN_IDENTITY: ${{ secrets.MIRA_SIGN_IDENTITY }}
           SIGNED: ${{ steps.meta.outputs.signed }}
-          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_VERSION: ${{ steps.release_tag.outputs.version }}
         run: |
           if [ "$SIGNED" = "true" ]; then
             sh scripts/package-release.sh release-dist /tmp/mira-notes.txt
@@ -196,6 +211,8 @@ jobs:
           retention-days: 5
 
   publish:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     needs: [build-macos]
     steps:
@@ -214,7 +231,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.build-macos.outputs.tag }}
-          VERSION: ${{ needs.build-macos.outputs.version }}
           IS_PRERELEASE: ${{ needs.build-macos.outputs.is_prerelease }}
           SIGNED: ${{ needs.build-macos.outputs.signed }}
           INPUT_NOTES: ${{ inputs.release_notes }}
@@ -254,9 +270,9 @@ jobs:
             fi
           else
             if [ "$IS_PRERELEASE" = "true" ]; then
-              gh release create "$TAG" release-assets/* --prerelease --title "Mira $TAG" --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
+              gh release create "$TAG" release-assets/* --verify-tag --prerelease --title "Mira $TAG" --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
             else
-              gh release create "$TAG" release-assets/* --title "Mira $TAG" --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
+              gh release create "$TAG" release-assets/* --verify-tag --title "Mira $TAG" --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
             fi
           fi
 
@@ -300,11 +316,11 @@ jobs:
             exit 0
           fi
           python3 -c '
-          import json, pathlib, re
+          import json, os, pathlib, re
           manifest = json.loads(pathlib.Path("release-assets/mira-update.json").read_text(encoding="utf-8"))
           version = str(manifest["version"]).strip()
           sha256 = str(manifest["sha256"]).strip().lower()
-          if not version or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+          if version != os.environ["RELEASE_VERSION"] or not re.fullmatch(r"[0-9a-f]{64}", sha256):
               raise SystemExit(f"Invalid manifest version/sha256: {version!r} / {sha256!r}")
           sums = pathlib.Path("release-assets/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
           expected = f"{sha256}  Mira-macos-arm64.zip"
@@ -327,9 +343,8 @@ jobs:
             echo "::notice::Surfire/homebrew-tap Casks/mira.rb already matches v${RELEASE_VERSION}; skipping push."
             exit 0
           fi
-          VERSION="$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("release-assets/mira-update.json").read_text(encoding="utf-8"))["version"])')"
           git -C homebrew-tap config user.name "github-actions[bot]"
           git -C homebrew-tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git -C homebrew-tap add Casks/mira.rb
-          git -C homebrew-tap commit -m "chore: update mira cask to v${VERSION}"
+          git -C homebrew-tap commit -m "chore: update mira cask to v${RELEASE_VERSION}"
           git -C homebrew-tap push origin HEAD:main
