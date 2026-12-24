@@ -1313,23 +1313,28 @@ pub async fn preview_download_with_config(
         let td = resolve_mac_target_dir(&models_root, &repo_or_url, None)?;
         let free = disk_free_bytes_for_path(&td);
         (td.to_string_lossy().into_owned(), Some(td), free)
-    } else if let Some(node_cfg) = cfg.nodes.get(&node) {
-        let cache_dir = node_cfg
-            .model_cache_dir
-            .clone()
-            .unwrap_or_else(|| "~/.cache/mira/models".to_string());
-        let subdir = strip_repo_prefix(&repo_or_url);
-        (
-            format!("{}/{}", cache_dir.trim_end_matches('/'), subdir),
-            None,
-            None,
-        )
     } else {
-        (
-            format!("~/.cache/mira/models/{}", strip_repo_prefix(&repo_or_url)),
-            None,
-            None,
-        )
+        let cache = cfg
+            .nodes
+            .get(&node)
+            .and_then(|n| n.model_cache_dir.as_deref())
+            .unwrap_or("~/.cache/mira/models")
+            .trim_end_matches('/');
+        let repo = strip_repo_prefix(&repo_or_url);
+        let target = match fetched.source.as_str() {
+            "url" => {
+                let name = &fetched.files[0].rfilename;
+                let stem = Path::new(name)
+                    .file_stem()
+                    .and_then(|v| v.to_str())
+                    .filter(|s| !s.starts_with('.') && !name.contains('/'))
+                    .ok_or_else(|| anyhow!("invalid remote download filename"))?;
+                format!("{cache}/modelscope/models/custom/{stem}")
+            }
+            "hf" => format!("{cache}/hf/hub/models--{}", repo.replace('/', "--")),
+            _ => format!("{cache}/modelscope/models/{repo}"),
+        };
+        (target, None, None)
     };
 
     let (files, recommended_files, custom_code_files, estimated_total_bytes) =
@@ -1778,7 +1783,16 @@ pub async fn start_unified_download_with_runtime(
         ..req
     };
     if req.node != "mac_local" {
-        return start_remote_ssh_download(req, cfg, catalog, wsl, jobs, ledger);
+        return start_remote_ssh_download(
+            req,
+            files,
+            preview.target_dir,
+            cfg,
+            catalog,
+            wsl,
+            jobs,
+            ledger,
+        );
     }
     start_mac_local_download(req, files, cfg, runtime, catalog, arbiter, jobs, ledger).await
 }
@@ -2592,8 +2606,11 @@ async fn register_completed_mac_download(
 
 /// Route WSL / remote SSH downloads cleanly using existing node config (`ssh_host`, `model_cache_dir`, `hf_endpoint`, `uv_bin`)
 /// without reinstalling downloaders or overriding proxy.
+#[allow(clippy::too_many_arguments)]
 fn start_remote_ssh_download(
     req: DownloadExecuteRequest,
+    files: Vec<DownloadPreviewFile>,
+    target_dir: String,
     cfg: MiraConfig,
     catalog: Arc<CatalogStore>,
     wsl: Arc<WslRunner>,
@@ -2603,37 +2620,31 @@ fn start_remote_ssh_download(
     let node = &req.node;
     let repo_or_url = &req.repo_or_url;
     let node_cfg = &cfg.nodes[node];
-    let cache_dir = node_cfg
-        .model_cache_dir
-        .as_deref()
-        .unwrap_or("~/.cache/mira/models");
-    let target_dir = format!(
-        "{}/{}",
-        cache_dir.trim_end_matches('/'),
-        strip_repo_prefix(repo_or_url)
-    );
-    let selected_files = req.files.as_ref().expect("resolved selection");
     let source = req.source.as_deref().expect("resolved source");
-    let job_id = if source == "url" {
-        wsl.spawn_download_job_on_node(Some(node), repo_or_url.clone())?
-    } else {
-        // Remote SDKs interpret allow_patterns as globs, not literal filenames.
-        if selected_files.iter().any(|f| f.contains(['*', '?', '['])) {
-            return Err(anyhow!(
-                "remote download does not support wildcard characters in filenames"
-            ));
-        }
-        spawn_filtered_remote_ssh_download(
-            node.clone(),
-            node_cfg.clone(),
-            format!("{source}:{}", strip_repo_prefix(repo_or_url)),
-            req.revision.clone(),
-            selected_files.clone(),
-            wsl,
-            Arc::clone(&jobs),
-            ledger,
-        )?
-    };
+    // Remote SDKs interpret allow_patterns as globs, not literal filenames.
+    if source != "url" && files.iter().any(|f| f.rfilename.contains(['*', '?', '['])) {
+        return Err(anyhow!(
+            "remote download does not support wildcard characters in filenames"
+        ));
+    }
+    let payload = serde_json::json!({
+        "source": source,
+        "repo": strip_repo_prefix(repo_or_url),
+        "revision": req.revision,
+        "files": files,
+        "target_dir": target_dir,
+        "cache_dir": node_cfg.model_cache_dir.as_deref().unwrap_or("~/.cache/mira/models"),
+        "hf_endpoint": node_cfg.hf_endpoint.as_deref().unwrap_or(DEFAULT_HF_MIRROR),
+    });
+    let job_id = spawn_filtered_remote_ssh_download(
+        node.clone(),
+        node_cfg.clone(),
+        repo_or_url.clone(),
+        payload,
+        wsl,
+        Arc::clone(&jobs),
+        ledger,
+    )?;
 
     // Upsert catalog registration for remote node
     let id = strip_repo_prefix(repo_or_url).to_string();
@@ -2680,8 +2691,7 @@ fn spawn_filtered_remote_ssh_download(
     node_id: String,
     node_cfg: NodeConfig,
     repo_or_url: String,
-    revision: Option<String>,
-    allow_patterns: Vec<String>,
+    payload: serde_json::Value,
     wsl: Arc<WslRunner>,
     jobs: Arc<JobRegistry>,
     ledger: Arc<Ledger>,
@@ -2691,15 +2701,6 @@ fn spawn_filtered_remote_ssh_download(
         .clone()
         .filter(|h| !h.trim().is_empty())
         .ok_or_else(|| anyhow!("remote node '{node_id}' missing ssh_host"))?;
-    let cache_dir = node_cfg
-        .model_cache_dir
-        .clone()
-        .unwrap_or_else(|| "~/.cache/mira/models".to_string());
-    let hf_endpoint = node_cfg
-        .hf_endpoint
-        .clone()
-        .unwrap_or_else(|| DEFAULT_HF_MIRROR.to_string());
-
     let job_id = format!("dl-{}", &Uuid::new_v4().to_string()[..8]);
     let mut cancel_rx = jobs.create_job(
         job_id.clone(),
@@ -2723,6 +2724,17 @@ fn spawn_filtered_remote_ssh_download(
             started,
         );
 
+        let direct = payload["source"] == "url";
+        if direct && !*cancel_rx.borrow() {
+            wsl.ensure_remote_disk_space(
+                Some(&node_id),
+                Some(&job_id_bg),
+                &node_cfg,
+                &host,
+                crate::wsl::WSL_MIN_FREE_DISK_GB,
+            )
+            .await;
+        }
         jobs.set_download_progress(
             &job_id_bg,
             DownloadProgressUpdate {
@@ -2730,73 +2742,28 @@ fn spawn_filtered_remote_ssh_download(
                 phase: Some("downloading".to_string()),
                 step_info: Some(format!(
                     "downloading {} file(s) on {node_id}",
-                    allow_patterns.len()
+                    payload["files"].as_array().map_or(0, Vec::len)
                 )),
                 ..Default::default()
             },
         );
-
-        let payload = serde_json::json!({
-            "repo": repo_or_url,
-            "cache_dir": cache_dir,
-            "hf_endpoint": hf_endpoint,
-            "revision": revision,
-            "allow_patterns": allow_patterns,
-        })
-        .to_string();
-
-        let script = r#"import json, os, sys
-from pathlib import Path
-
-req = json.loads(sys.stdin.read())
-raw = req["repo"].strip()
-root = Path(os.path.expanduser(req["cache_dir"]))
-ms_cache = root / "modelscope"
-hf_cache = root / "hf"
-ms_cache.mkdir(parents=True, exist_ok=True)
-hf_cache.mkdir(parents=True, exist_ok=True)
-os.environ["MODELSCOPE_CACHE"] = str(ms_cache)
-os.environ["HF_HOME"] = str(hf_cache)
-if req.get("hf_endpoint") and not os.environ.get("HF_ENDPOINT"):
-    os.environ["HF_ENDPOINT"] = req["hf_endpoint"]
-
-repo_id = raw.removeprefix("modelscope:").removeprefix("hf:")
-explicit_ms = raw.startswith("modelscope:")
-patterns = req.get("allow_patterns") or None
-rev = req.get("revision") or None
-
-if explicit_ms:
-    from modelscope import snapshot_download
-    kw = {"cache_dir": str(ms_cache)}
-    if rev:
-        kw["revision"] = rev
-    if patterns:
-        kw["allow_patterns"] = patterns
-    p = snapshot_download(repo_id, **kw)
-    print(f"[mira-dl] ModelScope ready -> {p}", flush=True)
-else:
-    from huggingface_hub import snapshot_download
-    kw = {"cache_dir": str(hf_cache / "hub")}
-    if os.environ["HF_ENDPOINT"].rstrip("/") != "https://huggingface.co":
-        kw["token"] = False
-    if rev:
-        kw["revision"] = rev
-    if patterns:
-        kw["allow_patterns"] = patterns
-    p = snapshot_download(repo_id, **kw)
-    print(f"[mira-dl] HF ready -> {p}", flush=True)
-"#;
-
+        let payload = payload.to_string();
+        let script = include_str!("wsl/download.py");
         let remote_pid = format!("/tmp/mira-dl-{job_id_bg}.pgid");
         let uv_bin = node_cfg
             .uv_bin
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("uv");
+        let deps = if direct {
+            ""
+        } else {
+            "--with huggingface_hub --with modelscope"
+        };
         let remote_cmd = format!(
             "UV_BIN=$(command -v {uv} 2>/dev/null || echo ''); \
              if [ -n \"$UV_BIN\" ]; then \
-               setsid -w bash -c 'echo $$ > {remote_pid}; exec \"$@\"' _ \"$UV_BIN\" run --with huggingface_hub --with modelscope python3 -c {py}; \
+               setsid -w bash -c 'echo $$ > {remote_pid}; exec \"$@\"' _ \"$UV_BIN\" run {deps} python3 -c {py}; \
              else \
                setsid -w bash -c 'echo $$ > {remote_pid}; exec \"$@\"' _ python3 -c {py}; \
              fi; \
@@ -2808,63 +2775,64 @@ else:
         let mut cmd = tokio::process::Command::new("ssh");
         cmd.args(crate::wsl::ssh_base_args(&host, 10));
         cmd.arg(&remote_cmd);
-        let child_res = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn();
-
-        let mut child = match child_res {
-            Ok(c) => c,
-            Err(err) => {
-                let msg = format!("failed to launch remote SSH download: {err}");
-                jobs.finish_job_with_cleanup(&job_id_bg, "failed", Vec::new(), Some(msg), true);
-                guard.disarm();
-                return;
-            }
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(payload.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let j_out = Arc::clone(&jobs);
-        let id_out = job_id_bg.clone();
-        let t_out = tokio::spawn(async move {
-            if let Some(s) = stdout {
-                let mut lines = BufReader::new(s).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    j_out.push_log(&id_out, line);
-                }
-            }
-        });
-        let j_err = Arc::clone(&jobs);
-        let id_err = job_id_bg.clone();
-        let t_err = tokio::spawn(async move {
-            if let Some(s) = stderr {
-                let mut lines = BufReader::new(s).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    j_err.push_log(&id_err, line);
-                }
-            }
-        });
-
-        let mut cancelled = false;
+        let mut cancelled = *cancel_rx.borrow();
         let mut cleanup_ok = true;
-        let exit_ok = tokio::select! {
-            st = child.wait() => st.map(|s| s.success()).unwrap_or(false),
-            _ = cancel_rx.changed() => {
-                cancelled = true;
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                cleanup_ok = WslRunner::stop_remote_download(&host, &remote_pid).await;
-                    false
+        let transfer: Result<()> = async {
+            if cancelled {
+                return Ok(());
             }
-        };
-        let _ = t_out.await;
-        let _ = t_err.await;
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .context("failed to launch remote SSH download")?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(payload.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let j_out = Arc::clone(&jobs);
+            let id_out = job_id_bg.clone();
+            let t_out = tokio::spawn(async move {
+                if let Some(s) = stdout {
+                    let mut lines = BufReader::new(s).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        j_out.push_log(&id_out, line);
+                    }
+                }
+            });
+            let j_err = Arc::clone(&jobs);
+            let id_err = job_id_bg.clone();
+            let t_err = tokio::spawn(async move {
+                if let Some(s) = stderr {
+                    let mut lines = BufReader::new(s).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        j_err.push_log(&id_err, line);
+                    }
+                }
+            });
+
+            let exit_ok = tokio::select! {
+                st = child.wait() => st.map(|s| s.success()).unwrap_or(false),
+                _ = cancel_rx.changed() => {
+                    cancelled = true;
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    cleanup_ok = WslRunner::stop_remote_download(&host, &remote_pid).await;
+                        false
+                }
+            };
+            let _ = t_out.await;
+            let _ = t_err.await;
+            if !exit_ok {
+                return Err(anyhow!("remote SSH model download failed"));
+            }
+            Ok(())
+        }
+        .await;
         if !cancelled && *cancel_rx.borrow() {
             cancelled = true;
         }
@@ -2881,14 +2849,11 @@ else:
                     .to_string(),
                 ),
             )
-        } else if exit_ok {
+        } else if let Err(err) = transfer {
+            ("failed".to_string(), Some(format!("{err:#}")))
+        } else {
             let _ = wsl.inspect_cache_for_node(Some(&node_id), false).await;
             ("succeeded".to_string(), None)
-        } else {
-            (
-                "failed".to_string(),
-                Some("remote SSH filtered model download failed".to_string()),
-            )
         };
 
         let _ = ledger
@@ -3985,6 +3950,16 @@ mod tests {
 
         let mock_srv = Router::new()
             .route(
+                "/artifact",
+                get(|| async {
+                    Response::builder()
+                        .header("content-disposition", "attachment; filename=preview.gguf")
+                        .header("etag", format!("{:x}", Sha256::digest(b"weights")))
+                        .body(Body::from("weights"))
+                        .unwrap()
+                }),
+            )
+            .route(
                 "/weights/Sample-Q4_K_M.gguf",
                 axum::routing::head(|| async {
                     Response::builder()
@@ -4059,6 +4034,71 @@ mod tests {
         assert_eq!(url_prev.files[0].rfilename, "Sample-Q4_K_M.gguf");
         assert_eq!(url_prev.files[0].size_bytes, Some(12_345_678));
         assert_eq!(get_body_hits.load(Ordering::SeqCst), 0);
+
+        // Run the actual remote script against loopback, including a name different from the URL.
+        let url = format!("http://{addr}/artifact");
+        let mut remote = cfg.clone();
+        remote
+            .nodes
+            .entry("wsl_cuda".into())
+            .or_default()
+            .model_cache_dir = Some(dir.to_string_lossy().into_owned());
+        let plan = preview_download_with_config(
+            &DownloadPreviewRequest {
+                source: Some("url".into()),
+                repo_or_url: url.clone(),
+                node: "wsl_cuda".into(),
+                revision: None,
+                modality: None,
+            },
+            &remote,
+            &preview_cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            Path::new(&plan.target_dir),
+            dir.join("modelscope/models/custom/preview")
+        );
+        let file = Path::new(&plan.target_dir).join("preview.gguf");
+        let run = |files: Vec<DownloadPreviewFile>| {
+            let payload = serde_json::json!({
+                "source": "url", "repo": url, "files": files,
+                "cache_dir": dir, "target_dir": plan.target_dir
+            });
+            async move {
+                let mut child = tokio::process::Command::new("python3")
+                    .args(["-I", "-c", include_str!("wsl/download.py")])
+                    .env("NO_PROXY", "127.0.0.1")
+                    .stdin(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(payload.to_string().as_bytes())
+                    .await
+                    .unwrap();
+                child.wait_with_output().await.unwrap()
+            }
+        };
+        let mut stale = plan.files.clone();
+        stale[0].sha256 = Some("0".repeat(64));
+        assert!(!run(stale).await.status.success());
+        assert!(!file.exists());
+        let result = run(plan.files.clone()).await;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"weights");
+        fs::write(&file, b"user").unwrap();
+        assert!(!run(plan.files).await.status.success());
+        assert_eq!(fs::read(&file).unwrap(), b"user");
 
         // 2) ModelScope preview
         let ms_prev = preview_download_with_config(
