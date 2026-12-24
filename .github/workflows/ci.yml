@@ -5,21 +5,62 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Supersede updates to one PR. Keep each main run in its own group so queued pushes are retained.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify shell, JS, Python, i18n, release readiness, and privacy sanitization
+        run: |
+          bash -n scripts/build-macos-app.sh
+          sh -n scripts/package-release.sh
+          sh -n scripts/sync-wiki.sh
+          for f in web/app.js web/js/*.js; do node --check "$f"; done
+          python3 -B -m py_compile scripts/*.py workers/*.py
+          python3 -B scripts/check-i18n.py
+          python3 -B scripts/check-sanitized.py
+          python3 -B scripts/check-release-readiness.py --self-test
+          python3 -B scripts/check-release-readiness.py
+
+      - name: Test the ASR worker
+        run: |
+          VENV="$RUNNER_TEMP/mira-worker-tests"
+          python3 -m venv "$VENV"
+          "$VENV/bin/python3" -m pip install --disable-pip-version-check --no-input --only-binary=:all: "numpy>=1.26,<3"
+          "$VENV/bin/python3" -B scripts/test-asr-worker.py -v
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Verify Rust formatting
+        run: cargo fmt --check
+
   verify:
     runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: actions/cache@v4
@@ -36,23 +77,10 @@ jobs:
         run: |
           command -v ffmpeg >/dev/null 2>&1 && command -v rsvg-convert >/dev/null 2>&1 || brew install ffmpeg librsvg
 
-      - name: Verify Rust formatting, lints, and tests
+      - name: Verify macOS Rust lints and tests
         run: |
-          cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
-
-      - name: Verify shell, JS, Python, i18n, release readiness, and privacy sanitization
-        run: |
-          bash -n scripts/build-macos-app.sh
-          sh -n scripts/package-release.sh
-          sh -n scripts/sync-wiki.sh
-          for f in web/app.js web/js/*.js; do node --check "$f"; done
-          python3 -B -m py_compile scripts/*.py workers/*.py
-          python3 -B scripts/check-i18n.py
-          python3 -B scripts/check-sanitized.py
-          python3 -B scripts/check-release-readiness.py --self-test
-          python3 -B scripts/check-release-readiness.py
 
       - name: Run macOS SwiftUI client tests
         run: |

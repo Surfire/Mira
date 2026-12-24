@@ -105,6 +105,18 @@ pub struct TelemetrySnapshot {
     pub colab: ColabTelemetry,
 }
 
+impl TelemetrySnapshot {
+    /// Unknown readings do not vote. Disagreement has no single effective value.
+    pub(crate) fn gpu_share_observation(&self) -> (Option<u8>, bool) {
+        let mut values = self.models.iter().filter_map(|m| m.effective_gpu_share);
+        let Some(first) = values.next() else {
+            return (None, false);
+        };
+        let mixed = values.any(|value| value != first);
+        ((!mixed).then_some(first), mixed)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WidgetModelItem {
     pub model_id: String,
@@ -968,6 +980,7 @@ mod tests {
                     thermal_state: None,
                     memory_pressure: None,
                     active_requests: Some(1),
+                    effective_gpu_share: Some(75),
                     format: "mlx".to_string(),
                     quantization: Some("4bit".to_string()),
                     size_bytes: None,
@@ -999,6 +1012,7 @@ mod tests {
                     thermal_state: None,
                     memory_pressure: None,
                     active_requests: None,
+                    effective_gpu_share: None,
                     format: "mlx".to_string(),
                     quantization: Some("4bit".to_string()),
                     size_bytes: None,

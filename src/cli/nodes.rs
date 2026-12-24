@@ -103,12 +103,15 @@ pub enum ModelsAction {
         /// Target node (default: mac_local)
         #[arg(long, default_value = "mac_local")]
         node: String,
-        /// Also delete exclusive weight files (requires --yes to execute)
+        /// Preview exclusive file deletion, or execute with --plan-token and --yes
         #[arg(long)]
         delete_files: bool,
         /// Permanently delete files instead of moving to recoverable quarantine/trash
         #[arg(long)]
         permanent: bool,
+        /// Token from the reviewed delete-plan with the same node, model and flags
+        #[arg(long, value_name = "TOKEN", requires_all = ["delete_files", "yes"])]
+        plan_token: Option<String>,
         /// Confirm execution of the planned deletion (required with --delete-files)
         #[arg(long)]
         yes: bool,
@@ -1015,83 +1018,93 @@ pub async fn run_models(ctx: &CliContext, action: Option<ModelsAction>) -> Resul
             node,
             delete_files,
             permanent,
+            plan_token,
             yes,
         } => {
-            let plan = match plan_catalog_delete(&client, &node, &id, delete_files, permanent).await
-            {
-                Ok(p) => p,
-                Err(err) if !delete_files && !permanent && err.to_string().contains("404") => {
-                    let data = client
-                        .delete_json(
-                            "/api/catalog/item",
-                            &[
-                                ("node", node.as_str()),
-                                ("id", id.as_str()),
-                                ("delete_files", "false"),
-                            ],
-                            Duration::from_secs(30),
-                        )
-                        .await?;
+            let token = if delete_files && yes {
+                plan_token.filter(|t| !t.trim().is_empty()).ok_or_else(|| {
+                    CliError::Usage("Run 'mira models delete-plan' with the same model, node and file flags, then pass --plan-token <TOKEN> --yes.".into())
+                })?
+            } else {
+                let plan = match plan_catalog_delete(&client, &node, &id, delete_files, permanent)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(err) if !delete_files && !permanent && err.to_string().contains("404") => {
+                        let data = client
+                            .delete_json(
+                                "/api/catalog/item",
+                                &[
+                                    ("node", node.as_str()),
+                                    ("id", id.as_str()),
+                                    ("delete_files", "false"),
+                                ],
+                                Duration::from_secs(30),
+                            )
+                            .await?;
+                        if ctx.json {
+                            println!("{}", serde_json::to_string_pretty(&data)?);
+                        } else {
+                            println!(
+                                "Deleted '{}' on {} (removed_custom={}, deleted_files=false)",
+                                id,
+                                node,
+                                data.get("removed_custom")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false),
+                            );
+                        }
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err),
+                };
+                if delete_files {
                     if ctx.json {
-                        println!("{}", serde_json::to_string_pretty(&data)?);
-                    } else {
                         println!(
-                            "Deleted '{}' on {} (removed_custom={}, deleted_files=false)",
-                            id,
-                            node,
-                            data.get("removed_custom")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false),
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "executed": false,
+                                "requires_yes": true,
+                                "requires_plan_token": true,
+                                "plan": plan,
+                            }))?
+                        );
+                    } else {
+                        print_delete_plan(&plan);
+                        println!(
+                            "\nPreview only — pass --plan-token <TOKEN> --yes to execute this deletion."
                         );
                     }
                     return Ok(());
                 }
-                Err(err) => return Err(err),
+                if plan.get("blocked").and_then(|v| v.as_bool()) == Some(true) {
+                    if ctx.json {
+                        println!("{}", serde_json::to_string_pretty(&plan)?);
+                    } else {
+                        print_delete_plan(&plan);
+                    }
+                    let reasons: Vec<&str> = plan
+                        .get("block_reasons")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                        .unwrap_or_default();
+                    let detail = if reasons.is_empty() {
+                        "model deletion is blocked".to_string()
+                    } else {
+                        format!("model deletion is blocked: {}", reasons.join("; "))
+                    };
+                    return Err(CliError::General(detail).into());
+                }
+                plan.get("plan_token")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CliError::General("delete plan did not return a plan_token".to_string())
+                    })?
+                    .to_owned()
             };
-            if delete_files && !yes {
-                if ctx.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "executed": false,
-                            "requires_yes": true,
-                            "plan": plan,
-                        }))?
-                    );
-                } else {
-                    print_delete_plan(&plan);
-                    println!("\nPreview only — pass --yes to execute this deletion.");
-                }
-                return Ok(());
-            }
-            if plan.get("blocked").and_then(|v| v.as_bool()) == Some(true) {
-                if ctx.json {
-                    println!("{}", serde_json::to_string_pretty(&plan)?);
-                } else {
-                    print_delete_plan(&plan);
-                }
-                let reasons: Vec<&str> = plan
-                    .get("block_reasons")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-                    .unwrap_or_default();
-                let detail = if reasons.is_empty() {
-                    "model deletion is blocked".to_string()
-                } else {
-                    format!("model deletion is blocked: {}", reasons.join("; "))
-                };
-                return Err(CliError::General(detail).into());
-            }
-            let plan_token = plan
-                .get("plan_token")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CliError::General("delete plan did not return a plan_token".to_string())
-                })?;
-            let data =
-                execute_catalog_delete(&client, plan_token, &node, &id, delete_files, permanent)
-                    .await?;
+            let data = execute_catalog_delete(&client, &token, &node, &id, delete_files, permanent)
+                .await?;
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
@@ -1296,6 +1309,24 @@ pub async fn run_models(ctx: &CliContext, action: Option<ModelsAction>) -> Resul
     Ok(())
 }
 
+fn gpu_share_summary(data: &serde_json::Value) -> Result<String> {
+    let target = data["gpu_share"]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("missing GPU share target"))?;
+    if data["gpu_share_mixed"] == true {
+        return Ok(format!(
+            "Splash GPU share varies by engine (target {target}%)"
+        ));
+    }
+    Ok(match data["effective_gpu_share"].as_u64() {
+        Some(actual) if actual != target => {
+            format!("Splash GPU share: {actual}% (target {target}%)")
+        }
+        Some(actual) => format!("Splash GPU share: {actual}%"),
+        None => format!("Splash GPU share target: {target}%"),
+    })
+}
+
 pub async fn run_gpu_share(ctx: &CliContext, percent: Option<u8>) -> Result<()> {
     if let Some(p) = percent
         && !(50..=100).contains(&p)
@@ -1312,43 +1343,28 @@ pub async fn run_gpu_share(ctx: &CliContext, percent: Option<u8>) -> Result<()> 
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
-                let share = data
-                    .get("gpu_share")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(100);
-                println!("Splash GPU share: {share}%");
+                println!("{}", gpu_share_summary(&data)?);
             }
         }
         Some(p) => {
             let data = client.set_gpu_share(p).await?;
+            let count = |field: &str| data[field].as_array().map_or(0, Vec::len);
+            let failed = count("failed");
+            let persisted = data["persisted"].as_bool();
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
-                let share = data
-                    .get("gpu_share")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(u64::from(p));
-                let applied = data
-                    .get("applied")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                let skipped = data
-                    .get("skipped")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                let failed = data
-                    .get("failed")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                let persisted = data
-                    .get("persisted")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let share = data["gpu_share"].as_u64().unwrap_or(u64::from(p));
                 println!(
-                    "Splash GPU share: {share}% (applied={applied}, skipped={skipped}, failed={failed}, persisted={persisted})"
+                    "Splash GPU share target: {share}% (applied={}, skipped={}, failed={failed}, persisted={})",
+                    count("applied"),
+                    count("skipped"),
+                    data["persisted"]
+                );
+            }
+            if failed > 0 || persisted == Some(false) {
+                anyhow::bail!(
+                    "GPU share update incomplete. Check running engines and configuration, then retry."
                 );
             }
         }
@@ -1685,6 +1701,27 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn gpu_share_distinguishes_live_mixed_and_target_only() {
+        use serde_json::json;
+        let mut data = json!({"gpu_share": 100});
+        assert_eq!(
+            gpu_share_summary(&data).unwrap(),
+            "Splash GPU share target: 100%"
+        );
+        data["effective_gpu_share"] = json!(75);
+        assert_eq!(
+            gpu_share_summary(&data).unwrap(),
+            "Splash GPU share: 75% (target 100%)"
+        );
+        data["effective_gpu_share"] = json!(null);
+        data["gpu_share_mixed"] = json!(true);
+        assert_eq!(
+            gpu_share_summary(&data).unwrap(),
+            "Splash GPU share varies by engine (target 100%)"
+        );
+    }
+
     #[tokio::test]
     async fn gpu_share_client_gets_sets_and_validates_bounds() {
         use axum::{Json, Router, http::StatusCode, routing::get};
@@ -1831,6 +1868,8 @@ mod tests {
             "--node",
             "wsl_cuda",
             "--delete-files",
+            "--plan-token",
+            "reviewed-token",
             "--yes",
         ])
         .unwrap();
@@ -1840,8 +1879,10 @@ mod tests {
                 node,
                 delete_files,
                 permanent,
+                plan_token,
                 yes,
             } => {
+                assert_eq!(plan_token.as_deref(), Some("reviewed-token"));
                 assert_eq!(id, "demo/model");
                 assert_eq!(node, "wsl_cuda");
                 assert!(delete_files);
@@ -1866,6 +1907,8 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         };
 
+        let plan_calls = Arc::new(AtomicUsize::new(0));
+        let plan_calls_srv = Arc::clone(&plan_calls);
         let execute_calls = Arc::new(AtomicUsize::new(0));
         let execute_calls_srv = Arc::clone(&execute_calls);
 
@@ -1886,21 +1929,24 @@ mod tests {
             )
             .route(
                 "/api/catalog/delete-plan",
-                post(|Json(body): Json<serde_json::Value>| async move {
-                    Json(serde_json::json!({
-                        "ok": true,
-                        "plan_token": "tok-abc123",
-                        "node": body["node"],
-                        "id": body["id"],
-                        "blocked": false,
-                        "block_reasons": [],
-                        "files_to_delete": ["/models/a.gguf"],
-                        "shared_kept_files": ["/models/mmproj.gguf"],
-                        "logical_size_bytes": 1073741824u64,
-                        "reclaimable_bytes": 536870912u64,
-                        "recoverable": !body["permanent"].as_bool().unwrap_or(false),
-                        "warning": ""
-                    }))
+                post(move |Json(body): Json<serde_json::Value>| {
+                    plan_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "plan_token": "tok-abc123",
+                            "node": body["node"],
+                            "id": body["id"],
+                            "blocked": false,
+                            "block_reasons": [],
+                            "files_to_delete": ["/models/a.gguf"],
+                            "shared_kept_files": ["/models/mmproj.gguf"],
+                            "logical_size_bytes": 1073741824u64,
+                            "reclaimable_bytes": 536870912u64,
+                            "recoverable": !body["permanent"].as_bool().unwrap_or(false),
+                            "warning": ""
+                        }))
+                    }
                 }),
             )
             .route(
@@ -1910,6 +1956,8 @@ mod tests {
                     async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         assert_eq!(body["plan_token"], "tok-abc123");
+                        assert_eq!(body["id"], "demo-gguf");
+                        assert_eq!(body["node"], "mac_local");
                         assert_eq!(body["confirm"], true);
                         Json(serde_json::json!({
                             "ok": true,
@@ -1961,12 +2009,42 @@ mod tests {
         assert_eq!(plan["plan_token"], "tok-abc123");
         assert_eq!(plan["recoverable"], true);
 
-        let executed =
-            execute_catalog_delete(&client, "tok-abc123", "mac_local", "demo-gguf", true, false)
+        let ctx = CliContext {
+            config_path: std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
+            host_override: Some("127.0.0.1".into()),
+            port_override: Some(addr.port()),
+            json: false,
+        };
+        let delete = |delete_files, plan_token, yes| {
+            Some(ModelsAction::Delete {
+                node: "mac_local".into(),
+                id: "demo-gguf".into(),
+                delete_files,
+                permanent: false,
+                plan_token,
+                yes,
+            })
+        };
+        for token in [None, Some("  ".to_owned())] {
+            let err = run_models(&ctx, delete(true, token, true))
                 .await
-                .unwrap();
-        assert_eq!(executed["ok"], true);
+                .unwrap_err();
+            assert!(err.to_string().contains("--plan-token"));
+        }
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 0);
+        run_models(&ctx, delete(true, Some("tok-abc123".into()), true))
+            .await
+            .unwrap();
+        assert_eq!(
+            plan_calls.load(Ordering::SeqCst),
+            1,
+            "execution must not re-plan"
+        );
         assert_eq!(execute_calls.load(Ordering::SeqCst), 1);
+        run_models(&ctx, delete(true, None, false)).await.unwrap();
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 1, "preview only");
+        run_models(&ctx, delete(false, None, false)).await.unwrap();
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 2, "unregister only");
 
         let def = set_default_model(&client, "Qwen4-35B").await.unwrap();
         assert_eq!(def["default_model"], "Qwen4-35B");

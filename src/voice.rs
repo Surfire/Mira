@@ -2327,12 +2327,44 @@ struct CountVoiceStyle<'a> {
     _mood: std::borrow::Cow<'a, str>,
     #[serde(borrow, rename = "ref_audio")]
     _ref_audio: std::borrow::Cow<'a, str>,
+    #[serde(default, borrow, rename = "ref_text")]
+    _ref_text: std::borrow::Cow<'a, str>,
+    #[serde(default, rename = "temperature")]
+    _temperature: Option<f32>,
+    #[serde(default, rename = "top_p")]
+    _top_p: Option<f32>,
+    #[serde(default, rename = "top_k")]
+    _top_k: Option<u32>,
+    #[serde(default, rename = "repetition_penalty")]
+    _repetition_penalty: Option<f32>,
+    #[serde(default, rename = "duration_sec")]
+    _duration_sec: Option<f64>,
+    #[serde(default, rename = "dynamic_range_db")]
+    _dynamic_range_db: Option<f64>,
+    #[serde(default, rename = "voiced_ratio")]
+    _voiced_ratio: Option<f64>,
+    #[serde(default, rename = "peak_db")]
+    _peak_db: Option<f64>,
+    #[serde(default, borrow, rename = "quality_grade")]
+    _quality_grade: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow, rename = "warnings")]
+    _warnings: Vec<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow, rename = "created_at")]
+    _created_at: Option<std::borrow::Cow<'a, str>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct CountProfileFile<'a> {
     #[serde(default, borrow)]
     name: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow, rename = "language")]
+    _language: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow, rename = "description")]
+    _description: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow, rename = "default_style")]
+    _default_style: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, rename = "default_temperature")]
+    _default_temperature: Option<f32>,
     #[serde(default, borrow)]
     ref_audio: Option<std::borrow::Cow<'a, str>>,
     #[serde(default, borrow)]
@@ -2340,33 +2372,42 @@ struct CountProfileFile<'a> {
 }
 
 fn is_valid_voice_dir_for_count(dir: &Path) -> bool {
-    let profile_path = dir.join("profile.json");
-    let default_wav = dir.join("ref.wav");
+    // A legacy ref.wav is always visible without reading profile.json.
+    if dir.join("ref.wav").is_file() {
+        return true;
+    }
 
-    if profile_path.is_file()
-        && let Ok(raw) = fs::read_to_string(&profile_path)
-        && let Ok(parsed) = serde_json::from_str::<CountProfileFile<'_>>(&raw)
-    {
+    let profile_path = dir.join("profile.json");
+    if !profile_path.is_file() {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&profile_path) else {
+        return false;
+    };
+    if let Ok(parsed) = serde_json::from_str::<CountProfileFile<'_>>(&raw) {
         // Multi-style schema (including newly created 0-style characters with `"styles": []`)
         // always produces a VoiceProfile without needing to stat every style's audio file.
         if parsed.name.is_some() && parsed.styles.is_some() {
             return true;
         }
         // Legacy profile.json without `styles[]`
-        if default_wav.is_file() {
+        if let Some(a) = parsed.ref_audio.as_deref()
+            && dir.join(a).is_file()
+        {
             return true;
-        }
-        if let Some(a) = parsed.ref_audio.as_deref() {
-            let p = PathBuf::from(a);
-            let resolved = if p.is_absolute() { p } else { dir.join(p) };
-            if resolved.is_file() {
-                return true;
-            }
         }
         return false;
     }
 
-    default_wav.is_file()
+    // Fallback for partially invalid metadata that still specifies a valid legacy `ref_audio`.
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|val| {
+            val.get("ref_audio")
+                .and_then(|v| v.as_str())
+                .map(|name| dir.join(name))
+        })
+        .is_some_and(|path| path.is_file())
 }
 
 fn resolve_style_audio_path_in_dir(
@@ -2453,141 +2494,171 @@ fn voice_directories(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(dirs)
 }
 
+fn build_legacy_voice_profile(
+    id: &str,
+    name: String,
+    language: String,
+    audio: PathBuf,
+    ref_text: Option<String>,
+    description: Option<String>,
+    default_temperature: Option<f32>,
+) -> VoiceProfile {
+    let legacy_style = VoiceStyleProfile {
+        id: "default".to_string(),
+        label: "Default".to_string(),
+        mood: "natural".to_string(),
+        ref_text: ref_text.clone().unwrap_or_default(),
+        audio_url: format!("/api/voices/{id}/styles/default/audio"),
+        temperature: default_temperature,
+        top_p: None,
+        top_k: None,
+        repetition_penalty: None,
+        duration_sec: None,
+        dynamic_range_db: None,
+        voiced_ratio: None,
+        peak_db: None,
+        quality_grade: None,
+        warnings: Vec::new(),
+        created_at: None,
+    };
+    VoiceProfile {
+        id: id.to_string(),
+        name,
+        mode: "clone".to_string(),
+        language,
+        ref_audio: Some(audio.to_string_lossy().into_owned()),
+        ref_text,
+        description,
+        default_style: Some("default".to_string()),
+        default_temperature,
+        ready: Some(true),
+        styles: vec![legacy_style],
+    }
+}
+
 fn load_voice_profile_readonly(id: &str, dir: &Path) -> Option<VoiceProfile> {
     let profile_path = dir.join("profile.json");
     let default_wav = dir.join("ref.wav");
 
     if profile_path.is_file()
         && let Ok(raw) = fs::read_to_string(&profile_path)
-        && let Ok(parsed) = serde_json::from_str::<ReadonlyProfileFile>(&raw)
     {
-        // Multi-style schema (including newly created 0-style characters with `"styles": []`)
-        if let (Some(name), Some(stored_styles)) = (parsed.name.as_ref(), parsed.styles.as_ref()) {
-            let mut styles: Vec<VoiceStyleProfile> = Vec::new();
-            for st in stored_styles {
-                if is_safe_relative_audio_path(&st.ref_audio) && dir.join(&st.ref_audio).is_file() {
-                    styles.push(st.to_api(id));
+        if let Ok(parsed) = serde_json::from_str::<ReadonlyProfileFile>(&raw) {
+            // Multi-style schema (including newly created 0-style characters with `"styles": []`)
+            if let (Some(name), Some(stored_styles)) =
+                (parsed.name.as_ref(), parsed.styles.as_ref())
+            {
+                let mut styles: Vec<VoiceStyleProfile> = Vec::new();
+                for st in stored_styles {
+                    if is_safe_relative_audio_path(&st.ref_audio)
+                        && dir.join(&st.ref_audio).is_file()
+                    {
+                        styles.push(st.to_api(id));
+                    }
                 }
-            }
-            let ready = !styles.is_empty();
-            let default_style = parsed
-                .default_style
-                .as_deref()
-                .and_then(|d| {
-                    styles
-                        .iter()
-                        .find(|s| s.id.eq_ignore_ascii_case(d))
-                        .map(|s| s.id.clone())
-                })
-                .or_else(|| styles.first().map(|s| s.id.clone()));
-            let ref_text = default_style
-                .as_deref()
-                .and_then(|def_id| styles.iter().find(|s| s.id == def_id))
-                .map(|s| s.ref_text.clone())
-                .filter(|t| !t.is_empty());
+                let ready = !styles.is_empty();
+                let default_style = parsed
+                    .default_style
+                    .as_deref()
+                    .and_then(|d| {
+                        styles
+                            .iter()
+                            .find(|s| s.id.eq_ignore_ascii_case(d))
+                            .map(|s| s.id.clone())
+                    })
+                    .or_else(|| styles.first().map(|s| s.id.clone()));
+                let ref_text = default_style
+                    .as_deref()
+                    .and_then(|def_id| styles.iter().find(|s| s.id == def_id))
+                    .map(|s| s.ref_text.clone())
+                    .filter(|t| !t.is_empty());
 
-            return Some(VoiceProfile {
-                id: id.to_string(),
-                name: name.clone(),
-                mode: "clone".to_string(),
-                language: parsed.language.unwrap_or_else(default_language),
-                ref_audio: None,
-                ref_text,
-                description: parsed.description,
-                default_style,
-                default_temperature: parsed.default_temperature,
-                ready: Some(ready),
-                styles,
-            });
+                return Some(VoiceProfile {
+                    id: id.to_string(),
+                    name: name.clone(),
+                    mode: "clone".to_string(),
+                    language: parsed.language.unwrap_or_else(default_language),
+                    ref_audio: None,
+                    ref_text,
+                    description: parsed.description,
+                    default_style,
+                    default_temperature: parsed.default_temperature,
+                    ready: Some(ready),
+                    styles,
+                });
+            }
+
+            // Legacy profile.json without `styles[]`
+            let audio = parsed
+                .ref_audio
+                .as_deref()
+                .map(|name| dir.join(name))
+                .filter(|path| path.is_file())
+                .or_else(|| default_wav.is_file().then_some(default_wav.clone()))?;
+            return Some(build_legacy_voice_profile(
+                id,
+                parsed.name.unwrap_or_else(|| id.to_string()),
+                parsed.language.unwrap_or_else(default_language),
+                audio,
+                parsed.ref_text,
+                parsed.description,
+                parsed.default_temperature,
+            ));
         }
 
-        // Legacy profile.json without `styles[]`
-        let name = parsed.name.unwrap_or_else(|| id.to_string());
-        let language = parsed.language.unwrap_or_else(default_language);
-        let ref_text = parsed.ref_text;
-        let description = parsed.description;
-        let default_temperature = parsed.default_temperature;
-        let mut ref_audio = if default_wav.is_file() {
-            Some(default_wav.to_string_lossy().into_owned())
-        } else {
-            None
-        };
-        if let Some(a) = parsed.ref_audio.as_deref() {
-            let p = PathBuf::from(a);
-            let resolved = if p.is_absolute() { p } else { dir.join(p) };
-            if resolved.is_file() {
-                ref_audio = Some(resolved.to_string_lossy().into_owned());
-            }
-        }
-        if ref_audio.is_some() {
-            let legacy_style = VoiceStyleProfile {
-                id: "default".to_string(),
-                label: "Default".to_string(),
-                mood: "natural".to_string(),
-                ref_text: ref_text.clone().unwrap_or_default(),
-                audio_url: format!("/api/voices/{id}/styles/default/audio"),
-                temperature: default_temperature,
-                top_p: None,
-                top_k: None,
-                repetition_penalty: None,
-                duration_sec: None,
-                dynamic_range_db: None,
-                voiced_ratio: None,
-                peak_db: None,
-                quality_grade: None,
-                warnings: Vec::new(),
-                created_at: None,
-            };
-            return Some(VoiceProfile {
-                id: id.to_string(),
+        // Fallback for partially invalid metadata that still describes legacy audio
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let audio = val
+                .get("ref_audio")
+                .and_then(|v| v.as_str())
+                .map(|name| dir.join(name))
+                .filter(|path| path.is_file())
+                .or_else(|| default_wav.is_file().then_some(default_wav.clone()))?;
+            let name = val
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(id)
+                .to_string();
+            let language = val
+                .get("language")
+                .and_then(|v| v.as_str())
+                .unwrap_or("chinese")
+                .to_string();
+            let ref_text = val
+                .get("ref_text")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let description = val
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let default_temperature = val
+                .get("default_temperature")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32);
+            return Some(build_legacy_voice_profile(
+                id,
                 name,
-                mode: "clone".to_string(),
                 language,
-                ref_audio,
+                audio,
                 ref_text,
                 description,
-                default_style: Some("default".to_string()),
                 default_temperature,
-                ready: Some(true),
-                styles: vec![legacy_style],
-            });
+            ));
         }
-        return None;
     }
 
-    // Legacy ref.wav-only directory (no profile.json)
+    // Legacy ref.wav-only directory (no or unparseable profile.json)
     if default_wav.is_file() {
-        let legacy_style = VoiceStyleProfile {
-            id: "default".to_string(),
-            label: "Default".to_string(),
-            mood: "natural".to_string(),
-            ref_text: String::new(),
-            audio_url: format!("/api/voices/{id}/styles/default/audio"),
-            temperature: None,
-            top_p: None,
-            top_k: None,
-            repetition_penalty: None,
-            duration_sec: None,
-            dynamic_range_db: None,
-            voiced_ratio: None,
-            peak_db: None,
-            quality_grade: None,
-            warnings: Vec::new(),
-            created_at: None,
-        };
-        return Some(VoiceProfile {
-            id: id.to_string(),
-            name: id.to_string(),
-            mode: "clone".to_string(),
-            language: "chinese".to_string(),
-            ref_audio: Some(default_wav.to_string_lossy().into_owned()),
-            ref_text: None,
-            description: None,
-            default_style: Some("default".to_string()),
-            default_temperature: None,
-            ready: Some(true),
-            styles: vec![legacy_style],
-        });
+        return Some(build_legacy_voice_profile(
+            id,
+            id.to_string(),
+            "chinese".to_string(),
+            default_wav,
+            None,
+            None,
+            None,
+        ));
     }
 
     None
@@ -4407,6 +4478,54 @@ mod tests {
         tts_srv.abort();
         asr_srv.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn voice_count_matches_visible_profiles_after_disk_changes() {
+        let root = std::env::temp_dir().join(format!("mira-voices-{}", Uuid::new_v4()));
+        let mut cfg = MiraConfig::default();
+        cfg.storage.voices_dir = root.join("voices").to_string_lossy().into_owned();
+        let ledger = Ledger::open(root.join("mira.db")).unwrap();
+        let vm = VoiceManager::new(Arc::new(RwLock::new(cfg)), ledger);
+        let voices = vm.voices_dir();
+        for (id, metadata) in [
+            ("empty", r#"{"name":"empty","styles":[]}"#),
+            (
+                "missing",
+                r#"{"name":"missing","styles":[{"id":"m","label":"M","mood":"neutral","ref_audio":"missing.wav"}]}"#,
+            ),
+            (
+                "invalid",
+                r#"{"name":"bad","styles":[{"id":"b","label":"B","mood":"neutral","ref_audio":"b.wav","temperature":"bad"}]}"#,
+            ),
+            ("legacy", r#"{"name":"old","ref_audio":"old.wav"}"#),
+            ("broken", "{"),
+        ] {
+            let dir = voices.join(id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("profile.json"), metadata).unwrap();
+        }
+        fs::write(voices.join("legacy/old.wav"), []).unwrap();
+        fs::write(voices.join("broken/ref.wav"), []).unwrap();
+        let listed = vm.list_voices().await.unwrap();
+        let clones: Vec<_> = listed
+            .iter()
+            .filter(|v| v.mode == "clone")
+            .map(|v| (v.id.as_str(), v.ready))
+            .collect();
+        assert_eq!(
+            clones,
+            [
+                ("broken", Some(true)),
+                ("empty", Some(false)),
+                ("legacy", Some(true)),
+                ("missing", Some(false))
+            ]
+        );
+        assert_eq!(vm.voice_count().await.unwrap(), listed.len());
+        fs::remove_file(voices.join("legacy/old.wav")).unwrap();
+        assert_eq!(vm.voice_count().await.unwrap(), listed.len() - 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
