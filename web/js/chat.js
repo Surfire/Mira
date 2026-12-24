@@ -90,8 +90,67 @@ function handlePreflightFailure(check) {
   }
 }
 
+function getSelectedModelMeta(modelId) {
+  if (!modelId) return null;
+  return state.models.find((m) => m.model_id === modelId) || null;
+}
+
+export function syncChatReasoningOptions() {
+  const select = $("chat-reasoning");
+  if (!select) return;
+  const activeModelId = String($("chat-model-a")?.value || "").trim();
+  const meta = getSelectedModelMeta(activeModelId);
+  const supported =
+    Array.isArray(meta?.reasoning_efforts) && meta.reasoning_efforts.length > 0
+      ? meta.reasoning_efforts
+      : ["none", "low", "medium", "high"];
+  const defaultEffort = meta?.default_reasoning_effort || supported[0] || "none";
+  const supportsNone = supported.includes("none");
+  const prevValue = select.value;
+
+  const labelFor = (effort) => {
+    switch (effort) {
+      case "none":
+        return t("chat.reasoning_none", "快速直出");
+      case "low":
+        return supportsNone
+          ? t("chat.reasoning_low", "轻度思考")
+          : t("chat.reasoning_low_fast", "快速 · 低思考");
+      case "medium":
+        return supportsNone
+          ? t("chat.reasoning_medium", "深度思考")
+          : t("chat.reasoning_medium_std", "中度思考");
+      case "high":
+        return t("chat.reasoning_high", "深度思考");
+      case "xhigh":
+        return t("chat.reasoning_xhigh", "极深思考");
+      default:
+        return effort;
+    }
+  };
+
+  const nextSignature = `${supported.join(",")}|${supportsNone ? "1" : "0"}|${labelFor(supported[0])}`;
+  if (select.dataset.effortSig !== nextSignature) {
+    select.innerHTML = "";
+    for (const effort of supported) {
+      const opt = document.createElement("option");
+      opt.value = effort;
+      opt.textContent = labelFor(effort);
+      select.appendChild(opt);
+    }
+    select.dataset.effortSig = nextSignature;
+  }
+
+  if (prevValue && supported.includes(prevValue)) {
+    select.value = prevValue;
+  } else {
+    select.value = defaultEffort;
+  }
+}
+
 export function syncChatModelReadiness() {
   if (isSyncingModelSelect) return;
+  syncChatReasoningOptions();
   const selA = $("chat-model-a");
   const notice = $("chat-empty-model-notice");
   const noticeText = $("chat-empty-model-notice-text");
@@ -467,6 +526,7 @@ function renderEmptyFeed() {
 }
 
 export function refreshChatLocale() {
+  syncChatReasoningOptions();
   renderSessionSelect();
   syncChatModelReadiness();
   if (!hasActiveStream()) {
@@ -782,13 +842,20 @@ export async function streamCompletion(
   };
 
   try {
+    const modelMeta = getSelectedModelMeta(model);
+    const chosenEffort = $("chat-reasoning")?.value;
+    const supportedEfforts = modelMeta?.reasoning_efforts;
+    const effectiveReasoning =
+      chosenEffort && (!Array.isArray(supportedEfforts) || supportedEfforts.includes(chosenEffort))
+        ? chosenEffort
+        : modelMeta?.default_reasoning_effort || "none";
     const reqPayload = {
       model,
       messages,
       stream: true,
       stream_options: { include_usage: true },
       temperature: parseFloat($("chat-temp")?.value || "0.7"),
-      reasoning_effort: $("chat-reasoning")?.value || "none",
+      reasoning_effort: effectiveReasoning,
     };
     const rawMaxTokens = $("chat-max-tokens")?.value?.trim();
     if (rawMaxTokens) {
@@ -1293,6 +1360,7 @@ export function bindChatEvents() {
   const selA = $("chat-model-a");
   if (selA) {
     selA.addEventListener("change", () => {
+      syncChatReasoningOptions();
       if ($("chat-feed")?.querySelector(".empty-canvas") && !hasActiveStream()) {
         renderEmptyFeed();
       }

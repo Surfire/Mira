@@ -6,6 +6,11 @@
 
 ## v0.2.3
 
+### Muse Glimmer 1.5 30B 原生支持与 Splash 1.9.1 深度适配
+- **纯 Rust 有界 GGUF v3 元数据发现与完整性门禁（`src/gguf.rs`, `src/discovery.rs`）**：基于真实架构元数据（`muse-glimmer` 6656/52 及 MLX `muse_glimmer_text`）自动识别官方 QAT `INT4-Q4_K`、社区去审查/量化 GGUF 与兼容 MLX 权重，生成独立稳定的 `OWNER/REPO:VARIANT` ID；原生透传 `--model-dir <gguf>`、`--mmproj` 与本机/缓存 BF16 `DFlash2DraftModel` 目录，零伪造配置与零权重复制；自动识别分片并屏蔽 `mmproj`/`dflash`/`mtp`/`imatrix` 辅助文件，结合 OS 级稀疏洞检查（`SEEK_HOLE`）与临时标记拦截未完成下载，全部既有 Qwen/ASR/TTS 路径与 ID 100% 向后兼容。
+- **Splash 1.9.0 / 1.9.1 能力探测与自适应内存/上下文（`src/arbiter.rs`, `src/config.rs`）**：新增 `splash --version`、`--mmproj`、`--kv-format q4_gs32_zpf16` 能力探测（缓存复用、零热路径税）；Glimmer 严禁套用 Qwen4 专用 PLE/NVFP4 参数，默认保持 INT8 KV，支持 Splash 1.9.1+ 显式选配 `kv_format = "q4_gs32_zpf16"` 以及 `[llm].max_memory` / `max_context` 设备自适应与覆盖。
+- **按家族对齐 `reasoning_effort` 与模型中心如实展示（`src/gateway/proxy_llm.rs`, `src/catalog.rs`, `web/js/`, CLI/MCP）**：`Muse-Glimmer-1.5-30B` 缺省请求与预填充改用真实支持的 `"low"` 档位（保留显式 `low`/`medium`/`high`/`xhigh` 与 Qwen `"none"` 向后兼容），Web Studio 思考深度下拉随所选模型动态切换且不将 `low` 误标为关闭思考；模型中心展示量化、准确文件大小、实际 Splash 后端版本、视觉/视频与缺 `mmproj` 文本降级状态及 Draft 状态；CLI `mira chat` 与 MCP `mira_chat` 新增 `--reasoning-effort` / `reasoning_effort`。
+
 ### Apple Silicon 硬件与 Splash 引擎能力自适应调优
 - **硬件画像与引擎能力单次探测（零热路径税）**：`Arbiter` 在冷启动阶段通过 `sysctl`（`OnceLock`）自动识别本机 Apple Silicon 代际（`M1`–`M5+` / 非 Apple CPU）与统一内存容量，并单次探测 `<splash_bin> serve --help` 真实支持的 CLI 标志（缓存复用），确保同一安装包在不同 Mac 芯片、不同内存规格及 Splash 1.7.x / 1.8.2+ 上均零配置安全自适应。
 - **三轴正交自适应策略 + 显式配置优先**：

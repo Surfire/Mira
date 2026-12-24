@@ -6,6 +6,24 @@ import { openModal, closeModal, showToast, confirmDialog } from "./modal.js";
 let pendingSelectRefresh = false;
 let currentGpuShare = 100;
 let gpuShareBusy = false;
+let catalogModalityFilter = "all";
+let catalogStateFilter = "all";
+let catalogSearchQuery = "";
+let addModelMode = "repo";
+let activeDetailTarget = null;
+let activeDeleteTarget = null;
+
+function formatBytesHuman(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  const gib = 1024 * 1024 * 1024;
+  const mib = 1024 * 1024;
+  const kib = 1024;
+  if (n >= gib) return `${(n / gib).toFixed(2)} GB`;
+  if (n >= mib) return `${(n / mib).toFixed(1)} MB`;
+  if (n >= kib) return `${(n / kib).toFixed(1)} KB`;
+  return `${Math.round(n)} B`;
+}
 
 function normalizeGpuShare(raw) {
   const n = Number(raw);
@@ -332,60 +350,314 @@ function renderCatalogCounts(items) {
   if ($("catalog-count-colab")) $("catalog-count-colab").textContent = String(colab);
 }
 
+function renderStorageStrip() {
+  const strip = $("catalog-storage-strip");
+  if (!strip) return;
+  const list = state.catalogSummary?.node_storage;
+  if (!Array.isArray(list) || !list.length) {
+    strip.classList.add("hidden");
+    strip.innerHTML = "";
+    return;
+  }
+  strip.classList.remove("hidden");
+  strip.innerHTML = list
+    .map((entry) => {
+      const nMeta = catalogNodeMeta(entry.node);
+      const used = Number(entry.used_gb);
+      const free = Number(entry.free_gb);
+      const total = Number(entry.total_gb);
+      const count = Number(entry.model_count || 0);
+      const hasUsed = Number.isFinite(used);
+      const hasFree = Number.isFinite(free);
+      const hasTotal = Number.isFinite(total) && total > 0;
+      const pct = hasUsed && hasTotal ? Math.min(100, Math.max(0, (used / total) * 100)) : 0;
+      const usedText =
+        hasUsed && hasTotal
+          ? t("catalog.storage_used_total", { used: used.toFixed(1), total: total.toFixed(1) }, `${used.toFixed(1)} / ${total.toFixed(1)} GB`)
+          : hasUsed
+          ? t("catalog.storage_used", { used: used.toFixed(1) }, `已用 ${used.toFixed(1)} GB`)
+          : "--";
+      const freeText = hasFree
+        ? t("catalog.storage_free", { free: free.toFixed(1) }, `剩余 ${free.toFixed(1)} GB`)
+        : "";
+      const largest = Array.isArray(entry.largest_models) && entry.largest_models.length
+        ? entry.largest_models
+            .slice(0, 2)
+            .map((x) => `${String(x.id || "").split("/").pop()} (${Number(x.size_gb || 0).toFixed(1)} GB)`)
+            .join(" · ")
+        : "";
+      return `<div class="storage-node-card">
+        <div class="storage-node-head">
+          <span class="storage-node-name">${escapeHtml(nMeta.label)}</span>
+          <span class="storage-node-count">${escapeHtml(t("catalog.storage_models", { count }, `${count} 个模型`))}</span>
+        </div>
+        <div class="storage-node-metrics">
+          <span>${escapeHtml(usedText)}</span>
+          ${freeText ? `<span class="storage-node-free">${escapeHtml(freeText)}</span>` : ""}
+        </div>
+        ${hasTotal ? `<div class="storage-node-meter"><div class="storage-node-meter-fill" style="width:${pct.toFixed(1)}%"></div></div>` : ""}
+        ${largest ? `<div class="storage-node-largest" title="${escapeAttr(largest)}">${escapeHtml(t("catalog.storage_largest", "最大模型"))}: ${escapeHtml(largest)}</div>` : ""}
+      </div>`;
+    })
+    .join("");
+}
+
+function findCatalogModel(node, id) {
+  const items = getEffectiveCatalogItems();
+  const nLow = String(node || "").toLowerCase();
+  const idStr = String(id || "");
+  return (
+    items.find((x) => String(x.id) === idStr && String(x.node || "").toLowerCase() === nLow) ||
+    items.find((x) => String(x.id) === idStr) ||
+    null
+  );
+}
+
+function matchesCatalogFilters(m, splashById) {
+  const nodeFilter = state.catalogFilter || "all";
+  if (nodeFilter !== "all") {
+    const meta = catalogNodeMeta(m.node);
+    if (meta.key !== nodeFilter && meta.filterKey !== nodeFilter) return false;
+  }
+
+  const nMeta = catalogNodeMeta(m.node);
+  const splash = nMeta.filterKey === "mac_local" ? splashById.get(m.id) || splashById.get(m.repo_or_url) : null;
+  const mod = String(m.modality || "chat").toLowerCase();
+  const supportsVision = Boolean(
+    m.supports_vision ||
+      splash?.supports_vision ||
+      m.mmproj_shared ||
+      splash?.mmproj_shared ||
+      m.vision_status === "ready" ||
+      m.vision_status === "shared_mmproj" ||
+      splash?.vision_status === "ready" ||
+      splash?.vision_status === "shared_mmproj"
+  );
+
+  if (catalogModalityFilter !== "all") {
+    if (catalogModalityFilter === "vision") {
+      if (mod !== "vision" && !supportsVision) return false;
+    } else if (catalogModalityFilter === "audio") {
+      if (!["audio", "voice", "tts", "asr"].includes(mod)) return false;
+    } else if (mod !== catalogModalityFilter) {
+      return false;
+    }
+  }
+
+  if (catalogStateFilter !== "all") {
+    const st = normalizeStatusKey(splash ? splash.state : m.runtime_state || m.status || m.install_state || "stopped");
+    const installSt = String(m.install_state || "").toLowerCase();
+    if (catalogStateFilter === "running") {
+      if (!["loaded", "running", "waking", "preparing"].includes(st)) return false;
+    } else if (catalogStateFilter === "installed") {
+      const isInstalled =
+        installSt === "installed" ||
+        ["loaded", "running", "released", "stopped", "cached", "ready", "local", "drive_verified"].includes(st);
+      if (!isInstalled || installSt === "remote" || st === "remote") return false;
+    } else if (catalogStateFilter === "remote") {
+      if (!["remote", "sleeping", "drive_verified"].includes(st) && installSt !== "remote") return false;
+    } else if (catalogStateFilter === "unavailable") {
+      const unavail =
+        ["unavailable", "offline", "failed", "error", "disabled", "missing"].includes(st) ||
+        installSt === "unavailable" ||
+        Boolean(m.last_error);
+      if (!unavail) return false;
+    }
+  }
+
+  const q = catalogSearchQuery.trim().toLowerCase();
+  if (q) {
+    const haystack = [
+      m.name,
+      m.id,
+      m.repo_or_url,
+      m.node,
+      nMeta.label,
+      m.modality,
+      m.format || splash?.format,
+      m.quantization || splash?.quantization,
+      m.revision,
+      m.variant,
+      m.detail,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    if (!haystack.includes(q)) return false;
+  }
+
+  return true;
+}
+
 function buildModelRowCells(m, splashById) {
   const nMeta = catalogNodeMeta(m.node);
   const splash = nMeta.filterKey === "mac_local" ? splashById.get(m.id) || splashById.get(m.repo_or_url) : null;
   const isSplash = Boolean(splash) || (nMeta.filterKey === "mac_local" && m.source === "discovered" && m.modality === "chat");
-  const status = normalizeStatusKey(splash ? splash.state : m.status || "stopped");
+  const status = normalizeStatusKey(splash ? splash.state : m.runtime_state || m.status || "stopped");
   const isPinned = splash ? Boolean(splash.pinned) : Boolean(m.pinned);
+  const isDefault = Boolean(m.is_default || splash?.is_default);
   const displayName = m.name || m.id || m.repo_or_url || "--";
   const repoLine = m.repo_or_url && m.repo_or_url !== displayName ? m.repo_or_url : "";
+
+  const formatStr = m.format || splash?.format || "";
+  const quantStr = m.quantization || splash?.quantization || "";
+  const backendVer = m.backend_version || splash?.backend_version || "";
   const splashDetail = splash
-    ? [splash.family, splash.port ? `:${splash.port}` : "", splash.inflight ? `inflight ${splash.inflight}` : ""]
+    ? [
+        backendVer || "Splash",
+        splash.family,
+        formatStr ? `${String(formatStr).toUpperCase()}${quantStr ? ` ${quantStr}` : ""}` : "",
+        splash.max_memory ? `max ${splash.max_memory}` : "",
+        splash.port ? `:${splash.port}` : "",
+        splash.inflight ? `inflight ${splash.inflight}` : "",
+      ]
         .filter(Boolean)
         .join(" · ")
-    : "";
+    : [
+        backendVer,
+        formatStr ? `${String(formatStr).toUpperCase()}${quantStr ? ` ${quantStr}` : ""}` : "",
+        m.variant || m.revision || "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
   const detailLine = m.detail || splashDetail;
-  const sizeTxt = m.size_gb != null && Number.isFinite(Number(m.size_gb)) ? `${Number(m.size_gb).toFixed(2)} GB` : "--";
 
-  const actions = [];
+  const effectiveBytes = splash?.size_bytes;
+  const logicalSizeGb =
+    m.logical_size_gb != null && Number.isFinite(Number(m.logical_size_gb))
+      ? Number(m.logical_size_gb)
+      : m.size_gb != null && Number.isFinite(Number(m.size_gb))
+      ? Number(m.size_gb)
+      : effectiveBytes != null && Number(effectiveBytes) > 0
+      ? Number(effectiveBytes) / (1024 * 1024 * 1024)
+      : null;
+  const reclaimableGb =
+    m.reclaimable_gb != null && Number.isFinite(Number(m.reclaimable_gb))
+      ? Number(m.reclaimable_gb)
+      : null;
+  const sizeTxt = logicalSizeGb != null ? `${logicalSizeGb.toFixed(2)} GB` : "--";
+  const showReclaimDiff =
+    logicalSizeGb != null && reclaimableGb != null && Math.abs(logicalSizeGb - reclaimableGb) >= 0.05;
+  const sizeSub = showReclaimDiff
+    ? reclaimableGb < 0.01
+      ? t("catalog.size_shared_only", "共享/链接 · 0 GB 独占")
+      : t("catalog.size_reclaimable", { gb: reclaimableGb.toFixed(2) }, `可释放 ${reclaimableGb.toFixed(2)} GB`)
+    : "";
+  const sizeTitle = showReclaimDiff
+    ? t(
+        "catalog.size_tooltip",
+        { logical: logicalSizeGb.toFixed(2), reclaimable: reclaimableGb.toFixed(2) },
+        `逻辑占用 ${logicalSizeGb.toFixed(2)} GB · 独占可释放 ${reclaimableGb.toFixed(2)} GB`
+      )
+    : "";
+
+  const supportsVision = Boolean(m.supports_vision ?? splash?.supports_vision);
+  const supportsVideo = Boolean(m.supports_video ?? splash?.supports_video);
+  const visionStatus = m.vision_status || splash?.vision_status || "";
+  const mmprojShared = Boolean(m.mmproj_shared || splash?.mmproj_shared || visionStatus === "shared_mmproj");
+  const draftStatus = m.draft_status || splash?.draft_status || "";
+  const draftKind = m.draft_kind || splash?.draft_kind || "";
+
+  const capPills = [];
+  if (quantStr) {
+    capPills.push(`<span class="pill">${escapeHtml(quantStr)}</span>`);
+  }
+  if (mmprojShared) {
+    const sharedLabel = supportsVideo
+      ? t("catalog.cap_vision_video_shared", "视觉+视频 (共享投影)")
+      : t("catalog.cap_vision_shared", "视觉 (共享投影)");
+    capPills.push(`<span class="pill pill-shared">${escapeHtml(sharedLabel)}</span>`);
+  } else if (supportsVision && supportsVideo) {
+    capPills.push(`<span class="pill">${escapeHtml(t("catalog.cap_vision_video", "视觉+视频"))}</span>`);
+  } else if (supportsVision) {
+    capPills.push(`<span class="pill">${escapeHtml(t("catalog.cap_vision", "视觉"))}</span>`);
+  } else if (visionStatus === "missing_mmproj") {
+    capPills.push(`<span class="pill">${escapeHtml(t("catalog.cap_text_no_mmproj", "仅文本 · 缺 mmproj"))}</span>`);
+  } else if (visionStatus === "mmproj_incomplete") {
+    capPills.push(`<span class="pill">${escapeHtml(t("catalog.cap_text_mmproj_incomplete", "仅文本 · mmproj 未完成"))}</span>`);
+  } else if (visionStatus === "incompatible_mmproj") {
+    capPills.push(`<span class="pill">${escapeHtml(t("catalog.cap_text_mmproj_incompat", "仅文本 · mmproj 不兼容"))}</span>`);
+  }
+  if (draftStatus === "ready") {
+    const dk = draftKind ? ` ${draftKind}` : "";
+    capPills.push(`<span class="pill">${escapeHtml(t("catalog.cap_draft_ready", { kind: dk }, `Draft${dk}`))}</span>`);
+  }
+
+  const mid = splash?.model_id || m.id;
+  const primaryActions = [];
+  if (isSplash && status !== "loaded") {
+    primaryActions.push(
+      `<button type="button" class="btn-soft" data-mact="load" data-mid="${escapeAttr(mid)}">${escapeHtml(
+        t("action.load", "加载")
+      )}</button>`
+    );
+  } else {
+    primaryActions.push(
+      `<button type="button" class="btn-soft" data-model-use-id="${escapeAttr(mid)}" data-model-use-mod="${escapeAttr(
+        m.modality || "chat"
+      )}" data-model-use-node="${escapeAttr(m.node || "mac_local")}">${escapeHtml(
+        t("catalog.action_use", "使用")
+      )}</button>`
+    );
+  }
+  primaryActions.push(
+    `<button type="button" class="btn-soft" data-model-detail-id="${escapeAttr(m.id)}" data-model-detail-node="${escapeAttr(
+      m.node
+    )}">${escapeHtml(t("action.details", "详情"))}</button>`
+  );
+
+  const moreItems = [];
   if (isSplash) {
-    const mid = splash?.model_id || m.id;
-    actions.push(
-      `<button type="button" class="btn-soft" data-mact="pin" data-mid="${escapeAttr(mid)}" data-pinned="${!isPinned}">${escapeHtml(
+    moreItems.push(
+      `<button type="button" class="row-more-item" data-mact="pin" data-mid="${escapeAttr(mid)}" data-pinned="${!isPinned}">${escapeHtml(
         isPinned ? t("action.unpin", "取消常驻") : t("action.pin", "常驻")
       )}</button>`
     );
-    // Hide invalid state transitions: no Load on loaded, no Release on released/stopped
-    if (status !== "loaded") {
-      actions.push(
-        `<button type="button" class="btn-soft" data-mact="load" data-mid="${escapeAttr(mid)}">${escapeHtml(
+    if (status === "loaded" || status === "running") {
+      moreItems.push(
+        `<button type="button" class="row-more-item" data-mact="release" data-mid="${escapeAttr(mid)}">${escapeHtml(
+          t("action.release", "释放")
+        )}</button>`
+      );
+    } else {
+      moreItems.push(
+        `<button type="button" class="row-more-item" data-mact="load" data-mid="${escapeAttr(mid)}">${escapeHtml(
           t("action.load", "加载")
         )}</button>`
       );
     }
-    if (status === "loaded" || status === "running") {
-      actions.push(
-        `<button type="button" class="btn-soft" data-mact="release" data-mid="${escapeAttr(mid)}">${escapeHtml(
-          t("action.release", "释放")
-        )}</button>`
-      );
-    }
   }
-  if (m.deletable) {
-    actions.push(
-      `<button type="button" class="btn-ghost-danger" data-cat-del-id="${escapeAttr(m.id)}" data-cat-del-node="${escapeAttr(
-        m.node
-      )}" data-cat-del-source="${escapeAttr(m.source || "")}">${escapeHtml(t("action.delete", "删除"))}</button>`
+  if ((m.modality || "chat") === "chat" && nMeta.filterKey === "mac_local") {
+    moreItems.push(
+      `<button type="button" class="row-more-item" data-model-default="${escapeAttr(mid)}">${escapeHtml(
+        t("catalog.action_set_default", "设为默认对话模型")
+      )}</button>`
     );
   }
+  if (moreItems.length) {
+    moreItems.push('<div class="row-more-sep"></div>');
+  }
+  moreItems.push(
+    `<button type="button" class="row-more-item is-danger" data-delete-plan-id="${escapeAttr(m.id)}" data-delete-plan-node="${escapeAttr(
+      m.node
+    )}">${escapeHtml(t("catalog.action_safe_delete", "安全卸载 / 移除"))}</button>`
+  );
+
+  const moreMenu = `<details class="row-more-menu">
+    <summary class="btn-soft">${escapeHtml(t("catalog.action_more", "更多"))} ▾</summary>
+    <div class="row-more-popover">${moreItems.join("")}</div>
+  </details>`;
 
   return `<td>
       <div class="catalog-model-cell">
         <div class="catalog-model-title">
-          <span>${escapeHtml(displayName)}</span>
+          <button type="button" class="catalog-model-link" data-model-detail-id="${escapeAttr(m.id)}" data-model-detail-node="${escapeAttr(
+            m.node
+          )}">${escapeHtml(displayName)}</button>
+          ${isDefault ? `<span class="pill pill-amber">${escapeHtml(t("catalog.badge_default", "默认"))}</span>` : ""}
           ${isPinned ? '<span class="pill pill-amber">PIN</span>' : ""}
           ${m.source === "custom" ? `<span class="pill">${escapeHtml(t("catalog.badge_custom", "自定义"))}</span>` : ""}
+          ${capPills.join("")}
         </div>
         ${repoLine ? `<div class="catalog-model-repo">${escapeHtml(repoLine)}</div>` : ""}
         ${detailLine ? `<div class="catalog-model-detail">${escapeHtml(detailLine)}</div>` : ""}
@@ -393,9 +665,12 @@ function buildModelRowCells(m, splashById) {
     </td>
     <td><span class="catalog-node-badge ${nMeta.cls}">${escapeHtml(nMeta.label)}</span></td>
     <td><span class="pill">${escapeHtml(modalityLabel(m.modality || "chat"))}</span></td>
-    <td class="catalog-size-cell">${escapeHtml(sizeTxt)}</td>
+    <td class="catalog-size-cell" ${sizeTitle ? `title="${escapeAttr(sizeTitle)}"` : ""}>
+      <div class="catalog-size-main">${escapeHtml(sizeTxt)}</div>
+      ${sizeSub ? `<div class="catalog-size-sub">${escapeHtml(sizeSub)}</div>` : ""}
+    </td>
     <td data-col-status>${pill(status)}</td>
-    <td data-col-actions><div class="inline-actions">${actions.join("") || '<span class="node-foot">--</span>'}</div></td>`;
+    <td data-col-actions><div class="inline-actions">${primaryActions.join("")}${moreMenu}</div></td>`;
 }
 
 /**
@@ -408,6 +683,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
   const splashById = new Map(state.models.map((m) => [m.model_id, m]));
   const items = getEffectiveCatalogItems();
   renderCatalogCounts(items);
+  renderStorageStrip();
 
   const filter = state.catalogFilter || "all";
   $("wsl-cache-inline")?.classList.toggle("hidden", filter !== "wsl_cuda");
@@ -417,13 +693,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
   // Skip offscreen table rebuild if patchOnly and Models view isn't visible
   if (patchOnly && state.activeView !== "models") return;
 
-  const visible =
-    filter === "all"
-      ? items
-      : items.filter((m) => {
-          const meta = catalogNodeMeta(m.node);
-          return meta.key === filter || meta.filterKey === filter;
-        });
+  const visible = items.filter((m) => matchesCatalogFilters(m, splashById));
 
   if (!visible.length) {
     if (items.length === 0) {
@@ -793,21 +1063,342 @@ async function runColabPrepare() {
   }
 }
 
-async function deleteCatalogItem(node, id, source) {
-  const deleteFiles = source === "cached";
-  const msg = deleteFiles
-    ? t("catalog.delete_files_confirm", "确定要删除该缓存模型及其磁盘权重文件吗？")
-    : t("catalog.delete_confirm", "确定要从模型中心移除该自定义模型吗？");
-  const ok = await confirmDialog(msg, { confirmLabel: t("action.delete", "删除") });
-  if (!ok) return;
-  const qs = `node=${encodeURIComponent(node)}&id=${encodeURIComponent(id)}&delete_files=${deleteFiles}`;
-  await apiJson(`/api/catalog/item?${qs}`, {
-    method: "DELETE",
+async function setDefaultChatModel(modelId) {
+  await apiJson("/api/models/default", {
+    method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ node, id, delete_files: deleteFiles }),
+    body: JSON.stringify({ model_id: modelId }),
   });
-  showToast({ message: t("toast.model_removed", "已移除模型"), type: "ok" });
-  await refreshCatalog(false);
+  showToast({
+    message: t("catalog.default_updated", { model: modelId }, `已将默认对话模型设为 ${modelId}`),
+    type: "ok",
+  });
+  await Promise.all([refreshModels(), refreshCatalog(false)]);
+}
+
+function useModelInStudio(id, modality, node) {
+  const mod = String(modality || "chat").toLowerCase();
+  if (mod === "image") {
+    hooks.switchView("image");
+  } else if (mod === "video") {
+    hooks.switchView("video");
+  } else if (mod === "music") {
+    hooks.switchView("music");
+  } else if (["voice", "tts", "asr", "audio"].includes(mod)) {
+    hooks.switchView("voice");
+  } else {
+    hooks.switchView("chat");
+    const selA = $("chat-model-a");
+    if (selA) {
+      const target = node === "colab" && !String(id).startsWith("colab/") ? `colab/${id}` : id;
+      if (Array.from(selA.options).some((o) => o.value === target)) {
+        selA.value = target;
+      } else if (Array.from(selA.options).some((o) => o.value === id)) {
+        selA.value = id;
+      }
+    }
+  }
+}
+
+function openModelDetailDrawer(node, id) {
+  const m = findCatalogModel(node, id);
+  if (!m) return;
+  activeDetailTarget = { node: m.node, id: m.id };
+  const splashById = new Map(state.models.map((x) => [x.model_id, x]));
+  const nMeta = catalogNodeMeta(m.node);
+  const splash = nMeta.filterKey === "mac_local" ? splashById.get(m.id) || splashById.get(m.repo_or_url) : null;
+
+  const titleEl = $("model-detail-title");
+  const subEl = $("model-detail-subtitle");
+  const bodyEl = $("model-detail-body");
+  const footEl = $("model-detail-footer");
+  if (!bodyEl) return;
+
+  if (titleEl) titleEl.textContent = m.name || m.id || t("catalog.detail_title", "模型详情与资产清单");
+  if (subEl) subEl.textContent = `${m.id} · ${nMeta.label}`;
+
+  const fmt = [m.format || splash?.format, m.quantization || splash?.quantization].filter(Boolean).join(" / ") || "--";
+  const rev = [m.revision, m.variant].filter(Boolean).join(" · ") || "--";
+  const backend = m.backend_version || splash?.backend_version || "--";
+  const statesStr = [m.install_state || m.source || "--", m.runtime_state || splash?.state || m.status || "--"].join(" / ");
+  const logicalGb = m.logical_size_gb ?? m.size_gb ?? (splash?.size_bytes ? splash.size_bytes / (1024 * 1024 * 1024) : null);
+  const reclaimGb = m.reclaimable_gb;
+  const sizeSummary =
+    logicalGb != null
+      ? `${Number(logicalGb).toFixed(2)} GB / ${reclaimGb != null ? `${Number(reclaimGb).toFixed(2)} GB` : "--"}`
+      : "--";
+
+  const visionStatus = m.vision_status || splash?.vision_status || "";
+  const mmprojShared = Boolean(m.mmproj_shared || splash?.mmproj_shared || visionStatus === "shared_mmproj");
+  const supportsVideo = Boolean(m.supports_video ?? splash?.supports_video);
+  const supportsVision = Boolean(m.supports_vision ?? splash?.supports_vision);
+  const visionText = mmprojShared
+    ? supportsVideo
+      ? t("catalog.cap_vision_video_shared", "视觉+视频 (共享投影)")
+      : t("catalog.cap_vision_shared", "视觉 (共享投影)")
+    : supportsVision && supportsVideo
+    ? t("catalog.cap_vision_video", "视觉+视频")
+    : supportsVision
+    ? t("catalog.cap_vision", "视觉")
+    : visionStatus || "--";
+
+  const draftStatus = m.draft_status || splash?.draft_status || "--";
+  const draftKind = m.draft_kind || splash?.draft_kind || "";
+  const draftText = draftKind ? `${draftStatus} (${draftKind})` : draftStatus;
+
+  const assets = Array.isArray(m.assets) ? m.assets : Array.isArray(splash?.assets) ? splash.assets : [];
+  const assetsHtml = assets.length
+    ? `<div class="asset-manifest-list">${assets
+        .map((a) => {
+          const role = a.role || "asset";
+          const path = a.path || "";
+          const canon = a.canonical_path || "";
+          const showCanon = Boolean(a.is_symlink || (canon && canon !== path));
+          const sharedBy = Array.isArray(a.shared_by) ? a.shared_by.filter(Boolean) : [];
+          return `<div class="asset-manifest-item">
+            <div class="asset-manifest-head">
+              <div class="inline-actions">
+                <span class="pill">${escapeHtml(role)}</span>
+                ${a.is_symlink ? `<span class="pill">${escapeHtml(t("catalog.detail_symlink", "符号链接"))}</span>` : ""}
+              </div>
+              <strong>${escapeHtml(formatBytesHuman(a.size_bytes || 0))}</strong>
+            </div>
+            <div class="asset-manifest-path">${escapeHtml(path)}</div>
+            ${showCanon ? `<div class="asset-manifest-canon">→ ${escapeHtml(canon)}</div>` : ""}
+            ${sharedBy.length ? `<div class="asset-shared-line">${escapeHtml(t("catalog.detail_shared_by", "共享引用"))}: ${escapeHtml(sharedBy.join(", "))}</div>` : ""}
+          </div>`;
+        })
+        .join("")}</div>`
+    : `<div class="node-foot">${escapeHtml(t("catalog.detail_assets_empty", "暂无本地文件清单记录（可能为远端或未扫描模型）。"))}</div>`;
+
+  bodyEl.innerHTML = `
+    ${m.last_error ? `<div class="detail-alert is-danger"><strong>${escapeHtml(t("catalog.detail_last_error", "上次错误"))}:</strong> ${escapeHtml(m.last_error)}</div>` : ""}
+    ${m.delete_block_reason ? `<div class="detail-alert"><strong>${escapeHtml(t("catalog.detail_delete_blocked", "当前不可直接删除"))}:</strong> ${escapeHtml(m.delete_block_reason)}</div>` : ""}
+    <div class="detail-kv-grid">
+      <div class="detail-kv-item"><span class="detail-kv-label">${escapeHtml(t("catalog.detail_node", "所在节点"))}</span><span class="detail-kv-val">${escapeHtml(nMeta.label)}</span></div>
+      <div class="detail-kv-item"><span class="detail-kv-label">${escapeHtml(t("catalog.detail_format", "格式 / 量化"))}</span><span class="detail-kv-val">${escapeHtml(fmt)}</span></div>
+      <div class="detail-kv-item"><span class="detail-kv-label">${escapeHtml(t("catalog.detail_revision", "版本 / 变体"))}</span><span class="detail-kv-val">${escapeHtml(rev)}</span></div>
+      <div class="detail-kv-item"><span class="detail-kv-label">${escapeHtml(t("catalog.detail_backend", "后端版本"))}</span><span class="detail-kv-val">${escapeHtml(backend)}</span></div>
+      <div class="detail-kv-item"><span class="detail-kv-label">${escapeHtml(t("catalog.detail_states", "安装 / 运行状态"))}</span><span class="detail-kv-val">${escapeHtml(statesStr)}</span></div>
+      <div class="detail-kv-item"><span class="detail-kv-label">${escapeHtml(t("catalog.detail_size", "逻辑大小 / 独占可释放"))}</span><span class="detail-kv-val">${escapeHtml(sizeSummary)}</span></div>
+      <div class="detail-kv-item"><span class="detail-kv-label">${escapeHtml(t("catalog.detail_vision", "多模态与投影器"))}</span><span class="detail-kv-val">${escapeHtml(visionText)}</span></div>
+      <div class="detail-kv-item"><span class="detail-kv-label">${escapeHtml(t("catalog.detail_draft", "投机解码 Draft"))}</span><span class="detail-kv-val">${escapeHtml(draftText)}</span></div>
+    </div>
+    <div class="stack" style="gap:8px">
+      <strong style="font-size:13px">${escapeHtml(t("catalog.detail_assets_title", "物理文件与资产清单"))} (${assets.length})</strong>
+      ${assetsHtml}
+    </div>`;
+
+  if (footEl) {
+    const mid = splash?.model_id || m.id;
+    const isChatMac = (m.modality || "chat") === "chat" && nMeta.filterKey === "mac_local";
+    footEl.innerHTML = `
+      ${isChatMac ? `<button type="button" class="btn-soft" data-detail-default="${escapeAttr(mid)}">${escapeHtml(t("catalog.action_set_default", "设为默认对话模型"))}</button>` : ""}
+      <button type="button" class="btn-ghost-danger" data-detail-delete-id="${escapeAttr(m.id)}" data-detail-delete-node="${escapeAttr(m.node)}">${escapeHtml(t("catalog.action_safe_delete", "安全卸载 / 移除"))}</button>
+    `;
+  }
+  openModal("model-detail-modal");
+}
+
+function formatDeleteFileEntryHtml(entry) {
+  if (typeof entry === "string") {
+    return escapeHtml(entry);
+  }
+  if (entry && typeof entry === "object") {
+    const path = String(entry.path || entry.canonical_path || "").trim();
+    const role = entry.role ? `[${entry.role}]` : "";
+    const size =
+      entry.size_bytes != null && Number.isFinite(Number(entry.size_bytes)) && Number(entry.size_bytes) > 0
+        ? `(${formatBytesHuman(entry.size_bytes)})`
+        : "";
+    const sharedBy =
+      Array.isArray(entry.shared_by) && entry.shared_by.length ? `shared: ${entry.shared_by.join(", ")}` : "";
+    const reason = entry.reason ? String(entry.reason) : "";
+    const meta = [role, size, reason, sharedBy].filter(Boolean).join(" · ");
+    if (path && meta) {
+      return `${escapeHtml(path)} <span style="opacity:0.75">${escapeHtml(meta)}</span>`;
+    }
+    return escapeHtml(path || meta || JSON.stringify(entry));
+  }
+  return escapeHtml(String(entry ?? ""));
+}
+
+function renderDeletePlanBody() {
+  const bodyEl = $("delete-plan-body");
+  const confirmBtn = $("btn-delete-plan-confirm");
+  if (!bodyEl || !activeDeleteTarget) return;
+
+  if (activeDeleteTarget.loading) {
+    bodyEl.innerHTML = `<div class="node-foot">${escapeHtml(t("catalog.delete_plan_loading", "正在计算文件引用与可释放空间..."))}</div>`;
+    if (confirmBtn) confirmBtn.disabled = true;
+    return;
+  }
+
+  if (activeDeleteTarget.error) {
+    bodyEl.innerHTML = `<div class="detail-alert is-danger">${escapeHtml(activeDeleteTarget.error)}</div>`;
+    if (confirmBtn) confirmBtn.disabled = true;
+    return;
+  }
+
+  const plan = activeDeleteTarget.plan;
+  if (!plan) return;
+  const blocked = Boolean(plan.blocked);
+  const reasons = Array.isArray(plan.block_reasons) ? plan.block_reasons : [];
+  const filesToDelete = Array.isArray(plan.files_to_delete) ? plan.files_to_delete : [];
+  const sharedKept = Array.isArray(plan.shared_kept_files) ? plan.shared_kept_files : [];
+  const recoverable = plan.recoverable !== false;
+
+  const blocksHtml = blocked
+    ? `<div class="detail-alert is-danger">
+        <strong>${escapeHtml(t("catalog.delete_blocked_title", "当前无法执行删除"))}</strong>
+        ${reasons.length ? `<ul style="margin:6px 0 0 18px;padding:0">${reasons.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul>` : ""}
+      </div>`
+    : "";
+
+  const warnHtml = plan.warning
+    ? `<div class="detail-alert">${escapeHtml(plan.warning)}</div>`
+    : "";
+
+  const modeHtml = `<div class="detail-alert${recoverable ? "" : " is-danger"}">${escapeHtml(
+    recoverable
+      ? t("catalog.delete_mode_recoverable", "可恢复模式（移入受控隔离区/废纸篓）")
+      : t("catalog.delete_mode_permanent", "永久删除模式（立即释放磁盘，不可撤销）")
+  )}</div>`;
+
+  const filesHtml = filesToDelete.length
+    ? `<div class="stack" style="gap:6px">
+        <strong style="font-size:12.5px">${escapeHtml(t("catalog.delete_files_heading", { count: filesToDelete.length }, `将被删除的文件 (${filesToDelete.length})`))}</strong>
+        <ul class="delete-file-list">${filesToDelete.map((f) => `<li>${formatDeleteFileEntryHtml(f)}</li>`).join("")}</ul>
+      </div>`
+    : `<div class="node-foot">${escapeHtml(t("catalog.delete_files_none", "仅移除目录注册条目，不会删除任何磁盘文件。"))}</div>`;
+
+  const keptHtml = sharedKept.length
+    ? `<div class="stack" style="gap:6px">
+        <strong style="font-size:12.5px">${escapeHtml(t("catalog.delete_kept_heading", { count: sharedKept.length }, `受保护的共享文件 · 将完整保留 (${sharedKept.length})`))}</strong>
+        <ul class="delete-file-list is-protected">${sharedKept.map((f) => `<li>${formatDeleteFileEntryHtml(f)}</li>`).join("")}</ul>
+      </div>`
+    : "";
+
+  bodyEl.innerHTML = `
+    ${blocksHtml}
+    ${warnHtml}
+    <div class="detail-kv-grid">
+      <div class="detail-kv-item"><span class="detail-kv-label">${escapeHtml(t("catalog.delete_space_logical", "模型逻辑大小"))}</span><span class="detail-kv-val">${escapeHtml(formatBytesHuman(plan.logical_size_bytes || 0))}</span></div>
+      <div class="detail-kv-item"><span class="detail-kv-label">${escapeHtml(t("catalog.delete_space_reclaimable", "预计可释放独占空间"))}</span><span class="detail-kv-val">${escapeHtml(formatBytesHuman(plan.reclaimable_bytes || 0))}</span></div>
+    </div>
+    ${modeHtml}
+    ${filesHtml}
+    ${keptHtml}
+  `;
+
+  if (confirmBtn) {
+    confirmBtn.disabled = blocked || !plan.plan_token;
+  }
+}
+
+async function fetchDeletePlan() {
+  if (!activeDeleteTarget) return;
+  const deleteFiles = Boolean($("delete-plan-files")?.checked);
+  const permEl = $("delete-plan-permanent");
+  if (permEl) {
+    permEl.disabled = !deleteFiles;
+    if (!deleteFiles) permEl.checked = false;
+  }
+  const permanent = deleteFiles && Boolean(permEl?.checked);
+
+  activeDeleteTarget.loading = true;
+  activeDeleteTarget.error = null;
+  activeDeleteTarget.plan = null;
+  renderDeletePlanBody();
+
+  try {
+    const plan = await apiJson("/api/catalog/delete-plan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        node: activeDeleteTarget.node,
+        id: activeDeleteTarget.id,
+        delete_files: deleteFiles,
+        permanent,
+      }),
+    });
+    activeDeleteTarget.plan = plan;
+  } catch (err) {
+    activeDeleteTarget.error = err?.message || String(err);
+  } finally {
+    activeDeleteTarget.loading = false;
+    renderDeletePlanBody();
+  }
+}
+
+async function openDeletePlanModal(node, id) {
+  const m = findCatalogModel(node, id);
+  const nMeta = catalogNodeMeta(node);
+  const defaultDeleteFiles = Boolean(
+    m?.can_delete_files === true || m?.source === "cached" || (Array.isArray(m?.assets) && m.assets.length > 0)
+  );
+  activeDeleteTarget = {
+    node,
+    id,
+    name: m?.name || id,
+    plan: null,
+    loading: true,
+    error: null,
+  };
+  if ($("delete-plan-subtitle")) {
+    $("delete-plan-subtitle").textContent = `${activeDeleteTarget.name} (${id}) · ${nMeta.label}`;
+  }
+  if ($("delete-plan-files")) $("delete-plan-files").checked = defaultDeleteFiles;
+  if ($("delete-plan-permanent")) {
+    $("delete-plan-permanent").checked = false;
+    $("delete-plan-permanent").disabled = !defaultDeleteFiles;
+  }
+  openModal("delete-plan-modal");
+  await fetchDeletePlan();
+}
+
+async function executeDeletePlan() {
+  if (!activeDeleteTarget?.plan || activeDeleteTarget.plan.blocked || !activeDeleteTarget.plan.plan_token) return;
+  const btn = $("btn-delete-plan-confirm");
+  const orig = btn?.textContent || "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = t("catalog.delete_executing", "正在执行...");
+  }
+  const deleteFiles = Boolean($("delete-plan-files")?.checked);
+  const permanent = deleteFiles && Boolean($("delete-plan-permanent")?.checked);
+  try {
+    const res = await apiJson("/api/catalog/delete-execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        plan_token: activeDeleteTarget.plan.plan_token,
+        node: activeDeleteTarget.node,
+        id: activeDeleteTarget.id,
+        delete_files: deleteFiles,
+        permanent,
+        confirm: true,
+      }),
+    });
+    closeModal("delete-plan-modal");
+    if (activeDetailTarget && activeDetailTarget.id === activeDeleteTarget.id && activeDetailTarget.node === activeDeleteTarget.node) {
+      closeModal("model-detail-modal");
+    }
+    const deletedCount = Array.isArray(res?.deleted_files) ? res.deleted_files.length : 0;
+    const reclaimed = formatBytesHuman(res?.reclaimed_bytes || 0);
+    showToast({
+      message: t("catalog.delete_done", { files: deletedCount, reclaimed }, `已完成移除（删除 ${deletedCount} 个文件，释放 ${reclaimed}）`),
+      type: "ok",
+    });
+    await Promise.all([refreshModels(), refreshCatalog(false), refreshV1Models()]);
+  } catch (err) {
+    showToast({ message: err?.message || String(err), type: "error" });
+    await fetchDeletePlan();
+  } finally {
+    if (btn) {
+      btn.textContent = orig;
+    }
+  }
 }
 
 const ADD_MODEL_EXAMPLES = {
@@ -1181,6 +1772,28 @@ function setAddModelNode(node) {
   }
 }
 
+function setAddModelMode(mode) {
+  addModelMode = mode === "import" ? "import" : "repo";
+  $("add-model-mode-switch")?.querySelectorAll("button[data-add-mode]").forEach((btn) => {
+    const active = btn.dataset.addMode === addModelMode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  const isImport = addModelMode === "import";
+  $("add-model-search-group")?.classList.toggle("hidden", isImport);
+  $("add-model-repo-group")?.classList.toggle("hidden", isImport);
+  $("add-model-import-group")?.classList.toggle("hidden", !isImport);
+  $("add-model-adv")?.classList.toggle("hidden", isImport);
+  $("add-model-download-wrap")?.classList.toggle("hidden", isImport);
+  const submitBtn = $("btn-add-model-submit");
+  if (submitBtn) {
+    submitBtn.textContent = isImport
+      ? t("catalog.import_submit", "原位导入")
+      : t("catalog.add_submit", "添加模型");
+  }
+  $("add-model-feedback")?.classList.add("hidden");
+}
+
 export function openAddModelModal(opts = {}) {
   const options = opts && typeof opts === "object" && !(opts instanceof Event) ? opts : {};
   const targets = renderAddModelNodeCards();
@@ -1195,8 +1808,10 @@ export function openAddModelModal(opts = {}) {
     ? options.modality
     : "image";
 
+  setAddModelMode("repo");
   if ($("add-model-search")) $("add-model-search").value = options.query || "";
   if ($("add-model-repo")) $("add-model-repo").value = "";
+  if ($("add-model-import-path")) $("add-model-import-path").value = "";
   if ($("add-model-name")) $("add-model-name").value = "";
   if ($("add-model-steps")) $("add-model-steps").value = "";
   if ($("add-model-guidance")) $("add-model-guidance").value = "";
@@ -1233,6 +1848,45 @@ function showAddModelFeedback(ok, text) {
 
 async function submitAddModel(e) {
   e.preventDefault();
+  const btn = $("btn-add-model-submit");
+  const origText = btn.textContent;
+
+  if (addModelMode === "import") {
+    const path = $("add-model-import-path")?.value.trim() || "";
+    if (!path) {
+      showAddModelFeedback(false, t("catalog.import_need_path", "请填写已存在的本地模型路径"));
+      $("add-model-import-path")?.focus();
+      return;
+    }
+    const name = $("add-model-name")?.value.trim() || "";
+    const modality = $("add-model-modality")?.value || null;
+    const payload = {
+      node: $("add-model-node").value || "mac_local",
+      path,
+      name: name || null,
+      modality,
+    };
+    btn.disabled = true;
+    btn.textContent = t("catalog.add_submitting", "正在提交...");
+    $("add-model-feedback")?.classList.add("hidden");
+    try {
+      await apiJson("/api/catalog/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      await Promise.all([refreshModels(), refreshCatalog(false), refreshV1Models()]);
+      showAddModelFeedback(true, t("catalog.import_saved", "模型已原位导入模型中心"));
+      setTimeout(() => closeAddModelModal(), 650);
+    } catch (err) {
+      showAddModelFeedback(false, err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+    return;
+  }
+
   const repo = $("add-model-repo").value.trim();
   if (!repo) {
     showAddModelFeedback(false, t("catalog.add_need_repo", "请填写模型仓库 ID 或直链 URL"));
@@ -1255,8 +1909,6 @@ async function submitAddModel(e) {
     download_now: Boolean($("add-model-download").checked),
   };
 
-  const btn = $("btn-add-model-submit");
-  const origText = btn.textContent;
   btn.disabled = true;
   btn.textContent = t("catalog.add_submitting", "正在提交...");
   $("add-model-feedback")?.classList.add("hidden");
@@ -2158,6 +2810,17 @@ export function bindModelsNodesEvents() {
   $("add-model-modal")?.addEventListener("click", (e) => {
     if (e.target.id === "add-model-modal") closeAddModelModal();
   });
+  $("add-model-mode-switch")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-add-mode]");
+    if (!btn) return;
+    setAddModelMode(btn.dataset.addMode);
+    if (btn.dataset.addMode === "import") {
+      if ($("add-model-modality")) $("add-model-modality").value = "chat";
+      $("add-model-import-path")?.focus();
+    } else {
+      $("add-model-repo")?.focus();
+    }
+  });
   $("add-model-node-grid")?.addEventListener("click", (e) => {
     const card = e.target.closest(".add-node-card");
     if (card) setAddModelNode(card.dataset.addNode);
@@ -2205,6 +2868,62 @@ export function bindModelsNodesEvents() {
     runAddModelInspect(ex.dataset.exampleRepo);
   });
   $("add-model-form")?.addEventListener("submit", submitAddModel);
+
+  // Model Detail Drawer
+  $("btn-model-detail-close")?.addEventListener("click", () => closeModal("model-detail-modal"));
+  $("model-detail-modal")?.addEventListener("click", (e) => {
+    if (e.target.id === "model-detail-modal") closeModal("model-detail-modal");
+  });
+  $("model-detail-footer")?.addEventListener("click", async (e) => {
+    const defBtn = e.target.closest("button[data-detail-default]");
+    if (defBtn) {
+      defBtn.disabled = true;
+      try {
+        await setDefaultChatModel(defBtn.dataset.detailDefault);
+      } catch (err) {
+        showToast({ message: err.message, type: "error" });
+      } finally {
+        if (defBtn.isConnected) defBtn.disabled = false;
+      }
+      return;
+    }
+    const delBtn = e.target.closest("button[data-detail-delete-id]");
+    if (delBtn) {
+      await openDeletePlanModal(delBtn.dataset.detailDeleteNode, delBtn.dataset.detailDeleteId);
+    }
+  });
+
+  // Two-Phase Safe Delete Preview Modal
+  $("btn-delete-plan-close")?.addEventListener("click", () => closeModal("delete-plan-modal"));
+  $("btn-delete-plan-cancel")?.addEventListener("click", () => closeModal("delete-plan-modal"));
+  $("delete-plan-modal")?.addEventListener("click", (e) => {
+    if (e.target.id === "delete-plan-modal") closeModal("delete-plan-modal");
+  });
+  $("delete-plan-files")?.addEventListener("change", fetchDeletePlan);
+  $("delete-plan-permanent")?.addEventListener("change", fetchDeletePlan);
+  $("btn-delete-plan-confirm")?.addEventListener("click", executeDeletePlan);
+
+  // Modality, State & Search Filters
+  $("catalog-modality-filter")?.addEventListener("change", (e) => {
+    catalogModalityFilter = e.target.value || "all";
+    renderModelsTable();
+  });
+  $("catalog-state-filter")?.addEventListener("change", (e) => {
+    catalogStateFilter = e.target.value || "all";
+    renderModelsTable();
+  });
+  $("catalog-search-input")?.addEventListener("input", (e) => {
+    catalogSearchQuery = e.target.value || "";
+    renderModelsTable();
+  });
+
+  // Close open row "More" menus when clicking outside
+  document.addEventListener("click", (e) => {
+    const inside = e.target.closest(".row-more-menu");
+    document.querySelectorAll(".row-more-menu[open]").forEach((el) => {
+      if (el !== inside) el.removeAttribute("open");
+    });
+  });
 
   const cancelCatalogJob = () => {
     if (state.activeCatalogJobId) {
@@ -2288,6 +3007,12 @@ export function bindModelsNodesEvents() {
         hooks.switchView("chat");
       } else if (act === "show-all") {
         state.catalogFilter = "all";
+        catalogModalityFilter = "all";
+        catalogStateFilter = "all";
+        catalogSearchQuery = "";
+        if ($("catalog-modality-filter")) $("catalog-modality-filter").value = "all";
+        if ($("catalog-state-filter")) $("catalog-state-filter").value = "all";
+        if ($("catalog-search-input")) $("catalog-search-input").value = "";
         $("catalog-filter-pills")?.querySelectorAll("button[data-catalog-filter]").forEach((b) => {
           const isAll = b.dataset.catalogFilter === "all";
           b.classList.toggle("active", isAll);
@@ -2297,20 +3022,43 @@ export function bindModelsNodesEvents() {
       }
       return;
     }
-    const delBtn = e.target.closest("button[data-cat-del-id]");
-    if (delBtn) {
-      delBtn.disabled = true;
+
+    const detailBtn = e.target.closest("button[data-model-detail-id]");
+    if (detailBtn) {
+      openModelDetailDrawer(detailBtn.dataset.modelDetailNode, detailBtn.dataset.modelDetailId);
+      return;
+    }
+
+    const useBtn = e.target.closest("button[data-model-use-id]");
+    if (useBtn) {
+      useModelInStudio(useBtn.dataset.modelUseId, useBtn.dataset.modelUseMod, useBtn.dataset.modelUseNode);
+      return;
+    }
+
+    const defBtn = e.target.closest("button[data-model-default]");
+    if (defBtn) {
+      defBtn.closest(".row-more-menu")?.removeAttribute("open");
+      defBtn.disabled = true;
       try {
-        await deleteCatalogItem(delBtn.dataset.catDelNode, delBtn.dataset.catDelId, delBtn.dataset.catDelSource);
+        await setDefaultChatModel(defBtn.dataset.modelDefault);
       } catch (err) {
         showToast({ message: err.message, type: "error" });
       } finally {
-        if (delBtn.isConnected) delBtn.disabled = false;
+        if (defBtn.isConnected) defBtn.disabled = false;
       }
       return;
     }
+
+    const delPlanBtn = e.target.closest("button[data-delete-plan-id]");
+    if (delPlanBtn) {
+      delPlanBtn.closest(".row-more-menu")?.removeAttribute("open");
+      await openDeletePlanModal(delPlanBtn.dataset.deletePlanNode, delPlanBtn.dataset.deletePlanId);
+      return;
+    }
+
     const btn = e.target.closest("button[data-mact]");
     if (!btn) return;
+    btn.closest(".row-more-menu")?.removeAttribute("open");
     btn.disabled = true;
     try {
       await apiJson(`/api/models/${encodeURIComponent(btn.dataset.mid)}/${encodeURIComponent(btn.dataset.mact)}`, {

@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
@@ -9,6 +10,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::catalog::{
+    RemoteDeleteOutcome, RemoteDeletePreview, RemoteDeleteTarget, RemoteNodeCacheSnapshot,
+};
 use crate::config::NodeConfig;
 use crate::jobs::JobTaskGuard;
 use crate::ledger::JobRecord;
@@ -23,6 +27,10 @@ pub struct WslCacheEntry {
     pub name: String,
     pub size_mb: f64,
     pub mtime: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,9 +40,98 @@ pub struct WslCacheReport {
     pub total_gb: f64,
     pub entries: Vec<WslCacheEntry>,
     pub pruned: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_free_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_total_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_updated: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+struct PerNodeCacheState {
+    report: Option<WslCacheReport>,
+    last_updated: Option<String>,
+    offline: bool,
+    last_error: Option<String>,
+}
+
+fn per_node_cache_store() -> &'static RwLock<HashMap<(usize, String), PerNodeCacheState>> {
+    static STORE: OnceLock<RwLock<HashMap<(usize, String), PerNodeCacheState>>> = OnceLock::new();
+    STORE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 impl WslRunner {
+    fn cache_store_key(&self, node_id: &str) -> (usize, String) {
+        (Arc::as_ptr(&self.config) as usize, node_id.to_string())
+    }
+
+    pub fn enabled_ssh_nodes(&self) -> Vec<(String, NodeConfig)> {
+        let guard = self.config.read().unwrap();
+        crate::nodes::enabled_remote_ssh_nodes(&guard)
+    }
+
+    pub fn seed_node_cache_report(
+        &self,
+        node_id: &str,
+        mut report: WslCacheReport,
+        last_updated: Option<String>,
+        offline: bool,
+        last_error: Option<String>,
+    ) {
+        if last_updated.is_some() {
+            report.last_updated = last_updated.clone();
+        }
+        report.offline = Some(offline);
+        self.store_cached_report(node_id, report.clone());
+        let key = self.cache_store_key(node_id);
+        let mut map = per_node_cache_store().write().unwrap();
+        map.insert(
+            key,
+            PerNodeCacheState {
+                report: Some(report),
+                last_updated,
+                offline,
+                last_error,
+            },
+        );
+    }
+
+    pub fn mark_node_cache_offline(&self, node_id: &str, err: String) {
+        let key = self.cache_store_key(node_id);
+        let mut map = per_node_cache_store().write().unwrap();
+        if let Some(state) = map.get_mut(&key) {
+            state.offline = true;
+            state.last_error = Some(err);
+            if let Some(ref mut rep) = state.report {
+                rep.offline = Some(true);
+            }
+        } else {
+            map.insert(
+                key,
+                PerNodeCacheState {
+                    report: None,
+                    last_updated: None,
+                    offline: true,
+                    last_error: Some(err),
+                },
+            );
+        }
+    }
+
+    pub fn cached_report_for_node(&self, node_id: &str) -> Option<RemoteNodeCacheSnapshot> {
+        let key = self.cache_store_key(node_id);
+        let map = per_node_cache_store().read().unwrap();
+        map.get(&key).map(|s| RemoteNodeCacheSnapshot {
+            report: s.report.clone(),
+            last_updated: s.last_updated.clone(),
+            offline: s.offline,
+            last_error: s.last_error.clone(),
+        })
+    }
+
     pub async fn inspect_cache(&self, prune: bool) -> Result<WslCacheReport> {
         self.inspect_cache_for_node(None, prune).await
     }
@@ -114,50 +211,79 @@ if do_prune:
         pruned.append(e["name"])
         entries.remove(e)
 entries.sort(key=lambda e: e["size_bytes"], reverse=True)
+disk_free_gb = None
+disk_total_gb = None
+try:
+    probe_dir = root if root.exists() else Path.home()
+    du = shutil.disk_usage(probe_dir)
+    disk_free_gb = round(du.free / (1024**3), 2)
+    disk_total_gb = round(du.total / (1024**3), 2)
+except OSError:
+    pass
 print(json.dumps(dict(
     cache_dir=str(root),
     max_gb=max_gb,
     total_gb=round(total / (1024**3), 2),
-    entries=[dict(name=e["name"], size_mb=round(e["size_bytes"] / (1024**2), 1), mtime=e["mtime"]) for e in entries],
+    disk_free_gb=disk_free_gb,
+    disk_total_gb=disk_total_gb,
+    entries=[dict(name=e["name"], path=e["path"], size_bytes=e["size_bytes"], size_mb=round(e["size_bytes"] / (1024**2), 1), mtime=e["mtime"]) for e in entries],
     pruned=pruned,
 )))
 '"#;
-        let mut child = ssh_command(&host, 8, py)
+        let child_res = ssh_command(&host, 8, py)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
-            .context("ssh cache inspection failed")?;
+            .spawn();
+        let mut child = match child_res {
+            Ok(c) => c,
+            Err(err) => {
+                let msg = format!("ssh cache inspection failed: {err}");
+                self.mark_node_cache_offline(&resolved_id, msg.clone());
+                return Err(anyhow!(msg));
+            }
+        };
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&stdin_payload).await?;
-            stdin.shutdown().await?;
+            if let Err(err) = stdin.write_all(&stdin_payload).await {
+                let msg = format!("ssh cache inspection stdin write failed: {err}");
+                self.mark_node_cache_offline(&resolved_id, msg.clone());
+                return Err(anyhow!(msg));
+            }
+            let _ = stdin.shutdown().await;
         }
-        let out = child
-            .wait_with_output()
-            .await
-            .context("ssh cache inspection wait failed")?;
+        let out = match child.wait_with_output().await {
+            Ok(o) => o,
+            Err(err) => {
+                let msg = format!("ssh cache inspection wait failed: {err}");
+                self.mark_node_cache_offline(&resolved_id, msg.clone());
+                return Err(anyhow!(msg));
+            }
+        };
         if !out.status.success() {
-            return Err(anyhow!(
+            let msg = format!(
                 "remote cache inspection failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            self.mark_node_cache_offline(&resolved_id, msg.clone());
+            return Err(anyhow!(msg));
         }
-        let report: WslCacheReport = serde_json::from_slice(&out.stdout)
+        let mut report: WslCacheReport = serde_json::from_slice(&out.stdout)
             .context("failed to parse remote cache report JSON")?;
-        self.store_cached_report(&resolved_id, report.clone());
+        let now = Utc::now().to_rfc3339();
+        report.last_updated = Some(now.clone());
+        report.offline = Some(false);
+        self.seed_node_cache_report(&resolved_id, report.clone(), Some(now), false, None);
         Ok(report)
     }
 
-    /// Safely delete a single validated model directory strictly anchored inside remote `model_cache_dir`.
-    pub async fn delete_cached_model(&self, model_id: &str) -> Result<bool> {
-        self.delete_cached_model_for_node(None, model_id).await
-    }
-
-    pub async fn delete_cached_model_for_node(
+    /// Preview remote cached directories matched strictly under authorized `model_cache_dir`.
+    /// Pure read-only disk inspection over SSH; returns error if node is offline/unreachable.
+    pub async fn plan_remote_delete_for_node(
         &self,
-        node_id: Option<&str>,
+        node_id: &str,
         model_id: &str,
-    ) -> Result<bool> {
+        permanent: bool,
+    ) -> Result<RemoteDeletePreview> {
         let trimmed = model_id.trim();
         if trimmed.is_empty()
             || trimmed.contains("..")
@@ -165,21 +291,23 @@ print(json.dumps(dict(
             || trimmed.starts_with('/')
             || trimmed.starts_with('\\')
         {
-            return Err(anyhow!("invalid WSL model id '{model_id}'"));
+            return Err(anyhow!("invalid remote model id '{model_id}'"));
         }
-        let (resolved_id, cfg, host) = self.require_cfg_for(node_id)?;
+        let (resolved_id, cfg, host) = self.require_cfg_for(Some(node_id))?;
         let cache_dir = cfg
             .model_cache_dir
             .clone()
             .unwrap_or_else(|| "~/.cache/mira/models".to_string());
+        let cache_dir = crate::nodes::validate_remote_path_or_bin("model_cache_dir", &cache_dir)?;
         let payload = serde_json::json!({
             "cache_dir": cache_dir,
             "target": trimmed,
+            "permanent": permanent,
         })
         .to_string();
 
         let py = r#"python3 -c '
-import json, os, shutil, sys
+import json, os, sys
 from pathlib import Path
 
 req = json.loads(sys.stdin.read())
@@ -207,7 +335,9 @@ elif "/" in raw:
         candidates.append(ms_models / f"{parts[0]}--{parts[1]}")
         candidates.append(hub / f"models--{parts[0]}--{parts[1]}")
 
-deleted = False
+matched = []
+seen = set()
+total_bytes = 0
 for c in candidates:
     if not c.exists():
         continue
@@ -216,12 +346,251 @@ for c in candidates:
         resolved.relative_to(root)
     except ValueError:
         continue
-    if resolved == root or resolved == hub or resolved == ms_models:
+    if resolved == root or resolved == hub or resolved == ms_models or resolved.name == ".mira-trash":
         continue
-    shutil.rmtree(resolved, ignore_errors=False)
-    deleted = True
+    key = str(resolved)
+    if key in seen:
+        continue
+    seen.add(key)
+    size = 0
+    latest = int(resolved.stat().st_mtime)
+    if resolved.is_dir():
+        inodes = set()
+        for p in resolved.rglob("*"):
+            try:
+                if p.is_file() and not p.is_symlink():
+                    st = p.stat()
+                    ik = (st.st_dev, st.st_ino)
+                    if ik not in inodes:
+                        inodes.add(ik)
+                        size += st.st_size
+                    latest = max(latest, int(st.st_mtime))
+            except OSError:
+                pass
+    elif resolved.is_file():
+        size = resolved.stat().st_size
+    total_bytes += size
+    matched.append(dict(
+        path=str(c),
+        canonical_path=key,
+        size_bytes=size,
+        mtime=latest,
+        is_symlink=c.is_symlink(),
+    ))
 
-print(json.dumps({"deleted": deleted}))
+print(json.dumps(dict(
+    cache_dir=str(root),
+    targets=matched,
+    total_bytes=total_bytes,
+)))
+'"#;
+
+        let mut child = ssh_command(&host, 8, py)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("remote SSH node '{resolved_id}' unreachable"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+        let out = child
+            .wait_with_output()
+            .await
+            .with_context(|| format!("ssh delete preview failed on '{resolved_id}'"))?;
+        if !out.status.success() {
+            let msg = format!(
+                "remote delete preview failed on '{resolved_id}': {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            self.mark_node_cache_offline(&resolved_id, msg.clone());
+            return Err(anyhow!(msg));
+        }
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .context("invalid JSON response from remote delete preview")?;
+        let targets = parsed
+            .get("targets")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        Some(RemoteDeleteTarget {
+                            path: item.get("path")?.as_str()?.to_string(),
+                            canonical_path: item.get("canonical_path")?.as_str()?.to_string(),
+                            size_bytes: item
+                                .get("size_bytes")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                            mtime: item.get("mtime").and_then(|v| v.as_i64()).unwrap_or(0),
+                            is_symlink: item
+                                .get("is_symlink")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let total_bytes = parsed
+            .get("total_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_dir_resolved = parsed
+            .get("cache_dir")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&cache_dir)
+            .to_string();
+        Ok(RemoteDeletePreview {
+            node: resolved_id,
+            cache_dir: cache_dir_resolved,
+            targets,
+            total_bytes,
+            recoverable: !permanent,
+        })
+    }
+
+    /// Safely delete a single validated model directory strictly anchored inside remote `model_cache_dir`.
+    pub async fn delete_cached_model(&self, model_id: &str) -> Result<bool> {
+        self.delete_cached_model_for_node(None, model_id).await
+    }
+
+    pub async fn delete_cached_model_for_node(
+        &self,
+        node_id: Option<&str>,
+        model_id: &str,
+    ) -> Result<bool> {
+        let outcome = self
+            .delete_cached_model_for_node_with_mode(node_id, model_id, true)
+            .await?;
+        Ok(!outcome.deleted_files.is_empty())
+    }
+
+    /// Safely delete or quarantine-move a single validated model directory strictly anchored
+    /// inside remote `model_cache_dir`. When `permanent == false`, moves matched directories
+    /// into `<cache_dir>/.mira-trash/<ts>-<shortid>/` so recovery remains possible.
+    pub async fn delete_cached_model_for_node_with_mode(
+        &self,
+        node_id: Option<&str>,
+        model_id: &str,
+        permanent: bool,
+    ) -> Result<RemoteDeleteOutcome> {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty()
+            || trimmed.contains("..")
+            || trimmed.contains('\0')
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+        {
+            return Err(anyhow!("invalid WSL model id '{model_id}'"));
+        }
+        let (resolved_id, cfg, host) = self.require_cfg_for(node_id)?;
+        let cache_dir = cfg
+            .model_cache_dir
+            .clone()
+            .unwrap_or_else(|| "~/.cache/mira/models".to_string());
+        let cache_dir = crate::nodes::validate_remote_path_or_bin("model_cache_dir", &cache_dir)?;
+        let trash_tag = format!(
+            "{}-{}",
+            Utc::now().format("%Y%m%d-%H%M%S"),
+            &Uuid::new_v4().to_string()[..8]
+        );
+        let payload = serde_json::json!({
+            "cache_dir": cache_dir,
+            "target": trimmed,
+            "permanent": permanent,
+            "trash_tag": trash_tag,
+        })
+        .to_string();
+
+        let py = r#"python3 -c '
+import json, os, shutil, sys
+from pathlib import Path
+
+req = json.loads(sys.stdin.read())
+root = Path(os.path.expanduser(req["cache_dir"])).resolve()
+raw = req["target"].strip()
+permanent = bool(req.get("permanent", True))
+trash_tag = req.get("trash_tag") or "quarantine"
+if not raw or ".." in raw or "\x00" in raw or raw.startswith("/"):
+    raise SystemExit("invalid target")
+
+candidates = []
+hub = root / "hf" / "hub"
+ms_models = root / "modelscope" / "models"
+
+if raw.startswith("models--"):
+    candidates.append(hub / raw)
+elif raw.startswith("modelscope/"):
+    rel = raw[len("modelscope/"):]
+    parts = [p for p in rel.split("/") if p]
+    if len(parts) == 2:
+        candidates.append(ms_models / parts[0] / parts[1])
+        candidates.append(ms_models / f"{parts[0]}--{parts[1]}")
+elif "/" in raw:
+    parts = [p for p in raw.split("/") if p]
+    if len(parts) == 2:
+        candidates.append(ms_models / parts[0] / parts[1])
+        candidates.append(ms_models / f"{parts[0]}--{parts[1]}")
+        candidates.append(hub / f"models--{parts[0]}--{parts[1]}")
+
+deleted_files = []
+reclaimed_bytes = 0
+trash_dir_used = None
+seen = set()
+
+for c in candidates:
+    if not c.exists():
+        continue
+    resolved = c.resolve()
+    try:
+        rel_path = resolved.relative_to(root)
+    except ValueError:
+        continue
+    if resolved == root or resolved == hub or resolved == ms_models or resolved.name == ".mira-trash":
+        continue
+    key = str(resolved)
+    if key in seen:
+        continue
+    seen.add(key)
+
+    size = 0
+    if resolved.is_dir():
+        inodes = set()
+        for p in resolved.rglob("*"):
+            try:
+                if p.is_file() and not p.is_symlink():
+                    st = p.stat()
+                    ik = (st.st_dev, st.st_ino)
+                    if ik not in inodes:
+                        inodes.add(ik)
+                        size += st.st_size
+            except OSError:
+                pass
+    elif resolved.is_file():
+        size = resolved.stat().st_size
+
+    if permanent:
+        if c.is_symlink():
+            c.unlink()
+        else:
+            shutil.rmtree(resolved, ignore_errors=False)
+    else:
+        trash_root = root / ".mira-trash" / trash_tag
+        dest = trash_root / rel_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(resolved), str(dest))
+        trash_dir_used = str(trash_root)
+
+    deleted_files.append(key)
+    reclaimed_bytes += size
+
+print(json.dumps({
+    "deleted": len(deleted_files) > 0,
+    "deleted_files": deleted_files,
+    "reclaimed_bytes": reclaimed_bytes,
+    "trash_dir": trash_dir_used,
+}))
 '"#;
 
         let mut child = ssh_command(&host, 8, py)
@@ -239,21 +608,40 @@ print(json.dumps({"deleted": deleted}))
             .await
             .context("ssh cache deletion failed")?;
         if !out.status.success() {
-            return Err(anyhow!(
+            let msg = format!(
                 "remote cache deletion failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            ));
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            self.mark_node_cache_offline(&resolved_id, msg.clone());
+            return Err(anyhow!(msg));
         }
         let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)
             .context("invalid JSON response from remote cache deletion")?;
-        let deleted = parsed
-            .get("deleted")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if deleted {
+        let deleted_files: Vec<String> = parsed
+            .get("deleted_files")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let reclaimed_bytes = parsed
+            .get("reclaimed_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let trash_dir = parsed
+            .get("trash_dir")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        if !deleted_files.is_empty() {
             let _ = self.inspect_cache_for_node(Some(&resolved_id), false).await;
         }
-        Ok(deleted)
+        Ok(RemoteDeleteOutcome {
+            deleted_files,
+            reclaimed_bytes,
+            trash_dir,
+        })
     }
 
     /// Spawn a tracked background model download job on a remote SSH node (ModelScope-first, HF fallback).
