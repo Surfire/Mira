@@ -2,6 +2,7 @@ mod cache;
 mod runner;
 mod ssh;
 
+pub(crate) use cache::WSL_MIN_FREE_DISK_GB;
 pub use cache::{WslCacheEntry, WslCacheReport};
 pub(crate) use runner::resolve_wsl_image_defaults;
 pub use runner::{
@@ -202,6 +203,48 @@ mod tests {
             lock_b.try_lock().is_ok(),
             "different remote_ssh node must acquire its own lock concurrently"
         );
+
+        let guard = runner.begin_cache_prune("wsl_cuda", None).unwrap();
+        assert!(runner.begin_cache_prune("rtx_lab", None).is_ok());
+        assert!(runner.begin_cache_prune("wsl_cuda", None).is_err());
+        let _transfer = runner.jobs.create_job(
+            "dl".into(),
+            "download".into(),
+            "wsl_cuda".into(),
+            "hf:test/model".into(),
+        );
+        let wait = runner.wait_for_cache_maintenance("wsl_cuda");
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        drop(guard);
+        wait.await;
+        assert!(runner.begin_cache_prune("wsl_cuda", None).is_err());
+        assert!(runner.begin_cache_prune("wsl_cuda", Some("dl")).is_ok());
+        let _task = runner.jobs.create_job(
+            "img".into(),
+            "image".into(),
+            "wsl_cuda".into(),
+            "test/other".into(),
+        );
+        assert!(runner.begin_cache_prune("wsl_cuda", Some("dl")).is_err());
+        runner.jobs.finish_job("img", "succeeded", vec![], None);
+        assert!(runner.jobs.cancel_job("dl"));
+        assert!(runner.begin_cache_prune("wsl_cuda", Some("dl")).is_err());
+        runner
+            .jobs
+            .finish_job_with_cleanup("dl", "cancelled", vec![], None, false);
+        assert!(runner.begin_cache_prune("wsl_cuda", None).is_err());
+        assert!(runner.begin_cache_prune("rtx_lab", None).is_ok());
+
+        // If the original node goes away, a prune must not follow the WSL
+        // alias to the other host. Hold its lock to keep this test offline.
+        runner.config.write().unwrap().nodes.remove("wsl_cuda");
+        let _other = runner.begin_cache_prune("rtx_lab", None).unwrap();
+        let err = runner
+            .inspect_cache_for_node(Some("wsl_cuda"), true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("fallback node"));
 
         let _ = fs::remove_dir_all(&dir);
     }

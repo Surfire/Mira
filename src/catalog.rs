@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,8 +11,6 @@ use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::arbiter::{Arbiter, ResidencyState};
@@ -24,7 +21,7 @@ pub use crate::downloader::{
     DownloadPreviewResponse,
 };
 use crate::jobs::{JobRegistry, is_active_status};
-use crate::ledger::{JobRecord, Ledger};
+use crate::ledger::Ledger;
 pub use crate::model_assets::ImportInspection;
 use crate::wsl::{WslCacheReport, WslRunner};
 
@@ -66,17 +63,15 @@ pub struct RemoteDeleteTarget {
     pub path: String,
     pub canonical_path: String,
     pub size_bytes: u64,
-    pub mtime: i64,
     pub is_symlink: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteDeletePreview {
-    pub node: String,
+    pub snapshot: String,
     pub cache_dir: String,
     pub targets: Vec<RemoteDeleteTarget>,
     pub total_bytes: u64,
-    pub recoverable: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -222,14 +217,6 @@ pub struct CatalogAddRequest {
     pub model_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct CatalogDeleteRequest {
-    pub node: String,
-    pub id: String,
-    #[serde(default)]
-    pub delete_files: bool,
-}
-
 fn default_mac_local_node() -> String {
     "mac_local".to_string()
 }
@@ -268,6 +255,8 @@ pub struct CatalogDeleteFileEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogDeletePlanResponse {
+    #[serde(skip)]
+    remote_snapshot: Option<String>,
     pub ok: bool,
     pub plan_token: String,
     pub node: String,
@@ -527,6 +516,25 @@ fn canonical_custom_id(repo_or_url: &str) -> String {
     }
 }
 
+pub(crate) fn validate_generation_defaults(
+    steps: Option<u32>,
+    guidance: Option<f32>,
+) -> Result<()> {
+    if let Some(steps) = steps
+        && !(1..=200).contains(&steps)
+    {
+        return Err(anyhow!("default_steps must be between 1 and 200"));
+    }
+    if let Some(guidance) = guidance
+        && (!guidance.is_finite() || !(0.0..=30.0).contains(&guidance))
+    {
+        return Err(anyhow!(
+            "default_guidance must be finite and between 0.0 and 30.0"
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_add_request(req: &CatalogAddRequest) -> Result<CustomModelEntry> {
     validate_add_request_with_config(req, None)
 }
@@ -541,18 +549,7 @@ pub fn validate_add_request_with_config(
     };
     let modality = normalize_catalog_modality(&req.modality)?.to_string();
 
-    if let Some(steps) = req.default_steps
-        && !(1..=200).contains(&steps)
-    {
-        return Err(anyhow!("default_steps must be between 1 and 200"));
-    }
-    if let Some(guidance) = req.default_guidance
-        && (!guidance.is_finite() || !(0.0..=30.0).contains(&guidance))
-    {
-        return Err(anyhow!(
-            "default_guidance must be finite and between 0.0 and 30.0"
-        ));
-    }
+    validate_generation_defaults(req.default_steps, req.default_guidance)?;
 
     let is_provider_node = node == "external"
         || cfg
@@ -685,7 +682,32 @@ pub fn validate_add_request_with_config(
     })
 }
 
+#[derive(Debug)]
+pub(crate) struct ModelBusy;
+
+impl std::fmt::Display for ModelBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This model has a pending download, deletion or unconfirmed transfer. Check the operation before retrying.")
+    }
+}
+
+impl std::error::Error for ModelBusy {}
+
+type ModelOperations = Arc<parking_lot::Mutex<HashSet<(String, String)>>>;
+
+pub(crate) struct ModelOperation {
+    operations: ModelOperations,
+    key: (String, String),
+}
+
+impl Drop for ModelOperation {
+    fn drop(&mut self) {
+        self.operations.lock().remove(&self.key);
+    }
+}
+
 pub struct CatalogStore {
+    operations: ModelOperations,
     path: PathBuf,
     mac_mlx_cache_dir: PathBuf,
     lock: Mutex<()>,
@@ -695,11 +717,39 @@ pub struct CatalogStore {
 impl CatalogStore {
     pub fn new(path: PathBuf, mac_mlx_cache_dir: PathBuf) -> Arc<Self> {
         Arc::new(Self {
+            operations: Default::default(),
             path,
             mac_mlx_cache_dir,
             lock: Mutex::new(()),
             colab_overview_cache: Mutex::new(None),
         })
+    }
+
+    // Cover download preflight until the live job takes over, and deletion
+    // through the actual file operation. Never hold the set lock across I/O.
+    pub(crate) fn reserve_model(
+        &self,
+        jobs: &JobRegistry,
+        node: &str,
+        id: &str,
+    ) -> Result<ModelOperation, ModelBusy> {
+        let key = (node.to_owned(), model_repo_key(id));
+        if !self.operations.lock().insert(key.clone()) {
+            return Err(ModelBusy);
+        }
+        let operation = ModelOperation {
+            operations: Arc::clone(&self.operations),
+            key,
+        };
+        if jobs.list_summaries().iter().any(|job| {
+            job.modality == "download"
+                && job.node == node
+                && blocks_model_change(job)
+                && model_repo_key(&job.model) == operation.key.1
+        }) {
+            return Err(ModelBusy);
+        }
+        Ok(operation)
     }
 
     pub fn cached_colab_overview(&self, base_url: &str) -> Option<serde_json::Value> {
@@ -808,10 +858,6 @@ impl CatalogStore {
             self.write_unlocked(&models)?;
         }
         Ok(removed)
-    }
-
-    pub fn delete_mac_mlx_files(&self, id: &str) -> Result<bool> {
-        delete_mac_mlx_cached_model(&self.mac_mlx_cache_dir, id)
     }
 }
 
@@ -1015,68 +1061,6 @@ pub fn scan_mac_mlx_cache(cache_root: &Path) -> Vec<CatalogModel> {
 
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
-}
-
-/// Strictly delete ONLY a validated model directory anchored inside `cache_root` (`~/.cache/mira/mac-mlx`).
-/// Uses canonicalized path checks so symlink or `..` traversal outside the cache root is impossible.
-pub fn delete_mac_mlx_cached_model(cache_root: &Path, id: &str) -> Result<bool> {
-    let clean = validate_catalog_item_id(id)?;
-    if !cache_root.is_dir() {
-        return Ok(false);
-    }
-    let canonical_root = fs::canonicalize(cache_root)
-        .with_context(|| format!("failed to canonicalize {}", cache_root.display()))?;
-    let ms_models = cache_root.join("modelscope").join("models");
-    let hf_hub = cache_root.join("hf").join("hub");
-    let canonical_ms = fs::canonicalize(&ms_models).ok();
-    let canonical_hf = fs::canonicalize(&hf_hub).ok();
-
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if clean.starts_with("models--") {
-        candidates.push(hf_hub.join(&clean));
-    } else if let Some(repo) = normalize_cache_key_to_repo(&clean) {
-        let parts: Vec<&str> = repo.split('/').collect();
-        if parts.len() == 2
-            && !parts[0].is_empty()
-            && !parts[1].is_empty()
-            && !parts[0].contains("..")
-            && !parts[1].contains("..")
-        {
-            candidates.push(ms_models.join(parts[0]).join(parts[1]));
-            candidates.push(ms_models.join(format!("{}--{}", parts[0], parts[1])));
-            candidates.push(hf_hub.join(format!("models--{}--{}", parts[0], parts[1])));
-        }
-    }
-
-    let mut deleted = false;
-    for cand in candidates {
-        if !cand.exists() {
-            continue;
-        }
-        // Reject symlinks pointing outside the cache root by canonicalizing first.
-        let resolved = fs::canonicalize(&cand)
-            .with_context(|| format!("failed to resolve candidate {}", cand.display()))?;
-        if !resolved.starts_with(&canonical_root) || resolved == canonical_root {
-            return Err(anyhow!(
-                "refusing to delete path outside Mac MLX cache root"
-            ));
-        }
-        if canonical_ms.as_deref() == Some(resolved.as_path())
-            || canonical_hf.as_deref() == Some(resolved.as_path())
-        {
-            return Err(anyhow!("refusing to delete top-level cache container"));
-        }
-        // Remove the symlink itself if cand is a symlink, otherwise remove directory recursively.
-        let meta = fs::symlink_metadata(&cand)?;
-        if meta.file_type().is_symlink() {
-            fs::remove_file(&cand)?;
-        } else {
-            fs::remove_dir_all(&resolved)?;
-        }
-        deleted = true;
-    }
-
-    Ok(deleted)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1686,22 +1670,35 @@ pub fn disk_usage_for_path(path: &Path) -> Option<(f64, f64)> {
 }
 
 fn find_mac_mlx_cache_target(cache_root: &Path, id: &str) -> Option<PathBuf> {
-    let clean = validate_catalog_item_id(id).ok()?;
-    let ms_models = cache_root.join("modelscope").join("models");
-    let hf_hub = cache_root.join("hf").join("hub");
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if clean.starts_with("models--") {
-        candidates.push(hf_hub.join(&clean));
-    } else if let Some(repo) = normalize_cache_key_to_repo(&clean) {
-        let parts: Vec<&str> = repo.split('/').collect();
-        if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
-            candidates.push(ms_models.join(parts[0]).join(parts[1]));
-            candidates.push(hf_hub.join(format!("models--{}--{}", parts[0], parts[1])));
-        }
+    let repo = normalize_cache_key_to_repo(id)?;
+    validate_repo_or_url(&repo).ok()?;
+    let ms_models = cache_root.join("modelscope/models");
+    let hf_hub = cache_root.join("hf/hub");
+    let flat = repo.replace('/', "--");
+    if id.starts_with("models--") {
+        let path = hf_hub.join(id);
+        return fs::symlink_metadata(&path).ok().map(|_| path);
     }
-    candidates
-        .into_iter()
-        .find(|c| c.exists() || fs::symlink_metadata(c).is_ok())
+    [
+        ms_models.join(&repo),
+        ms_models.join(&flat),
+        hf_hub.join(format!("models--{flat}")),
+    ]
+    .into_iter()
+    .find(|c| fs::symlink_metadata(c).is_ok())
+}
+
+fn model_repo_key(model: &str) -> String {
+    let clean = canonical_custom_id(model);
+    normalize_cache_key_to_repo(&clean).unwrap_or(clean)
+}
+
+fn delete_job_matches(job_model: &str, id: &str) -> bool {
+    job_model == id || model_repo_key(job_model) == model_repo_key(id)
+}
+
+fn blocks_model_change(job: &crate::jobs::ActiveJobSummary) -> bool {
+    is_active_status(&job.status) || job.cleanup_state.as_deref() == Some("pending_confirm")
 }
 
 fn build_mac_delete_context(
@@ -1709,6 +1706,7 @@ fn build_mac_delete_context(
     arbiter: &Arbiter,
     jobs: &JobRegistry,
     cfg: &MiraConfig,
+    id: &str,
     extra_managed_path: Option<&str>,
     loaded_models: HashSet<String>,
 ) -> crate::model_assets::MacDeleteContext {
@@ -1726,8 +1724,10 @@ fn build_mac_delete_context(
     let active_job_models: HashSet<String> = jobs
         .list_summaries()
         .into_iter()
-        .filter(|j| is_active_status(&j.status) && j.node == "mac_local")
-        .map(|j| j.model)
+        .filter(|j| {
+            blocks_model_change(j) && j.node == "mac_local" && delete_job_matches(&j.model, id)
+        })
+        .map(|_| id.to_string())
         .collect();
     crate::model_assets::MacDeleteContext {
         authorized_roots: arbiter.authorized_roots(&extra_roots),
@@ -1783,9 +1783,6 @@ pub async fn build_unified_catalog_with_context(
         .filter_map(|r| fs::canonicalize(&r).ok())
         .collect();
 
-    let active_jobs = jobs.map(|j| j.list_summaries()).unwrap_or_default();
-    let active_jobs_mac = active_jobs.clone();
-
     let mac_fut = async move {
         let splash_snaps = arbiter.model_snapshots(false).await;
         tokio::task::spawn_blocking(move || {
@@ -1816,9 +1813,6 @@ pub async fn build_unified_catalog_with_context(
                 });
 
                 let mmproj_shared = snap.mmproj_shared || snap.vision_status == "shared_mmproj";
-                let has_active_job = active_jobs_mac.iter().any(|j| {
-                    is_active_status(&j.status) && j.node == "mac_local" && j.model == snap.model_id
-                });
                 let model_path = Path::new(&snap.model_dir);
                 let in_roots = {
                     let check_path = match fs::symlink_metadata(model_path) {
@@ -1841,8 +1835,6 @@ pub async fn build_unified_catalog_with_context(
                     Some("Pinned model: unpin before deleting".to_string())
                 } else if snap.inflight > 0 {
                     Some("Model has active in-flight requests".to_string())
-                } else if has_active_job {
-                    Some("Model has an active job running".to_string())
                 } else if snap.state == ResidencyState::Loaded {
                     Some("Model is loaded in memory: release before deleting files".to_string())
                 } else if !in_roots {
@@ -2320,23 +2312,28 @@ pub async fn build_unified_catalog_with_context(
         }
     }
 
-    // Reflect active download/generation jobs accurately in install_state & delete blockers
+    // Read the job state after collecting models, once for all nodes.
+    let active_jobs = jobs.map(|j| j.list_summaries()).unwrap_or_default();
     for job in &active_jobs {
-        if !is_active_status(&job.status) {
+        if !blocks_model_change(job) {
             continue;
         }
         for m in &mut models {
-            let matches_model = m.node == job.node
-                && (m.id == job.model
-                    || m.repo_or_url == job.model
-                    || normalize_cache_key_to_repo(&job.model).as_deref() == Some(m.id.as_str()));
-            if matches_model {
-                if job.modality == "download" {
-                    m.install_state = Some("downloading".to_string());
-                }
+            if m.node == job.node
+                && (m.repo_or_url == job.model || delete_job_matches(&job.model, &m.id))
+            {
+                m.deletable = false;
                 m.can_delete_files = Some(false);
-                m.delete_block_reason =
-                    Some(format!("Active job '{}' is currently running", job.id));
+                if is_active_status(&job.status) {
+                    if job.modality == "download" {
+                        m.install_state = Some("downloading".to_string());
+                    }
+                    m.delete_block_reason =
+                        Some(format!("Active job '{}' is currently running", job.id));
+                } else {
+                    m.delete_block_reason =
+                        Some(format!("Cleanup for job '{}' is unconfirmed", job.id));
+                }
             }
         }
     }
@@ -2635,40 +2632,19 @@ pub fn import_local_model(
     Ok((model, inspection))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_delete_plan_token(
-    node: &str,
-    id: &str,
-    delete_files: bool,
-    permanent: bool,
-    blocked: bool,
-    block_reasons: &[String],
-    files_to_delete: &[(CatalogDeleteFileEntry, i128)],
-    shared_kept_files: &[CatalogDeleteFileEntry],
-    reclaimable_bytes: u64,
-) -> String {
+fn compute_delete_plan_token(plan: &CatalogDeletePlanResponse) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!(
-        "v1|node={node}|id={id}|df={delete_files}|perm={permanent}|blk={blocked}|reclaim={reclaimable_bytes}\n"
+        "v1|node={}|id={}|df={}|perm={}|blk={}|reclaim={}\n",
+        plan.node, plan.id, plan.delete_files, plan.permanent, plan.blocked, plan.reclaimable_bytes,
     ));
-    let mut sorted_reasons = block_reasons.to_vec();
+    let mut sorted_reasons = plan.block_reasons.clone();
     sorted_reasons.sort();
     for r in &sorted_reasons {
         hasher.update(format!("R:{r}\n"));
     }
-    for (f, mtime) in files_to_delete {
-        hasher.update(format!(
-            "D:{}|{}|{}|{}|{}\n",
-            f.path, f.canonical_path, f.size_bytes, mtime, f.is_symlink
-        ));
-    }
-    for f in shared_kept_files {
-        hasher.update(format!(
-            "K:{}|{}|{}\n",
-            f.canonical_path,
-            f.size_bytes,
-            f.shared_by.join(",")
-        ));
+    if let Some(snapshot) = &plan.remote_snapshot {
+        hasher.update(snapshot.as_bytes());
     }
     let digest = hasher.finalize();
     let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
@@ -2692,28 +2668,17 @@ pub async fn build_catalog_delete_plan(
         .map_err(|e| CatalogDeleteError::BadRequest(e.to_string()))?;
 
     let mut block_reasons: Vec<String> = Vec::new();
-    let mut files_to_delete_timed: Vec<(CatalogDeleteFileEntry, i128)> = Vec::new();
+    let mut files_to_delete = Vec::new();
+    let mut remote_snapshot = None;
     let shared_kept_files: Vec<CatalogDeleteFileEntry> = Vec::new();
     let mut logical_size_bytes: u64 = 0;
     let mut reclaimable_bytes: u64 = 0;
     let mut recoverable = !req.permanent;
     let mut warning: Option<String> = None;
 
-    // Check active jobs referencing this model on this node
-    for job in jobs.list_summaries() {
-        if is_active_status(&job.status)
-            && job.node == node
-            && (job.model == id
-                || normalize_cache_key_to_repo(&job.model).as_deref() == Some(id.as_str()))
-        {
-            block_reasons.push(format!(
-                "Active job '{}' is currently using this model",
-                job.id
-            ));
-        }
-    }
-
-    let custom_entries = store.list_custom().unwrap_or_default();
+    let custom_entries = store
+        .list_custom()
+        .map_err(|e| CatalogDeleteError::IoOrRemote(format!("failed to read models.json: {e}")))?;
     let custom_match = custom_entries.iter().find(|e| {
         e.node == node
             && (e.id == id
@@ -2736,36 +2701,7 @@ pub async fn build_catalog_delete_plan(
                 .push("External provider: unregister only (set delete_files=false)".to_string());
             recoverable = false;
         }
-        let plan_token = compute_delete_plan_token(
-            &node,
-            &id,
-            req.delete_files,
-            req.permanent,
-            !block_reasons.is_empty(),
-            &block_reasons,
-            &files_to_delete_timed,
-            &shared_kept_files,
-            0,
-        );
-        return Ok(CatalogDeletePlanResponse {
-            ok: true,
-            plan_token,
-            node,
-            id,
-            delete_files: req.delete_files,
-            permanent: req.permanent,
-            blocked: !block_reasons.is_empty(),
-            block_reasons,
-            files_to_delete: Vec::new(),
-            shared_kept_files,
-            logical_size_bytes: 0,
-            reclaimable_bytes: 0,
-            recoverable,
-            warning,
-        });
-    }
-
-    if node == "colab" || resolved_kind == Some(crate::nodes::KIND_COLAB_GATE) {
+    } else if node == "colab" || resolved_kind == Some(crate::nodes::KIND_COLAB_GATE) {
         if req.delete_files {
             block_reasons.push(
                 "Colab Drive weights cannot be deleted from Mira; unregister custom entry only (set delete_files=false)".to_string(),
@@ -2777,37 +2713,8 @@ pub async fn build_catalog_delete_plan(
                     .to_string(),
             );
         }
-        let plan_token = compute_delete_plan_token(
-            &node,
-            &id,
-            req.delete_files,
-            req.permanent,
-            !block_reasons.is_empty(),
-            &block_reasons,
-            &files_to_delete_timed,
-            &shared_kept_files,
-            0,
-        );
-        return Ok(CatalogDeletePlanResponse {
-            ok: true,
-            plan_token,
-            node,
-            id,
-            delete_files: req.delete_files,
-            permanent: req.permanent,
-            blocked: !block_reasons.is_empty(),
-            block_reasons,
-            files_to_delete: Vec::new(),
-            shared_kept_files,
-            logical_size_bytes: 0,
-            reclaimable_bytes: 0,
-            recoverable,
-            warning,
-        });
-    }
-
-    if node == "mac_local" {
-        let splash_snaps = arbiter.model_snapshots_async(false).await;
+    } else if node == "mac_local" {
+        let splash_snaps = arbiter.model_snapshots_async(req.delete_files).await;
         let (specs_map, _) = arbiter.current_specs();
         let loaded_models: HashSet<String> = splash_snaps
             .iter()
@@ -2820,8 +2727,15 @@ pub async fn build_catalog_delete_plan(
             let extra_target: Option<PathBuf> = extra_managed
                 .map(PathBuf::from)
                 .or_else(|| find_mac_mlx_cache_target(store.mac_mlx_cache_dir(), &id));
-            let ctx =
-                build_mac_delete_context(store, arbiter, jobs, cfg, extra_managed, loaded_models);
+            let ctx = build_mac_delete_context(
+                store,
+                arbiter,
+                jobs,
+                cfg,
+                &id,
+                extra_managed,
+                loaded_models,
+            );
             let id_clone = id.clone();
             let permanent = req.permanent;
             let plan = tokio::task::spawn_blocking(move || {
@@ -2839,6 +2753,7 @@ pub async fn build_catalog_delete_plan(
             })?;
 
             return Ok(CatalogDeletePlanResponse {
+                remote_snapshot: None,
                 ok: true,
                 plan_token: plan.plan_token,
                 node: plan.node,
@@ -2897,22 +2812,20 @@ pub async fn build_catalog_delete_plan(
                 Ok(preview) => {
                     logical_size_bytes = preview.total_bytes;
                     reclaimable_bytes = preview.total_bytes;
-                    recoverable = preview.recoverable;
-                    for t in preview.targets {
-                        files_to_delete_timed.push((
-                            CatalogDeleteFileEntry {
-                                path: t.path,
-                                canonical_path: t.canonical_path,
-                                role: "target".to_string(),
-                                size_bytes: t.size_bytes,
-                                is_symlink: t.is_symlink,
-                                shared_by: Vec::new(),
-                            },
-                            i128::from(t.mtime),
-                        ));
-                    }
-                    files_to_delete_timed.sort_by(|a, b| a.0.path.cmp(&b.0.path));
-                    if files_to_delete_timed.is_empty() {
+                    remote_snapshot = Some(preview.snapshot);
+                    files_to_delete = preview
+                        .targets
+                        .into_iter()
+                        .map(|t| CatalogDeleteFileEntry {
+                            path: t.path,
+                            canonical_path: t.canonical_path,
+                            role: "target".to_string(),
+                            size_bytes: t.size_bytes,
+                            is_symlink: t.is_symlink,
+                            shared_by: Vec::new(),
+                        })
+                        .collect();
+                    if files_to_delete.is_empty() {
                         warning = Some(format!(
                             "No cached files found under authorized model_cache_dir on '{node}'."
                         ));
@@ -2930,7 +2843,7 @@ pub async fn build_catalog_delete_plan(
                 }
                 Err(err) => {
                     block_reasons.push(format!(
-                        "Remote SSH node '{node}' is offline or unreachable; refusing offline deletion ({err})"
+                        "Cannot safely inspect the model on remote SSH node '{node}' ({err})"
                     ));
                 }
             }
@@ -2939,28 +2852,25 @@ pub async fn build_catalog_delete_plan(
         block_reasons.push(format!("Unsupported node '{node}' for delete-plan"));
     }
 
-    let blocked = !block_reasons.is_empty();
-    let plan_token = compute_delete_plan_token(
-        &node,
-        &id,
-        req.delete_files,
-        req.permanent,
-        blocked,
-        &block_reasons,
-        &files_to_delete_timed,
-        &shared_kept_files,
-        reclaimable_bytes,
-    );
-    let files_to_delete = files_to_delete_timed.into_iter().map(|(f, _)| f).collect();
+    // Check active jobs referencing this model on this node
+    for job in jobs.list_summaries() {
+        if blocks_model_change(&job) && job.node == node && delete_job_matches(&job.model, &id) {
+            block_reasons.push(format!(
+                "Job '{}' is active or cleanup is unconfirmed",
+                job.id
+            ));
+        }
+    }
 
-    Ok(CatalogDeletePlanResponse {
+    let mut plan = CatalogDeletePlanResponse {
+        remote_snapshot,
         ok: true,
-        plan_token,
+        plan_token: String::new(),
         node,
         id,
         delete_files: req.delete_files,
         permanent: req.permanent,
-        blocked,
+        blocked: !block_reasons.is_empty(),
         block_reasons,
         files_to_delete,
         shared_kept_files,
@@ -2968,7 +2878,9 @@ pub async fn build_catalog_delete_plan(
         reclaimable_bytes,
         recoverable,
         warning,
-    })
+    };
+    plan.plan_token = compute_delete_plan_token(&plan);
+    Ok(plan)
 }
 
 /// Phase 2 of two-phase safe deletion:
@@ -2999,16 +2911,25 @@ pub async fn execute_catalog_delete_plan(
     let clean_id = validate_catalog_item_id(&req.id)
         .map_err(|e| CatalogDeleteError::BadRequest(e.to_string()))?;
 
+    let operation = store
+        .reserve_model(jobs, &norm_node, &clean_id)
+        .map_err(|err| CatalogDeleteError::Conflict {
+            message: err.to_string(),
+            block_reasons: vec![err.to_string()],
+        })?;
+
     // Single source of truth for mac_local physical deletion: delegate directly to `model_assets::execute_mac_delete_plan`.
     if norm_node == "mac_local" && req.delete_files {
-        let splash_snaps = arbiter.model_snapshots_async(false).await;
+        let splash_snaps = arbiter.model_snapshots_async(req.delete_files).await;
         let (specs_map, _) = arbiter.current_specs();
         let loaded_models: HashSet<String> = splash_snaps
             .iter()
             .filter(|s| s.state == ResidencyState::Loaded)
             .map(|s| s.model_id.clone())
             .collect();
-        let custom_entries = store.list_custom().unwrap_or_default();
+        let custom_entries = store.list_custom().map_err(|e| {
+            CatalogDeleteError::IoOrRemote(format!("failed to read models.json: {e}"))
+        })?;
         let custom_match = custom_entries.iter().find(|e| {
             e.node == "mac_local"
                 && (e.id == clean_id
@@ -3019,13 +2940,22 @@ pub async fn execute_catalog_delete_plan(
         let extra_target: Option<PathBuf> = extra_managed
             .map(PathBuf::from)
             .or_else(|| find_mac_mlx_cache_target(store.mac_mlx_cache_dir(), &clean_id));
-        let ctx = build_mac_delete_context(store, arbiter, jobs, cfg, extra_managed, loaded_models);
+        let ctx = build_mac_delete_context(
+            store,
+            arbiter,
+            jobs,
+            cfg,
+            &clean_id,
+            extra_managed,
+            loaded_models,
+        );
         let expected_token = req.plan_token.trim().to_string();
         let id_for_exec = clean_id.clone();
         let permanent = req.permanent;
         let confirm = req.confirm;
 
-        let outcome = tokio::task::spawn_blocking(move || {
+        // A disconnected HTTP client cannot cancel a blocking filesystem operation.
+        let (outcome, _operation) = tokio::task::spawn_blocking(move || {
             crate::model_assets::execute_mac_delete_plan(
                 &expected_token,
                 &id_for_exec,
@@ -3034,7 +2964,7 @@ pub async fn execute_catalog_delete_plan(
                 &ctx,
                 permanent,
                 confirm,
-            )
+            ).map(|outcome| (outcome, operation))
         })
         .await
         .map_err(|e| CatalogDeleteError::IoOrRemote(format!("delete worker panicked: {e}")))?
@@ -3122,8 +3052,11 @@ pub async fn execute_catalog_delete_plan(
     if req.delete_files
         && (node == "wsl_cuda" || resolved_kind == Some(crate::nodes::KIND_REMOTE_SSH))
     {
+        let snapshot = fresh_plan.remote_snapshot.as_deref().ok_or_else(|| {
+            CatalogDeleteError::IoOrRemote("missing remote cache snapshot".to_string())
+        })?;
         let outcome = wsl
-            .delete_cached_model_for_node_with_mode(Some(&node), &id, req.permanent)
+            .execute_remote_delete(&node, &id, req.permanent, snapshot)
             .await
             .map_err(|e| CatalogDeleteError::IoOrRemote(e.to_string()))?;
         deleted_files = outcome.deleted_files;
@@ -3180,336 +3113,6 @@ pub async fn start_catalog_download(
     ledger: Arc<Ledger>,
 ) -> Result<DownloadExecuteResponse> {
     crate::downloader::start_unified_download(req, cfg, catalog, arbiter, wsl, jobs, ledger).await
-}
-
-/// Spawn a tracked background model download job on the local Mac (`~/.cache/mira/mac-mlx`),
-/// prioritizing domestic ModelScope CDN with `hf-mirror.com` fallback.
-pub fn spawn_mac_download_job(
-    cache_root: PathBuf,
-    hf_endpoint: String,
-    repo_or_url: String,
-    jobs: Arc<JobRegistry>,
-    ledger: Arc<Ledger>,
-) -> Result<String> {
-    let repo_or_url = validate_repo_or_url(&repo_or_url)?;
-    let job_id = format!("dl-{}", &Uuid::new_v4().to_string()[..8]);
-    let mut cancel_rx = jobs.create_job(
-        job_id.clone(),
-        "download".to_string(),
-        "mac_local".to_string(),
-        repo_or_url.clone(),
-    );
-    let job_id_bg = job_id.clone();
-
-    tokio::spawn(async move {
-        let created_at = Utc::now().to_rfc3339();
-        let started = Instant::now();
-        let mut guard = crate::jobs::JobTaskGuard::new(
-            Arc::clone(&jobs),
-            Arc::clone(&ledger),
-            job_id_bg.clone(),
-            "download".to_string(),
-            "mac_local".to_string(),
-            repo_or_url.clone(),
-            created_at.clone(),
-            started,
-        );
-        if *cancel_rx.borrow() {
-            let err = Some("cancelled by user".to_string());
-            if let Err(commit_err) = ledger
-                .record_job_commit(JobRecord {
-                    id: job_id_bg.clone(),
-                    modality: "download".to_string(),
-                    node: "mac_local".to_string(),
-                    model: repo_or_url.clone(),
-                    status: "cancelled".to_string(),
-                    created_at,
-                    finished_at: Some(Utc::now().to_rfc3339()),
-                    duration_ms: Some(started.elapsed().as_millis() as i64),
-                    ttft_ms: None,
-                    prompt_tokens: None,
-                    completion_tokens: None,
-                    tok_per_sec: None,
-                    rtf: None,
-                    peak_vram_mb: None,
-                    avg_power_w: None,
-                    gpu_seconds: None,
-                    estimated_cu: None,
-                    artifact_path: None,
-                    summary: Some("mac-download".to_string()),
-                    error: err.clone(),
-                    delivery_state: None,
-                    remote_handle: None,
-                    request_mode: None,
-                    queue_load_ms: None,
-                    first_visible_ms: None,
-                    output_chars: None,
-                })
-                .await
-            {
-                tracing::warn!(job_id = %job_id_bg, %commit_err, "failed to commit cancelled Mac download job");
-            }
-            jobs.finish_job_with_cleanup(&job_id_bg, "cancelled", Vec::new(), err, true);
-            guard.disarm();
-            return;
-        }
-        jobs.set_progress(
-            &job_id_bg,
-            5.0,
-            format!("downloading {repo_or_url} on Mac (ModelScope-first)"),
-        );
-
-        let payload = serde_json::json!({
-            "repo": repo_or_url,
-            "cache_dir": cache_root.to_string_lossy(),
-            "hf_endpoint": hf_endpoint,
-        })
-        .to_string();
-
-        let script = r#"import json, os, sys, urllib.request
-from pathlib import Path
-from urllib.parse import urlparse
-
-req = json.loads(sys.stdin.read())
-raw = req["repo"].strip()
-root = Path(os.path.expanduser(req["cache_dir"]))
-ms_cache = root / "modelscope"
-hf_cache = root / "hf"
-ms_cache.mkdir(parents=True, exist_ok=True)
-hf_cache.mkdir(parents=True, exist_ok=True)
-os.environ["MODELSCOPE_CACHE"] = str(ms_cache)
-os.environ["HF_HOME"] = str(hf_cache)
-os.environ["HF_ENDPOINT"] = req.get("hf_endpoint") or "https://hf-mirror.com"
-
-def progress(pct, phase):
-    print(f"MIRA_PROGRESS {json.dumps({'step': int(pct), 'total': 100, 'pct': pct, 'phase': phase}, ensure_ascii=False)}", flush=True)
-
-if raw.startswith("https://"):
-    parsed = urlparse(raw)
-    fname = Path(parsed.path).name or "model.safetensors"
-    dest_dir = ms_cache / "models" / "custom" / Path(fname).stem
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / fname
-    progress(20, f"downloading {fname}")
-    urllib.request.urlretrieve(raw, dest)
-    progress(100, "completed")
-    print(f"[mira-dl] saved {dest}", flush=True)
-    sys.exit(0)
-
-repo_id = raw.removeprefix("modelscope:").removeprefix("hf:")
-explicit_hf = raw.startswith("hf:")
-used_ms = False
-if not explicit_hf and "/" in repo_id:
-    try:
-        probe = urllib.request.Request(f"https://www.modelscope.cn/api/v1/models/{repo_id}", headers={"User-Agent": "Mira/0.1"})
-        with urllib.request.urlopen(probe, timeout=8) as r:
-            data = json.loads(r.read().decode("utf-8", errors="ignore"))
-            if data.get("Code") == 200:
-                from modelscope import snapshot_download
-                progress(20, f"downloading {repo_id} via ModelScope")
-                print(f"[mira-dl] downloading {repo_id} via ModelScope...", flush=True)
-                p = snapshot_download(repo_id, cache_dir=str(ms_cache))
-                progress(100, "completed")
-                print(f"[mira-dl] ModelScope ready -> {p}", flush=True)
-                used_ms = True
-    except Exception as exc:
-        print(f"[mira-dl] ModelScope fallback to HF mirror: {exc}", flush=True)
-
-if not used_ms:
-    from huggingface_hub import snapshot_download
-    progress(25, f"downloading {repo_id} via {os.environ['HF_ENDPOINT']}")
-    print(f"[mira-dl] downloading {repo_id} via {os.environ['HF_ENDPOINT']}...", flush=True)
-    p = snapshot_download(repo_id, cache_dir=str(hf_cache / "hub"))
-    progress(100, "completed")
-    print(f"[mira-dl] HF ready -> {p}", flush=True)
-"#;
-
-        let uv_bin = ["/opt/homebrew/bin/uv", "/usr/local/bin/uv"]
-            .into_iter()
-            .find(|p| Path::new(p).is_file())
-            .unwrap_or("uv");
-        let mut cmd = if Path::new(uv_bin).is_file() || uv_bin == "uv" {
-            let mut c = Command::new(uv_bin);
-            c.args([
-                "run",
-                "--with",
-                "modelscope",
-                "--with",
-                "huggingface_hub",
-                "python3",
-                "-c",
-                script,
-            ]);
-            c
-        } else {
-            let mut c = Command::new("python3");
-            c.args(["-c", script]);
-            c
-        };
-
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
-
-        let child_res = cmd
-            .env("PYTHONUNBUFFERED", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn();
-
-        let mut child = match child_res {
-            Ok(c) => c,
-            Err(err) => {
-                let msg = format!("failed to launch local download process: {err}");
-                if let Err(commit_err) = ledger
-                    .record_job_commit(JobRecord {
-                        id: job_id_bg.clone(),
-                        modality: "download".to_string(),
-                        node: "mac_local".to_string(),
-                        model: repo_or_url.clone(),
-                        status: "failed".to_string(),
-                        created_at,
-                        finished_at: Some(Utc::now().to_rfc3339()),
-                        duration_ms: Some(started.elapsed().as_millis() as i64),
-                        ttft_ms: None,
-                        prompt_tokens: None,
-                        completion_tokens: None,
-                        tok_per_sec: None,
-                        rtf: None,
-                        peak_vram_mb: None,
-                        avg_power_w: None,
-                        gpu_seconds: None,
-                        estimated_cu: None,
-                        artifact_path: None,
-                        summary: Some("mac-download".to_string()),
-                        error: Some(msg.clone()),
-                        delivery_state: None,
-                        remote_handle: None,
-                        request_mode: None,
-                        queue_load_ms: None,
-                        first_visible_ms: None,
-                        output_chars: None,
-                    })
-                    .await
-                {
-                    tracing::warn!(job_id = %job_id_bg, %commit_err, "failed to commit Mac download spawn failure");
-                }
-                jobs.finish_job_with_cleanup(&job_id_bg, "failed", Vec::new(), Some(msg), true);
-                guard.disarm();
-                return;
-            }
-        };
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(payload.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let j_out = Arc::clone(&jobs);
-        let id_out = job_id_bg.clone();
-        let t_out = tokio::spawn(async move {
-            if let Some(s) = stdout {
-                let mut lines = BufReader::new(s).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(rest) = line.strip_prefix("MIRA_PROGRESS ")
-                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(rest)
-                    {
-                        let pct = val.get("pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let phase = val
-                            .get("phase")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("downloading")
-                            .to_string();
-                        j_out.set_progress(&id_out, pct, phase);
-                    }
-                    j_out.push_log(&id_out, line);
-                }
-            }
-        });
-        let j_err = Arc::clone(&jobs);
-        let id_err = job_id_bg.clone();
-        let t_err = tokio::spawn(async move {
-            if let Some(s) = stderr {
-                let mut lines = BufReader::new(s).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    j_err.push_log(&id_err, line);
-                }
-            }
-        });
-
-        let mut cancelled = false;
-        let mut cleanup_ok = true;
-        let exit_ok = tokio::select! {
-            st = child.wait() => st.map(|s| s.success()).unwrap_or(false),
-            _ = cancel_rx.changed() => {
-                cancelled = true;
-                crate::arbiter::terminate_process_group(&mut child).await;
-                cleanup_ok = matches!(child.try_wait(), Ok(Some(_)));
-                false
-            }
-        };
-        let _ = t_out.await;
-        let _ = t_err.await;
-        if !cancelled && *cancel_rx.borrow() {
-            cancelled = true;
-        }
-
-        let (status, err) = if cancelled {
-            (
-                "cancelled".to_string(),
-                Some("cancelled by user".to_string()),
-            )
-        } else if exit_ok {
-            ("succeeded".to_string(), None)
-        } else {
-            (
-                "failed".to_string(),
-                Some("local Mac model download failed".to_string()),
-            )
-        };
-        if let Err(commit_err) = ledger
-            .record_job_commit(JobRecord {
-                id: job_id_bg.clone(),
-                modality: "download".to_string(),
-                node: "mac_local".to_string(),
-                model: repo_or_url,
-                status: status.clone(),
-                created_at,
-                finished_at: Some(Utc::now().to_rfc3339()),
-                duration_ms: Some(started.elapsed().as_millis() as i64),
-                ttft_ms: None,
-                prompt_tokens: None,
-                completion_tokens: None,
-                tok_per_sec: None,
-                rtf: None,
-                peak_vram_mb: None,
-                avg_power_w: None,
-                gpu_seconds: None,
-                estimated_cu: None,
-                artifact_path: None,
-                summary: Some("mac-download".to_string()),
-                error: err.clone(),
-                delivery_state: None,
-                remote_handle: None,
-                request_mode: None,
-                queue_load_ms: None,
-                first_visible_ms: None,
-                output_chars: None,
-            })
-            .await
-        {
-            tracing::warn!(job_id = %job_id_bg, %commit_err, "failed to commit Mac download job record");
-        }
-        jobs.finish_job_with_cleanup(&job_id_bg, &status, Vec::new(), err, cleanup_ok);
-        guard.disarm();
-    });
-
-    Ok(job_id)
 }
 
 #[cfg(test)]
@@ -3605,25 +3208,61 @@ mod tests {
         assert_eq!(scanned[0].id, "mlx-community/Test-Model");
         assert!(scanned[0].deletable);
 
-        // Traversal attempt must fail and preserve outside files
-        assert!(delete_mac_mlx_cached_model(&cache_root, "../../outside-secret").is_err());
-        assert!(outside_dir.join("keep.txt").is_file());
+        let id = "mlx-community/Test-Model";
+        let target = find_mac_mlx_cache_target(&cache_root, id).unwrap();
+        assert_eq!(target, ms_repo);
+        assert!(find_mac_mlx_cache_target(&cache_root, "../../outside-secret").is_none());
+        assert!(find_mac_mlx_cache_target(&cache_root, "mlx-community/.").is_none());
 
-        // Symlink escape inside cache dir must be refused
+        let ctx = crate::model_assets::MacDeleteContext {
+            authorized_roots: vec![cache_root.clone()],
+            data_dir: dir.clone(),
+            ..Default::default()
+        };
+        let specs = Default::default();
+        let plan =
+            crate::model_assets::build_mac_delete_plan(id, &specs, Some(&target), &ctx, false);
+        let outcome = crate::model_assets::execute_mac_delete_plan(
+            &plan.plan_token,
+            id,
+            &specs,
+            Some(&target),
+            &ctx,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(outcome.reclaimed_bytes, 4096);
+        assert!(!ms_repo.exists());
+        // A separate mirror must not be recursively removed without being previewed.
+        assert_eq!(find_mac_mlx_cache_target(&cache_root, id), Some(ms_mirror));
+
         #[cfg(unix)]
         {
             let link_parent = cache_root.join("modelscope/models/evil");
             fs::create_dir_all(&link_parent).unwrap();
-            std::os::unix::fs::symlink(&outside_dir, link_parent.join("escape")).unwrap();
-            assert!(delete_mac_mlx_cached_model(&cache_root, "evil/escape").is_err());
+            let link = link_parent.join("escape");
+            std::os::unix::fs::symlink(&outside_dir, &link).unwrap();
+            let plan = crate::model_assets::build_mac_delete_plan(
+                "evil/escape",
+                &specs,
+                Some(&link),
+                &ctx,
+                true,
+            );
+            crate::model_assets::execute_mac_delete_plan(
+                &plan.plan_token,
+                "evil/escape",
+                &specs,
+                Some(&link),
+                &ctx,
+                true,
+                true,
+            )
+            .unwrap();
+            assert!(!link.is_symlink());
             assert!(outside_dir.join("keep.txt").is_file());
         }
-
-        // Legitimate delete removes both owner/repo and owner--repo cleanly
-        assert!(delete_mac_mlx_cached_model(&cache_root, "mlx-community/Test-Model").unwrap());
-        assert!(!ms_repo.exists());
-        assert!(!ms_mirror.exists());
-        assert!(outside_dir.join("keep.txt").is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

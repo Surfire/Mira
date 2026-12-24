@@ -48,6 +48,8 @@
 | :---: | :---: | :---: | :---: |
 | Splash 1.8.2 + Inco DFlash2 + `nvfp4` KV, p50 TTFT 31–72 ms | Idle-TTL teardown keeps desktop/gaming GPU free | Multi-style Qwen3-TTS + Qwen3-ASR + MiniMax-Music3 FLAC | Loopback `127.0.0.1` default, zero telemetry |
 
+> **Version notes**  The first-token figures above were measured with Splash 1.8.2. The development branch adds capability detection for Splash 1.9.0 / 1.9.1 and support for Muse Glimmer. See [unreleased changes](CHANGELOG.md) for download previews and evaluation. When reporting a build issue, include the version, commit, Web digest and any local changes indicator from About Mira.
+
 ---
 
 ## 30-Second Quick Start

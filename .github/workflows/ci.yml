@@ -18,6 +18,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -44,6 +46,13 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+
+      - name: Test the ASR worker
+        run: |
+          VENV="$RUNNER_TEMP/mira-worker-tests"
+          python3 -m venv "$VENV"
+          "$VENV/bin/python3" -m pip install --disable-pip-version-check --no-input --only-binary=:all: "numpy>=1.26,<3"
+          "$VENV/bin/python3" -B scripts/test-asr-worker.py -v
 
       - name: Verify shell, JS, Python, i18n, release readiness, and privacy sanitization
         run: |
