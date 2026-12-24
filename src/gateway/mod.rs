@@ -1,4 +1,5 @@
 mod api_catalog;
+mod api_chat;
 mod api_eval;
 mod api_media;
 mod api_models;
@@ -193,6 +194,18 @@ fn build_router_with_shutdown(
         .route("/eval/runs", get(api_eval::api_eval_runs))
         .route("/eval/runs/{id}", get(api_eval::api_eval_get_run))
         .route("/eval/compare", post(api_eval::api_eval_compare))
+        .route("/chat/sessions", get(api_chat::api_list_chat_sessions))
+        .route(
+            "/chat/sessions/import",
+            post(api_chat::api_import_chat_sessions),
+        )
+        .route(
+            "/chat/sessions/{id}",
+            get(api_chat::api_get_chat_session)
+                .put(api_chat::api_upsert_chat_session)
+                .patch(api_chat::api_patch_chat_session)
+                .delete(api_chat::api_delete_chat_session),
+        )
         .route(
             "/voices",
             get(api_media::api_list_voices).post(api_media::api_create_voice),

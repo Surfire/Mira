@@ -288,6 +288,46 @@ pub struct OverviewLedgerBundle {
     pub today: OverviewTodayStats,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatSessionSummary {
+    pub id: String,
+    pub title: String,
+    pub model_id: String,
+    pub compare_model_id: String,
+    pub pinned: bool,
+    pub turn_count: i64,
+    pub preview: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatSessionRecord {
+    pub id: String,
+    pub title: String,
+    pub model_id: String,
+    pub compare_model_id: String,
+    pub pinned: bool,
+    #[serde(skip_serializing)]
+    pub turns_json: String,
+    pub turn_count: i64,
+    pub preview: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChatSessionMetaPatch {
+    pub title: Option<String>,
+    pub pinned: Option<bool>,
+    pub model_id: Option<String>,
+    pub compare_model_id: Option<String>,
+    pub expected_updated_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+type ChatAck<T> = tokio::sync::oneshot::Sender<Result<T>>;
+
 enum LedgerCmd {
     UpsertJob(Box<JobRecord>),
     UpsertJobCommit(
@@ -297,6 +337,10 @@ enum LedgerCmd {
     UpsertWorkflow(Box<WorkflowRecord>),
     RecordTelemetry(TelemetrySample),
     DeleteJob(String, Option<tokio::sync::oneshot::Sender<()>>),
+    SaveChatSession(Box<ChatSessionRecord>, Option<i64>, ChatAck<bool>),
+    ImportChatSessionsIfMissing(Vec<ChatSessionRecord>, ChatAck<usize>),
+    PatchChatSessionMeta(String, ChatSessionMetaPatch, ChatAck<bool>),
+    DeleteChatSession(String, i64, ChatAck<bool>),
     Flush(tokio::sync::oneshot::Sender<()>),
 }
 
@@ -391,6 +435,24 @@ impl Ledger {
                             }
                             r
                         }
+                        LedgerCmd::SaveChatSession(session, expected, ack) => {
+                            let _ =
+                                ack.send(save_chat_session_row(&write_conn, &session, expected));
+                            continue;
+                        }
+                        LedgerCmd::ImportChatSessionsIfMissing(sessions, ack) => {
+                            let _ = ack
+                                .send(import_chat_sessions_if_missing_rows(&write_conn, &sessions));
+                            continue;
+                        }
+                        LedgerCmd::PatchChatSessionMeta(id, patch, ack) => {
+                            let _ = ack.send(patch_chat_session_meta_row(&write_conn, &id, &patch));
+                            continue;
+                        }
+                        LedgerCmd::DeleteChatSession(id, expected, ack) => {
+                            let _ = ack.send(delete_chat_session_row(&write_conn, &id, expected));
+                            continue;
+                        }
                         LedgerCmd::Flush(ack) => {
                             let r = write_conn
                                 .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
@@ -463,6 +525,61 @@ impl Ledger {
 
     pub(crate) fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::Relaxed)
+    }
+
+    async fn chat_write<T>(&self, command: impl FnOnce(ChatAck<T>) -> LedgerCmd) -> Result<T> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(command(tx))
+            .await
+            .map_err(|_| anyhow::anyhow!("ledger writer channel closed"))?;
+        rx.await
+            .context("ledger writer dropped chat acknowledgment")?
+    }
+
+    pub async fn save_chat_session(
+        &self,
+        session: ChatSessionRecord,
+        expected: Option<i64>,
+    ) -> Result<bool> {
+        self.chat_write(|ack| LedgerCmd::SaveChatSession(Box::new(session), expected, ack))
+            .await
+    }
+
+    pub async fn import_chat_sessions_if_missing(
+        &self,
+        sessions: Vec<ChatSessionRecord>,
+    ) -> Result<usize> {
+        self.chat_write(|ack| LedgerCmd::ImportChatSessionsIfMissing(sessions, ack))
+            .await
+    }
+
+    pub async fn patch_chat_session_meta(
+        &self,
+        id: String,
+        patch: ChatSessionMetaPatch,
+    ) -> Result<bool> {
+        self.chat_write(|ack| LedgerCmd::PatchChatSessionMeta(id, patch, ack))
+            .await
+    }
+
+    pub async fn delete_chat_session(&self, id: String, expected: i64) -> Result<bool> {
+        self.chat_write(|ack| LedgerCmd::DeleteChatSession(id, expected, ack))
+            .await
+    }
+
+    pub fn list_chat_sessions(
+        &self,
+        limit: usize,
+        query: Option<&str>,
+    ) -> Result<Vec<ChatSessionSummary>> {
+        let conn = self.read_conn.lock();
+        query_list_chat_sessions(&conn, limit, query)
+    }
+
+    pub fn get_chat_session(&self, id: &str) -> Result<Option<ChatSessionRecord>> {
+        let conn = self.read_conn.lock();
+        query_get_chat_session(&conn, id)
     }
 
     pub async fn shutdown(&self) {
@@ -1132,7 +1249,22 @@ fn init_schema(conn: &Connection) -> Result<()> {
              power_w REAL
          );
          CREATE INDEX IF NOT EXISTS idx_telemetry_ts ON telemetry_samples(ts DESC);
-         CREATE INDEX IF NOT EXISTS idx_telemetry_node_id ON telemetry_samples(node, id DESC);",
+         CREATE INDEX IF NOT EXISTS idx_telemetry_node_id ON telemetry_samples(node, id DESC);
+
+         CREATE TABLE IF NOT EXISTS chat_sessions (
+             id TEXT PRIMARY KEY,
+             title TEXT NOT NULL DEFAULT '',
+             model_id TEXT NOT NULL DEFAULT '',
+             compare_model_id TEXT NOT NULL DEFAULT '',
+             pinned INTEGER NOT NULL DEFAULT 0,
+             turns_json TEXT NOT NULL DEFAULT '[]',
+             turn_count INTEGER NOT NULL DEFAULT 0,
+             preview TEXT NOT NULL DEFAULT '',
+             created_at_ms INTEGER NOT NULL,
+             updated_at_ms INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_chat_sessions_order
+             ON chat_sessions(pinned DESC, updated_at_ms DESC);",
     )?;
     ensure_jobs_columns(conn)?;
     Ok(())
@@ -1279,6 +1411,134 @@ fn delete_job_rows(conn: &Connection, job_id: &str) -> Result<()> {
     conn.prepare_cached("DELETE FROM workflows WHERE job_id = ?1")?
         .execute(params![job_id])?;
     Ok(())
+}
+
+// A write without a prior version is a create. Updates cannot recreate a deleted session.
+fn save_chat_session_row(
+    conn: &Connection,
+    s: &ChatSessionRecord,
+    expected: Option<i64>,
+) -> Result<bool> {
+    let changed = if let Some(expected) = expected {
+        conn.prepare_cached(
+            "UPDATE chat_sessions SET title=?2, model_id=?3, compare_model_id=?4, pinned=?5,
+                turns_json=?6, turn_count=?7, preview=?8, updated_at_ms=?9
+             WHERE id=?1 AND updated_at_ms=?10",
+        )?
+        .execute(params![
+            s.id,
+            s.title,
+            s.model_id,
+            s.compare_model_id,
+            s.pinned,
+            s.turns_json,
+            s.turn_count,
+            s.preview,
+            s.updated_at_ms,
+            expected
+        ])?
+    } else {
+        conn.prepare_cached(
+            "INSERT INTO chat_sessions (
+                id, title, model_id, compare_model_id, pinned, turns_json, turn_count, preview, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO NOTHING"
+        )?.execute(params![s.id, s.title, s.model_id, s.compare_model_id, s.pinned,
+            s.turns_json, s.turn_count, s.preview, s.created_at_ms, s.updated_at_ms])?
+    };
+    Ok(changed == 1)
+}
+
+fn import_chat_sessions_if_missing_rows(
+    conn: &Connection,
+    sessions: &[ChatSessionRecord],
+) -> Result<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let mut imported = 0;
+    for session in sessions {
+        imported += usize::from(save_chat_session_row(&tx, session, None)?);
+    }
+    tx.commit()?;
+    Ok(imported)
+}
+
+fn patch_chat_session_meta_row(
+    conn: &Connection,
+    id: &str,
+    patch: &ChatSessionMetaPatch,
+) -> Result<bool> {
+    let changed = conn.prepare_cached(
+        "UPDATE chat_sessions SET title=COALESCE(?2, title), model_id=COALESCE(?3, model_id),
+            compare_model_id=COALESCE(?4, compare_model_id), pinned=COALESCE(?5, pinned), updated_at_ms=?6
+         WHERE id=?1 AND updated_at_ms=?7"
+    )?.execute(params![id, patch.title, patch.model_id, patch.compare_model_id, patch.pinned,
+        patch.updated_at_ms, patch.expected_updated_at_ms])?;
+    Ok(changed == 1)
+}
+
+fn delete_chat_session_row(conn: &Connection, id: &str, expected: i64) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("DELETE FROM chat_sessions WHERE id=?1 AND updated_at_ms=?2")?
+        .execute(params![id, expected])?
+        == 1)
+}
+
+fn query_list_chat_sessions(
+    conn: &Connection,
+    limit: usize,
+    query: Option<&str>,
+) -> Result<Vec<ChatSessionSummary>> {
+    let pattern = query.map(str::trim).filter(|s| !s.is_empty()).map(|q| {
+        let escaped = q
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        format!("%{escaped}%")
+    });
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, title, model_id, compare_model_id, pinned, turn_count, preview, created_at_ms, updated_at_ms
+         FROM chat_sessions
+         WHERE ?1 IS NULL OR title LIKE ?1 ESCAPE '\\' OR preview LIKE ?1 ESCAPE '\\' OR model_id LIKE ?1 ESCAPE '\\'
+         ORDER BY pinned DESC, updated_at_ms DESC, id LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![pattern, limit.clamp(1, 500) as i64], |row| {
+        Ok(ChatSessionSummary {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            model_id: row.get(2)?,
+            compare_model_id: row.get(3)?,
+            pinned: row.get(4)?,
+            turn_count: row.get(5)?,
+            preview: row.get(6)?,
+            created_at_ms: row.get(7)?,
+            updated_at_ms: row.get(8)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn query_get_chat_session(conn: &Connection, id: &str) -> Result<Option<ChatSessionRecord>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, title, model_id, compare_model_id, pinned, turns_json, turn_count, preview, created_at_ms, updated_at_ms
+         FROM chat_sessions
+         WHERE id = ?1",
+    )?;
+    stmt.query_row(params![id], |row| {
+        Ok(ChatSessionRecord {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            model_id: row.get(2)?,
+            compare_model_id: row.get(3)?,
+            pinned: row.get::<_, i64>(4)? != 0,
+            turns_json: row.get(5)?,
+            turn_count: row.get(6)?,
+            preview: row.get(7)?,
+            created_at_ms: row.get(8)?,
+            updated_at_ms: row.get(9)?,
+        })
+    })
+    .optional()
+    .map_err(anyhow::Error::from)
 }
 
 fn record_sample(conn: &Connection, sample: &TelemetrySample) -> Result<()> {
@@ -2827,6 +3087,128 @@ mod tests {
         assert_eq!(succeeded_images.len(), 2);
         assert!(succeeded_images.iter().all(|j| j.status == "succeeded"));
 
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+    }
+
+    #[tokio::test]
+    async fn chat_sessions_crud_ordering_search_and_idempotent_import() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mira_ledger_chat_sessions_{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let ledger = Ledger::open(&tmp).unwrap();
+
+        let s1 = ChatSessionRecord {
+            id: "s_alpha".to_string(),
+            title: "Rust async review".to_string(),
+            model_id: "incoai/Qwen4-35B-A3B-Splash".to_string(),
+            compare_model_id: String::new(),
+            pinned: false,
+            turns_json: r#"[{"role":"user","text":"Explain Tokio select"}]"#.to_string(),
+            turn_count: 1,
+            preview: "Explain Tokio select".to_string(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        let s2 = ChatSessionRecord {
+            id: "s_beta".to_string(),
+            title: "Glimmer benchmark".to_string(),
+            model_id: "mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF:INT4-Q4_K".to_string(),
+            compare_model_id: String::new(),
+            pinned: false,
+            turns_json: r#"[{"role":"user","text":"Compare TTFT and decode"}]"#.to_string(),
+            turn_count: 1,
+            preview: "Compare TTFT and decode".to_string(),
+            created_at_ms: 2_000,
+            updated_at_ms: 2_000,
+        };
+        assert!(ledger.save_chat_session(s1.clone(), None).await.unwrap());
+        assert!(ledger.save_chat_session(s2.clone(), None).await.unwrap());
+
+        let listed = ledger.list_chat_sessions(50, None).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "s_beta");
+        assert_eq!(listed[1].id, "s_alpha");
+
+        // Pin older session -> moves to top
+        assert!(
+            ledger
+                .patch_chat_session_meta(
+                    "s_alpha".into(),
+                    ChatSessionMetaPatch {
+                        expected_updated_at_ms: 1000,
+                        updated_at_ms: 1100,
+                        title: Some("Pinned Rust review".to_string()),
+                        pinned: Some(true),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .unwrap()
+        );
+        let listed = ledger.list_chat_sessions(50, None).unwrap();
+        assert_eq!(listed[0].id, "s_alpha");
+        assert!(listed[0].pinned);
+        assert_eq!(listed[0].title, "Pinned Rust review");
+
+        // Search matches title/preview/model_id
+        let hits = ledger.list_chat_sessions(50, Some("Glimmer")).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "s_beta");
+
+        // Idempotent import must NOT overwrite existing s_alpha, but must insert s_gamma
+        let mut stale_alpha = s1.clone();
+        stale_alpha.title = "STALE TITLE".to_string();
+        let s3 = ChatSessionRecord {
+            id: "s_gamma".to_string(),
+            title: "Migrated session".to_string(),
+            model_id: "incoai/Qwen4-35B-A3B-Splash".to_string(),
+            compare_model_id: String::new(),
+            pinned: false,
+            turns_json: "[]".to_string(),
+            turn_count: 0,
+            preview: String::new(),
+            created_at_ms: 500,
+            updated_at_ms: 500,
+        };
+        let imported = ledger
+            .import_chat_sessions_if_missing(vec![stale_alpha, s3])
+            .await
+            .unwrap();
+        assert_eq!(imported, 1);
+        assert_eq!(
+            ledger.get_chat_session("s_alpha").unwrap().unwrap().title,
+            "Pinned Rust review"
+        );
+        assert!(ledger.get_chat_session("s_gamma").unwrap().is_some());
+
+        // Delete removes row cleanly
+        assert!(
+            ledger
+                .delete_chat_session("s_beta".into(), 2000)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !ledger
+                .delete_chat_session("s_beta".into(), 2000)
+                .await
+                .unwrap()
+        );
+        assert!(ledger.get_chat_session("s_beta").unwrap().is_none());
+        ledger.shutdown().await;
+        drop(ledger);
+        let reopened = Ledger::open(&tmp).unwrap();
+        let saved = reopened.get_chat_session("s_alpha").unwrap().unwrap();
+        assert_eq!(saved.turns_json, s1.turns_json);
+        assert_eq!(saved.title, "Pinned Rust review");
+        assert!(saved.pinned);
+        assert!(reopened.get_chat_session("s_beta").unwrap().is_none());
+        drop(reopened);
+
+        let _ = std::fs::remove_file(tmp.with_added_extension("lock"));
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
         let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
