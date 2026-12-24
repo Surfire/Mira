@@ -20,10 +20,8 @@ xattr -dr com.apple.quarantine /Applications/Mira.app
 - Inside Web Studio, click the gear icon in the bottom-left sidebar to update the stored Bearer token.
 
 ### Q3: Port `8003` is already in use
-Change `[server].port` in `~/.config/mira/mira.toml`, or override at launch time:
-```sh
-mira serve --port 8083
-```
+Identify what is listening. If a Mira gateway is already running, use it or stop it first. A port override on the same configuration still shares the job ledger. For two gateways, use separate configuration files and ports, and give the second configuration its own `[storage].ledger_db`. If another application holds the port, change `[server].port` before starting Mira.
+
 
 ---
 
@@ -55,7 +53,7 @@ Adaptive discovery (`src/discovery.rs`) verifies runnable Splash layouts:
 3. If `uv` is not found in non-interactive shells, ensure `~/.local/bin` is on the remote `PATH` or set `uv_bin` explicitly under `[nodes.wsl_cuda]`.
 
 ### Q7: Why does WSL VRAM stay warm briefly after a job finishes?
-- To keep back-to-back image/video generations fast (**~27–30s** warm vs **~70–85s** cold), the ephemeral ComfyUI-GGUF runtime stays warm until `idle_ttl` (default `3m`) expires, then tears down automatically to **~298 MiB** idle VRAM.
+- The temporary ComfyUI-GGUF runtime stays warm until `idle_ttl` expires (default `3m`), then releases its allocations. Other processes can still hold VRAM.
 - Need the GPU immediately for gaming or another workload? Click **Release** on the WSL card in Overview to tear down the process group right away.
 
 ---

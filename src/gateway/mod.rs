@@ -351,6 +351,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result<()> {
+    // Claim the port before Ledger::open reconciles interrupted jobs on restart.
+    let addr = format!("{}:{}", cfg.server.host, cfg.server.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
     cfg.ensure_storage_dirs()?;
     let outputs_dir = expand_tilde(&cfg.storage.outputs_dir);
     let ledger = Ledger::open(expand_tilde(&cfg.storage.ledger_db))?;
@@ -459,8 +462,6 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
     });
 
     let app = build_router(state);
-    let addr = format!("{}:{}", cfg.server.host, cfg.server.port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
     let (specs, _) = arbiter.current_specs();
     info!(
         bind = %addr,
@@ -536,6 +537,42 @@ mod tests {
     use super::*;
     use crate::config::NodeConfig;
     use crate::nodes::{KIND_COLAB_GATE, MAC_LOCAL_ID};
+
+    #[tokio::test]
+    async fn occupied_port_preserves_running_job_in_live_ledger() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let dir = std::env::temp_dir().join(format!("mira-bind-{}", Uuid::new_v4()));
+        let mut cfg = MiraConfig::default();
+        cfg.server.host = addr.ip().to_string();
+        cfg.server.port = addr.port();
+        cfg.storage.data_dir = dir.display().to_string();
+        cfg.storage.outputs_dir = dir.join("outputs").display().to_string();
+        cfg.storage.voices_dir = dir.join("voices").display().to_string();
+        cfg.storage.characters_dir = dir.join("characters").display().to_string();
+        cfg.storage.ledger_db = dir.join("mira.db").display().to_string();
+        cfg.llm.models_root = dir.join("models").display().to_string();
+        cfg.llm.hf_cache = dir.join("hf").display().to_string();
+
+        let ledger = Ledger::open(&cfg.storage.ledger_db)?;
+        let job = serde_json::from_value(serde_json::json!({
+            "id": "live", "modality": "image", "node": MAC_LOCAL_ID, "model": "test",
+            "status": "running", "created_at": Utc::now().to_rfc3339()
+        }))?;
+        ledger.record_job_commit(job).await?;
+
+        let err = run_server(cfg, dir.join("mira.toml")).await.unwrap_err();
+        let job = ledger.get_job("live")?.unwrap();
+        drop(ledger);
+        std::fs::remove_dir_all(dir)?;
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        assert_eq!(job.status, "running");
+        assert!(job.finished_at.is_none() && job.error.is_none());
+        Ok(())
+    }
 
     pub(super) fn make_test_state(
         dir: &StdPath,
@@ -4759,6 +4796,7 @@ mod tests {
             crate::router::RouteModality::Video,
             Some("wsl_cuda"),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4776,6 +4814,7 @@ mod tests {
             &state,
             crate::router::RouteModality::Video,
             Some("wsl_cuda"),
+            None,
             None,
         )
         .await

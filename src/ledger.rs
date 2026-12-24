@@ -303,6 +303,7 @@ pub struct Ledger {
     db_path: PathBuf,
     read_conn: Mutex<Connection>,
     tx: mpsc::Sender<LedgerCmd>,
+    _gateway_lock: std::fs::File,
 }
 
 impl Ledger {
@@ -314,6 +315,23 @@ impl Ledger {
 
         let write_conn = Connection::open(&db_path)
             .with_context(|| format!("failed to open SQLite ledger at {}", db_path.display()))?;
+        // Two gateways on different ports can share a DB. Only its owner may reconcile
+        // interrupted jobs. Use a sidecar so SQLite keeps its own DB and WAL locks.
+        let lock_path = db_path.canonicalize()?.with_added_extension("lock");
+        let gateway_lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open ledger lock {}", lock_path.display()))?;
+        match gateway_lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                anyhow::bail!("another Mira gateway is using ledger {}", db_path.display())
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
         configure_sqlite_pragmas(&write_conn, true)?;
         init_schema(&write_conn)?;
         let reconciled = reconcile_interrupted_jobs(&write_conn)?;
@@ -383,6 +401,7 @@ impl Ledger {
         Ok(Arc::new(Self {
             db_path,
             read_conn: Mutex::new(read_conn),
+            _gateway_lock: gateway_lock,
             tx,
         }))
     }
@@ -2194,6 +2213,14 @@ mod tests {
                     .await
                     .unwrap();
             }
+            let contender = Ledger::open(&tmp);
+            let live = ledger.get_job("j-run").unwrap().unwrap();
+            assert_eq!(live.status, "running");
+            assert!(live.finished_at.is_none() && live.error.is_none());
+            let err = contender
+                .err()
+                .expect("only one gateway may own the ledger");
+            assert!(err.to_string().contains("another Mira gateway"));
             ledger.shutdown().await;
         }
 

@@ -180,6 +180,30 @@ fn current_gui_domain() -> String {
     format!("gui/{uid}")
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn parse_launchctl_service_status(stdout: &str) -> (Option<u32>, String) {
+    let mut depth = 0;
+    let mut pid = None;
+    let mut state = "loaded".to_string();
+    for line in stdout.lines().map(str::trim) {
+        if line == "}" {
+            depth -= 1;
+        } else if let Some((key, value)) = line.split_once('=') {
+            let value = value.trim();
+            if value == "{" {
+                depth += 1;
+            } else if depth == 1 {
+                match key.trim() {
+                    "pid" => pid = value.parse().ok(),
+                    "state" => state = value.to_string(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    (pid, state)
+}
+
 #[cfg(target_os = "macos")]
 fn launchctl_status(label: &str) -> (bool, Option<u32>, String) {
     let target = format!("{}/{label}", current_gui_domain());
@@ -189,16 +213,7 @@ fn launchctl_status(label: &str) -> (bool, Option<u32>, String) {
     {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            let mut pid = None;
-            let mut state = "loaded".to_string();
-            for line in stdout.lines() {
-                let trimmed = line.trim();
-                if let Some(rest) = trimmed.strip_prefix("pid = ") {
-                    pid = rest.trim().parse::<u32>().ok();
-                } else if let Some(rest) = trimmed.strip_prefix("state = ") {
-                    state = rest.trim().to_string();
-                }
-            }
+            let (pid, state) = parse_launchctl_service_status(&stdout);
             (true, pid, state)
         }
         _ => (false, None, "not loaded".to_string()),
@@ -290,6 +305,7 @@ pub async fn run_daemon(ctx: &CliContext, action: DaemonAction) -> Result<()> {
                     .args(["bootout", &service_target])
                     .output();
 
+                // RunAtLoad starts the service during bootstrap. A forced kickstart would kill it.
                 let boot = Command::new("/bin/launchctl")
                     .args(["bootstrap", &domain, &plist_path.to_string_lossy()])
                     .output()
@@ -302,10 +318,6 @@ pub async fn run_daemon(ctx: &CliContext, action: DaemonAction) -> Result<()> {
                     ))
                     .into());
                 }
-
-                let _ = Command::new("/bin/launchctl")
-                    .args(["kickstart", "-k", &service_target])
-                    .output();
 
                 let payload = serde_json::json!({
                     "installed": true,
@@ -507,6 +519,39 @@ mod tests {
         );
         assert!(
             plist.contains("<key>StandardErrorPath</key>\n    <string>/tmp/mira/mira.log</string>")
+        );
+    }
+
+    #[test]
+    fn launchctl_status_uses_service_fields_before_nested_sections() {
+        let output = "gui/501/local.mira.gateway = {
+	state = running
+	pid = 1234
+	coalition = {
+		state = active
+		resource = {
+			pid = 5678
+		}
+	}
+}";
+        assert_eq!(
+            parse_launchctl_service_status(output),
+            (Some(1234), "running".to_string())
+        );
+    }
+
+    #[test]
+    fn launchctl_status_leaves_pid_absent_for_a_waiting_service() {
+        let output = "gui/501/local.mira.gateway = {
+    state	=  spawn scheduled
+    coalition  =  {
+        state = active
+        pid = 5678
+    }
+}";
+        assert_eq!(
+            parse_launchctl_service_status(output),
+            (None, "spawn scheduled".to_string())
         );
     }
 

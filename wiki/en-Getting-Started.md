@@ -2,7 +2,7 @@
 
 # Installation & Quick Start
 
-This guide covers the **Mira v0.3.0-rc.1** source candidate on Apple Silicon macOS. The DMG, CLI tarball and Homebrew instructions install stable releases. Use the source build option to validate the candidate.
+This guide covers **Mira v0.3.0** on Apple Silicon macOS.
 
 ---
 
@@ -11,7 +11,7 @@ This guide covers the **Mira v0.3.0-rc.1** source candidate on Apple Silicon mac
 | Component | Recommended Spec | Notes |
 | :--- | :--- | :--- |
 | **Local Control Plane (Required)** | Apple Silicon Mac (M1–M5) · **macOS 14 Sonoma+** | Runs the Rust daemon, `Mira.app`, `WidgetKit` widgets, and local Splash / MLX workers |
-| **Local LLM Engine (Recommended)** | `Splash` 1.8.2+ (1.7.x compatible) | Install via Homebrew: `brew install incoai/tap/splash` |
+| **Local LLM Engine (Recommended)** | `Splash` 1.9.1 (1.7.x compatible) | Install via Homebrew: `brew install incoai/tap/splash` |
 | **Remote CUDA Node (Optional)** | Windows WSL2 / Linux + NVIDIA GPU (16 GB+ VRAM recommended) | On-demand SSH + `uv` execution; releases VRAM to idle automatically |
 | **Media Helper (Recommended)** | `ffmpeg` | Used for FLAC/MP3/M4A audio export and `--from-last-frame` video chaining |
 
@@ -20,7 +20,7 @@ This guide covers the **Mira v0.3.0-rc.1** source candidate on Apple Silicon mac
 ## 2. Installation Options
 
 ### Option A: macOS DMG App Bundle (Recommended)
-1. Download **`Mira-macos-arm64.dmg`** from [Stable releases](https://github.com/Surfire/Mira/releases/latest) (optionally verify with `SHA256SUMS.txt`):
+1. Download **`Mira-macos-arm64.dmg`** from [Stable releases](https://github.com/Surfire/Mira/releases/latest). To verify the complete set, put all release files and the checksum list in the same directory:
    ```sh
    shasum -a 256 -c SHA256SUMS.txt
    ```
@@ -35,17 +35,19 @@ Ideal for terminal-first workflows or headless API serving:
 1. Download **`mira-cli-macos-arm64.tar.gz`** from [Stable releases](https://github.com/Surfire/Mira/releases/latest).
 2. Extract into a directory on your `PATH` (such as `~/.local/bin`):
    ```sh
+   mkdir -p ~/.local/bin
    tar -xzf mira-cli-macos-arm64.tar.gz -C ~/.local/bin
-   mira --version
+   ~/.local/bin/mira --version
    ```
 
 ### Option C: Build from Source
 ```sh
 git clone https://github.com/Surfire/Mira.git
 cd Mira
+git switch --detach v0.3.0
 cargo build --release --locked
 # Optional: build native SwiftUI MenuBar app & WidgetKit bundle
-bash scripts/build-macos-app.sh
+MIRA_EMBED_DAEMON=1 bash scripts/build-macos-app.sh
 ```
 
 ### Option D: Homebrew Cask (Recommended · installs `Mira.app`, Widgets & `mira` CLI)
@@ -68,31 +70,28 @@ brew upgrade --cask --no-quarantine mira
 brew install incoai/tap/splash ffmpeg
 ```
 
-### Step 2: Generate `~/.config/mira/mira.toml`
+### Step 2: Initialize the Configuration
+
 ```sh
-mkdir -p ~/.config/mira
-mira init-config > ~/.config/mira/mira.toml
-```
-Edit `~/.config/mira/mira.toml` and replace `[server].api_key` with your own local secret token:
-```toml
-[server]
-host = "127.0.0.1"        # Keep loopback-only unless tunneled over a private VPN
-port = 8003
-api_key = "your-local-secret-token"
-default_locale = "en-US"  # "zh-CN" or "en-US"
+mira diagnose --fix
 ```
 
-### Step 3: Diagnose and Start
-```sh
-mira diagnose
-mira serve
-```
-Once running:
-- Open **`http://127.0.0.1:8003/`** in your browser for **Mira Web Studio** (instant Light/Dark theme and Chinese/English language toggles).
-- Or launch `/Applications/Mira.app` to monitor all compute nodes from the macOS menu bar.
-- To add desktop widgets: right-click the macOS desktop → **Edit Widgets** → search **Mira** (reads `~/.local/share/mira/widget-snapshot.json`, updated atomically every 5s).
+If the configuration is missing, this creates `~/.config/mira/mira.toml` with a random API key and mode `0600`. It preserves existing configuration contents and keys, and tightens overly broad configuration permissions to `0600`. The gateway defaults to `127.0.0.1:8003` and the default language is `zh-CN`. Set `[server].default_locale` to `en-US` for English. Enable voice engines and remote nodes separately.
 
----
+### Step 3: Start the Workbench
+
+Open `Mira.app` and start the gateway from the menu-bar workbench. With a DMG installation, invoke the CLI at `/Applications/Mira.app/Contents/Helpers/mira`. You can also choose one of these terminal startup options.
+
+- Run `mira serve` in the foreground and open `http://127.0.0.1:8003/` in a browser. Press `Ctrl+C` to stop it.
+- Run `mira daemon install` to start a background LaunchAgent, then inspect it with `mira daemon status`. Run only one gateway on the configured port.
+
+To add a widget, right-click the desktop, choose **Edit Widgets**, and search for **Mira**. Widgets read a local telemetry snapshot.
+
+### Upgrade an Existing Installation
+
+1. Let active requests and jobs finish and quit Mira.app. Stop a foreground gateway in its terminal. For a background service, identify the service label, executable, and listening process before stopping it. Confirm the port is free.
+2. Replace the app or CLI through its original installation channel. Keep your `mira.toml`, model paths, and data directory. If you use `local.mira.gateway`, reinstall it with the new CLI using `mira daemon install --bin /Applications/Mira.app/Contents/Helpers/mira`. Keep the original label of a custom LaunchAgent and point it at the new executable.
+3. Run `mira --version`, `mira diagnose --json`, and `mira status --json` to check the CLI and the running gateway. For a LaunchAgent, also use `mira daemon status` to match the service to the listening process. If you installed the Agent Skill, run `mira skill install --target all` to refresh the local copies.
 
 ## 4. Directory Layout
 
@@ -102,9 +101,10 @@ Once running:
 | `~/.config/mira/models.json` | Custom model catalog entries registered via Web Studio or CLI |
 | `~/.local/share/mira/mira.db` | SQLite job & compute telemetry ledger (WAL mode, 72h sample pruning) |
 | `~/.local/share/mira/outputs/` | Generated images, videos, music tracks, speech WAVs, and workflow artifacts |
-| `~/.local/share/mira/voices/` | Private multi-style reference voice audio files for cloning (never uploaded) |
+| `~/.local/share/mira/voices/` | Private multi-style reference voice audio files for cloning |
 | `~/.local/share/mira/characters/` | Local character consistency profiles and 1024×1024 head anchors |
-| `~/.local/share/mira/logs/` | Rotating logs for daemon, Splash, and voice workers (`voice-{tts,asr}.log`) |
+| `~/.local/share/mira/mira.log` | CLI LaunchAgent log (`mira daemon logs -f`) |
+| `~/.local/share/mira/logs/` | Splash and voice worker logs (`voice-{tts,asr}.log`) |
 | `~/.local/share/mira/widget-snapshot.json` | Atomic telemetry feed for macOS `WidgetKit` widgets |
 
 ---
