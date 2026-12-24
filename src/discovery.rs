@@ -6,9 +6,11 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::config::{LlmConfig, expand_tilde};
 use crate::gguf::{
-    self, GgufRole, detect_gguf_family, expected_projector_type, gguf_target_stem,
-    parse_split_gguf_name, read_gguf_header, weight_file_incomplete_reason,
+    self, GgufRole, MmprojCandidateCheck, detect_gguf_family, expected_projector_type,
+    gguf_target_stem, mmproj_precision_priority, parse_split_gguf_name, read_gguf_header,
+    validate_mmproj_candidate, weight_file_incomplete_reason,
 };
 
 fn is_python_venv(dir: &Path) -> bool {
@@ -51,11 +53,14 @@ pub struct ModelSpec {
     /// Optional validated GGUF vision projector (`--mmproj`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mmproj_path: Option<String>,
+    /// True when `mmproj_path` is auto-shared (or explicitly overridden) from another directory.
+    #[serde(default)]
+    pub mmproj_shared: bool,
     #[serde(default)]
     pub supports_vision: bool,
     #[serde(default)]
     pub supports_video: bool,
-    /// Vision availability: `"ready"`, `"missing_mmproj"`, `"mmproj_incomplete"`,
+    /// Vision availability: `"ready"`, `"shared_mmproj"`, `"missing_mmproj"`, `"mmproj_incomplete"`,
     /// `"incompatible_mmproj"`, `"text_only"`, or `"unsupported"`.
     #[serde(default = "default_vision_status")]
     pub vision_status: String,
@@ -85,6 +90,7 @@ impl Default for ModelSpec {
             format: default_model_format(),
             quantization: None,
             mmproj_path: None,
+            mmproj_shared: false,
             supports_vision: false,
             supports_video: false,
             vision_status: default_vision_status(),
@@ -143,6 +149,42 @@ pub fn family_supports_video(family: &str) -> bool {
 pub struct SkippedModel {
     pub path: String,
     pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveryOptions {
+    /// Enable cross-directory same-family shared `mmproj` discovery (default: `true`).
+    pub shared_mmproj: bool,
+    /// Explicit per-model `mmproj` overrides (`model_id -> mmproj_path` or `"none"`).
+    pub mmproj_overrides: BTreeMap<String, String>,
+    /// Additional authorized local model roots to scan alongside `models_root`.
+    pub managed_roots: Vec<PathBuf>,
+}
+
+impl Default for DiscoveryOptions {
+    fn default() -> Self {
+        Self {
+            shared_mmproj: true,
+            mmproj_overrides: BTreeMap::new(),
+            managed_roots: Vec::new(),
+        }
+    }
+}
+
+impl DiscoveryOptions {
+    pub fn from_llm_config(cfg: &LlmConfig) -> Self {
+        Self {
+            shared_mmproj: cfg.shared_mmproj.unwrap_or(true),
+            mmproj_overrides: cfg.mmproj_overrides.clone(),
+            managed_roots: cfg
+                .managed_roots
+                .iter()
+                .map(|r| r.trim())
+                .filter(|r| !r.is_empty())
+                .map(expand_tilde)
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -261,7 +303,7 @@ pub fn detect_family(config: &serde_json::Value) -> Option<&'static str> {
     }
 }
 
-fn is_draft_config(config: &serde_json::Value) -> bool {
+pub(crate) fn is_draft_config(config: &serde_json::Value) -> bool {
     if config.get("dflash_config").is_some() {
         return true;
     }
@@ -483,7 +525,7 @@ fn first_valid_weight(model_dir: &Path) -> Option<String> {
     None
 }
 
-fn has_standard_tokenizer(model_dir: &Path) -> bool {
+pub(crate) fn has_standard_tokenizer(model_dir: &Path) -> bool {
     if !model_dir.join("tokenizer.json").is_file() {
         return false;
     }
@@ -502,7 +544,7 @@ fn has_standard_tokenizer(model_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn infer_mlx_quantization(cfg: &serde_json::Value, basename: &str) -> Option<String> {
+pub(crate) fn infer_mlx_quantization(cfg: &serde_json::Value, basename: &str) -> Option<String> {
     if let Some(bits) = cfg
         .get("quantization")
         .or_else(|| cfg.get("quantization_config"))
@@ -594,7 +636,11 @@ fn sanitize_splash_segment(raw: &str, max_len: usize) -> String {
 }
 
 /// Construct a stable, collision-free, Splash-compatible `OWNER/REPO[:VARIANT]` ID for a GGUF target.
-fn build_gguf_model_id(owner: Option<&str>, repo_dir: &str, target_stem: &str) -> String {
+pub(crate) fn build_gguf_model_id(
+    owner: Option<&str>,
+    repo_dir: &str,
+    target_stem: &str,
+) -> String {
     let repo_prefix = repo_dir
         .strip_suffix("-GGUF")
         .or_else(|| repo_dir.strip_suffix("-gguf"))
@@ -642,8 +688,55 @@ struct CandidateDir {
 }
 
 fn scan_model_root(root: &Path, raw_candidates: &mut Vec<CandidateDir>) {
+    if root.is_file() {
+        if root
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+            && let Some(parent) = root.parent()
+            && let Some(repo_name) = parent.file_name().and_then(|n| n.to_str())
+        {
+            let owner = parent
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(ToString::to_string);
+            raw_candidates.push(CandidateDir {
+                owner,
+                basename: repo_name.to_string(),
+                path: parent.to_path_buf(),
+            });
+        }
+        return;
+    }
     if !root.is_dir() {
         return;
+    }
+    // Support managed_roots pointing directly at a single model directory (config.json or *.gguf).
+    let root_has_top_gguf = fs::read_dir(root)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .any(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        });
+    if (root.join("config.json").is_file() || root_has_top_gguf)
+        && let Some(name) = root.file_name().and_then(|n| n.to_str())
+    {
+        let owner = root
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(ToString::to_string);
+        raw_candidates.push(CandidateDir {
+            owner,
+            basename: name.to_string(),
+            path: root.to_path_buf(),
+        });
     }
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -855,6 +948,117 @@ struct MmprojMatch {
     path: Option<String>,
     size_bytes: u64,
     vision_status: String,
+    shared: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SharedMmprojCandidate {
+    priority: u8,
+    path: String,
+    size_bytes: u64,
+}
+
+fn is_same_parent_dir(a: &Path, b: &Path) -> bool {
+    let (Some(pa), Some(pb)) = (a.parent(), b.parent()) else {
+        return false;
+    };
+    let ca = fs::canonicalize(pa).unwrap_or_else(|_| pa.to_path_buf());
+    let cb = fs::canonicalize(pb).unwrap_or_else(|_| pb.to_path_buf());
+    ca == cb
+}
+
+fn collect_shared_mmprojs(
+    raw_candidates: &[CandidateDir],
+    all_model_roots: &[PathBuf],
+) -> HashMap<String, SharedMmprojCandidate> {
+    let mut dirs_to_scan: Vec<PathBuf> =
+        Vec::with_capacity(raw_candidates.len() + all_model_roots.len());
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    for cand in raw_candidates {
+        let canon = fs::canonicalize(&cand.path).unwrap_or_else(|_| cand.path.clone());
+        if seen_dirs.insert(canon) {
+            dirs_to_scan.push(cand.path.clone());
+        }
+    }
+    for root in all_model_roots {
+        if root.is_dir() {
+            let canon = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            if seen_dirs.insert(canon) {
+                dirs_to_scan.push(root.clone());
+            }
+        }
+    }
+
+    let mut per_type: HashMap<String, Vec<SharedMmprojCandidate>> = HashMap::new();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+
+    for dir in dirs_to_scan {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut ggufs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+            })
+            .collect();
+        ggufs.sort();
+
+        for path in ggufs {
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !seen_files.insert(canon) {
+                continue;
+            }
+            if weight_file_incomplete_reason(&path).is_some() {
+                continue;
+            }
+            let Ok(hdr) = read_gguf_header(&path) else {
+                continue;
+            };
+            if hdr.role(fname) != GgufRole::VisionProjector {
+                continue;
+            }
+            let Some(proj_type) = hdr.projector_type.filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            per_type
+                .entry(proj_type)
+                .or_default()
+                .push(SharedMmprojCandidate {
+                    priority: mmproj_precision_priority(fname),
+                    path: path.to_string_lossy().into_owned(),
+                    size_bytes,
+                });
+        }
+    }
+
+    let mut best: HashMap<String, SharedMmprojCandidate> = HashMap::new();
+    for (proj_type, mut cands) in per_type {
+        cands.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        if let Some(first) = cands.into_iter().next() {
+            best.insert(proj_type, first);
+        }
+    }
+    best
+}
+
+pub(crate) fn find_compatible_mmproj_in_dir(
+    dir_ggufs: &[PathBuf],
+    family: &str,
+) -> (Option<String>, u64, String) {
+    let m = find_compatible_mmproj(dir_ggufs, family);
+    (m.path, m.size_bytes, m.vision_status)
 }
 
 fn find_compatible_mmproj(dir_ggufs: &[PathBuf], family: &str) -> MmprojMatch {
@@ -863,6 +1067,7 @@ fn find_compatible_mmproj(dir_ggufs: &[PathBuf], family: &str) -> MmprojMatch {
             path: None,
             size_bytes: 0,
             vision_status: "unsupported".to_string(),
+            shared: false,
         };
     };
 
@@ -871,52 +1076,21 @@ fn find_compatible_mmproj(dir_ggufs: &[PathBuf], family: &str) -> MmprojMatch {
     let mut compatible: Vec<(u8, String, u64)> = Vec::new();
 
     for path in dir_ggufs {
-        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let is_named_mmproj = gguf::is_projector_filename(fname);
-        if !is_named_mmproj {
-            // Also check metadata if file is complete and might be an unlabeled clip projector.
-            if weight_file_incomplete_reason(path).is_some() {
-                continue;
+        match validate_mmproj_candidate(path, expected_proj) {
+            MmprojCandidateCheck::Compatible {
+                size_bytes,
+                priority,
+                ..
+            } => {
+                compatible.push((priority, path.to_string_lossy().into_owned(), size_bytes));
             }
-        }
-
-        if let Some(_reason) = weight_file_incomplete_reason(path) {
-            if is_named_mmproj {
+            MmprojCandidateCheck::Incomplete(_) => {
                 saw_incomplete = true;
             }
-            continue;
-        }
-
-        let Ok(hdr) = read_gguf_header(path) else {
-            if is_named_mmproj {
-                saw_incomplete = true;
+            MmprojCandidateCheck::Incompatible { .. } => {
+                saw_incompatible = true;
             }
-            continue;
-        };
-        if hdr.role(fname) != GgufRole::VisionProjector {
-            continue;
-        }
-
-        if hdr.projector_type.as_deref() == Some(expected_proj) {
-            let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            let upper = fname.to_ascii_uppercase();
-            // Prefer BF16/F16/Q8_0/INT4 in deterministic order.
-            let pref = if upper.contains("BF16") {
-                0
-            } else if upper.contains("F16") || upper.contains("FP16") {
-                1
-            } else if upper.contains("Q8_0") {
-                2
-            } else if upper.contains("INT4") || upper.contains("Q4") {
-                3
-            } else {
-                4
-            };
-            compatible.push((pref, path.to_string_lossy().into_owned(), size));
-        } else {
-            saw_incompatible = true;
+            MmprojCandidateCheck::NotProjector => {}
         }
     }
 
@@ -926,6 +1100,7 @@ fn find_compatible_mmproj(dir_ggufs: &[PathBuf], family: &str) -> MmprojMatch {
             path: Some(best_path),
             size_bytes: size,
             vision_status: "ready".to_string(),
+            shared: false,
         };
     }
     if saw_incomplete {
@@ -933,6 +1108,7 @@ fn find_compatible_mmproj(dir_ggufs: &[PathBuf], family: &str) -> MmprojMatch {
             path: None,
             size_bytes: 0,
             vision_status: "mmproj_incomplete".to_string(),
+            shared: false,
         };
     }
     if saw_incompatible {
@@ -940,13 +1116,114 @@ fn find_compatible_mmproj(dir_ggufs: &[PathBuf], family: &str) -> MmprojMatch {
             path: None,
             size_bytes: 0,
             vision_status: "incompatible_mmproj".to_string(),
+            shared: false,
         };
     }
     MmprojMatch {
         path: None,
         size_bytes: 0,
         vision_status: "missing_mmproj".to_string(),
+        shared: false,
     }
+}
+
+fn lookup_mmproj_override<'a>(
+    overrides: &'a BTreeMap<String, String>,
+    model_id: &str,
+) -> Option<&'a str> {
+    if let Some(v) = overrides.get(model_id) {
+        return Some(v.as_str());
+    }
+    if let Some(short) = model_id.rsplit('/').next()
+        && let Some(v) = overrides.get(short)
+    {
+        return Some(v.as_str());
+    }
+    None
+}
+
+fn resolve_gguf_mmproj(
+    model_id: &str,
+    primary_path: &Path,
+    dir_ggufs: &[PathBuf],
+    family: &str,
+    shared_pool: &HashMap<String, SharedMmprojCandidate>,
+    options: &DiscoveryOptions,
+) -> MmprojMatch {
+    let Some(expected_proj) = expected_projector_type(family) else {
+        return MmprojMatch {
+            path: None,
+            size_bytes: 0,
+            vision_status: "unsupported".to_string(),
+            shared: false,
+        };
+    };
+
+    // 1. Honor explicit per-model mmproj_overrides (`model_id -> mmproj_path` or `"none"`).
+    if let Some(raw_override) = lookup_mmproj_override(&options.mmproj_overrides, model_id) {
+        let trimmed = raw_override.trim();
+        if trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("disabled")
+        {
+            return MmprojMatch {
+                path: None,
+                size_bytes: 0,
+                vision_status: "text_only".to_string(),
+                shared: false,
+            };
+        }
+        let override_path = expand_tilde(trimmed);
+        return match validate_mmproj_candidate(&override_path, expected_proj) {
+            MmprojCandidateCheck::Compatible { size_bytes, .. } => {
+                let shared = !is_same_parent_dir(&override_path, primary_path);
+                MmprojMatch {
+                    path: Some(override_path.to_string_lossy().into_owned()),
+                    size_bytes,
+                    vision_status: if shared {
+                        "shared_mmproj".to_string()
+                    } else {
+                        "ready".to_string()
+                    },
+                    shared,
+                }
+            }
+            MmprojCandidateCheck::Incomplete(_) => MmprojMatch {
+                path: None,
+                size_bytes: 0,
+                vision_status: "mmproj_incomplete".to_string(),
+                shared: false,
+            },
+            MmprojCandidateCheck::Incompatible { .. } | MmprojCandidateCheck::NotProjector => {
+                MmprojMatch {
+                    path: None,
+                    size_bytes: 0,
+                    vision_status: "incompatible_mmproj".to_string(),
+                    shared: false,
+                }
+            }
+        };
+    }
+
+    // 2. Prefer compatible local mmproj in the model's own directory.
+    let local = find_compatible_mmproj(dir_ggufs, family);
+    if local.path.is_some() {
+        return local;
+    }
+
+    // 3. Auto-share a complete, verified same-family projector across scanned roots/caches unless disabled.
+    if options.shared_mmproj
+        && let Some(shared) = shared_pool.get(expected_proj)
+    {
+        return MmprojMatch {
+            path: Some(shared.path.clone()),
+            size_bytes: shared.size_bytes,
+            vision_status: "shared_mmproj".to_string(),
+            shared: true,
+        };
+    }
+
+    local
 }
 
 /// Hermetic model discovery over explicit model roots, HuggingFace hub caches, and Splash native dirs.
@@ -955,10 +1232,32 @@ pub fn discover_models_with_roots(
     hf_caches: &[&Path],
     splash_models_dirs: &[&Path],
 ) -> DiscoveryResult {
+    discover_models_with_roots_and_options(
+        model_roots,
+        hf_caches,
+        splash_models_dirs,
+        &DiscoveryOptions::default(),
+    )
+}
+
+/// Hermetic model discovery with explicit `DiscoveryOptions` (shared mmproj toggle, overrides, managed roots).
+pub fn discover_models_with_roots_and_options(
+    model_roots: &[&Path],
+    hf_caches: &[&Path],
+    splash_models_dirs: &[&Path],
+    options: &DiscoveryOptions,
+) -> DiscoveryResult {
     let mut raw_candidates: Vec<CandidateDir> = Vec::new();
     let mut selection_drafts: HashMap<String, String> = HashMap::new();
 
-    for root in model_roots {
+    let mut all_model_roots: Vec<PathBuf> = model_roots.iter().map(|p| p.to_path_buf()).collect();
+    for extra in &options.managed_roots {
+        if !all_model_roots.iter().any(|p| p == extra) {
+            all_model_roots.push(extra.clone());
+        }
+    }
+
+    for root in &all_model_roots {
         scan_model_root(root, &mut raw_candidates);
     }
     for cache in hf_caches {
@@ -968,7 +1267,7 @@ pub fn discover_models_with_roots(
         scan_splash_native_dir(splash_dir, &mut raw_candidates, &mut selection_drafts);
     }
 
-    // Pass 1: collect valid local DFlash2 draft directories under scanned candidate dirs
+    // Pass 1a: collect valid local DFlash2 draft directories under scanned candidate dirs
     // (prefer BF16 drafts over INT4 drafts by default, matching Splash 1.9.0/1.9.1 defaults).
     let mut local_drafts: HashMap<String, (u8, String, String)> = HashMap::new();
     for cand in &raw_candidates {
@@ -1001,6 +1300,10 @@ pub fn discover_models_with_roots(
             );
         }
     }
+
+    // Pass 1b: collect complete, verified GGUF vision projectors across all scanned roots/caches
+    // indexed by exact `clip.vision.projector_type` (deterministic BF16 > F16 > Q8_0 > INT4 priority).
+    let shared_mmproj_pool = collect_shared_mmprojs(&raw_candidates, &all_model_roots);
 
     let mut by_weight_key: HashMap<String, (u8, ModelSpec)> = HashMap::new();
     let mut skipped: Vec<SkippedModel> = Vec::new();
@@ -1123,6 +1426,7 @@ pub fn discover_models_with_roots(
                         format: "mlx".to_string(),
                         quantization: infer_mlx_quantization(&cfg, basename),
                         mmproj_path: None,
+                        mmproj_shared: false,
                         supports_vision,
                         supports_video,
                         vision_status,
@@ -1282,7 +1586,15 @@ pub fn discover_models_with_roots(
                 continue;
             };
 
-            let mmproj = find_compatible_mmproj(&dir_ggufs, family);
+            let model_id = build_gguf_model_id(cand.owner.as_deref(), basename, &target_stem);
+            let mmproj = resolve_gguf_mmproj(
+                &model_id,
+                primary_path,
+                &dir_ggufs,
+                family,
+                &shared_mmproj_pool,
+                options,
+            );
             let supports_vision = mmproj.path.is_some();
             let supports_video = supports_vision && family_supports_video(family);
             let (draft_dir, draft_kind) = find_draft_in_caches(
@@ -1298,7 +1610,6 @@ pub fn discover_models_with_roots(
                 .unwrap_or_else(|_| primary_path.clone())
                 .to_string_lossy()
                 .into_owned();
-            let model_id = build_gguf_model_id(cand.owner.as_deref(), basename, &target_stem);
 
             let Some(port) = deterministic_port(&weight_key, &used_ports) else {
                 skipped.push(SkippedModel {
@@ -1323,6 +1634,7 @@ pub fn discover_models_with_roots(
                 format: "gguf".to_string(),
                 quantization: header.quantization_label(primary_fname),
                 mmproj_path: mmproj.path,
+                mmproj_shared: mmproj.shared,
                 supports_vision,
                 supports_video,
                 vision_status: mmproj.vision_status,
@@ -1400,9 +1712,19 @@ fn default_host_splash_models_dir() -> Option<PathBuf> {
 /// Scan local `models_root` and `hf_cache` (plus standard host HF cache & Splash native models dir at runtime)
 /// for valid Splash-runnable models. DFlash2 drafts are attached when available and optional when absent.
 pub fn discover_models(models_root: &Path, hf_cache: &Path) -> DiscoveryResult {
+    discover_models_with_options(models_root, hf_cache, &DiscoveryOptions::default())
+}
+
+/// Scan local `models_root` and `hf_cache` with explicit `DiscoveryOptions`
+/// (shared same-family `mmproj`, per-model `mmproj_overrides`, and extra `managed_roots`).
+pub fn discover_models_with_options(
+    models_root: &Path,
+    hf_cache: &Path,
+    options: &DiscoveryOptions,
+) -> DiscoveryResult {
     #[cfg(test)]
     {
-        discover_models_with_roots(&[models_root], &[hf_cache], &[])
+        discover_models_with_roots_and_options(&[models_root], &[hf_cache], &[], options)
     }
     #[cfg(not(test))]
     {
@@ -1416,7 +1738,7 @@ pub fn discover_models(models_root: &Path, hf_cache: &Path) -> DiscoveryResult {
         if let Some(ref p) = splash_dir {
             splash_dirs.push(p.as_path());
         }
-        discover_models_with_roots(&[models_root], &hf_caches, &splash_dirs)
+        discover_models_with_roots_and_options(&[models_root], &hf_caches, &splash_dirs, options)
     }
 }
 
@@ -1789,6 +2111,7 @@ mod tests {
         );
         assert!(official.supports_vision);
         assert!(official.supports_video);
+        assert!(!official.mmproj_shared);
         assert_eq!(official.vision_status, "ready");
         assert_eq!(
             official.draft_dir.as_deref(),
@@ -1802,21 +2125,197 @@ mod tests {
         );
         assert!(official.extra_args.is_empty());
 
+        // Community abliterated Glimmer auto-mounts the official same-family mmproj by default!
         let comm = res
             .specs
             .get("mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF:INT4-Q4_K")
             .expect("community ID");
         assert_eq!(comm.family, "Muse-Glimmer-1.5-30B");
         assert_eq!(comm.format, "gguf");
-        assert!(comm.mmproj_path.is_none());
-        assert!(!comm.supports_vision);
-        assert!(!comm.supports_video);
-        assert_eq!(comm.vision_status, "missing_mmproj");
+        assert_eq!(
+            comm.mmproj_path.as_deref(),
+            Some(mmproj_gguf.to_string_lossy().as_ref())
+        );
+        assert!(comm.mmproj_shared);
+        assert!(comm.supports_vision);
+        assert!(comm.supports_video);
+        assert_eq!(comm.vision_status, "shared_mmproj");
         assert_eq!(
             comm.draft_dir.as_deref(),
             Some(draft_dir.to_string_lossy().as_ref())
         );
         assert_ne!(official.port, comm.port);
+
+        // Opting out via shared_mmproj = false keeps community model text-only.
+        let opt_out = discover_models_with_options(
+            &models,
+            &hf,
+            &DiscoveryOptions {
+                shared_mmproj: false,
+                ..Default::default()
+            },
+        );
+        let comm_opt_out =
+            &opt_out.specs["mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF:INT4-Q4_K"];
+        assert!(comm_opt_out.mmproj_path.is_none());
+        assert!(!comm_opt_out.mmproj_shared);
+        assert!(!comm_opt_out.supports_vision);
+        assert!(!comm_opt_out.supports_video);
+        assert_eq!(comm_opt_out.vision_status, "missing_mmproj");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn shared_mmproj_priority_overrides_and_incompatible_projector_rejection() {
+        let tmp =
+            std::env::temp_dir().join(format!("mira_disc_mmproj_prio_{}", uuid::Uuid::new_v4()));
+        let models = tmp.join("models");
+        let hf = tmp.join("hf");
+        let extra_root = tmp.join("imported_root");
+        fs::create_dir_all(&hf).unwrap();
+
+        // Community Glimmer GGUF placed in a managed_root (no local mmproj)
+        let comm_dir = extra_root
+            .join("mrfakename")
+            .join("Muse-Glimmer-1.5-30B-abliterated-GGUF");
+        fs::create_dir_all(&comm_dir).unwrap();
+        let comm_gguf = comm_dir.join("Muse-Glimmer-1.5-30B-abliterated-INT4-Q4_K.gguf");
+        write_test_gguf(
+            &comm_gguf,
+            &[
+                ("general.architecture", TestGgufVal::Str("muse-glimmer")),
+                ("general.file_type", TestGgufVal::U32(14)),
+                ("muse-glimmer.embedding_length", TestGgufVal::U64(6656)),
+                ("muse-glimmer.block_count", TestGgufVal::U64(52)),
+            ],
+        );
+
+        // Incompatible projector (qwen3vl_merger) in another dir MUST NEVER be mounted on Glimmer!
+        let qwen_proj_dir = models.join("other").join("Qwen-GGUF");
+        fs::create_dir_all(&qwen_proj_dir).unwrap();
+        let wrong_mmproj = qwen_proj_dir.join("mmproj-Qwen4-BF16.gguf");
+        write_test_gguf(
+            &wrong_mmproj,
+            &[
+                ("general.architecture", TestGgufVal::Str("clip")),
+                ("general.type", TestGgufVal::Str("mmproj")),
+                (
+                    "clip.vision.projector_type",
+                    TestGgufVal::Str("qwen3vl_merger"),
+                ),
+            ],
+        );
+
+        let comm_id = "mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF:INT4-Q4_K";
+        let res_wrong = discover_models_with_options(
+            &models,
+            &hf,
+            &DiscoveryOptions {
+                shared_mmproj: true,
+                mmproj_overrides: BTreeMap::new(),
+                managed_roots: vec![extra_root.clone()],
+            },
+        );
+        let c1 = &res_wrong.specs[comm_id];
+        assert!(c1.mmproj_path.is_none());
+        assert!(!c1.mmproj_shared);
+        assert!(!c1.supports_vision);
+        assert_eq!(c1.vision_status, "missing_mmproj");
+
+        // Explicit override pointing to incompatible projector must be rejected cleanly.
+        let mut bad_ov = BTreeMap::new();
+        bad_ov.insert(
+            comm_id.to_string(),
+            wrong_mmproj.to_string_lossy().into_owned(),
+        );
+        let res_bad_ov = discover_models_with_options(
+            &models,
+            &hf,
+            &DiscoveryOptions {
+                shared_mmproj: true,
+                mmproj_overrides: bad_ov,
+                managed_roots: vec![extra_root.clone()],
+            },
+        );
+        assert!(res_bad_ov.specs[comm_id].mmproj_path.is_none());
+        assert_eq!(
+            res_bad_ov.specs[comm_id].vision_status,
+            "incompatible_mmproj"
+        );
+
+        // Add INT4, Q8_0, F16, and BF16 compatible projectors across roots:
+        // deterministic priority MUST pick BF16 > F16 > Q8_0 > INT4!
+        let proj_dir = models.join("meta-models").join("Muse-Glimmer-1.5-30B-GGUF");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let mm_int4 = proj_dir.join("mmproj-Muse-Glimmer-1.5-30B-INT4.gguf");
+        let mm_q8 = proj_dir.join("mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf");
+        let mm_f16 = proj_dir.join("mmproj-Muse-Glimmer-1.5-30B-F16.gguf");
+        let mm_bf16 = proj_dir.join("mmproj-Muse-Glimmer-1.5-30B-BF16.gguf");
+        for p in [&mm_int4, &mm_q8, &mm_f16, &mm_bf16] {
+            write_test_gguf(
+                p,
+                &[
+                    ("general.architecture", TestGgufVal::Str("clip")),
+                    ("general.type", TestGgufVal::Str("mmproj")),
+                    (
+                        "clip.vision.projector_type",
+                        TestGgufVal::Str("muse-glimmer-1.5"),
+                    ),
+                ],
+            );
+        }
+
+        let res_prio = discover_models_with_options(
+            &models,
+            &hf,
+            &DiscoveryOptions {
+                shared_mmproj: true,
+                mmproj_overrides: BTreeMap::new(),
+                managed_roots: vec![extra_root.clone()],
+            },
+        );
+        assert_eq!(
+            res_prio.specs[comm_id].mmproj_path.as_deref(),
+            Some(mm_bf16.to_string_lossy().as_ref())
+        );
+        assert!(res_prio.specs[comm_id].mmproj_shared);
+        assert_eq!(res_prio.specs[comm_id].vision_status, "shared_mmproj");
+
+        // Explicit override "none" forces text-only even when compatible projectors exist.
+        let mut none_ov = BTreeMap::new();
+        none_ov.insert(comm_id.to_string(), "none".to_string());
+        let res_none = discover_models_with_options(
+            &models,
+            &hf,
+            &DiscoveryOptions {
+                shared_mmproj: true,
+                mmproj_overrides: none_ov,
+                managed_roots: vec![extra_root.clone()],
+            },
+        );
+        assert!(res_none.specs[comm_id].mmproj_path.is_none());
+        assert!(!res_none.specs[comm_id].supports_vision);
+        assert_eq!(res_none.specs[comm_id].vision_status, "text_only");
+
+        // Explicit override to INT4 overrides BF16 priority.
+        let mut int4_ov = BTreeMap::new();
+        int4_ov.insert(comm_id.to_string(), mm_int4.to_string_lossy().into_owned());
+        let res_int4 = discover_models_with_options(
+            &models,
+            &hf,
+            &DiscoveryOptions {
+                shared_mmproj: false,
+                mmproj_overrides: int4_ov,
+                managed_roots: vec![extra_root],
+            },
+        );
+        assert_eq!(
+            res_int4.specs[comm_id].mmproj_path.as_deref(),
+            Some(mm_int4.to_string_lossy().as_ref())
+        );
+        assert!(res_int4.specs[comm_id].mmproj_shared);
+        assert_eq!(res_int4.specs[comm_id].vision_status, "shared_mmproj");
 
         let _ = fs::remove_dir_all(&tmp);
     }

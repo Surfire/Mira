@@ -14,7 +14,7 @@ Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Musi
 
 ## Native MCP Server (`mira mcp`), Daemon & Diagnostics
 
-- **Native stdio MCP (2024-11-05, 14 multimodal tools)**: Exposes `mira_status`, `mira_models`, `mira_nodes`, `mira_chat`, `mira_enhance`, `mira_image`, `mira_characters`, `mira_video`, `mira_music`, `mira_tts`, `mira_asr`, `mira_colab_control`, `mira_run_workflow`, and `mira_jobs` directly to Claude Desktop, Cursor, Codex, or Antigravity:
+- **Native stdio MCP (2024-11-05, 17 multimodal tools)**: Exposes `mira_status`, `mira_models`, `mira_model_import`, `mira_model_delete_plan`, `mira_model_delete`, `mira_nodes`, `mira_chat`, `mira_enhance`, `mira_image`, `mira_characters`, `mira_video`, `mira_music`, `mira_tts`, `mira_asr`, `mira_colab_control`, `mira_run_workflow`, and `mira_jobs` directly to Claude Desktop, Cursor, Codex, or Antigravity:
   ```json
   {
     "mcpServers": {
@@ -148,7 +148,7 @@ All `/v1/*` routes require `Authorization: Bearer <api_key>` (in `~/.config/mira
 mira --json status                                       # Live multi-node telemetry + model residency
 mira diagnose [--fix] [--network] [--json]               # Toolchain, API key, daemon, node readiness & self-healing
 mira daemon [install|uninstall|status|logs [-f]]         # Manage macOS LaunchAgent (local.mira.gateway)
-mira mcp                                                 # Native stdio MCP JSON-RPC 2.0 server (14 multimodal tools)
+mira mcp                                                 # Native stdio MCP JSON-RPC 2.0 server (17 multimodal tools)
 mira completions <zsh|bash|fish>                         # Lightweight shell completions
 mira chat ["<prompt>"|-] [--model ...] [--image FILE] [--reasoning-effort low|medium|high|xhigh|none] # Local Splash or Colab LLM/VLM chat (supports piped stdin)
 mira gpu-share [50..100] [--json]                        # Show or set live Splash Energy Mode GPU share percent
@@ -160,7 +160,7 @@ mira tts ["<text>"|-] [--voice ...] [--style ...] [-o]   # Local Qwen3-TTS voice
 mira asr <file> [--srt] [-o OUT]                         # Local Qwen3-ASR audio/video transcription
 mira jobs [list|get|wait|cancel|fetch]                   # Manage async media/workflow jobs & recover artifacts
 mira nodes [list|probe <id>]                             # List or probe compute nodes
-mira models [list|add|delete]                            # Unified model catalog CRUD & background pulls
+mira models [list|add|import|delete-plan|delete|default] # Unified model catalog CRUD, in-place import & safe two-phase delete
 mira colab [status|wake|stop|vlm <action>|prepare]       # Elastic Colab GPU, VLM & 0-CU cache sync
 mira enhance ["<prompt>"|-] [--modality image|video]     # Enrich image/video prompts via warm local LLM
 mira run --node wsl [--input FILE] my_pipeline.py        # Run PEP 723 CUDA workflow with live SSE logs

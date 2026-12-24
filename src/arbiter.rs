@@ -25,8 +25,9 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{info, warn};
 
-use crate::config::{LlmConfig, expand_tilde, parse_duration_secs};
-use crate::discovery::{ModelSpec, SkippedModel, discover_models};
+use crate::config::{LlmConfig, MiraConfig, expand_tilde, parse_duration_secs};
+use crate::discovery::{DiscoveryOptions, ModelSpec, SkippedModel, discover_models_with_options};
+use crate::model_assets::{ModelAssetEntry, ModelAssetSummary, compute_mac_asset_graph};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -357,6 +358,7 @@ pub struct ModelStatusSnapshot {
     pub model_dir: String,
     pub max_memory: String,
     pub state: ResidencyState,
+    pub is_default: bool,
     pub pinned: bool,
     pub inflight: usize,
     pub thermal_state: Option<String>,
@@ -367,6 +369,13 @@ pub struct ModelStatusSnapshot {
     pub quantization: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+    pub logical_size_bytes: u64,
+    pub exclusive_reclaimable_bytes: u64,
+    #[serde(default)]
+    pub assets: Vec<ModelAssetEntry>,
+    pub mmproj_shared: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symlink_target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend_version: Option<String>,
     pub supports_vision: bool,
@@ -410,6 +419,8 @@ pub struct SplashProbe {
 
 struct ArbiterInner {
     core: ArbiterCore,
+    default_model: Option<String>,
+    managed_roots: Vec<String>,
     specs: BTreeMap<String, ModelSpec>,
     /// Retained specs for `retiring` models absent from the latest catalog scan so idle/manual
     /// release and eviction can still reach their Splash port without exposing them for new allocations.
@@ -521,6 +532,8 @@ impl Arbiter {
             .build()
             .expect("failed to build reqwest client");
 
+        let initial_default_model = cfg.default_model.clone();
+        let initial_managed_roots = cfg.managed_roots.clone();
         let arbiter = Arc::new(Self {
             cfg,
             gpu_share: AtomicU8::new(initial_gpu_share),
@@ -530,6 +543,8 @@ impl Arbiter {
             http,
             inner: Mutex::new(ArbiterInner {
                 core,
+                default_model: initial_default_model,
+                managed_roots: initial_managed_roots,
                 specs: BTreeMap::new(),
                 retiring_specs: BTreeMap::new(),
                 ordered_ids: Vec::new(),
@@ -744,7 +759,8 @@ impl Arbiter {
             return self.apply_catalog_scan(specs, ordered_ids, Vec::new());
         }
 
-        let res = discover_models(&self.models_root, &self.hf_cache);
+        let opts = self.discovery_options();
+        let res = discover_models_with_options(&self.models_root, &self.hf_cache, &opts);
         self.apply_catalog_scan(res.specs, res.ordered_ids, res.skipped)
     }
 
@@ -765,6 +781,7 @@ impl Arbiter {
 
         let models_root = self.models_root.clone();
         let hf_cache = self.hf_cache.clone();
+        let opts = self.discovery_options();
         #[cfg(test)]
         let (test_override, delay_ms) = {
             self.test_scan_count.fetch_add(1, Ordering::SeqCst);
@@ -785,7 +802,7 @@ impl Arbiter {
                     return (specs, ordered_ids, Vec::new());
                 }
             }
-            let res = discover_models(&models_root, &hf_cache);
+            let res = discover_models_with_options(&models_root, &hf_cache, &opts);
             (res.specs, res.ordered_ids, res.skipped)
         })
         .await;
@@ -806,12 +823,72 @@ impl Arbiter {
         (guard.specs.clone(), guard.ordered_ids.clone())
     }
 
+    pub fn llm_config(&self) -> &LlmConfig {
+        &self.cfg
+    }
+
+    fn discovery_options(&self) -> DiscoveryOptions {
+        let mut opts = DiscoveryOptions::from_llm_config(&self.cfg);
+        let live_roots = self.inner.lock().managed_roots.clone();
+        opts.managed_roots = live_roots
+            .iter()
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty())
+            .map(expand_tilde)
+            .collect();
+        opts
+    }
+
+    /// Register a new local managed model root into live Arbiter discovery (deduplicated).
+    pub fn add_managed_root(&self, root: String) -> Vec<String> {
+        let trimmed = root.trim().to_string();
+        let mut guard = self.inner.lock();
+        if !trimmed.is_empty() && !guard.managed_roots.iter().any(|r| r == &trimmed) {
+            guard.managed_roots.push(trimmed);
+        }
+        guard.last_scan = None;
+        guard.managed_roots.clone()
+    }
+
+    pub fn managed_roots(&self) -> Vec<String> {
+        self.inner.lock().managed_roots.clone()
+    }
+
+    /// Return all authorized local model roots for safe deletion/import checks:
+    /// `models_root`, `hf_cache`, live `[llm].managed_roots`, plus any caller-supplied roots
+    /// (such as `mac_mlx_cache_dir`).
+    pub fn authorized_roots(&self, extra_roots: &[PathBuf]) -> Vec<PathBuf> {
+        let mut roots = vec![self.models_root.clone(), self.hf_cache.clone()];
+        let live_managed = self.inner.lock().managed_roots.clone();
+        for r in &live_managed {
+            let trimmed = r.trim();
+            if !trimmed.is_empty() {
+                roots.push(expand_tilde(trimmed));
+            }
+        }
+        roots.extend(extra_roots.iter().cloned());
+        roots
+    }
+
+    /// Snapshot current in-flight inference request counts by model ID.
+    pub fn inflight_counts(&self) -> HashMap<String, usize> {
+        let guard = self.inner.lock();
+        guard.core.inflight.clone()
+    }
+
+    /// Compute the 3-layer asset manifest & inode reference graph for currently discovered Mac models.
+    pub fn model_asset_graph(&self) -> HashMap<String, ModelAssetSummary> {
+        let (specs, _) = self.current_specs();
+        compute_mac_asset_graph(&specs)
+    }
+
     pub fn default_model(&self) -> Option<String> {
         let (specs, ordered) = self.refresh_models_sync(false);
-        if let Some(pref) = &self.cfg.default_model
-            && specs.contains_key(pref)
+        let pref = self.inner.lock().default_model.clone();
+        if let Some(pref) = pref
+            && specs.contains_key(&pref)
         {
-            return Some(pref.clone());
+            return Some(pref);
         }
         ordered.into_iter().next()
     }
@@ -822,7 +899,7 @@ impl Arbiter {
         {
             let guard = self.inner.lock();
             if !guard.specs.is_empty() {
-                if let Some(pref) = &self.cfg.default_model
+                if let Some(pref) = &guard.default_model
                     && guard.specs.contains_key(pref)
                 {
                     return Some(pref.clone());
@@ -831,6 +908,105 @@ impl Arbiter {
             }
         }
         self.default_model()
+    }
+
+    /// Validate and switch the live in-memory default LLM model.
+    /// Never silently falls back to another model if `model_id` is not discovered and runnable.
+    pub fn set_default_model(&self, model_id: &str) -> Result<String> {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("default model_id must not be empty"));
+        }
+        let spec = self
+            .resolve_spec(trimmed)
+            .ok_or_else(|| anyhow!("unknown or unavailable model '{trimmed}'"))?;
+        let canonical = spec.model_id;
+        let mut guard = self.inner.lock();
+        guard.default_model = Some(canonical.clone());
+        Ok(canonical)
+    }
+
+    /// Validate `model_id`, atomically persist `[llm].default_model` to `config_path`, and update
+    /// the live Arbiter default ONLY after persistence succeeds (preserving previous state on failure).
+    pub fn set_default_model_persisted(
+        &self,
+        model_id: &str,
+        cfg: &MiraConfig,
+        config_path: &Path,
+    ) -> Result<String> {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("default model_id must not be empty"));
+        }
+        let spec = self
+            .resolve_spec(trimmed)
+            .ok_or_else(|| anyhow!("unknown or unavailable model '{trimmed}'"))?;
+        let canonical = spec.model_id;
+        cfg.persist_default_model(config_path, &canonical)?;
+        let mut guard = self.inner.lock();
+        guard.default_model = Some(canonical.clone());
+        Ok(canonical)
+    }
+
+    /// Validate a candidate `[llm]` configuration against discovered models before applying it.
+    pub fn validate_llm_config(cfg: &LlmConfig, specs: &BTreeMap<String, ModelSpec>) -> Result<()> {
+        if cfg.max_hot == 0 {
+            return Err(anyhow!("llm.max_hot must be at least 1"));
+        }
+        if let Some(share) = cfg.gpu_share
+            && !(50..=100).contains(&share)
+        {
+            return Err(anyhow!(
+                "llm.gpu_share must be between 50 and 100 (got {share})"
+            ));
+        }
+        if let Some(ref kv) = cfg.kv_format {
+            let norm = kv.trim().to_ascii_lowercase();
+            if !norm.is_empty()
+                && !matches!(
+                    norm.as_str(),
+                    "auto" | "int8" | "bf16" | "nvfp4" | "q4_gs32_zpf16"
+                )
+            {
+                return Err(anyhow!("unsupported llm.kv_format '{kv}'"));
+            }
+        }
+        if let Some(ref act) = cfg.activations {
+            let norm = act.trim().to_ascii_lowercase();
+            if !norm.is_empty() && !matches!(norm.as_str(), "auto" | "bf16" | "fp16") {
+                return Err(anyhow!("unsupported llm.activations '{act}'"));
+            }
+        }
+        if let Some(ref def) = cfg.default_model {
+            let trimmed = def.trim();
+            if !trimmed.is_empty() && Self::lookup_spec_in(specs, trimmed).is_none() {
+                return Err(anyhow!(
+                    "llm.default_model '{trimmed}' is not present in discovered runnable models"
+                ));
+            }
+        }
+        for (model_id, raw_override) in &cfg.mmproj_overrides {
+            let trimmed = raw_override.trim();
+            if trimmed.is_empty() {
+                return Err(anyhow!(
+                    "llm.mmproj_overrides['{model_id}'] must not be empty (use a file path or \"none\")"
+                ));
+            }
+            if trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("disabled")
+            {
+                continue;
+            }
+            let path = expand_tilde(trimmed);
+            if !path.is_file() {
+                return Err(anyhow!(
+                    "llm.mmproj_overrides['{model_id}'] path '{}' does not exist or is not a file",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn lookup_spec_in(specs: &BTreeMap<String, ModelSpec>, model: &str) -> Option<ModelSpec> {
@@ -1465,25 +1641,36 @@ impl Arbiter {
 
     pub async fn model_snapshots_async(&self, force: bool) -> Vec<ModelStatusSnapshot> {
         let (specs, ordered_ids) = self.refresh_models_async(force).await;
+        let specs_for_graph = specs.clone();
+        let asset_graph_fut =
+            tokio::task::spawn_blocking(move || compute_mac_asset_graph(&specs_for_graph));
         let backend_version = self.splash_version().await;
         let targets: Vec<ModelSpec> = ordered_ids
             .into_iter()
             .filter_map(|id| specs.get(&id).cloned())
             .collect();
-        let probed: Vec<(ModelSpec, SplashProbe)> = join_all(targets.into_iter().map(|spec| {
+        let probe_fut = join_all(targets.into_iter().map(|spec| {
             let port = spec.port;
             async move {
                 let probe = self.probe_splash(port, 1200).await;
                 (spec, probe)
             }
-        }))
-        .await;
+        }));
+        let (probed, asset_graph_res) = tokio::join!(probe_fut, asset_graph_fut);
+        let mut asset_graph = asset_graph_res.unwrap_or_default();
 
         let mut out = Vec::with_capacity(probed.len());
         let mut guard = self.inner.lock();
+        let active_default = guard
+            .default_model
+            .as_deref()
+            .filter(|d| guard.specs.contains_key(*d))
+            .or_else(|| guard.ordered_ids.first().map(String::as_str))
+            .map(ToString::to_string);
         let hw = detect_host_hardware();
         for (spec, probe) in probed {
             let effective_state = guard.core.sync_probed_state(&spec.model_id, probe.state);
+            let is_default = active_default.as_deref() == Some(spec.model_id.as_str());
             let pinned = guard.core.is_pinned(&spec.model_id);
             let inflight = guard.core.inflight_count(&spec.model_id);
             let effective_max_mem = resolve_max_memory(&spec, &self.cfg, hw);
@@ -1494,6 +1681,15 @@ impl Arbiter {
                 .map(|s| (*s).to_string())
                 .collect();
             let default_reasoning_effort = spec.default_reasoning_effort().to_string();
+            let summary = asset_graph.remove(&spec.model_id).unwrap_or_default();
+            let logical_size_bytes = if summary.logical_size_bytes > 0 {
+                summary.logical_size_bytes
+            } else {
+                spec.file_size_bytes.unwrap_or(0)
+            };
+            let effective_size_bytes = (logical_size_bytes > 0)
+                .then_some(logical_size_bytes)
+                .or(spec.file_size_bytes);
             out.push(ModelStatusSnapshot {
                 model_id: spec.model_id,
                 port: spec.port,
@@ -1502,6 +1698,7 @@ impl Arbiter {
                 model_dir: spec.model_dir,
                 max_memory: effective_max_mem,
                 state: effective_state,
+                is_default,
                 pinned,
                 inflight,
                 thermal_state: probe.thermal_state,
@@ -1509,7 +1706,12 @@ impl Arbiter {
                 active_requests: probe.active_requests,
                 format: spec.format,
                 quantization: spec.quantization,
-                size_bytes: spec.file_size_bytes,
+                size_bytes: effective_size_bytes,
+                logical_size_bytes,
+                exclusive_reclaimable_bytes: summary.exclusive_reclaimable_bytes,
+                assets: summary.assets,
+                mmproj_shared: spec.mmproj_shared,
+                symlink_target: summary.symlink_target,
                 backend_version: backend_version.clone(),
                 supports_vision: spec.supports_vision,
                 supports_video: spec.supports_video,
@@ -1531,7 +1733,7 @@ impl Arbiter {
         let snaps = self.model_snapshots_async(force_refresh).await;
         let (skipped, default_model) = {
             let guard = self.inner.lock();
-            let default_model = if let Some(pref) = &self.cfg.default_model
+            let default_model = if let Some(pref) = &guard.default_model
                 && guard.specs.contains_key(pref)
             {
                 Some(pref.clone())
@@ -2902,6 +3104,9 @@ mod tests {
             max_concurrent_requests: None,
             max_memory: None,
             max_context: None,
+            shared_mmproj: None,
+            mmproj_overrides: BTreeMap::new(),
+            managed_roots: Vec::new(),
         };
         let arbiter = Arbiter::new(cfg);
         arbiter.set_logs_dir(dir.join("logs"));
@@ -3410,6 +3615,7 @@ mod tests {
             format: "gguf".into(),
             quantization: Some("INT4-Q4_K".into()),
             mmproj_path: Some("/models/meta-models/Muse-Glimmer-1.5-30B-GGUF/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf".into()),
+            mmproj_shared: false,
             supports_vision: true,
             supports_video: true,
             vision_status: "ready".into(),
@@ -3534,5 +3740,124 @@ mod tests {
         );
         assert!(!args_text.iter().any(|a| a == "--mmproj"));
         assert!(!args_text.iter().any(|a| a == "--draft-model"));
+    }
+
+    #[tokio::test]
+    async fn set_default_model_config_validation_and_snapshot_asset_propagation() {
+        let tmp = std::env::temp_dir().join(format!("mira_arb_assets_{}", uuid::Uuid::new_v4()));
+        let models = tmp.join("models");
+        let hf = tmp.join("hf");
+        fs::create_dir_all(&hf).unwrap();
+
+        let official_dir = models.join("meta-models").join("Muse-Glimmer-1.5-30B-GGUF");
+        fs::create_dir_all(&official_dir).unwrap();
+        let official_gguf = official_dir.join("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf");
+        crate::gguf::test_util::write_test_gguf(
+            &official_gguf,
+            &[
+                (
+                    "general.architecture",
+                    crate::gguf::test_util::TestGgufVal::Str("muse-glimmer"),
+                ),
+                (
+                    "muse-glimmer.embedding_length",
+                    crate::gguf::test_util::TestGgufVal::U64(6656),
+                ),
+                (
+                    "muse-glimmer.block_count",
+                    crate::gguf::test_util::TestGgufVal::U64(52),
+                ),
+            ],
+        );
+        let mmproj_gguf = official_dir.join("mmproj-Muse-Glimmer-1.5-30B-INT4.gguf");
+        crate::gguf::test_util::write_test_gguf(
+            &mmproj_gguf,
+            &[
+                (
+                    "general.architecture",
+                    crate::gguf::test_util::TestGgufVal::Str("clip"),
+                ),
+                (
+                    "general.type",
+                    crate::gguf::test_util::TestGgufVal::Str("mmproj"),
+                ),
+                (
+                    "clip.vision.projector_type",
+                    crate::gguf::test_util::TestGgufVal::Str("muse-glimmer-1.5"),
+                ),
+            ],
+        );
+
+        let comm_dir = models
+            .join("mrfakename")
+            .join("Muse-Glimmer-1.5-30B-abliterated-GGUF");
+        fs::create_dir_all(&comm_dir).unwrap();
+        let comm_gguf = comm_dir.join("Muse-Glimmer-1.5-30B-abliterated-INT4-Q4_K.gguf");
+        crate::gguf::test_util::write_test_gguf(
+            &comm_gguf,
+            &[
+                (
+                    "general.architecture",
+                    crate::gguf::test_util::TestGgufVal::Str("muse-glimmer"),
+                ),
+                (
+                    "muse-glimmer.embedding_length",
+                    crate::gguf::test_util::TestGgufVal::U64(6656),
+                ),
+                (
+                    "muse-glimmer.block_count",
+                    crate::gguf::test_util::TestGgufVal::U64(52),
+                ),
+            ],
+        );
+
+        let mut cfg = MiraConfig::default();
+        cfg.llm.models_root = models.to_string_lossy().into_owned();
+        cfg.llm.hf_cache = hf.to_string_lossy().into_owned();
+        let cfg_path = tmp.join("mira.toml");
+        let arbiter = Arbiter::new(cfg.llm.clone());
+
+        let comm_id = "mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF:INT4-Q4_K";
+        // Unknown model rejected cleanly without changing default.
+        assert!(arbiter.set_default_model("nonexistent/model").is_err());
+
+        // Persisted default_model switch updates both mira.toml and live Arbiter state.
+        let chosen = arbiter
+            .set_default_model_persisted(comm_id, &cfg, &cfg_path)
+            .expect("valid default model switch must succeed");
+        assert_eq!(chosen, comm_id);
+        assert_eq!(arbiter.default_model_cached().as_deref(), Some(comm_id));
+        let reloaded = MiraConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(reloaded.llm.default_model.as_deref(), Some(comm_id));
+
+        // validate_llm_config accepts valid config and rejects bad gpu_share / missing default_model.
+        let (specs, _) = arbiter.current_specs();
+        assert!(Arbiter::validate_llm_config(&reloaded.llm, &specs).is_ok());
+        let mut bad_cfg = reloaded.llm.clone();
+        bad_cfg.gpu_share = Some(20);
+        assert!(Arbiter::validate_llm_config(&bad_cfg, &specs).is_err());
+        let mut bad_def = reloaded.llm.clone();
+        bad_def.default_model = Some("ghost/model".to_string());
+        assert!(Arbiter::validate_llm_config(&bad_def, &specs).is_err());
+
+        // ModelStatusSnapshot carries logical/exclusive sizes, assets, and shared mmproj metadata.
+        let snaps = arbiter.model_snapshots_async(false).await;
+        let comm_snap = snaps
+            .iter()
+            .find(|s| s.model_id == comm_id)
+            .expect("community snapshot");
+        assert!(comm_snap.mmproj_shared);
+        assert!(comm_snap.supports_vision);
+        assert!(comm_snap.supports_video);
+        assert_eq!(comm_snap.vision_status, "shared_mmproj");
+        assert!(comm_snap.logical_size_bytes > comm_snap.exclusive_reclaimable_bytes);
+        assert!(
+            comm_snap
+                .assets
+                .iter()
+                .any(|a| a.role == "mmproj" && a.shared_by.len() == 2)
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

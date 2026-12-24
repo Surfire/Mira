@@ -10,6 +10,7 @@ pub mod gguf;
 pub mod jobs;
 pub mod ledger;
 pub mod mac_mlx;
+pub mod model_assets;
 pub mod nodes;
 pub mod router;
 pub mod telemetry;
