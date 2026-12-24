@@ -39,6 +39,7 @@ html[data-theme="light"] {
 }
 
 html[data-theme="dark"] {
+  color-scheme: dark;
   --sidebar-bg: #161618;
   --canvas-bg: #1C1C1F;
   --surface-bg: #232327;
@@ -477,6 +478,7 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   margin-bottom: 12px;
 }
 
@@ -485,6 +487,28 @@ html, body {
   font-size: 14px;
   font-weight: 600;
   letter-spacing: -0.01em;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.modal-card .section-head > div,
+.task-drawer-head > div {
+  min-width: 0;
+  flex: 1;
+}
+
+.modal-card .section-head > button,
+.task-drawer-head > button {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+#model-detail-title,
+#model-detail-subtitle,
+#delete-plan-subtitle,
+#eval-center-subtitle {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* --- Overview --- */
@@ -1612,16 +1636,6 @@ input[type="file"]::file-selector-button {
   font-size: 12.5px;
   line-height: 1.45;
 }
-.chat-inline-notice-body {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.chat-inline-notice-icon {
-  flex-shrink: 0;
-  color: var(--amber);
-}
 .chat-notice-cta {
   flex-shrink: 0;
   border-color: var(--amber-border-strong);
@@ -2504,10 +2518,25 @@ html.mira-macos-app .page-head .kicker {
   opacity: 1;
 }
 
-.catalog-model-cell { display: flex; flex-direction: column; gap: 3px; min-width: 190px; }
+.catalog-model-cell { display: flex; flex-direction: column; gap: 3px; min-width: 0; max-width: 340px; }
 .catalog-model-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-weight: 600; color: var(--text-primary); }
-.catalog-model-repo { font-family: var(--font-mono); font-size: 11px; color: var(--text-tertiary); word-break: break-all; }
-.catalog-model-detail { font-size: 11px; color: var(--text-secondary); }
+.catalog-model-repo {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.catalog-model-detail {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
 
 /* Neutral warm-stone/slate node badges — reserve green strictly for running/loaded health */
 .catalog-node-badge {
@@ -2795,21 +2824,26 @@ html.mira-macos-app .page-head .kicker {
 }
 .delete-file-list {
   margin: 0;
-  padding: 8px 12px;
+  padding: 10px 12px 14px;
   list-style: none;
   background: var(--canvas-bg);
   border: 1px solid var(--surface-border);
   border-radius: 10px;
-  max-height: 160px;
+  max-height: 220px;
   overflow-y: auto;
+  scroll-padding-bottom: 12px;
   font-family: var(--font-mono);
   font-size: 11px;
+  line-height: 1.5;
   color: var(--text-secondary);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
 }
-.delete-file-list li { word-break: break-all; }
+.delete-file-list li {
+  word-break: break-all;
+  overflow-wrap: anywhere;
+}
 .delete-file-list.is-protected {
   border-color: var(--amber-border);
   background: var(--amber-soft);
@@ -2828,13 +2862,266 @@ html.mira-macos-app .page-head .kicker {
 .btn-danger:disabled { opacity: 0.45; cursor: not-allowed; }
 .add-mode-switch { align-self: flex-start; }
 
-#mtab-local table { font-variant-numeric: tabular-nums; }
-#mtab-local table th:nth-child(n+2),
-#mtab-local table td:nth-child(n+2) { white-space: nowrap; }
-#mtab-local tbody .inline-actions { flex-wrap: nowrap; gap: 6px; }
+/* Unified Download Preview & Live Transfer Controls */
+.add-model-actions {
+  position: sticky;
+  bottom: -16px;
+  z-index: 1;
+  padding: 12px 0;
+  background: var(--surface-bg);
+  border-top: 1px solid var(--surface-border);
+}
+.add-model-modal-card { scroll-padding-bottom: 72px; }
+.dl-preview-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--canvas-bg);
+  border: 1px solid var(--surface-border);
+}
+.dl-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dl-preview-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.dl-preview-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.dl-preview-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 4px 2px 8px;
+}
+.dl-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-bg);
+  border: 1px solid var(--surface-border);
+  font-size: 12px;
+  cursor: pointer;
+}
+.dl-file-row-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.dl-file-name {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.dl-file-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.dl-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.dl-progress-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Model Center Eval Indicator & Multi-Select Compare */
+.catalog-select-col {
+  width: 34px;
+  text-align: center;
+  padding-right: 4px !important;
+}
+.catalog-row-check {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--amber);
+  cursor: pointer;
+}
+.eval-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--surface-border);
+  background: var(--well-bg);
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.eval-badge:hover {
+  border-color: var(--amber-border-strong);
+  color: var(--text-primary);
+}
+.eval-badge.is-pass {
+  background: var(--green-soft);
+  border-color: var(--green-border);
+  color: var(--green);
+}
+.eval-badge.is-fail {
+  background: var(--red-soft);
+  border-color: var(--red-border);
+  color: var(--red);
+}
+.eval-badge.is-contended {
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+  color: var(--amber);
+}
+
+/* Test Center & Side-by-Side Comparison Modal */
+.eval-modal-card {
+  width: min(860px, 96vw);
+  max-height: 90vh;
+  overflow-y: auto;
+}
+.eval-controls-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.eval-scenario-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--canvas-bg);
+  border: 1px solid var(--surface-border);
+}
+.eval-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.eval-kpi-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--canvas-bg);
+  border: 1px solid var(--surface-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.eval-kpi-label {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.eval-kpi-value {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.eval-cases-wrap {
+  border: 1px solid var(--surface-border);
+  border-radius: 10px;
+  overflow-x: auto;
+}
+.eval-cases-wrap table {
+  width: 100%;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.eval-case-detail {
+  max-width: 240px;
+  white-space: normal;
+  word-break: break-word;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.eval-compare-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.detail-eval-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.detail-eval-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--canvas-bg);
+  border: 1px solid var(--surface-border);
+  font-size: 12px;
+  cursor: pointer;
+}
+.detail-eval-row:hover {
+  border-color: var(--amber-border-strong);
+}
+
+@media (max-width: 720px) {
+  .dl-preview-meta,
+  .eval-controls-grid {
+    grid-template-columns: 1fr;
+  }
+  .eval-summary-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+#mtab-local table {
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+#mtab-local table th,
+#mtab-local table td {
+  padding: 10px 8px;
+}
+#mtab-local table th:nth-child(2),
+#mtab-local table td:nth-child(2) {
+  white-space: normal;
+  max-width: 340px;
+}
+#mtab-local table th:nth-child(n+3),
+#mtab-local table td:nth-child(n+3) { white-space: nowrap; }
+#mtab-local tbody .inline-actions { flex-wrap: nowrap; gap: 5px; }
 #mtab-local tbody .inline-actions .btn-soft,
 #mtab-local tbody .inline-actions .btn-ghost-danger {
-  padding: 5px 10px;
+  padding: 4px 8px;
   font-size: 12px;
   white-space: nowrap;
 }
@@ -4178,6 +4465,34 @@ html.mira-macos-app .page-head .kicker {
   .voice-char-actions .btn-cta {
     min-height: 36px;
   }
+}
+
+.inline-error-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: 8px;
+  background: var(--red-soft);
+  border: 1px solid var(--red-border);
+}
+.inline-error-copy {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.inline-error-copy span {
+  color: var(--text-secondary);
+}
+.inline-error-copy span:empty {
+  display: none;
+}
+.inline-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 /* --- Reduced Motion Accessibility --- */

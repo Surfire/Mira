@@ -48,6 +48,8 @@
 | :---: | :---: | :---: | :---: |
 | Splash 1.8.2 + Inco DFlash2 + `nvfp4` KV，p50 TTFT 31–72 ms | Idle-TTL 自动卸载，不抢日常桌面与游戏显存 | Qwen3-TTS 多风格克隆 + Qwen3-ASR + MiniMax-Music3 FLAC | 默认仅绑 `127.0.0.1`，零遥测上报 |
 
+> **版本说明**　上表的首字延迟来自 Splash 1.8.2。主线已适配 Splash 1.9.0 / 1.9.1，文末实测表按模型标注引擎版本。模型中心的预览下载与评测见[未发布变更](CHANGELOG.md)。排查版本差异时，请同时记录「关于 Mira」中的版本、提交、Web 摘要和本地修改标记。
+
 ---
 
 ## 30 秒快速上手
@@ -99,7 +101,7 @@ mira diagnose && mira serve
 mira serve [--host 127.0.0.1] [--port 8003]              # 启动 Rust 控制面与内置 Web Studio
 mira diagnose [--fix] [--network] [--json]               # 检查工具链、Splash、配置与节点连通性并自愈
 mira daemon [install | uninstall | status | logs [-f]]   # 管理 macOS LaunchAgent 后台守护进程
-mira mcp                                                 # 原生 stdio MCP JSON-RPC 服务端（14 项多模态工具）
+mira mcp                                                 # 原生 stdio MCP JSON-RPC 服务端（20 项多模态工具）
 mira status [--json]                                     # 实时多节点遥测与模型热驻状态
 mira gpu-share [50..100] [--json]                        # 查看或实时调整 Splash Energy Mode GPU 占比（100/75/50）
 mira chat "<prompt>" [--model ...] [--image FILE]        # 本机 Splash 或可选云端 VLM 对话/识图
@@ -112,7 +114,7 @@ mira asr <media_file> [--srt] [-o OUT]                   # 本地音视频转写
 mira jobs [list | get | wait | cancel | fetch]           # 管理异步生成任务与远程产物恢复拉取
 mira enhance "<prompt>" [--modality image|video]         # 调用热驻本机 LLM 扩写生图/生视频提示词
 mira nodes [list | probe <id>]                           # 管理并探测本机/SSH/弹性云端算力节点
-mira models [list | add | delete]                        # 统一模型目录管理与 ModelScope 优先后台拉取
+mira models [list|add|import|download-preview|download|test|compare|delete-plan|delete|default] # 统一模型中心：发现、预览下载、实测对比与两阶段安全卸载
 mira run --node wsl [--input FILE] script.py [-- args]   # 在 WSL 按需运行 PEP 723 Python CUDA 工作流
 mira cache [--prune]                                     # 查看或按 LRU 清理远端模型缓存
 mira skill [show | install --target auto|pi|agents|all]  # 查看或一键安装 Agent SKILL.md
