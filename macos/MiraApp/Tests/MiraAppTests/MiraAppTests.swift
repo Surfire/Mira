@@ -656,6 +656,36 @@ struct MiraStoreTests {
 
 @Suite("StudioWindowController", .serialized)
 struct StudioWindowControllerTests {
+    @Test("Settings content fits the window in both locales and connection states",
+          arguments: ["en-US", "zh-CN"], [true, false])
+    @MainActor
+    func settingsContentFitsWindow(locale: String, online: Bool) async throws {
+        let store = MiraStore(config: MiraConfig(host: "localhost", port: 1, defaultLocale: locale))
+        store.gatewayOnline = online
+        store.gpuShareSupported = online
+        if online {
+            store.fetchGpuShareOverride = { GpuShareStatus(ok: true, gpuShare: 100) }
+        }
+        let window = AppWindowManager.makeSettingsWindow(store: store)
+        defer { window.close() }
+
+        let view = try #require(window.contentViewController?.view)
+        view.layoutSubtreeIfNeeded()
+        let contentSize = window.contentLayoutRect.size
+        let fittedSize = view.fittingSize
+        #expect(fittedSize.width > 0 && fittedSize.height > 0)
+        #expect(abs(contentSize.width - fittedSize.width) <= 1)
+        #expect(abs(contentSize.height - fittedSize.height) <= 1)
+
+        store.gatewayOnline = !online
+        store.gpuShareSupported = !online
+        await Task.yield()
+        view.layoutSubtreeIfNeeded()
+        let updatedHeight = view.fittingSize.height
+        #expect(online ? updatedHeight > fittedSize.height : updatedHeight < fittedSize.height)
+        #expect(window.contentLayoutRect.height >= updatedHeight - 1)
+    }
+
     @Test("Normalizes view tabs and parses mira:// deep links including mira://jobs/<id>")
     func tabNormalizationAndDeepLinks() throws {
         #expect(AppWindowManager.normalizedTabName("nodes") == "models")
@@ -1062,49 +1092,6 @@ struct StudioWindowControllerTests {
         #expect(!AppWindowManager.shouldGrantMediaCapturePermission(host: "198.51.100.2", type: .microphone))
         #expect(!AppWindowManager.shouldGrantMediaCapturePermission(host: "", type: .microphone))
         #expect(!AppWindowManager.shouldGrantMediaCapturePermission(host: nil, type: .microphone))
-    }
-
-    @Test("Settings window content height matches SettingsView in both online and offline states")
-    @MainActor
-    func settingsWindowHeightMatchesSettingsViewOnlineAndOffline() async throws {
-        #expect(SettingsView.contentPadding.top > SettingsView.contentPadding.bottom)
-
-        let cases: [(isOnline: Bool, locale: String)] = [
-            (true, "en-US"),
-            (false, "en-US"),
-            (false, "zh-CN"),
-        ]
-
-        for testCase in cases {
-            let store = MiraStore(config: MiraConfig(host: "127.0.0.1", port: 8003, defaultLocale: testCase.locale))
-            store.gatewayOnline = testCase.isOnline
-            store.gpuShareSupported = testCase.isOnline
-            if testCase.isOnline {
-                store.fetchGpuShareOverride = { GpuShareStatus(ok: true, gpuShare: 100) }
-            }
-
-            let manager = AppWindowManager(store: store, teardownGraceInterval: 0.05)
-            manager.openSettings()
-            defer { manager.settingsWindowForTesting?.close() }
-
-            let window = try #require(manager.settingsWindowForTesting)
-            let hosting = try #require(window.contentViewController as? NSHostingController<SettingsView>)
-            #expect(hosting.sizingOptions.contains(.preferredContentSize))
-
-            hosting.view.layoutSubtreeIfNeeded()
-            window.layoutIfNeeded()
-            try? await Task.sleep(for: .milliseconds(50))
-            hosting.view.layoutSubtreeIfNeeded()
-            window.layoutIfNeeded()
-
-            let contentSize = window.contentRect(forFrameRect: window.frame).size
-            let fittingSize = hosting.view.fittingSize
-
-            #expect(contentSize.width == SettingsView.windowSize.width)
-            #expect(contentSize.height >= SettingsView.windowSize.height)
-            #expect(contentSize.height >= fittingSize.height)
-            #expect(abs(contentSize.height - fittingSize.height) <= 1.0)
-        }
     }
 }
 
@@ -1588,13 +1575,16 @@ struct WidgetSnapshotTests {
         #expect(snap.updatedDate != nil)
     }
 
-    @Test("ActiveJob.isActive treats running, queued, and cancelling as active and terminal states as inactive")
+    @Test("ActiveJob.isActive treats running, queued, paused, and cancelling as active and terminal states as inactive")
     func activeJobIsActiveStates() {
         func makeJob(_ status: String) -> ActiveJob {
             ActiveJob(id: "j-\(status)", modality: "image", node: "mac_local", model: "FLUX", status: status)
         }
         #expect(makeJob("running").isActive)
         #expect(makeJob("queued").isActive)
+        #expect(makeJob("paused").isActive)
+        #expect(makeJob("paused").isPaused)
+        #expect(!makeJob("running").isPaused)
         #expect(makeJob("cancelling").isActive)
         #expect(makeJob("cancelling").isCancelling)
         #expect(!makeJob("succeeded").isActive)

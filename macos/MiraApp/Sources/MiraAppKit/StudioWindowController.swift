@@ -96,7 +96,6 @@ public final class AppWindowManager: NSObject {
     public var activeStreamCheckOverride: (() async -> Bool)?
     public var onStudioTeardownCompleted: (() -> Void)?
     internal var studioWebViewForTesting: MiraStudioWebView? { webView }
-    internal var settingsWindowForTesting: NSWindow? { settingsWindow }
 
     public init(
         store: MiraStore,
@@ -389,26 +388,27 @@ public final class AppWindowManager: NSObject {
             return
         }
 
+        let window = Self.makeSettingsWindow(store: store)
+        window.delegate = self
+        window.center()
+        settingsWindow = window
+        promoteToRegularAndActivate(window)
+    }
+
+    static func makeSettingsWindow(store: MiraStore) -> NSWindow {
         let hosting = NSHostingController(rootView: SettingsView(store: store))
         hosting.sizingOptions = .preferredContentSize
-        let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: SettingsView.windowSize),
-            styleMask: [.titled, .closable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
+        let window = NSWindow(contentViewController: hosting)
+        window.styleMask = [.titled, .closable]
         window.title = store.strings.text(.settingsTitle)
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
         window.backgroundColor = MiraPalette.dynamicWindowNSColor()
-        window.contentViewController = hosting
-        window.delegate = self
-        window.center()
-
-        settingsWindow = window
-        promoteToRegularAndActivate(window)
+        hosting.view.layoutSubtreeIfNeeded()
+        window.setContentSize(hosting.view.fittingSize)
+        return window
     }
 
     // MARK: - Testable Navigation & Teardown Hooks
