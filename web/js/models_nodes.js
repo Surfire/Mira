@@ -309,7 +309,7 @@ export function syncCatalogToolbarButtons() {
  * so user dropdown interaction is never interrupted by background telemetry SSE.
  */
 export function populateModelSelects() {
-  const selectIds = ["chat-model-a", "chat-model-b", "img-enhance-model", "vid-enhance-model"];
+  const selectIds = ["img-enhance-model", "vid-enhance-model"];
   const activeEl = document.activeElement;
   if (activeEl && selectIds.includes(activeEl.id)) {
     pendingSelectRefresh = true;
@@ -326,20 +326,24 @@ export function populateModelSelects() {
     return;
   }
 
-  const selA = $("chat-model-a");
-  const selB = $("chat-model-b");
-  if (!selA || !selB) return;
-
-  const curA = selA.value;
-  const curB = selB.value;
-
   const chatEntries = [];
   const seen = new Set();
 
   for (const m of state.models) {
     if (!m.model_id || seen.has(m.model_id)) continue;
     seen.add(m.model_id);
-    chatEntries.push({ id: m.model_id, label: m.model_id.split("/").pop() });
+    const caps = Array.isArray(m.capabilities) ? m.capabilities : [];
+    const st = String(m.state || "").toLowerCase();
+    chatEntries.push({
+      id: m.model_id,
+      label: m.model_id.split("/").pop(),
+      group: "local",
+      state: st === "loaded" || st === "running" || st === "ready" ? "ready" : st === "loading" ? "loading" : "cold",
+      quant: m.quantization || "",
+      supportsVision: Boolean(m.supports_vision || caps.includes("vision") || caps.includes("image")),
+      supportsVideo: Boolean(m.supports_video || caps.includes("video")),
+      isDefault: Boolean(m.is_default),
+    });
   }
 
   let hasColabEntry = false;
@@ -350,9 +354,16 @@ export function populateModelSelects() {
       seen.add(id);
       hasColabEntry = true;
       const shortName = id.replace(/^colab\//, "");
-      const suffix =
-        m.on_demand === false ? t("status.ready", "就绪") : t("chat.on_demand", "按需唤醒");
-      chatEntries.push({ id, label: `⚡ Colab · ${shortName} (${suffix})` });
+      chatEntries.push({
+        id,
+        label: `Colab · ${shortName}`,
+        group: "colab",
+        state: m.on_demand === false ? "ready" : "cold",
+        quant: "",
+        supportsVision: true,
+        supportsVideo: false,
+        isDefault: false,
+      });
     }
   }
 
@@ -365,7 +376,13 @@ export function populateModelSelects() {
         const shortName = id.replace(/^colab\//, "");
         chatEntries.push({
           id,
-          label: `⚡ Colab · ${shortName} (${t("chat.on_demand", "按需唤醒")})`,
+          label: `Colab · ${shortName}`,
+          group: "colab",
+          state: "cold",
+          quant: "",
+          supportsVision: true,
+          supportsVideo: false,
+          isDefault: false,
         });
       }
     }
@@ -377,26 +394,20 @@ export function populateModelSelects() {
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const shortName = m.name || id.split("/").pop();
-    chatEntries.push({ id, label: `★ ${shortName}` });
+    chatEntries.push({
+      id,
+      label: shortName,
+      group: "custom",
+      state: "cold",
+      quant: m.quantization || "",
+      supportsVision: false,
+      supportsVideo: false,
+      isDefault: false,
+    });
   }
 
-  selA.innerHTML = "";
-  selB.innerHTML = `<option value="">${escapeHtml(t("chat.single_model", "单模型"))}</option>`;
-
-  for (const entry of chatEntries) {
-    const optA = document.createElement("option");
-    optA.value = entry.id;
-    optA.textContent = entry.label;
-    selA.appendChild(optA);
-
-    const optB = document.createElement("option");
-    optB.value = entry.id;
-    optB.textContent = t("chat.compare_option", { label: entry.label }, `+ 对比 ${entry.label}`);
-    selB.appendChild(optB);
-  }
-
-  if (curA && chatEntries.some((e) => e.id === curA)) selA.value = curA;
-  if (curB && chatEntries.some((e) => e.id === curB)) selB.value = curB;
+  state.chatModelEntries = chatEntries;
+  hooks.syncChatModels();
 
   for (const id of ["img-enhance-model", "vid-enhance-model"]) {
     const sel = $(id);
@@ -1324,15 +1335,8 @@ function useModelInStudio(id, modality, node) {
     hooks.switchView("voice");
   } else {
     hooks.switchView("chat");
-    const selA = $("chat-model-a");
-    if (selA) {
-      const target = node === "colab" && !String(id).startsWith("colab/") ? `colab/${id}` : id;
-      if (Array.from(selA.options).some((o) => o.value === target)) {
-        selA.value = target;
-      } else if (Array.from(selA.options).some((o) => o.value === id)) {
-        selA.value = id;
-      }
-    }
+    const target = node === "colab" && !String(id).startsWith("colab/") ? `colab/${id}` : id;
+    hooks.selectChatModel(target, id);
   }
 }
 

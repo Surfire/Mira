@@ -709,6 +709,7 @@ export function connectTelemetrySse() {
     if (telemetryBackoff) {
       telemetryBackoff = 0;
       refreshOverview();
+      hooks.retryChatSessionList();
     }
   });
 }

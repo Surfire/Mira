@@ -18,7 +18,16 @@ import {
   refreshTaskDrawer,
   syncOverviewOnboarding,
 } from "./js/overview.js";
-import { bindChatEvents, hasActiveStream, setAttachedImage, renderSessionSelect, refreshChatLocale } from "./js/chat.js";
+import {
+  bindChatEvents,
+  hasActiveStream,
+  setAttachedImage,
+  renderSessionSelect,
+  refreshChatLocale,
+  retryChatSessionList,
+  syncChatModels,
+  selectChatModel,
+} from "./js/chat.js";
 import {
   refreshGallery,
   renderGalleryLocaleRefresh,
@@ -341,6 +350,9 @@ Object.assign(hooks, {
   renderAddModelExamples,
   applyLedgerCollapseState,
   setAttachedImage,
+  retryChatSessionList,
+  syncChatModels,
+  selectChatModel,
   updateGlobalJobsBadge,
   openTaskDrawer,
   refreshTaskDrawer,
