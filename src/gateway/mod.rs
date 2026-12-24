@@ -6340,6 +6340,21 @@ mod tests {
         assert!(zh_id.starts_with("voice-"), "got id {zh_id}");
         assert_eq!(created["voice"]["ready"], false);
 
+        let overview: serde_json::Value = client
+            .get(format!("{base}/api/overview"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            overview["voices_count"],
+            list_resp["voices"].as_array().unwrap().len() + 1,
+            "new voices without a reference recording still count"
+        );
+
         for bad_id in ["Vivian", "vivian", "../escape", "bad/slash"] {
             let bad = client
                 .post(format!("{base}/api/voices"))
@@ -6482,6 +6497,27 @@ mod tests {
         assert_eq!(del_json["deleted"], true);
         assert_eq!(del_json["id"], zh_id);
         assert!(!voices_dir.join(&zh_id).exists());
+
+        // An unreadable library must not replace the user's last good list with built-ins.
+        std::fs::rename(&voices_dir, dir.join("moved-voices")).unwrap();
+        std::fs::write(&voices_dir, "not a directory").unwrap();
+        let unavailable = client
+            .get(format!("{base}/api/voices"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let overview: serde_json::Value = client
+            .get(format!("{base}/api/overview"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(overview["voices_count"].is_null());
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);

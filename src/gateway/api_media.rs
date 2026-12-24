@@ -979,7 +979,11 @@ pub(crate) async fn api_list_voices(
     headers: HeaderMap,
 ) -> Response {
     let cfg_snap = state.cfg_snapshot();
-    let voices = state.voice.list_voices();
+    let Ok(voices) = state.voice.list_voices().await else {
+        return MiraError::service_unavailable("Could not read the voice directory")
+            .with_code("voice_directory_unavailable")
+            .into_response_with_cors(&headers);
+    };
     json_with_cors(
         &headers,
         StatusCode::OK,
@@ -2111,11 +2115,15 @@ pub(crate) async fn api_gallery(
     headers: HeaderMap,
 ) -> Response {
     let limit = q.limit.unwrap_or(24).clamp(1, 100);
-    let jobs = state
+    let Ok(jobs) = state
         .ledger
         .list_jobs_filtered_async(limit, q.modality, Some("succeeded".to_string()))
         .await
-        .unwrap_or_default();
+    else {
+        return MiraError::service_unavailable("Could not load the gallery from task history")
+            .with_code("ledger_unavailable")
+            .into_response_with_cors(&headers);
+    };
 
     let outputs_dir = state.outputs_dir.clone();
     let items = tokio::task::spawn_blocking(move || {

@@ -70,7 +70,11 @@ pub(crate) async fn api_overview(
 ) -> Response {
     let cfg_snap = state.cfg_snapshot();
     let telemetry = state.telemetry.display_snapshot().await;
-    let (summary, recent_jobs, today) = match state.ledger.overview_bundle_async(15).await {
+    let (bundle, voices) = tokio::join!(
+        state.ledger.overview_bundle_async(15),
+        state.voice.voice_count()
+    );
+    let (summary, recent_jobs, today) = match bundle {
         Ok(bundle) => (Some(bundle.summary), bundle.recent_jobs, bundle.today),
         Err(_) => (None, Vec::new(), OverviewTodayStats::default()),
     };
@@ -80,7 +84,6 @@ pub(crate) async fn api_overview(
         .into_iter()
         .filter(|j| crate::jobs::is_active_status(&j.status))
         .collect();
-    let voices = state.voice.list_voices();
 
     json_with_cors(
         &headers,
@@ -96,7 +99,7 @@ pub(crate) async fn api_overview(
             "today": today,
             "active_jobs": active_jobs,
             "recent_jobs": recent_jobs,
-            "voices_count": voices.len(),
+            "voices_count": voices.ok(),
         }),
     )
 }
