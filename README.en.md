@@ -169,6 +169,8 @@ To remove model weights, preview with `mira models delete-plan <ID> --delete-fil
 
 ### Chat & Vision Workbench (Warm-Dark Theme)
 
+Open, search, and pin conversations in the sidebar, and choose a model next to the message composer. Studio reads existing conversations from the gateway's SQLite ledger and saves new ones there. Anyone authorized to access the gateway can read its chat history, so share the API key carefully. Save your drafts, stop the old gateway, and back up the configuration and ledger before upgrading.
+
 <p align="center">
   <img src="assets/readme/studio-chat-dark.png" width="96%" alt="Mira Studio Chat & Vision showing local Splash throughput, TTFT, and KV cache reuse badges">
 </p>

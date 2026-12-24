@@ -87,6 +87,12 @@ Open `Mira.app` and start the gateway from the menu-bar workbench. With a DMG in
 
 To add a widget, right-click the desktop, choose **Edit Widgets**, and search for **Mira**. Widgets read a local telemetry snapshot.
 
+### Continue a Conversation in Studio
+
+Open **Chat**, then use the sidebar to open, search, or pin conversations. Choose a model next to the composer. The same gateway reads existing SQLite conversations and saves new ones in the database configured by `[storage].ledger_db`. Anyone authorized to access the gateway can read its chat history. Keep this in mind before sharing its API key.
+
+If you saved conversations in this browser while running an older version after a rollback, choose **Import local history** in the sidebar, review the prompt, and confirm. Reimporting identical content creates no duplicates, and conflicting conversations are saved separately. The original browser records stay in place. Importing can bring back previously deleted conversations. Conversations already in the SQLite ledger are available directly.
+
 ### Reconnect Local Studio After a Gateway Restart
 
 Leave the local Studio page open. When the gateway becomes available again, Studio reconnects automatically and keeps the current view and draft in place. Reconnecting does not replay the original request. If a restart interrupted an operation, check the conversation or job history before resubmitting. Automatic session renewal requires a loopback address on the gateway host.
@@ -98,7 +104,7 @@ If the Mac window first opens offline, it loads when the gateway comes back. For
 Save drafts from the old Studio page before upgrading. Reopen Studio after switching versions to load the new page.
 
 1. Let active requests and jobs finish and quit Mira.app. Stop a foreground gateway in its terminal. For a background service, identify the service label, executable, and listening process before stopping it. Confirm the port is free.
-2. Replace the app or CLI through its original installation channel. Keep your `mira.toml`, model paths, and data directory. If you use `local.mira.gateway`, reinstall it with the new CLI using `mira daemon install --bin /Applications/Mira.app/Contents/Helpers/mira`. Keep the original label of a custom LaunchAgent and point it at the new executable.
+2. Back up the old gateway's `mira.toml` and the SQLite ledger configured by `[storage].ledger_db`. Replace the app or CLI through its original installation channel. Keep your `mira.toml`, model paths, and data directory. If you use `local.mira.gateway`, reinstall it with the new CLI using `mira daemon install --bin /Applications/Mira.app/Contents/Helpers/mira`. Keep the original label of a custom LaunchAgent and point it at the new executable.
 3. Run `mira --version`, `mira diagnose --json`, and `mira status --json` to check the CLI and the running gateway. For a LaunchAgent, also use `mira daemon status` to match the service to the listening process. If you installed the Agent Skill, run `mira skill install --target all` to refresh the local copies.
 
 ### Rotate an Existing API Key
