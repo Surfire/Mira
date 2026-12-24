@@ -22,7 +22,7 @@
 ---
 
 ### 🔗 链接 / Links
-- [GitHub Releases](https://github.com/Surfire/Mira/releases/latest)
+- [稳定版 / Stable releases](https://github.com/Surfire/Mira/releases/latest)
 - [README (中文)](https://github.com/Surfire/Mira/blob/main/README.md)
 - [README (EN)](https://github.com/Surfire/Mira/blob/main/README.en.md)
 - [讨论区 · Discussions](https://github.com/Surfire/Mira/discussions)

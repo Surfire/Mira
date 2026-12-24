@@ -836,6 +836,14 @@ impl ColabClient {
         refresh_probe: bool,
     ) -> Result<serde_json::Value> {
         let (resolved_id, node) = self.resolve_node(node_id)?;
+        // A previously resolved ID such as "colab" can become an alias after node edits.
+        if let Some(expected) = node_id
+            && !expected.eq_ignore_ascii_case(&resolved_id)
+        {
+            return Err(anyhow!(
+                "Colab gate '{expected}' changed before wake; refusing to wake '{resolved_id}'"
+            ));
+        }
         let base = Self::base_url_from_node(&node);
         let norm_order = normalize_accelerator_order(opts.accelerator_order)?;
         let accelerator_order =

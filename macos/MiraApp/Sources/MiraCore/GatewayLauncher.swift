@@ -185,7 +185,8 @@ public enum GatewayLauncher {
                 let uid = getuid()
                 let kickstart = Process()
                 kickstart.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-                kickstart.arguments = ["kickstart", "-k", "gui/\(uid)/\(label)"]
+                // A managed service can already be running on a different port. Never kill it here.
+                kickstart.arguments = ["kickstart", "gui/\(uid)/\(label)"]
                 kickstart.standardOutput = FileHandle.nullDevice
                 kickstart.standardError = FileHandle.nullDevice
                 if (try? kickstart.run()) != nil {
