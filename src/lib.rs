@@ -5,6 +5,8 @@ pub mod colab;
 pub mod config;
 pub mod diagnose;
 pub mod discovery;
+pub mod downloader;
+pub mod eval;
 pub mod gateway;
 pub mod gguf;
 pub mod hub_search;

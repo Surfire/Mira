@@ -34,6 +34,7 @@ pinned_models = ["incoai/Qwen4-35B-A3B-Splash"]
 - **原生 GGUF 零拷贝装配与完整性门禁**：GGUF 模型直接透传 `--model-dir <target.gguf>`、`--mmproj <projector.gguf>` 与 `--draft-model <assistant目录>`，无需伪造 `config.json`/`tokenizer.json` 或复制权重。`mmproj-*`、`dflash-*`、`mtp-*`、`imatrix*` 与 `DFlash2DraftModel` 目录绝不误列为独立聊天模型；残缺分片、临时下载标记（`.aria2`/`.part`）以及预分配稀疏文件（`SEEK_HOLE`）在下载完成前自动跳过。若视觉家族 GGUF 缺少兼容 `mmproj`（如纯文本社区权重），仍保留文本可用并在模型中心如实标注「仅文本 · 缺 mmproj」。
 - **按家族区分 `reasoning_effort` 与官方 DFlash2 草稿**：`Qwen4-35B-A3B` 优先匹配 `incoai/Qwen4-35B-A3B-DFlash2`（回退 `RadixArk`），省略 `reasoning_effort` 时默认 `"none"`；**`Muse-Glimmer-1.5-30B`** 自动关联本机或缓存中的 BF16 `meta-models/Muse-Glimmer-1.5-30B-assistant` 草稿，提供官方 `low`/`medium`/`high`/`xhigh` 四档（缺省默认 `"low"`，界面标为「快速 · 低思考」而非关闭思考），并复用 Splash 原生 `image_url`、`video_url`、`tool_calls` 与 `json_schema` 结构化输出。
 - **Energy Mode 实时节能降噪**：通过 `mira gpu-share 100|75|50`、macOS `Mira.app` 设置页或 Web Studio 模型中心一键调节 GPU 占比，实时透传至运行中的 Splash 1.8+ 实例（`POST /v1/gpu-share`）并原子写回 `mira.toml`。
+- **统一模型下载预览、实时传输控制与测试对比中心**：支持下载前预览目标目录、磁盘剩余、协议/Gated 状态、自定义代码告警与推荐权重勾选（`mira models download-preview` / `mira models download --yes` 或 Web 模型中心），提供实时 SSE 字节进度/速率/ETA 及暂停/继续/取消/重试控制；支持一键实测与同节点多模型对比（`mira models test` / `mira models compare`），展示逐用例通过率、TTFT、解码 tok/s、峰值内存与并发争用告警。
 - 在 Apple M5 Max（128 GB 统一内存）+ `Splash 1.9.1` 实测：`Qwen4-35B-A3B-Splash` 9 项基准中位解码 **352.5 tok/s**（TTFT `36 ms`）；`Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K`（含 `mmproj` + BF16 草稿）中位解码 **152.4 tok/s**（TTFT `134 ms`，常驻 `19.6 GB`，草稿命中率 `24.5%`，2 路并发 `147.5 tok/s`，释放后重载 `7.7s`）。
 
 ---

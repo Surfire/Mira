@@ -166,6 +166,7 @@ public struct SettingsView: View {
                     Text(strings.text(.settingsEnergyOfflineHint))
                         .font(.system(size: 10))
                         .foregroundStyle(palette.inkTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(12)
@@ -212,15 +213,14 @@ public struct SettingsView: View {
                 Spacer()
             }
 
-            Spacer(minLength: 0)
-
             Text(strings.text(.settingsFooterHint))
                 .font(.system(size: 10.5))
                 .foregroundStyle(palette.inkTertiary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(16)
-        .frame(width: 420, height: 472)
+        .frame(width: 420)
+        .fixedSize(horizontal: false, vertical: true)
         .background(palette.canvasBg)
         .task {
             if store.gatewayOnline {

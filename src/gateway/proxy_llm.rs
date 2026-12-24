@@ -1585,6 +1585,19 @@ fn query_model_param(upstream_path: &str) -> Option<String> {
     None
 }
 
+async fn requested_model_or_default(arbiter: &Arbiter, raw: Option<&str>) -> Option<String> {
+    match raw.map(str::trim) {
+        Some(model)
+            if !model.is_empty()
+                && !model.eq_ignore_ascii_case("default")
+                && !model.eq_ignore_ascii_case("auto") =>
+        {
+            Some(model.to_string())
+        }
+        _ => arbiter.default_model_async().await,
+    }
+}
+
 pub(crate) async fn proxy_to_splash(
     state: Arc<AppState>,
     method: Method,
@@ -1714,18 +1727,8 @@ pub(crate) async fn proxy_to_splash(
                         (None, _) => body.len() + 96,
                     };
 
-                let explicit_model = raw_model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|trimmed| {
-                        !trimmed.is_empty()
-                            && !trimmed.eq_ignore_ascii_case("default")
-                            && !trimmed.eq_ignore_ascii_case("auto")
-                    })
-                    .map(ToString::to_string);
-
                 let requested_model =
-                    explicit_model.or_else(|| state.arbiter.default_model_cached());
+                    requested_model_or_default(&state.arbiter, raw_model.as_deref()).await;
 
                 // Transparent Colab VLM branch BEFORE touching local Splash arbiter (zero hot-path tax)
                 if let Some(ref requested) = requested_model
@@ -1785,7 +1788,9 @@ pub(crate) async fn proxy_to_splash(
                             "no valid Splash models found on disk",
                         );
                     };
-                    if let Some(resolved_spec) = state.arbiter.resolve_spec(&resolved_model) {
+                    if let Some(resolved_spec) =
+                        state.arbiter.resolve_spec_async(&resolved_model).await
+                    {
                         let canonical_model = resolved_spec.model_id.clone();
                         // Only scan `messages` for vision parts on the cold/non-Loaded slow path;
                         // warm `Loaded` hot-path requests skip scanning entirely.
@@ -1926,7 +1931,7 @@ pub(crate) async fn proxy_to_splash(
                 }
             }
             Ok(RawTopLevel::NonObject) => {
-                model = state.arbiter.default_model_cached();
+                model = state.arbiter.default_model_async().await;
             }
             Err(_) => {
                 return json_error(
@@ -1954,7 +1959,7 @@ pub(crate) async fn proxy_to_splash(
             .await;
         }
     } else {
-        model = state.arbiter.default_model_cached();
+        model = state.arbiter.default_model_async().await;
     }
 
     let Some(model_id) = model else {
@@ -2401,17 +2406,7 @@ pub(crate) async fn v1_chat_prefill(
         }
     };
 
-    let explicit_model = raw_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|trimmed| {
-            !trimmed.is_empty()
-                && !trimmed.eq_ignore_ascii_case("default")
-                && !trimmed.eq_ignore_ascii_case("auto")
-        })
-        .map(ToString::to_string);
-
-    let requested_model = explicit_model.or_else(|| state.arbiter.default_model_cached());
+    let requested_model = requested_model_or_default(&state.arbiter, raw_model.as_deref()).await;
     if requested_model
         .as_deref()
         .is_some_and(|m| m.starts_with("colab/"))
@@ -2426,7 +2421,7 @@ pub(crate) async fn v1_chat_prefill(
         );
     };
 
-    let Some(resolved_spec) = state.arbiter.resolve_spec(&resolved_model) else {
+    let Some(resolved_spec) = state.arbiter.resolve_spec_async(&resolved_model).await else {
         if state.colab.matches_unprefixed_vlm_model(&resolved_model) {
             return prefill_skipped_response(
                 &req_headers,
@@ -2752,6 +2747,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_chat_and_prefill_misses_yield_and_share_one_scan() {
+        let dir = std::env::temp_dir().join(format!("mira-proxy-miss-{}", Uuid::new_v4()));
+        let state = make_proxy_test_state(&dir);
+        state.arbiter.set_test_scan_delay_ms(20);
+        for (request, expected) in [
+            (r#"{"model":"unknown"}"#, StatusCode::NOT_FOUND),
+            (r#"{"model":"auto"}"#, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            state.arbiter.set_test_last_scan(None);
+            state.arbiter.reset_test_scan_count();
+            let body = Bytes::from_static(request.as_bytes());
+            let chat = v1_chat_alias(
+                State(Arc::clone(&state)),
+                Method::POST,
+                HeaderMap::new(),
+                body.clone(),
+            );
+            let prefill = v1_chat_prefill(
+                State(Arc::clone(&state)),
+                Method::POST,
+                HeaderMap::new(),
+                body,
+            );
+            tokio::pin!(chat, prefill);
+            // Both requests must yield to other work on this single-threaded runtime.
+            assert!(futures_util::poll!(&mut chat).is_pending());
+            assert!(futures_util::poll!(&mut prefill).is_pending());
+            let (chat, prefill) = tokio::join!(chat, prefill);
+            assert_eq!(chat.status(), expected);
+            assert_eq!(prefill.status(), expected);
+            assert_eq!(state.arbiter.test_scan_count(), 1);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn proxy_future_drop_while_awaiting_headers_releases_inflight() {
         let dir = std::env::temp_dir().join(format!("mira-proxy-hdr-drop-{}", Uuid::new_v4()));
         let state = make_proxy_test_state(&dir);
@@ -2959,10 +2990,13 @@ mod tests {
         let model_id = "test/complete-ok";
         seed_model(&state.arbiter, model_id, port, ResidencyState::Loaded);
 
+        // Even an expired catalog must not trigger disk discovery on warm requests.
+        state.arbiter.set_test_last_scan(None);
+        state.arbiter.reset_test_scan_count();
         for is_stream in [true, false] {
             let body = Bytes::from(
                 serde_json::json!({
-                    "model": model_id,
+                    "model": if is_stream { model_id } else { "default" },
                     "messages": [{"role": "user", "content": "hi"}],
                     "stream": is_stream
                 })
@@ -2984,6 +3018,7 @@ mod tests {
             assert_eq!(state.arbiter.test_inflight_count(model_id), 0);
         }
 
+        assert_eq!(state.arbiter.test_scan_count(), 0);
         tokio::time::sleep(Duration::from_millis(80)).await;
         let jobs = state.ledger.list_jobs_async(10, None).await.unwrap();
         assert_eq!(jobs.len(), 2);
