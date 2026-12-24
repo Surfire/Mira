@@ -4538,6 +4538,10 @@ mod tests {
         assert_eq!(fetch1_resp.status(), StatusCode::OK);
         let fetch1_json: serde_json::Value = fetch1_resp.json().await.unwrap();
         assert_eq!(fetch1_json["status"], "succeeded");
+        assert_eq!(fetch1_json["modality"], "image");
+        assert_eq!(fetch1_json["node"], "colab");
+        assert_eq!(fetch1_json["model"], db_rec.model);
+        assert_eq!(fetch1_json["created_at"], db_rec.created_at);
         assert_eq!(fetch1_json["delivery_state"], "local");
         assert_eq!(
             fetch1_json["artifact_path"],
@@ -6621,23 +6625,40 @@ mod tests {
         cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
         cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
 
+        cfg.llm.splash_bin = dir.join("no-splash").to_string_lossy().into_owned();
+        let status = Arc::new(parking_lot::Mutex::new(serde_json::json!({
+            "ready": true, "gpu_share": {"percent": 75}
+        })));
+        let status_srv = Arc::clone(&status);
+        let status_post = Arc::clone(&status);
         // Mock Splash 1.8.2 backend accepting strictly {"percent": N}
         let splash_seen = Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
         let splash_seen_srv = Arc::clone(&splash_seen);
-        let splash_app = Router::new().route(
-            "/v1/gpu-share",
-            post(move |Json(body): Json<serde_json::Value>| {
-                let log = Arc::clone(&splash_seen_srv);
-                async move {
-                    log.lock().push(body.clone());
-                    let pct = body.get("percent").and_then(|v| v.as_u64()).unwrap_or(0);
-                    (
-                        StatusCode::OK,
-                        Json(serde_json::json!({ "gpu_share": { "percent": pct } })),
-                    )
-                }
-            }),
-        );
+        let splash_app = Router::new()
+            .route(
+                "/status",
+                get(move || {
+                    let body = status_srv.lock().clone();
+                    async move { Json(body) }
+                }),
+            )
+            .route(
+                "/v1/gpu-share",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let log = Arc::clone(&splash_seen_srv);
+                    let status = Arc::clone(&status_post);
+                    async move {
+                        log.lock().push(body.clone());
+                        // The observed value can change without matching the accepted target.
+                        status.lock()["gpu_share"]["percent"] = serde_json::json!(60);
+                        let pct = body.get("percent").and_then(|v| v.as_u64()).unwrap_or(0);
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({ "gpu_share": { "percent": pct } })),
+                        )
+                    }
+                }),
+            );
         let splash_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let splash_port = splash_listener.local_addr().unwrap().port();
         let splash_srv = tokio::spawn(async move {
@@ -6705,6 +6726,29 @@ mod tests {
             assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "body={bad_body}");
         }
 
+        let read = async |path: &str| {
+            client
+                .get(format!("{base}{path}"))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+        // A running engine can have a different share from Mira's target.
+        let before = read("/api/models").await;
+        assert_eq!(before["gpu_share"], 100);
+        assert_eq!(before["effective_gpu_share"], 75);
+        assert_eq!(before["gpu_share_mixed"], false);
+        assert_eq!(before["models"][0]["effective_gpu_share"], 75);
+        assert_eq!(read("/api/llm/gpu-share").await["effective_gpu_share"], 75);
+        assert_eq!(state_ref.telemetry.collection_count(), 1);
+        assert!(splash_seen.lock().is_empty());
+
         // 3) Valid POST applies live to mock Splash, updates in-memory config, and persists to TOML.
         let ok_resp = client
             .post(format!("{base}/api/llm/gpu-share"))
@@ -6730,28 +6774,80 @@ mod tests {
         );
         assert_eq!(state_ref.cfg_snapshot().llm.gpu_share, Some(65));
 
-        // 4) GET /api/llm/gpu-share and GET /api/models both reflect 65; mira.toml persisted 65.
-        let get_json: serde_json::Value = client
-            .get(format!("{base}/api/llm/gpu-share"))
-            .bearer_auth(&cfg.server.api_key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(get_json, serde_json::json!({ "ok": true, "gpu_share": 65 }));
+        for path in ["/api/llm/gpu-share", "/api/models"] {
+            let after = read(path).await;
+            assert_eq!(after["gpu_share"], 65);
+            assert_eq!(after["effective_gpu_share"], 60);
+            assert_eq!(after["gpu_share_mixed"], false);
+        }
+        assert_eq!(state_ref.telemetry.collection_count(), 2);
 
-        let models_json: serde_json::Value = client
-            .get(format!("{base}/api/models"))
-            .bearer_auth(&cfg.server.api_key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(models_json["gpu_share"], 65);
+        for bad in [
+            serde_json::json!({"ready": false, "gpu_share": {"percent": 75}}),
+            serde_json::json!({"ready": true}),
+            serde_json::json!({"ready": true, "gpu_share": {"percent": 49}}),
+            serde_json::json!({"ready": true, "gpu_share": {"percent": 101}}),
+            serde_json::json!({"ready": true, "gpu_share": {"percent": 331}}),
+            serde_json::json!({"ready": true, "gpu_share": {"percent": 75.5}}),
+            serde_json::json!({"ready": true, "gpu_share": {"percent": "75"}}),
+        ] {
+            *status.lock() = bad;
+            let unavailable = read("/api/llm/gpu-share?refresh=true").await;
+            assert_eq!(
+                unavailable.get("effective_gpu_share"),
+                Some(&serde_json::Value::Null)
+            );
+            assert_eq!(unavailable["gpu_share_mixed"], false);
+        }
+
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = ModelSpec {
+            model_id: "test/other".into(),
+            port: other.local_addr().unwrap().port(),
+            ..spec.clone()
+        };
+        let other_srv = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/status",
+                get(|| async {
+                    Json(serde_json::json!({"ready": true, "gpu_share": {"percent": 50}}))
+                }),
+            );
+            let _ = axum::serve(other, app).await;
+        });
+        state_ref.arbiter.set_test_catalog(
+            BTreeMap::from([
+                (spec.model_id.clone(), spec.clone()),
+                (second.model_id.clone(), second.clone()),
+            ]),
+            vec![spec.model_id, second.model_id],
+        );
+        // An invalid reading is not a conflicting observation.
+        let partial = read("/api/models?refresh=true").await;
+        assert_eq!(partial["effective_gpu_share"], 50);
+        assert_eq!(partial["gpu_share_mixed"], false);
+        assert_eq!(
+            partial["models"][0].get("effective_gpu_share"),
+            Some(&serde_json::Value::Null)
+        );
+        *status.lock() = serde_json::json!({"ready": true, "gpu_share": {"percent": 100}});
+        let mixed = read("/api/models?refresh=true").await;
+        assert_eq!(mixed["models"][0]["effective_gpu_share"], 100);
+        assert_eq!(mixed["models"][1]["effective_gpu_share"], 50);
+        for view in [mixed, read("/api/llm/gpu-share").await] {
+            assert_eq!(view["gpu_share"], 65);
+            assert_eq!(view["gpu_share_mixed"], true);
+            assert_eq!(
+                view.get("effective_gpu_share"),
+                Some(&serde_json::Value::Null)
+            );
+        }
+        status.lock()["gpu_share"]["percent"] = serde_json::json!(50);
+        let unified = read("/api/llm/gpu-share?refresh=true").await;
+        assert_eq!(unified["effective_gpu_share"], 50);
+        assert_eq!(unified["gpu_share_mixed"], false);
+        assert_eq!(splash_seen.lock().len(), 1);
+        other_srv.abort();
 
         let reloaded = MiraConfig::load_or_default(&cfg_path).unwrap();
         assert_eq!(reloaded.llm.gpu_share, Some(65));

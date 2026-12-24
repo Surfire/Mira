@@ -4,22 +4,24 @@
 
 ---
 
-## Unreleased / 未发布
+## v0.3.0-rc.1
 
-### 模型管理、评测与工作台可靠性
-- Web、CLI、MCP 共用评测场景约定，兼容旧请求。新版套件不在宿主机执行生成代码，历史报告仍可读取。节点与模型共同标识评测对象，ASR 结果仅表示连通性。
-- 添加模型区分仅登记与预览下载。确认时核对文件清单，暂停与恢复以传输端应答为准。旧删除接口仅移除登记，删除文件需预览计划并确认。
-- GGUF 扫描复用文件头，展示请求可先使用最近快照，手动刷新仍重新扫描。账本等读取失败时保留已有内容并可重试，空库支持保留对话草稿。
-- macOS 设置窗口按内容调整尺寸。关于页区分本地修改构建，持续集成与发布前检查加入 ASR Worker 用例。
+### 模型管理与评测
 
-### 统一模型中心：预览式下载控制、模型测试与多模型对比中心
-- **两阶段下载预览与实时传输控制（`web/`, `src/cli/nodes.rs`, `src/cli/mcp.rs`）**：添加模型弹窗升级为两阶段预览流程（`POST /api/catalog/download-preview` → 展示目标目录、磁盘剩余与预计大小、协议/Gated 标识、自定义代码告警及默认推荐量化勾选 → `POST /api/catalog/download` 显式确认启动）；实时下载进度条接入 SSE 字节、速率（`MB/s`）、ETA、阶段标识及暂停/继续/重试/取消控制。
-- **模型测试与同节点多模型对比中心（`web/`, `src/cli/nodes.rs`, `src/cli/mcp.rs`）**：模型中心每行展示「最后实测」紧凑通过率/速率徽标、一键「测试」入口与多选「对比已选模型」；测试中心弹窗支持快速验证/指定场景/标准基准与思考档位选择，展示逐用例 TTFT、解码 tok/s、推理/正文 Token、峰值内存、并发争用告警（`contended`）与同节点横向对比表；模型详情抽屉同步展示近期历史实测记录；新增 CLI `mira models download-preview|download|test|compare` 与 3 项 MCP 工具（`mira_model_download_preview`、`mira_model_test`、`mira_eval_results`，总计 20 项）。
+- 模型中心统一查看本机、SSH 与 Colab 模型，支持原位导入和设置本机默认模型。登记模型只修改目录。下载先预览来源、版本和文件，Web 确认与重试保留已核对的文件身份。暂停和恢复按传输端实际能力提供，重新打开工作台仍可看到已暂停任务。
+- 删除权重前先预览计划，再确认执行。旧的 `DELETE /api/catalog/item` 只解除登记。删除和远端缓存清理校验当前文件状态，并保护在用及共享权重。
+- Web、CLI、MCP 统一支持快速、指定场景和标准评测。默认不唤醒云节点，指定场景需提供非空列表。新版套件不执行生成的代码，旧报告可读。新评测与历史按算力节点和模型区分，同批对比在同一节点运行，ASR 项仅检查连通性。
+- 新增模型下载预览、测试和对比的 CLI 命令。MCP 提供 20 项工具，涵盖原位导入、删除计划与执行、下载预览、模型测试及评测结果。
 
-### Muse Glimmer 1.5 30B 原生支持与 Splash 1.9.1 深度适配
-- **纯 Rust 有界 GGUF v3 元数据发现与完整性门禁（`src/gguf.rs`, `src/discovery.rs`）**：基于真实架构元数据（`muse-glimmer` 6656/52 及 MLX `muse_glimmer_text`）自动识别官方 QAT `INT4-Q4_K`、社区去审查/量化 GGUF 与兼容 MLX 权重，生成独立稳定的 `OWNER/REPO:VARIANT` ID；原生透传 `--model-dir <gguf>`、`--mmproj` 与本机/缓存 BF16 `DFlash2DraftModel` 目录，零伪造配置与零权重复制；自动识别分片并屏蔽 `mmproj`/`dflash`/`mtp`/`imatrix` 辅助文件，结合 OS 级稀疏洞检查（`SEEK_HOLE`）与临时标记拦截未完成下载，全部既有 Qwen/ASR/TTS 路径与 ID 100% 向后兼容。
-- **Splash 1.9.0 / 1.9.1 能力探测与自适应内存/上下文（`src/arbiter.rs`, `src/config.rs`）**：新增 `splash --version`、`--mmproj`、`--kv-format q4_gs32_zpf16` 能力探测（缓存复用、零热路径税）；Glimmer 严禁套用 Qwen4 专用 PLE/NVFP4 参数，默认保持 INT8 KV，支持 Splash 1.9.1+ 显式选配 `kv_format = "q4_gs32_zpf16"` 以及 `[llm].max_memory` / `max_context` 设备自适应与覆盖。
-- **按家族对齐 `reasoning_effort` 与模型中心如实展示（`src/gateway/proxy_llm.rs`, `src/catalog.rs`, `web/js/`, CLI/MCP）**：`Muse-Glimmer-1.5-30B` 缺省请求与预填充改用真实支持的 `"low"` 档位（保留显式 `low`/`medium`/`high`/`xhigh` 与 Qwen `"none"` 向后兼容），Web Studio 思考深度下拉随所选模型动态切换且不将 `low` 误标为关闭思考；模型中心展示量化、准确文件大小、实际 Splash 后端版本、视觉/视频与缺 `mmproj` 文本降级状态及 Draft 状态；CLI `mira chat` 与 MCP `mira_chat` 新增 `--reasoning-effort` / `reasoning_effort`。
+### 本机推理与工作台
+
+- 适配 Splash 1.9.0 / 1.9.1 的能力探测、原生 GGUF 及 Muse Glimmer 1.5 30B。按模型家族选择默认思考档位，按引擎能力启用视觉、视频、草稿与 KV 缓存选项。GGUF 扫描复用已解析的文件头，首次发现与刷新在后台执行，展示可使用最近的快照。
+- 提供独立的视觉输入缓存与可被前台请求抢占的对话预填充接口。实时 ASR 使用 PCM WebSocket，支持语音活动检测与发言结束。配置 SenseVoice 后，可将流式转写交给独立 CPU 执行器，批量转写仍由 Qwen3-ASR 处理。语音工作台增加本机 MOSS-TTS-Nano 选项。
+- 工作台读取失败时保留已加载数据并支持单独重试。图库可请求轻量列表，默认响应和完整元数据仍可读取。尚未配置对话模型时保留文本草稿与附件。
+- WSL 作业的产物取回失败后，可重试取回。成功后，工作流历史和任务详情会同步显示成功，无需重新运行脚本。
+- Energy Mode 区分已配置目标与 Splash 运行值。运行值不一致或暂不可用时保留目标信息，应用或保存未完成时可以重试相同档位。
+- 在 macOS 上保存模型或节点设置时，临时配置文件和写入后的 `mira.toml` 仅允许当前用户读写，避免因系统默认权限扩大读取范围。
+- macOS 设置窗口随内容变化调整尺寸。「关于 Mira」显示构建提交、Web 摘要与已知的本地修改状态。CI 与发布验证包含 ASR Worker 测试。
 
 ---
 

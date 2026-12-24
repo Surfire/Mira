@@ -50,6 +50,11 @@ public final class MiraStore {
     public var isRefreshing: Bool = false
     public var isStartingGateway: Bool = false
     public var gpuShare: Int = 100
+    public private(set) var effectiveGpuShare: Int?
+    // Older gateways only report a configured target.
+    public private(set) var gpuShareMixed: Bool?
+    public private(set) var gpuShareUpdateError: String?
+    @ObservationIgnored private var gpuShareReadVersion = 0
     public var gpuShareSupported: Bool = true
     public var isUpdatingGpuShare: Bool = false
     public var busyActions: Set<String> = []
@@ -403,8 +408,20 @@ public final class MiraStore {
         }
     }
 
+    public var displayedGpuShare: Int? {
+        guard gpuShareMixed != true else { return nil }
+        return effectiveGpuShare ?? (gpuShareMixed == nil ? gpuShare : nil)
+    }
+
     public func refreshGpuShare() async {
+        guard !isUpdatingGpuShare else { return }
+        await readGpuShare()
+    }
+
+    private func readGpuShare() async {
         guard gatewayOnline || fetchGpuShareOverride != nil else { return }
+        gpuShareReadVersion &+= 1
+        let readVersion = gpuShareReadVersion
         do {
             let status: GpuShareStatus
             if let override = fetchGpuShareOverride {
@@ -412,22 +429,19 @@ public final class MiraStore {
             } else {
                 status = try await client.fetchGpuShare()
             }
-            let clamped = MiraAPIClient.clampGpuShare(status.gpuShare)
-            if gpuShare != clamped {
-                gpuShare = clamped
-            }
-            if !gpuShareSupported {
-                gpuShareSupported = true
-            }
+            guard readVersion == gpuShareReadVersion, status.ok else { return }
+            gpuShare = MiraAPIClient.clampGpuShare(status.gpuShare)
+            effectiveGpuShare = status.effectiveGpuShare
+            gpuShareMixed = status.gpuShareMixed
+            gpuShareSupported = true
         } catch let MiraAPIError.httpError(statusCode, _) where statusCode == 404 {
-            if gpuShareSupported {
-                gpuShareSupported = false
-            }
-            if gpuShare != 100 {
-                gpuShare = 100
-            }
+            guard readVersion == gpuShareReadVersion else { return }
+            gpuShareSupported = false
+            gpuShare = 100
+            effectiveGpuShare = nil
+            gpuShareMixed = nil
         } catch {
-            // Degrade gracefully when gateway is offline or unreachable.
+            // Display the last known state if the gateway becomes temporarily unreachable.
         }
     }
 
@@ -436,8 +450,8 @@ public final class MiraStore {
         guard !isUpdatingGpuShare else { return }
         guard gatewayOnline || setGpuShareOverride != nil else { return }
 
-        let previous = gpuShare
-        gpuShare = clamped
+        gpuShareReadVersion &+= 1
+        gpuShareUpdateError = nil
         isUpdatingGpuShare = true
         defer { isUpdatingGpuShare = false }
 
@@ -448,16 +462,39 @@ public final class MiraStore {
             } else {
                 response = try await client.setGpuShare(clamped)
             }
-            gpuShare = MiraAPIClient.clampGpuShare(response.gpuShare)
-            gpuShareSupported = true
-            showBanner(strings.bannerGpuShareUpdated(gpuShare), tone: .success)
+            if response.ok {
+                gpuShare = MiraAPIClient.clampGpuShare(response.gpuShare)
+                gpuShareSupported = true
+            }
+
+            // A write can change some engines even if others fail.
+            effectiveGpuShare = nil
+            if gpuShareMixed != nil { gpuShareMixed = false }
+            await readGpuShare()
+
+            var errors: [String] = []
+            if !response.ok || !response.failed.isEmpty {
+                errors.append(strings.text(.settingsEnergyApplyFailed))
+            }
+            if !response.persisted {
+                errors.append(strings.text(.settingsEnergySaveFailed))
+            }
+            if errors.isEmpty {
+                showBanner(strings.bannerGpuShareUpdated(gpuShare), tone: .success)
+            } else {
+                showGpuShareError(errors.joined(separator: " "))
+            }
         } catch let MiraAPIError.httpError(statusCode, _) where statusCode == 404 {
-            gpuShare = previous
             gpuShareSupported = false
         } catch {
-            gpuShare = previous
-            showBanner(strings.bannerGpuShareFailed(error.localizedDescription), tone: .error)
+            showGpuShareError(strings.bannerGpuShareFailed(error.localizedDescription))
+            await readGpuShare()
         }
+    }
+
+    private func showGpuShareError(_ message: String) {
+        gpuShareUpdateError = message
+        showBanner(message, tone: .error)
     }
 
     public func startGateway() async {

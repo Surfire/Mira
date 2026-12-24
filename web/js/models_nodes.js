@@ -5,7 +5,7 @@ import { renderLoadNotice } from "./errors.js";
 import { openModal, closeModal, showToast, confirmDialog } from "./modal.js";
 
 let pendingSelectRefresh = false;
-let currentGpuShare = 100;
+let gpuShare = { target: 100, actual: null, mixed: false };
 let gpuShareBusy = false;
 let lastWslCache = null;
 let wslCacheBusy = false;
@@ -127,15 +127,21 @@ function normalizeGpuShare(raw) {
   return Math.max(50, Math.min(100, Math.round(n)));
 }
 
-function activeEnergyPreset(share) {
-  const v = normalizeGpuShare(share);
-  if (v >= 88) return 100;
-  if (v >= 63) return 75;
-  return 50;
+function gpuShareHintText() {
+  const { target, actual, mixed } = gpuShare;
+  if (mixed) return t("catalog.energy_mixed", { target });
+  if (actual != null && actual !== target) return t("catalog.energy_live", { actual, target });
+  if (actual == null || ![50, 75, 100].includes(actual)) return t("catalog.energy_target", { target });
+  return t("catalog.energy_hint");
 }
 
-function syncGpuSharePills(share = currentGpuShare) {
-  const preset = activeEnergyPreset(share);
+function syncGpuSharePills() {
+  const { actual, mixed } = gpuShare;
+  const preset = mixed ? null : actual;
+  const hintText = gpuShareHintText();
+  document.querySelectorAll("[data-gpu-share-hint]").forEach((hint) => {
+    hint.textContent = hintText;
+  });
   document.querySelectorAll("[data-gpu-share-group]").forEach((group) => {
     group.querySelectorAll("button[data-gpu-share]").forEach((btn) => {
       const val = Number(btn.dataset.gpuShare);
@@ -150,9 +156,13 @@ function syncGpuSharePills(share = currentGpuShare) {
 export async function refreshGpuShare() {
   try {
     const res = await apiJson("/api/llm/gpu-share");
-    if (res && res.gpu_share != null) {
-      currentGpuShare = normalizeGpuShare(res.gpu_share);
-      syncGpuSharePills(currentGpuShare);
+    if (res && res.gpu_share != null && !gpuShareBusy) {
+      gpuShare = {
+        target: normalizeGpuShare(res.gpu_share),
+        actual: "effective_gpu_share" in res ? res.effective_gpu_share : normalizeGpuShare(res.gpu_share),
+        mixed: res.gpu_share_mixed === true,
+      };
+      syncGpuSharePills();
     }
   } catch {
     // Keep current default when backend is unreachable
@@ -162,31 +172,26 @@ export async function refreshGpuShare() {
 export async function setGpuShare(rawTarget) {
   if (gpuShareBusy) return;
   const target = normalizeGpuShare(rawTarget);
-  if (target === activeEnergyPreset(currentGpuShare) && target === currentGpuShare) return;
-
-  const prev = currentGpuShare;
   gpuShareBusy = true;
-  syncGpuSharePills(target);
+  syncGpuSharePills();
   try {
     const res = await apiJson("/api/llm/gpu-share", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ gpu_share: target }),
     });
-    currentGpuShare = normalizeGpuShare(res?.gpu_share ?? target);
-    showToast({
-      message: t("toast.gpu_share_updated", { pct: currentGpuShare }, `Mac 能耗模式已调整为 ${currentGpuShare}%`),
-      type: "ok",
-    });
+    if (res?.failed?.length || res?.persisted === false) {
+      showToast({ message: t("toast.gpu_share_incomplete"), type: "error" });
+    } else {
+      gpuShare = { target, actual: null, mixed: false };
+      showToast({ message: t("toast.gpu_share_saved", { target }), type: "ok" });
+    }
   } catch (err) {
-    currentGpuShare = prev;
-    showToast({
-      message: err?.message || t("toast.gpu_share_failed", "更新 Mac 能耗模式失败"),
-      type: "error",
-    });
+    showToast({ message: err?.message || t("toast.gpu_share_failed"), type: "error" });
   } finally {
     gpuShareBusy = false;
-    syncGpuSharePills(currentGpuShare);
+    syncGpuSharePills();
+    await refreshModels();
   }
 }
 
@@ -844,6 +849,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
   $("catalog-search-bar")?.classList.toggle("hidden", empty);
   $("btn-refresh-models")?.classList.toggle("hidden", empty);
   syncCatalogToolbarButtons();
+  syncGpuSharePills();
 
   // Skip offscreen table rebuild if patchOnly and Models view isn't visible
   if (patchOnly && state.activeView !== "models") return;
@@ -1006,8 +1012,13 @@ export async function refreshModels({ force = false } = {}) {
     if (!Array.isArray(data?.models)) throw new Error("Invalid model list");
     if (!finish()) return false;
     applyModelSnapshot(data.models, data.sampled_at);
-    currentGpuShare = normalizeGpuShare(data.gpu_share ?? 100);
-    syncGpuSharePills(currentGpuShare);
+    if (!gpuShareBusy) {
+      gpuShare = {
+        target: normalizeGpuShare(data.gpu_share),
+        actual: "effective_gpu_share" in data ? data.effective_gpu_share : normalizeGpuShare(data.gpu_share),
+        mixed: data.gpu_share_mixed === true,
+      };
+    }
     populateModelSelects();
     renderModelsTable();
     hooks.syncOverviewOnboarding?.();
@@ -2983,13 +2994,13 @@ function renderColabWorkbenchHtml(node) {
 }
 
 function renderMacEnergyNodeSection() {
-  const preset = activeEnergyPreset(currentGpuShare);
+  const preset = gpuShare.mixed ? null : gpuShare.actual;
   return `<div class="node-energy-section">
     <div class="node-energy-head">
       <span class="node-energy-title">${escapeHtml(t("catalog.energy_label", "Mac 能耗模式"))}</span>
-      <span class="node-foot">${escapeHtml(t("catalog.energy_hint", "实时调节本地能耗与风扇噪音"))}</span>
+      <span class="node-foot" data-gpu-share-hint>${escapeHtml(gpuShareHintText())}</span>
     </div>
-    <div class="seg-mini node-energy-pills" data-gpu-share-group="compute-node" role="radiogroup" aria-label="Mac Energy Mode">
+    <div class="seg-mini node-energy-pills" data-gpu-share-group="compute-node" role="group" aria-label="${escapeAttr(t("catalog.energy_label", "Mac 能耗模式"))}">
       <button type="button" class="seg-btn${preset === 100 ? " active" : ""}" data-gpu-share="100" aria-pressed="${preset === 100 ? "true" : "false"}"${gpuShareBusy ? " disabled" : ""}>${escapeHtml(t("catalog.energy_full", "全速 100%"))}</button>
       <button type="button" class="seg-btn${preset === 75 ? " active" : ""}" data-gpu-share="75" aria-pressed="${preset === 75 ? "true" : "false"}"${gpuShareBusy ? " disabled" : ""}>${escapeHtml(t("catalog.energy_balanced", "均衡 75%"))}</button>
       <button type="button" class="seg-btn${preset === 50 ? " active" : ""}" data-gpu-share="50" aria-pressed="${preset === 50 ? "true" : "false"}"${gpuShareBusy ? " disabled" : ""}>${escapeHtml(t("catalog.energy_quiet", "静音 50%"))}</button>
@@ -3145,7 +3156,7 @@ export function renderComputeNodes() {
       </article>`;
     })
     .join("");
-  syncGpuSharePills(currentGpuShare);
+  syncGpuSharePills();
 }
 
 async function probeNodeById(nodeId, btn) {

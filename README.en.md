@@ -48,13 +48,13 @@
 | :---: | :---: | :---: | :---: |
 | Splash 1.8.2 + Inco DFlash2 + `nvfp4` KV, p50 TTFT 31–72 ms | Idle-TTL teardown keeps desktop/gaming GPU free | Multi-style Qwen3-TTS + Qwen3-ASR + MiniMax-Music3 FLAC | Loopback `127.0.0.1` default, zero telemetry |
 
-> **Version notes**  The first-token figures above were measured with Splash 1.8.2. The development branch adds capability detection for Splash 1.9.0 / 1.9.1 and support for Muse Glimmer. See [unreleased changes](CHANGELOG.md) for download previews and evaluation. When reporting a build issue, include the version, commit, Web digest and any local changes indicator from About Mira.
+> **Source preview**  `v0.3.0-rc.1` brings unified model management, confirmed downloads and deletions, node-aware evaluation, and streaming ASR. See the [RC notes](CHANGELOG.md#v030-rc1). The download and Homebrew instructions below are for the stable channel. Benchmark figures reflect the listed engine and hardware. For build reports, include the version, commit, Web digest and local changes indicator from About Mira.
 
 ---
 
 ## 30-Second Quick Start
 
-### 1. Get Mira
+### 1. Install the Stable Release
 
 - **Direct macOS App Download (Recommended · macOS 14+ Apple Silicon)**: Download **`Mira-macos-arm64.dmg`** from [GitHub Releases](https://github.com/Surfire/Mira/releases/latest) (optionally verify via `SHA256SUMS.txt`), then drag **`Mira.app`** (bundled with the MenuBar app, `WidgetKit` desktop widgets, and embedded `mira` core binary) into `/Applications`.
   > If macOS Gatekeeper blocks first launch on a community build, run once in Terminal:
@@ -101,9 +101,9 @@ mira diagnose && mira serve
 mira serve [--host 127.0.0.1] [--port 8003]              # Start Rust control plane & embedded Web Studio
 mira diagnose [--fix] [--network] [--json]               # Check toolchain, Splash, config, node health & self-heal
 mira daemon [install | uninstall | status | logs [-f]]   # Manage macOS LaunchAgent background daemon
-mira mcp                                                 # Native stdio MCP JSON-RPC server (14 multimodal tools)
+mira mcp                                                 # Native stdio MCP JSON-RPC server (20 multimodal tools)
 mira status [--json]                                     # Live multi-node telemetry & model residency
-mira gpu-share [50..100] [--json]                        # Show or set live Splash Energy Mode GPU share (100/75/50)
+mira gpu-share [50..100] [--json]                         # Show the observed share or set the Splash target
 mira chat "<prompt>" [--model ...] [--image FILE]        # Local Splash or optional cloud VLM chat/vision
 mira char [list | show | save | anchor | delete]         # Manage character consistency profiles & 1024x1024 anchors
 mira image "<prompt>" [--char ID] [--pose-ref IMG] [-o]  # T2I, character lock & multi-ref editing (<Picture 1..9>)
@@ -114,7 +114,7 @@ mira asr <media_file> [--srt] [-o OUT]                   # Local audio/video tra
 mira jobs [list | get | wait | cancel | fetch]           # Manage async jobs & recover remote artifacts
 mira enhance "<prompt>" [--modality image|video]         # Expand image/video prompts via warm local LLM
 mira nodes [list | probe <id>]                           # Manage and probe local/SSH/cloud compute nodes
-mira models [list | add | delete]                        # Unified model catalog & ModelScope-first pulls
+mira models [list|add|import|download-preview|download|test|compare|delete-plan|delete|default] # Unified model catalog and evaluation
 mira run --node wsl [--input FILE] script.py [-- args]   # Execute PEP 723 Python CUDA workflow on WSL
 mira cache [--prune]                                     # Inspect or LRU-prune remote model cache
 mira skill [show | install --target auto|pi|agents|all]  # Print or install Agent SKILL.md
@@ -129,7 +129,8 @@ mira update [--json]                                     # Check GitHub Releases
 
 ### 01 · Thin Rust Control Plane + Adaptive Apple Silicon Arbiter
 - **Zero-Hot-Path-Tax Single Binary**: Built on `Rust 2024 + axum + tokio + rusqlite (bundled)` with the same engineering discipline as [Lumen](https://github.com/Surfire/Lumen). The 95% streaming LLM/VLM proxy hot path never runs per-request disk walks or synchronous subprocesses; telemetry and ledger writes stay strictly asynchronous.
-- **Hardware-Adaptive Splash 1.8.2 Acceleration & Energy Mode**: Automatically discovers quantized weights in `~/models` and HuggingFace caches (including `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`), prefers official `incoai/Qwen4-35B-A3B-DFlash2` drafts (falling back to `RadixArk`), and probes host hardware plus `splash serve --help` capabilities at cold start to auto-enable Qwen4-exclusive **`nvfp4` KV** (1.71× capacity), Apple **M5+ 8-bit prefill activations**, and **8 concurrent decode lanes on ≥96 GB Macs**—while keeping M1–M4, `<96 GB` Macs, and Splash 1.7.x on safe defaults (all explicitly overridable in `mira.toml`)—alongside **persistent SSD KV caching** and live `100% / 75% / 50%` Energy Mode throttling.
+- **Hardware-Adaptive Splash, Native GGUF & Energy Mode**: Automatically discovers quantized weights in `~/models` and HuggingFace caches (including `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`), prefers official `incoai/Qwen4-35B-A3B-DFlash2` drafts (falling back to `RadixArk`), and probes host hardware plus `splash serve --help` capabilities at cold start to auto-enable Qwen4-exclusive **`nvfp4` KV** (1.71× capacity), Apple **M5+ 8-bit prefill activations**, and **8 concurrent decode lanes on ≥96 GB Macs**—while keeping M1–M4, `<96 GB` Macs, and Splash 1.7.x on safe defaults (all explicitly overridable in `mira.toml`)—alongside **persistent SSD KV caching** and live `100% / 75% / 50%` Energy Mode throttling.
+- **Splash 1.9.0 / 1.9.1** supports capability-aware native GGUF discovery, including Muse Glimmer 1.5 30B. The gateway uses the model's available reasoning levels, vision projector, and draft model, and checks engine support before passing optional KV settings.
 - **Deterministic `Arbiter` State Machine**: Enforces `max_hot` LRU residency limits, persistent `pinned_models` protection, strict in-flight request safety (never evicting an active stream), instant `POST /v1/memory/release` weight unloading, and configurable idle reclamation.
 
 ### 02 · Ephemeral Zero-Resident Remote WSL / Linux CUDA Node
@@ -255,9 +256,10 @@ open dist/Mira.app
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+python3 -B scripts/test-asr-worker.py -v  # Requires NumPy
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
-python3 -B scripts/check-release-readiness.py
+python3 -B scripts/check-release-readiness.py --version 0.3.0-rc.1
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```
 

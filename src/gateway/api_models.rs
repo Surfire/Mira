@@ -161,6 +161,7 @@ pub(crate) async fn api_list_models(
     }
     let force = q.force();
     let snapshot = state.telemetry.display_snapshot(force).await;
+    let (effective_gpu_share, gpu_share_mixed) = snapshot.gpu_share_observation();
     let max_hot = state.cfg_snapshot().llm.max_hot;
     let default_model = state.arbiter.lookup_default_cached();
     json_with_cors(
@@ -170,6 +171,8 @@ pub(crate) async fn api_list_models(
             "default_model": default_model,
             "max_hot": max_hot,
             "gpu_share": state.arbiter.gpu_share(),
+            "effective_gpu_share": effective_gpu_share,
+            "gpu_share_mixed": gpu_share_mixed,
             "models": snapshot.models,
             "sampled_at": snapshot.ts,
         }),
@@ -349,17 +352,22 @@ pub(crate) async fn api_model_action(
 
 pub(crate) async fn api_get_gpu_share(
     State(state): State<Arc<AppState>>,
+    Query(q): Query<RefreshQuery>,
     headers: HeaderMap,
 ) -> Response {
     if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    let snapshot = state.telemetry.display_snapshot(q.force()).await;
+    let (effective_gpu_share, gpu_share_mixed) = snapshot.gpu_share_observation();
     json_with_cors(
         &headers,
         StatusCode::OK,
         serde_json::json!({
             "ok": true,
             "gpu_share": state.arbiter.gpu_share(),
+            "effective_gpu_share": effective_gpu_share,
+            "gpu_share_mixed": gpu_share_mixed,
         }),
     )
 }
@@ -406,6 +414,8 @@ pub(crate) async fn api_set_gpu_share(
             false
         }
     };
+    // Serialize with any older in-flight sample before acknowledging the mutation.
+    state.telemetry.collect_once().await;
     json_with_cors(
         &headers,
         StatusCode::OK,
