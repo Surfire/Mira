@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -15,6 +18,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -54,7 +59,7 @@ jobs:
           if ! "$VENV/bin/python3" -c "import numpy" >/dev/null 2>&1; then
             rm -rf "$VENV"
             python3 -m venv "$VENV"
-            "$VENV/bin/python3" -m pip install --disable-pip-version-check --no-input "numpy>=1.26,<3"
+            "$VENV/bin/python3" -m pip install --disable-pip-version-check --no-input --only-binary=:all: "numpy>=1.26,<3"
           fi
           echo "$VENV/bin" >> "$GITHUB_PATH"
 

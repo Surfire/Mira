@@ -70,8 +70,11 @@ mira enhance "雨夜东京街头" --modality video --target-model wsl/minimax-h3
 mira image "minimalist architectural study" --no-wait --json
 mira jobs list --modality image                          # 查看/等待/取消/补拉异步任务
 mira models list
-mira models add --node mac_local --modality music mlx-community/MiniMax-Music3-4bit --download
+mira models download --node mac_local --modality music mlx-community/MiniMax-Music3-4bit
+mira models download --node mac_local --modality music mlx-community/MiniMax-Music3-4bit --yes
 ```
+
+添加模型只登记。用 `mira models download` 先查看文件，在确认来源、版本和所需文件后使用 `--yes`。文件变更时重新预览。删除文件前先用 `mira models delete-plan`，仅移除登记不会删除权重。评测按节点与模型区分，同一批次需在同一节点运行。新版套件不执行生成的代码，ASR 仅检查连通性。
 
 ---
 
