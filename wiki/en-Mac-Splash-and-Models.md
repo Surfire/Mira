@@ -38,6 +38,12 @@ pinned_models = ["incoai/Qwen4-35B-A3B-Splash"]
 - `mira gpu-share` displays the observed Splash share when available. If engines disagree, it reports a mixed state and the target. `mira gpu-share 75` applies and saves a 75% target. Check the result before treating the target as applied to every engine.
 - The [candidate measurements](https://github.com/Surfire/Mira/blob/main/README.en.md#measured-benchmarks) describe the eight-client run on warmed Splash 1.9.1 and Qwen4-35B-A3B-Splash.
 
+### Comparing throughput across restarts
+
+Check the effective share with `mira gpu-share`. Time model loading through the first response separately. Warm up the same model with a fixed set of requests, then alternate runs with matching prompts, output lengths, concurrency and cache reuse. Report p95 time to first nonempty text and total completion tokens divided by elapsed wall time.
+
+When results vary, compare counter deltas from the local Splash `/status` endpoint within each process. Look at `gpu_share.paused_ms`, `model_timing.decode.total_gpu_ms`, `scheduler.decode_batches`, `metrics.accepted_draft_tokens`, `metrics.drafted_tokens` and `cache.reused_tokens`. Counters reset at restart. Record unrelated requests, memory pressure and thermal state so that shared load and differences in draft acceptance are visible.
+
 ---
 
 ## 2. Deterministic `Arbiter` Memory Arbitration
