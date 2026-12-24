@@ -362,6 +362,21 @@ pub struct ModelStatusSnapshot {
     pub thermal_state: Option<String>,
     pub memory_pressure: Option<String>,
     pub active_requests: Option<u64>,
+    pub format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantization: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend_version: Option<String>,
+    pub supports_vision: bool,
+    pub supports_video: bool,
+    pub vision_status: String,
+    pub draft_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_kind: Option<String>,
+    pub reasoning_efforts: Vec<String>,
+    pub default_reasoning_effort: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -478,6 +493,7 @@ pub struct Arbiter {
     http: reqwest::Client,
     inner: Mutex<ArbiterInner>,
     splash_caps: Mutex<HashMap<PathBuf, SplashCapabilities>>,
+    splash_versions: Mutex<HashMap<PathBuf, Option<String>>>,
     scan_lock: AsyncMutex<()>,
     switch_lock: AsyncMutex<()>,
     children: AsyncMutex<HashMap<String, Child>>,
@@ -523,6 +539,7 @@ impl Arbiter {
                 test_catalog_override: None,
             }),
             splash_caps: Mutex::new(HashMap::new()),
+            splash_versions: Mutex::new(HashMap::new()),
             scan_lock: AsyncMutex::new(()),
             switch_lock: AsyncMutex::new(()),
             children: AsyncMutex::new(HashMap::new()),
@@ -1023,6 +1040,45 @@ impl Arbiter {
         configured
     }
 
+    pub async fn splash_version(&self) -> Option<String> {
+        let splash_bin = self.resolve_splash_bin();
+        if let Some(cached) = self.splash_versions.lock().get(&splash_bin) {
+            return cached.clone();
+        }
+        let probed = tokio::time::timeout(
+            Duration::from_secs(3),
+            Command::new(&splash_bin)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await;
+        let version = match probed {
+            Ok(Ok(output)) if output.status.success() => {
+                let raw = String::from_utf8_lossy(&output.stdout);
+                let first = raw
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(ToString::to_string);
+                first.or_else(|| {
+                    String::from_utf8_lossy(&output.stderr)
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(ToString::to_string)
+                })
+            }
+            _ => None,
+        };
+        self.splash_versions
+            .lock()
+            .insert(splash_bin, version.clone());
+        version
+    }
+
     async fn probe_splash_capabilities(&self, splash_bin: &Path) -> SplashCapabilities {
         if let Some(&cached) = self.splash_caps.lock().get(splash_bin) {
             return cached;
@@ -1397,7 +1453,7 @@ impl Arbiter {
                     "model": spec.model_id,
                     "messages": [{"role": "user", "content": "hi"}],
                     "max_tokens": 1,
-                    "reasoning_effort": "none",
+                    "reasoning_effort": spec.default_reasoning_effort(),
                 }))
                 .timeout(Duration::from_secs(120))
                 .send()
@@ -1409,6 +1465,7 @@ impl Arbiter {
 
     pub async fn model_snapshots_async(&self, force: bool) -> Vec<ModelStatusSnapshot> {
         let (specs, ordered_ids) = self.refresh_models_async(force).await;
+        let backend_version = self.splash_version().await;
         let targets: Vec<ModelSpec> = ordered_ids
             .into_iter()
             .filter_map(|id| specs.get(&id).cloned())
@@ -1424,23 +1481,43 @@ impl Arbiter {
 
         let mut out = Vec::with_capacity(probed.len());
         let mut guard = self.inner.lock();
+        let hw = detect_host_hardware();
         for (spec, probe) in probed {
             let effective_state = guard.core.sync_probed_state(&spec.model_id, probe.state);
             let pinned = guard.core.is_pinned(&spec.model_id);
             let inflight = guard.core.inflight_count(&spec.model_id);
+            let effective_max_mem = resolve_max_memory(&spec, &self.cfg, hw);
+            let draft_status = spec.draft_status().to_string();
+            let reasoning_efforts = spec
+                .supported_reasoning_efforts()
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            let default_reasoning_effort = spec.default_reasoning_effort().to_string();
             out.push(ModelStatusSnapshot {
                 model_id: spec.model_id,
                 port: spec.port,
                 service: spec.service,
                 family: spec.family,
                 model_dir: spec.model_dir,
-                max_memory: spec.max_memory,
+                max_memory: effective_max_mem,
                 state: effective_state,
                 pinned,
                 inflight,
                 thermal_state: probe.thermal_state,
                 memory_pressure: probe.memory_pressure,
                 active_requests: probe.active_requests,
+                format: spec.format,
+                quantization: spec.quantization,
+                size_bytes: spec.file_size_bytes,
+                backend_version: backend_version.clone(),
+                supports_vision: spec.supports_vision,
+                supports_video: spec.supports_video,
+                vision_status: spec.vision_status,
+                draft_status,
+                draft_kind: spec.draft_kind,
+                reasoning_efforts,
+                default_reasoning_effort,
             });
         }
         out
@@ -1623,6 +1700,9 @@ pub(crate) struct SplashCapabilities {
     pub supports_activations: bool,
     pub supports_kv_format: bool,
     pub supports_kv_nvfp4: bool,
+    pub supports_kv_q4_gs32_zpf16: bool,
+    pub supports_mmproj: bool,
+    pub supports_language_only: bool,
     pub supports_max_concurrent_requests: bool,
     pub supports_decode_gap: bool,
     pub supports_gpu_share: bool,
@@ -1635,6 +1715,9 @@ impl SplashCapabilities {
             supports_activations: false,
             supports_kv_format: false,
             supports_kv_nvfp4: false,
+            supports_kv_q4_gs32_zpf16: false,
+            supports_mmproj: false,
+            supports_language_only: false,
             supports_max_concurrent_requests: false,
             supports_decode_gap: false,
             supports_gpu_share: false,
@@ -1648,6 +1731,9 @@ impl SplashCapabilities {
             supports_activations: help.contains("--activations"),
             supports_kv_format,
             supports_kv_nvfp4: supports_kv_format && help.contains("nvfp4"),
+            supports_kv_q4_gs32_zpf16: supports_kv_format && help.contains("q4_gs32_zpf16"),
+            supports_mmproj: help.contains("--mmproj"),
+            supports_language_only: help.contains("--language-only"),
             supports_max_concurrent_requests: help.contains("--max-concurrent-requests"),
             supports_decode_gap: help.contains("--decode-gap"),
             supports_gpu_share: help.contains("--gpu-share"),
@@ -1777,6 +1863,19 @@ fn resolve_kv_format(
                 Some("nvfp4")
             }
         }
+        Some("q4_gs32_zpf16") => {
+            if family != "Muse-Glimmer-1.5-30B" {
+                None
+            } else if caps.probed && !caps.supports_kv_q4_gs32_zpf16 {
+                warn!(
+                    family,
+                    "installed Splash does not support --kv-format q4_gs32_zpf16 (requires Splash 1.9.1+); ignoring [llm].kv_format"
+                );
+                None
+            } else {
+                Some("q4_gs32_zpf16")
+            }
+        }
         None | Some("auto") | Some("adaptive") => {
             (family == "Qwen4-35B-A3B" && caps.supports_kv_nvfp4).then_some("nvfp4")
         }
@@ -1891,6 +1990,38 @@ fn build_splash_serve_args(spec: &ModelSpec, cfg: &LlmConfig, gpu_share: u8) -> 
     )
 }
 
+fn resolve_max_memory(spec: &ModelSpec, cfg: &LlmConfig, hw: &HostHardwareProfile) -> String {
+    if let Some(explicit) = cfg
+        .max_memory
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return explicit.to_string();
+    }
+    if spec.family == "Muse-Glimmer-1.5-30B" && hw.total_memory_gib > 0 {
+        return if hw.total_memory_gib >= 64 {
+            "44G".to_string()
+        } else if hw.total_memory_gib >= 44 {
+            "34G".to_string()
+        } else if hw.total_memory_gib >= 32 {
+            "24G".to_string()
+        } else {
+            format!("{}G", (hw.total_memory_gib * 3 / 4).max(16))
+        };
+    }
+    spec.max_memory.clone()
+}
+
+fn resolve_max_context(cfg: &LlmConfig) -> String {
+    cfg.max_context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_string()
+}
+
 fn build_splash_serve_args_for_host(
     spec: &ModelSpec,
     cfg: &LlmConfig,
@@ -1907,23 +2038,31 @@ fn build_splash_serve_args_for_host(
         "--model-dir".to_string(),
         spec.model_dir.clone(),
     ];
+    if let Some(ref mmproj) = spec.mmproj_path
+        && (!caps.probed || caps.supports_mmproj)
+    {
+        args.push("--mmproj".to_string());
+        args.push(mmproj.clone());
+    }
     if let Some(ref draft_dir) = spec.draft_dir {
         args.push("--draft-model".to_string());
         args.push(draft_dir.clone());
     }
+    let max_memory = resolve_max_memory(spec, cfg, hw);
+    let max_context = resolve_max_context(cfg);
     args.extend([
         "--served-model-name".to_string(),
         spec.model_id.clone(),
         "--announce-served-name".to_string(),
         "--max-memory".to_string(),
-        spec.max_memory.clone(),
+        max_memory,
         // Keep Splash's own idle-release disabled so Arbiter is the single source of truth:
         // pinned models never auto-release, and unpinned models are reaped by Arbiter.
         "--idle-release".to_string(),
         "off".to_string(),
-        // Serve each model's native context window (e.g., 1M on Qwen4) without enabling YaRN.
+        // Serve each model's native context window (or user-configured cap) without forcing YaRN.
         "--max-context".to_string(),
-        "auto".to_string(),
+        max_context,
         // Preserve per-model-hashed SSD prefix caches across restarts (14-day Splash GC).
         "--persistent-cache".to_string(),
         "--no-webui".to_string(),
@@ -2104,6 +2243,7 @@ mod tests {
                 "auto".into(),
             ],
             weight_key: "/models/qwen4/w.safetensors".into(),
+            ..Default::default()
         };
         let cfg = LlmConfig::default();
         let args = build_splash_serve_args(&spec, &cfg, 100);
@@ -2133,6 +2273,7 @@ mod tests {
             max_memory: "44G".into(),
             extra_args: vec!["--activations".into(), "auto".into()],
             weight_key: "/models/qwen38/w.safetensors".into(),
+            ..Default::default()
         };
         let cfg = LlmConfig::default();
         let args = build_splash_serve_args(&spec, &cfg, 100);
@@ -2162,6 +2303,7 @@ mod tests {
                 "auto".into(),
             ],
             weight_key: "/models/qwen4/w.safetensors".into(),
+            ..Default::default()
         };
         let qwen38 = ModelSpec {
             model_id: "incoai/Qwen3.8-27B-Splash".into(),
@@ -2178,6 +2320,7 @@ mod tests {
                 "auto".into(),
             ],
             weight_key: "/models/qwen38/w.safetensors".into(),
+            ..Default::default()
         };
 
         // 1) nvfp4 applies ONLY to Qwen4-35B-A3B; bf16 activations overrides Qwen3.8 without duplication; gpu_share < 100 emits flag.
@@ -2269,6 +2412,7 @@ mod tests {
             max_memory: "52G".into(),
             extra_args: vec![],
             weight_key: "/models/qwen4/w.safetensors".into(),
+            ..Default::default()
         };
         let hw_m5_128 = HostHardwareProfile {
             apple_silicon_gen: Some(5),
@@ -2391,6 +2535,7 @@ mod tests {
                 "auto".into(),
             ],
             weight_key: "/models/qwen4/w.safetensors".into(),
+            ..Default::default()
         };
         let qwen38 = ModelSpec {
             model_id: "incoai/Qwen3.8-27B-Splash".into(),
@@ -2407,6 +2552,7 @@ mod tests {
                 "auto".into(),
             ],
             weight_key: "/models/qwen38/w.safetensors".into(),
+            ..Default::default()
         };
 
         let caps_182 = SplashCapabilities::parse_help(
@@ -2734,6 +2880,7 @@ mod tests {
             max_memory: "32G".to_string(),
             extra_args: Vec::new(),
             weight_key: format!("/models/{}/w.safetensors", model_id.replace('/', "_")),
+            ..Default::default()
         }
     }
 
@@ -2753,6 +2900,8 @@ mod tests {
             activations: None,
             gpu_share: None,
             max_concurrent_requests: None,
+            max_memory: None,
+            max_context: None,
         };
         let arbiter = Arbiter::new(cfg);
         arbiter.set_logs_dir(dir.join("logs"));
@@ -3244,5 +3393,146 @@ mod tests {
         s202.abort();
         s404.abort();
         s503.abort();
+    }
+
+    #[test]
+    fn muse_glimmer_splash_190_vs_191_flags_mmproj_kv_and_adaptive_memory() {
+        let glimmer = ModelSpec {
+            model_id: "meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K".into(),
+            port: 8031,
+            service: "dyn_glimmer01".into(),
+            family: "Muse-Glimmer-1.5-30B".into(),
+            model_dir: "/models/meta-models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf".into(),
+            draft_dir: Some("/models/meta-models/Muse-Glimmer-1.5-30B-assistant".into()),
+            max_memory: "44G".into(),
+            extra_args: vec![],
+            weight_key: "/models/glimmer.gguf".into(),
+            format: "gguf".into(),
+            quantization: Some("INT4-Q4_K".into()),
+            mmproj_path: Some("/models/meta-models/Muse-Glimmer-1.5-30B-GGUF/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf".into()),
+            supports_vision: true,
+            supports_video: true,
+            vision_status: "ready".into(),
+            draft_kind: Some("BF16".into()),
+            file_size_bytes: Some(17_350_567_200),
+            shard_count: None,
+        };
+        let hw_m5_128 = HostHardwareProfile {
+            apple_silicon_gen: Some(5),
+            total_memory_gib: 128,
+        };
+        let hw_m5_48 = HostHardwareProfile {
+            apple_silicon_gen: Some(5),
+            total_memory_gib: 48,
+        };
+        let hw_m4_32 = HostHardwareProfile {
+            apple_silicon_gen: Some(4),
+            total_memory_gib: 32,
+        };
+
+        let caps_190 = SplashCapabilities::parse_help(
+            "--mmproj FILE --language-only --kv-format {int8,bf16,nvfp4} --activations {auto,bf16} --max-concurrent-requests REQUESTS --decode-gap MS --gpu-share PERCENT",
+        );
+        let caps_191 = SplashCapabilities::parse_help(
+            "--mmproj FILE --language-only --kv-format {int8,bf16,nvfp4,q4_gs32_zpf16} --activations {auto,bf16} --max-concurrent-requests REQUESTS --decode-gap MS --gpu-share PERCENT",
+        );
+        assert!(caps_190.supports_mmproj);
+        assert!(!caps_190.supports_kv_q4_gs32_zpf16);
+        assert!(caps_191.supports_kv_q4_gs32_zpf16);
+
+        // Default config on Splash 1.9.1: passes --mmproj and --draft-model, does NOT apply Qwen4 PLE/NVFP4,
+        // and does NOT blindly enable q4_gs32_zpf16 on short/default context.
+        let args_default = build_splash_serve_args_for_host(
+            &glimmer,
+            &LlmConfig::default(),
+            100,
+            &hw_m5_128,
+            caps_191,
+        );
+        assert!(
+            args_default
+                .windows(2)
+                .any(|w| w[0] == "--mmproj"
+                    && w[1].ends_with("mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"))
+        );
+        assert!(
+            args_default.windows(2).any(
+                |w| w[0] == "--draft-model" && w[1].ends_with("Muse-Glimmer-1.5-30B-assistant")
+            )
+        );
+        assert!(!args_default.iter().any(|a| a == "--ple-memory"));
+        assert!(!args_default.iter().any(|a| a == "--kv-format"));
+        assert!(
+            args_default
+                .windows(2)
+                .any(|w| w == ["--max-memory", "44G"])
+        );
+        assert!(
+            args_default
+                .windows(2)
+                .any(|w| w == ["--max-context", "auto"])
+        );
+
+        // Explicit q4_gs32_zpf16 works on Splash 1.9.1 for Glimmer, but is safely ignored on Splash 1.9.0.
+        let cfg_q4_kv = LlmConfig {
+            kv_format: Some("q4_gs32_zpf16".into()),
+            ..Default::default()
+        };
+        let args_191_kv =
+            build_splash_serve_args_for_host(&glimmer, &cfg_q4_kv, 100, &hw_m5_128, caps_191);
+        assert!(
+            args_191_kv
+                .windows(2)
+                .any(|w| w == ["--kv-format", "q4_gs32_zpf16"])
+        );
+        let args_190_kv =
+            build_splash_serve_args_for_host(&glimmer, &cfg_q4_kv, 100, &hw_m5_128, caps_190);
+        assert!(!args_190_kv.iter().any(|a| a == "--kv-format"));
+
+        // Adaptive max-memory scales down cleanly on 48 GB and 32 GB Macs, and honors user overrides.
+        let args_48 = build_splash_serve_args_for_host(
+            &glimmer,
+            &LlmConfig::default(),
+            100,
+            &hw_m5_48,
+            caps_191,
+        );
+        assert!(args_48.windows(2).any(|w| w == ["--max-memory", "34G"]));
+        let args_32 = build_splash_serve_args_for_host(
+            &glimmer,
+            &LlmConfig::default(),
+            100,
+            &hw_m4_32,
+            caps_191,
+        );
+        assert!(args_32.windows(2).any(|w| w == ["--max-memory", "24G"]));
+        let cfg_override = LlmConfig {
+            max_memory: Some("40G".into()),
+            max_context: Some("32K".into()),
+            ..Default::default()
+        };
+        let args_ov =
+            build_splash_serve_args_for_host(&glimmer, &cfg_override, 100, &hw_m5_48, caps_191);
+        assert!(args_ov.windows(2).any(|w| w == ["--max-memory", "40G"]));
+        assert!(args_ov.windows(2).any(|w| w == ["--max-context", "32K"]));
+
+        // Text-only community GGUF without mmproj or draft omits both flags cleanly.
+        let glimmer_text_only = ModelSpec {
+            mmproj_path: None,
+            draft_dir: None,
+            supports_vision: false,
+            supports_video: false,
+            vision_status: "missing_mmproj".into(),
+            ..glimmer
+        };
+        let args_text = build_splash_serve_args_for_host(
+            &glimmer_text_only,
+            &LlmConfig::default(),
+            100,
+            &hw_m5_128,
+            caps_191,
+        );
+        assert!(!args_text.iter().any(|a| a == "--mmproj"));
+        assert!(!args_text.iter().any(|a| a == "--draft-model"));
     }
 }

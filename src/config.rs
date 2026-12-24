@@ -80,6 +80,10 @@ pub struct LlmConfig {
     pub gpu_share: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_requests: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -381,6 +385,8 @@ impl Default for LlmConfig {
             activations: None,
             gpu_share: None,
             max_concurrent_requests: None,
+            max_memory: None,
+            max_context: None,
         }
     }
 }

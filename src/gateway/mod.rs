@@ -6502,6 +6502,7 @@ mod tests {
             max_memory: "52G".to_string(),
             extra_args: Vec::new(),
             weight_key: "/models/qwen4/model.safetensors".to_string(),
+            ..Default::default()
         };
         let mut specs = BTreeMap::new();
         specs.insert(spec.model_id.clone(), spec.clone());
