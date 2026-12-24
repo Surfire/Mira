@@ -124,6 +124,7 @@ pub(crate) async fn api_overview_charts(
 }
 
 pub(crate) async fn api_version(headers: HeaderMap) -> Response {
+    let git_dirty = option_env!("MIRA_GIT_DIRTY").and_then(|value| value.parse::<bool>().ok());
     json_with_cors(
         &headers,
         StatusCode::OK,
@@ -135,6 +136,7 @@ pub(crate) async fn api_version(headers: HeaderMap) -> Response {
             "repo": MIRA_REPO_URL,
             "license": "MIT",
             "git_commit": option_env!("MIRA_GIT_SHA").unwrap_or("unknown"),
+            "git_dirty": git_dirty,
             "web_hash": crate::web::web_assets_digest(),
             "build_time": option_env!("MIRA_BUILD_TIME").unwrap_or("unknown"),
         }),

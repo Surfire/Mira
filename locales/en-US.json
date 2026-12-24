@@ -816,6 +816,7 @@
   "about.no_releases": "Running latest dev build (no published release yet)",
   "about.update_available": "Update available",
   "about.open_release": "View Release ↗",
+  "about.git_dirty": "Local source changes",
   "about.build_time": "Build time",
   "job.connection_lost": "Connection lost; checking job status…",
   "job.detail_title": "Job Details",

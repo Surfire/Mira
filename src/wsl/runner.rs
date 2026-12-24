@@ -435,6 +435,12 @@ pub enum WslRemoteFetchError {
     Transient(anyhow::Error),
 }
 
+#[derive(Default)]
+struct NodeLocks {
+    gpu: Arc<AsyncMutex<()>>,
+    cache: Arc<AsyncMutex<()>>,
+}
+
 pub struct WslRunner {
     pub(crate) config: Arc<RwLock<MiraConfig>>,
     workers_dir: PathBuf,
@@ -442,8 +448,7 @@ pub struct WslRunner {
     pub(crate) jobs: Arc<JobRegistry>,
     pub(crate) ledger: Arc<Ledger>,
     telemetry: Arc<TelemetryHub>,
-    /// Per-node GPU execution locks so multiple `remote_ssh` nodes run truly in parallel.
-    gpu_locks: parking_lot::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    node_locks: parking_lot::Mutex<HashMap<String, NodeLocks>>,
     /// Per-node post-idle probe generation counters.
     idle_probe_gens: parking_lot::Mutex<HashMap<String, Arc<AtomicU64>>>,
     cached_reports: RwLock<HashMap<String, WslCacheReport>>,
@@ -470,19 +475,26 @@ impl WslRunner {
             jobs,
             ledger,
             telemetry,
-            gpu_locks: parking_lot::Mutex::new(HashMap::new()),
+            node_locks: parking_lot::Mutex::new(HashMap::new()),
             idle_probe_gens: parking_lot::Mutex::new(HashMap::new()),
             cached_reports: RwLock::new(HashMap::new()),
         })
     }
 
     pub(crate) fn node_gpu_lock(&self, node_id: &str) -> Arc<AsyncMutex<()>> {
-        let mut locks = self.gpu_locks.lock();
-        Arc::clone(
-            locks
-                .entry(node_id.to_string())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-        )
+        let mut locks = self.node_locks.lock();
+        Arc::clone(&locks.entry(node_id.to_string()).or_default().gpu)
+    }
+
+    pub(super) fn node_cache_lock(&self, node_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.node_locks.lock();
+        Arc::clone(&locks.entry(node_id.to_string()).or_default().cache)
+    }
+
+    // Each worker is registered before this wait. Subsequent prunes see that
+    // active job, so never hold the maintenance lock during a job or GPU wait.
+    pub(crate) async fn wait_for_cache_maintenance(&self, node_id: &str) {
+        drop(self.node_cache_lock(node_id).lock_owned().await);
     }
 
     fn node_idle_gen(&self, node_id: &str) -> Arc<AtomicU64> {
@@ -1539,7 +1551,10 @@ impl WslRunner {
             );
         }
         let gpu_guard = tokio::select! {
-            g = gpu_lock.lock() => g,
+            g = async {
+                self.wait_for_cache_maintenance(&node_name).await;
+                gpu_lock.lock().await
+            } => g,
             _ = cancel_rx.changed() => {
                 self.finalize_warm_job(
                     &node_name,
@@ -1651,14 +1666,8 @@ impl WslRunner {
             })
             .await;
 
-        self.ensure_remote_disk_space(
-            Some(&node_name),
-            Some(&job_id),
-            &cfg,
-            &host,
-            WSL_MIN_FREE_DISK_GB,
-        )
-        .await;
+        self.ensure_remote_disk_space(&node_name, &job_id, &cfg, &host, WSL_MIN_FREE_DISK_GB)
+            .await;
 
         let mut cleanup_ok = true;
         if let Err(err) = self
@@ -1816,8 +1825,8 @@ impl WslRunner {
 
         let inference_ok = !cancelled && !timed_out && *done_ok.lock().await;
 
-        if *downloaded_new.lock().await && cfg.model_cache_max_gb.unwrap_or(0) > 0 {
-            let _ = self.inspect_cache_for_node(Some(&node_name), true).await;
+        if cleanup_ok && *downloaded_new.lock().await && cfg.model_cache_max_gb.unwrap_or(0) > 0 {
+            self.auto_prune_cache(&node_name, &job_id).await;
         }
         let post_snap = self.probe_gpu_for_node(Some(&node_name), None).await;
         self.arm_post_idle_probe_if_warm_for(
@@ -2053,7 +2062,10 @@ impl WslRunner {
                 .set_progress(&job_id, 1.0, format!("acquiring {node_name} GPU slot"));
         }
         let gpu_guard = tokio::select! {
-            g = gpu_lock.lock() => g,
+            g = async {
+                self.wait_for_cache_maintenance(&node_name).await;
+                gpu_lock.lock().await
+            } => g,
             _ = cancel_rx.changed() => {
                 self.fail_job(
                     &node_name,

@@ -816,6 +816,7 @@
   "about.no_releases": "当前为最新开发版（尚未发布正式 Release）",
   "about.update_available": "发现新版本",
   "about.open_release": "查看 Release ↗",
+  "about.git_dirty": "源码有本地修改",
   "about.build_time": "构建时间",
   "job.connection_lost": "连接中断，任务状态待确认",
   "job.detail_title": "任务详情",
