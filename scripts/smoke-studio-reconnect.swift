@@ -52,12 +52,13 @@ func checkStudio() async throws {
     defer { stopGateway(gateway) }
     web.load(URLRequest(url: base))
     let live = "document.querySelector('#sse-indicator:not(.is-reconnecting) #sse-text')?.dataset.i18n === 'status.live'"
-    try await waitFor(live)
+    try await waitFor("typeof window.__miraSwitchView === 'function' && (\(live))")
     _ = try await web.evaluateJavaScript("""
         document.querySelector('.nav-item[data-view="chat"]').click()
         document.querySelector('#chat-input').value = 'Unsent draft'
         window.originalPage = true
         """)
+    try await waitFor("document.querySelector('#view-chat.active')")
     stopGateway(gateway)
     guard gateway.terminationStatus == 0 else { throw URLError(.networkConnectionLost) }
     try await waitFor("document.querySelector('#sse-indicator')?.classList.contains('is-reconnecting')")

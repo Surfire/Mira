@@ -91,6 +91,8 @@ To add a widget, right-click the desktop, choose **Edit Widgets**, and search fo
 
 Leave the local Studio page open. When the gateway becomes available again, Studio reconnects automatically and keeps the current view and draft in place. Reconnecting does not replay the original request. If a restart interrupted an operation, check the conversation or job history before resubmitting. Automatic session renewal requires a loopback address on the gateway host.
 
+If the Mac window first opens offline, it loads when the gateway comes back. For evaluations started on this version, history and reports indicate cancellation due to a restart. Review the result before starting another run.
+
 ### Upgrade an Existing Installation
 
 Save drafts from the old Studio page before upgrading. Reopen Studio after switching versions to load the new page.

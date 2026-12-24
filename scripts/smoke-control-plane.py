@@ -551,7 +551,6 @@ def main() -> int:
             script = Path(__file__).with_name("smoke-studio-reconnect.swift")
             subprocess.run(["swift", script, mira_bin.resolve(), cfg_path, base_url], env=env, check=True)
 
-
         def launch() -> subprocess.Popen[bytes]:
             return subprocess.Popen(
                 [str(mira_bin), "--config", str(cfg_path), "--port", str(port), "serve"],
