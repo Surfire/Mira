@@ -697,6 +697,7 @@
   "catalog.import_need_path": "请填写已存在的本地模型路径",
   "catalog.import_saved": "模型已原位导入模型中心",
   "catalog.action_test": "测试",
+  "catalog.select_for_comparison": "选择要对比的模型",
   "catalog.compare_selected": "对比已选模型",
   "catalog.compare_selected_count": "对比已选 ({count})",
   "catalog.compare_need_two": "请先勾选至少 2 个模型进行对比",

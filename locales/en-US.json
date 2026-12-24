@@ -697,6 +697,7 @@
   "catalog.import_need_path": "Please enter an existing local model path",
   "catalog.import_saved": "Model imported in-place to Model Center",
   "catalog.action_test": "Test",
+  "catalog.select_for_comparison": "Select models for comparison",
   "catalog.compare_selected": "Compare Selected",
   "catalog.compare_selected_count": "Compare ({count})",
   "catalog.compare_need_two": "Select at least 2 models to compare",
