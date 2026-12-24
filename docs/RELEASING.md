@@ -28,7 +28,7 @@ Mira 对齐 [Lumen](https://github.com/Surfire/Lumen) 的双轨标准化发布�
   swift test --package-path macos/MiraApp --scratch-path target/swift-macos
   ```
 - [ ] **本机端到端实机验证（不可用 Mock 替代）**：
-  - 切换前确认工作台无进行中的请求，任务队列无排队或运行中的任务，再退出 Mira.app。
+  - 切换前确认工作台无进行中的请求，任务队列无排队或运行中的任务，再退出 Mira.app。若旧核心为独立进程，核对可执行路径和监听 PID，向该核心发送 SIGTERM 并确认端口已释放。
   - 使用 `cargo build --release --locked && MIRA_EMBED_DAEMON=1 bash scripts/build-macos-app.sh --install` 安装 App 和内嵌核心。
   - 单独切换常驻服务。CLI 管理的标签为 `local.mira.gateway`，可用 `mira daemon install --bin /Applications/Mira.app/Contents/Helpers/mira` 指向新版核心。已有 `local.mira.daemon` 的环境沿用现有标签，核对其可执行路径后重启。
   - 启动 Mira.app 前后，确认 LaunchAgent PID 与配置端口的监听 PID 一致（`launchctl print` 和 `lsof -nP -iTCP:<端口> -sTCP:LISTEN`），并核对该进程的可执行路径。跑通 `mira diagnose --json`、`mira status --json` 与 `scripts/smoke-control-plane.py`。
@@ -75,11 +75,11 @@ Mira 对齐 [Lumen](https://github.com/Surfire/Lumen) 的双轨标准化发布�
 - [ ] **RC 与 GA** 均下载 5 项附件到同一目录并运行 `shasum -a 256 -c SHA256SUMS.txt`。
 - [ ] 运行 `python3 -B scripts/check-release-readiness.py --version <版本> --post-release`。RC 校验发布类型、附件及更新清单。GA 先完成以下发布同步，线上复核会同时检查 Homebrew Tap 和 Wiki。
 - [ ] 视需要用完整双语 Release Notes 润色 GitHub Release 正文（确保附件清单与实际产物一致）。
-- [ ] **推送同步线上 GitHub Wiki**：
+- [ ] **仅 GA 推送同步线上 GitHub Wiki**：
   ```sh
   sh scripts/sync-wiki.sh --push -m "docs(wiki): publish bilingual Mira v<X.Y.Z> Wiki"
   ```
-- [ ] **同步本机各 Agent Skill 目录**（使 Pi / Agents / Claude Code / Codex 立刻使用新版 `SKILL.md`）：
+- [ ] **仅 GA 同步本机各 Agent Skill 目录**（使 Pi / Agents / Claude Code / Codex 立刻使用新版 `SKILL.md`）：
   ```sh
   mira skill install --target all
   ```
