@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,8 +11,6 @@ use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::arbiter::{Arbiter, ResidencyState};
@@ -24,7 +21,7 @@ pub use crate::downloader::{
     DownloadPreviewResponse,
 };
 use crate::jobs::{JobRegistry, is_active_status};
-use crate::ledger::{JobRecord, Ledger};
+use crate::ledger::Ledger;
 pub use crate::model_assets::ImportInspection;
 use crate::wsl::{WslCacheReport, WslRunner};
 
@@ -527,6 +524,25 @@ fn canonical_custom_id(repo_or_url: &str) -> String {
     }
 }
 
+pub(crate) fn validate_generation_defaults(
+    steps: Option<u32>,
+    guidance: Option<f32>,
+) -> Result<()> {
+    if let Some(steps) = steps
+        && !(1..=200).contains(&steps)
+    {
+        return Err(anyhow!("default_steps must be between 1 and 200"));
+    }
+    if let Some(guidance) = guidance
+        && (!guidance.is_finite() || !(0.0..=30.0).contains(&guidance))
+    {
+        return Err(anyhow!(
+            "default_guidance must be finite and between 0.0 and 30.0"
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_add_request(req: &CatalogAddRequest) -> Result<CustomModelEntry> {
     validate_add_request_with_config(req, None)
 }
@@ -541,18 +557,7 @@ pub fn validate_add_request_with_config(
     };
     let modality = normalize_catalog_modality(&req.modality)?.to_string();
 
-    if let Some(steps) = req.default_steps
-        && !(1..=200).contains(&steps)
-    {
-        return Err(anyhow!("default_steps must be between 1 and 200"));
-    }
-    if let Some(guidance) = req.default_guidance
-        && (!guidance.is_finite() || !(0.0..=30.0).contains(&guidance))
-    {
-        return Err(anyhow!(
-            "default_guidance must be finite and between 0.0 and 30.0"
-        ));
-    }
+    validate_generation_defaults(req.default_steps, req.default_guidance)?;
 
     let is_provider_node = node == "external"
         || cfg
@@ -3180,336 +3185,6 @@ pub async fn start_catalog_download(
     ledger: Arc<Ledger>,
 ) -> Result<DownloadExecuteResponse> {
     crate::downloader::start_unified_download(req, cfg, catalog, arbiter, wsl, jobs, ledger).await
-}
-
-/// Spawn a tracked background model download job on the local Mac (`~/.cache/mira/mac-mlx`),
-/// prioritizing domestic ModelScope CDN with `hf-mirror.com` fallback.
-pub fn spawn_mac_download_job(
-    cache_root: PathBuf,
-    hf_endpoint: String,
-    repo_or_url: String,
-    jobs: Arc<JobRegistry>,
-    ledger: Arc<Ledger>,
-) -> Result<String> {
-    let repo_or_url = validate_repo_or_url(&repo_or_url)?;
-    let job_id = format!("dl-{}", &Uuid::new_v4().to_string()[..8]);
-    let mut cancel_rx = jobs.create_job(
-        job_id.clone(),
-        "download".to_string(),
-        "mac_local".to_string(),
-        repo_or_url.clone(),
-    );
-    let job_id_bg = job_id.clone();
-
-    tokio::spawn(async move {
-        let created_at = Utc::now().to_rfc3339();
-        let started = Instant::now();
-        let mut guard = crate::jobs::JobTaskGuard::new(
-            Arc::clone(&jobs),
-            Arc::clone(&ledger),
-            job_id_bg.clone(),
-            "download".to_string(),
-            "mac_local".to_string(),
-            repo_or_url.clone(),
-            created_at.clone(),
-            started,
-        );
-        if *cancel_rx.borrow() {
-            let err = Some("cancelled by user".to_string());
-            if let Err(commit_err) = ledger
-                .record_job_commit(JobRecord {
-                    id: job_id_bg.clone(),
-                    modality: "download".to_string(),
-                    node: "mac_local".to_string(),
-                    model: repo_or_url.clone(),
-                    status: "cancelled".to_string(),
-                    created_at,
-                    finished_at: Some(Utc::now().to_rfc3339()),
-                    duration_ms: Some(started.elapsed().as_millis() as i64),
-                    ttft_ms: None,
-                    prompt_tokens: None,
-                    completion_tokens: None,
-                    tok_per_sec: None,
-                    rtf: None,
-                    peak_vram_mb: None,
-                    avg_power_w: None,
-                    gpu_seconds: None,
-                    estimated_cu: None,
-                    artifact_path: None,
-                    summary: Some("mac-download".to_string()),
-                    error: err.clone(),
-                    delivery_state: None,
-                    remote_handle: None,
-                    request_mode: None,
-                    queue_load_ms: None,
-                    first_visible_ms: None,
-                    output_chars: None,
-                })
-                .await
-            {
-                tracing::warn!(job_id = %job_id_bg, %commit_err, "failed to commit cancelled Mac download job");
-            }
-            jobs.finish_job_with_cleanup(&job_id_bg, "cancelled", Vec::new(), err, true);
-            guard.disarm();
-            return;
-        }
-        jobs.set_progress(
-            &job_id_bg,
-            5.0,
-            format!("downloading {repo_or_url} on Mac (ModelScope-first)"),
-        );
-
-        let payload = serde_json::json!({
-            "repo": repo_or_url,
-            "cache_dir": cache_root.to_string_lossy(),
-            "hf_endpoint": hf_endpoint,
-        })
-        .to_string();
-
-        let script = r#"import json, os, sys, urllib.request
-from pathlib import Path
-from urllib.parse import urlparse
-
-req = json.loads(sys.stdin.read())
-raw = req["repo"].strip()
-root = Path(os.path.expanduser(req["cache_dir"]))
-ms_cache = root / "modelscope"
-hf_cache = root / "hf"
-ms_cache.mkdir(parents=True, exist_ok=True)
-hf_cache.mkdir(parents=True, exist_ok=True)
-os.environ["MODELSCOPE_CACHE"] = str(ms_cache)
-os.environ["HF_HOME"] = str(hf_cache)
-os.environ["HF_ENDPOINT"] = req.get("hf_endpoint") or "https://hf-mirror.com"
-
-def progress(pct, phase):
-    print(f"MIRA_PROGRESS {json.dumps({'step': int(pct), 'total': 100, 'pct': pct, 'phase': phase}, ensure_ascii=False)}", flush=True)
-
-if raw.startswith("https://"):
-    parsed = urlparse(raw)
-    fname = Path(parsed.path).name or "model.safetensors"
-    dest_dir = ms_cache / "models" / "custom" / Path(fname).stem
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / fname
-    progress(20, f"downloading {fname}")
-    urllib.request.urlretrieve(raw, dest)
-    progress(100, "completed")
-    print(f"[mira-dl] saved {dest}", flush=True)
-    sys.exit(0)
-
-repo_id = raw.removeprefix("modelscope:").removeprefix("hf:")
-explicit_hf = raw.startswith("hf:")
-used_ms = False
-if not explicit_hf and "/" in repo_id:
-    try:
-        probe = urllib.request.Request(f"https://www.modelscope.cn/api/v1/models/{repo_id}", headers={"User-Agent": "Mira/0.1"})
-        with urllib.request.urlopen(probe, timeout=8) as r:
-            data = json.loads(r.read().decode("utf-8", errors="ignore"))
-            if data.get("Code") == 200:
-                from modelscope import snapshot_download
-                progress(20, f"downloading {repo_id} via ModelScope")
-                print(f"[mira-dl] downloading {repo_id} via ModelScope...", flush=True)
-                p = snapshot_download(repo_id, cache_dir=str(ms_cache))
-                progress(100, "completed")
-                print(f"[mira-dl] ModelScope ready -> {p}", flush=True)
-                used_ms = True
-    except Exception as exc:
-        print(f"[mira-dl] ModelScope fallback to HF mirror: {exc}", flush=True)
-
-if not used_ms:
-    from huggingface_hub import snapshot_download
-    progress(25, f"downloading {repo_id} via {os.environ['HF_ENDPOINT']}")
-    print(f"[mira-dl] downloading {repo_id} via {os.environ['HF_ENDPOINT']}...", flush=True)
-    p = snapshot_download(repo_id, cache_dir=str(hf_cache / "hub"))
-    progress(100, "completed")
-    print(f"[mira-dl] HF ready -> {p}", flush=True)
-"#;
-
-        let uv_bin = ["/opt/homebrew/bin/uv", "/usr/local/bin/uv"]
-            .into_iter()
-            .find(|p| Path::new(p).is_file())
-            .unwrap_or("uv");
-        let mut cmd = if Path::new(uv_bin).is_file() || uv_bin == "uv" {
-            let mut c = Command::new(uv_bin);
-            c.args([
-                "run",
-                "--with",
-                "modelscope",
-                "--with",
-                "huggingface_hub",
-                "python3",
-                "-c",
-                script,
-            ]);
-            c
-        } else {
-            let mut c = Command::new("python3");
-            c.args(["-c", script]);
-            c
-        };
-
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
-
-        let child_res = cmd
-            .env("PYTHONUNBUFFERED", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn();
-
-        let mut child = match child_res {
-            Ok(c) => c,
-            Err(err) => {
-                let msg = format!("failed to launch local download process: {err}");
-                if let Err(commit_err) = ledger
-                    .record_job_commit(JobRecord {
-                        id: job_id_bg.clone(),
-                        modality: "download".to_string(),
-                        node: "mac_local".to_string(),
-                        model: repo_or_url.clone(),
-                        status: "failed".to_string(),
-                        created_at,
-                        finished_at: Some(Utc::now().to_rfc3339()),
-                        duration_ms: Some(started.elapsed().as_millis() as i64),
-                        ttft_ms: None,
-                        prompt_tokens: None,
-                        completion_tokens: None,
-                        tok_per_sec: None,
-                        rtf: None,
-                        peak_vram_mb: None,
-                        avg_power_w: None,
-                        gpu_seconds: None,
-                        estimated_cu: None,
-                        artifact_path: None,
-                        summary: Some("mac-download".to_string()),
-                        error: Some(msg.clone()),
-                        delivery_state: None,
-                        remote_handle: None,
-                        request_mode: None,
-                        queue_load_ms: None,
-                        first_visible_ms: None,
-                        output_chars: None,
-                    })
-                    .await
-                {
-                    tracing::warn!(job_id = %job_id_bg, %commit_err, "failed to commit Mac download spawn failure");
-                }
-                jobs.finish_job_with_cleanup(&job_id_bg, "failed", Vec::new(), Some(msg), true);
-                guard.disarm();
-                return;
-            }
-        };
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(payload.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let j_out = Arc::clone(&jobs);
-        let id_out = job_id_bg.clone();
-        let t_out = tokio::spawn(async move {
-            if let Some(s) = stdout {
-                let mut lines = BufReader::new(s).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(rest) = line.strip_prefix("MIRA_PROGRESS ")
-                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(rest)
-                    {
-                        let pct = val.get("pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let phase = val
-                            .get("phase")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("downloading")
-                            .to_string();
-                        j_out.set_progress(&id_out, pct, phase);
-                    }
-                    j_out.push_log(&id_out, line);
-                }
-            }
-        });
-        let j_err = Arc::clone(&jobs);
-        let id_err = job_id_bg.clone();
-        let t_err = tokio::spawn(async move {
-            if let Some(s) = stderr {
-                let mut lines = BufReader::new(s).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    j_err.push_log(&id_err, line);
-                }
-            }
-        });
-
-        let mut cancelled = false;
-        let mut cleanup_ok = true;
-        let exit_ok = tokio::select! {
-            st = child.wait() => st.map(|s| s.success()).unwrap_or(false),
-            _ = cancel_rx.changed() => {
-                cancelled = true;
-                crate::arbiter::terminate_process_group(&mut child).await;
-                cleanup_ok = matches!(child.try_wait(), Ok(Some(_)));
-                false
-            }
-        };
-        let _ = t_out.await;
-        let _ = t_err.await;
-        if !cancelled && *cancel_rx.borrow() {
-            cancelled = true;
-        }
-
-        let (status, err) = if cancelled {
-            (
-                "cancelled".to_string(),
-                Some("cancelled by user".to_string()),
-            )
-        } else if exit_ok {
-            ("succeeded".to_string(), None)
-        } else {
-            (
-                "failed".to_string(),
-                Some("local Mac model download failed".to_string()),
-            )
-        };
-        if let Err(commit_err) = ledger
-            .record_job_commit(JobRecord {
-                id: job_id_bg.clone(),
-                modality: "download".to_string(),
-                node: "mac_local".to_string(),
-                model: repo_or_url,
-                status: status.clone(),
-                created_at,
-                finished_at: Some(Utc::now().to_rfc3339()),
-                duration_ms: Some(started.elapsed().as_millis() as i64),
-                ttft_ms: None,
-                prompt_tokens: None,
-                completion_tokens: None,
-                tok_per_sec: None,
-                rtf: None,
-                peak_vram_mb: None,
-                avg_power_w: None,
-                gpu_seconds: None,
-                estimated_cu: None,
-                artifact_path: None,
-                summary: Some("mac-download".to_string()),
-                error: err.clone(),
-                delivery_state: None,
-                remote_handle: None,
-                request_mode: None,
-                queue_load_ms: None,
-                first_visible_ms: None,
-                output_chars: None,
-            })
-            .await
-        {
-            tracing::warn!(job_id = %job_id_bg, %commit_err, "failed to commit Mac download job record");
-        }
-        jobs.finish_job_with_cleanup(&job_id_bg, &status, Vec::new(), err, cleanup_ok);
-        guard.disarm();
-    });
-
-    Ok(job_id)
 }
 
 #[cfg(test)]

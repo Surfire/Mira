@@ -45,7 +45,7 @@ pub enum ModelsAction {
         #[arg(long)]
         refresh_wsl: bool,
     },
-    /// Register a custom model (and optionally download weights in background)
+    /// Register a custom model without downloading weights
     Add {
         /// Target node (mac_local, wsl_cuda, colab)
         #[arg(long)]
@@ -64,8 +64,8 @@ pub enum ModelsAction {
         /// Optional default guidance scale
         #[arg(long)]
         guidance: Option<f32>,
-        /// Immediately start a background download (ModelScope-first)
-        #[arg(long)]
+        /// Legacy option. Use models download instead.
+        #[arg(long, hide = true)]
         download: bool,
     },
     /// Import existing local model weights in-place without copying
@@ -939,6 +939,11 @@ pub async fn run_models(ctx: &CliContext, action: Option<ModelsAction>) -> Resul
             guidance,
             download,
         } => {
+            if download {
+                return Err(CliError::Usage(
+                    "Use 'mira models download <repo> --node <node>' to preview, then repeat with --yes to confirm.".into(),
+                ).into());
+            }
             let body = serde_json::json!({
                 "node": node,
                 "modality": modality,
@@ -946,7 +951,6 @@ pub async fn run_models(ctx: &CliContext, action: Option<ModelsAction>) -> Resul
                 "name": name,
                 "default_steps": steps,
                 "default_guidance": guidance,
-                "download_now": download,
             });
             let data = client
                 .post_json("/api/catalog/add", Some(&body), Duration::from_secs(30))

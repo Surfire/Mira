@@ -73,6 +73,13 @@ pub(crate) async fn api_catalog_add(
         Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     };
     let is_provider = entry.source.as_deref() == Some("provider");
+    if req.download_now && !is_provider {
+        return super::error::MiraError::bad_request(
+            "Registration does not start a download. Preview files with POST /api/catalog/download-preview, then confirm with POST /api/catalog/download.",
+        )
+        .with_code("download_preview_required")
+        .into_response_with_cors(&headers);
+    }
     let saved = match state.catalog.upsert_custom(entry) {
         Ok(s) => s,
         Err(err) => {
@@ -84,9 +91,7 @@ pub(crate) async fn api_catalog_add(
         }
     };
 
-    let mut job_id: Option<String> = None;
-    let mut already_installed = false;
-    let mut detail = if is_provider {
+    let detail = if is_provider {
         format!(
             "External OpenAI-compatible provider ({}) · query/test only",
             saved
@@ -97,124 +102,6 @@ pub(crate) async fn api_catalog_add(
     } else {
         "User custom model".to_string()
     };
-
-    if req.download_now && !is_provider {
-        let resolved_kind = cfg_snap
-            .nodes
-            .get(&saved.node)
-            .and_then(|n| crate::nodes::canonical_node_kind(&n.kind));
-        match saved.node.as_str() {
-            "mac_local" => {
-                let dl_req = DownloadExecuteRequest {
-                    node: "mac_local".to_string(),
-                    repo_or_url: saved.repo_or_url.clone(),
-                    source: req.source.clone(),
-                    revision: None,
-                    files: None,
-                    modality: Some(saved.modality.clone()),
-                    name: Some(saved.name.clone()),
-                    target_subdir: None,
-                    confirm: true,
-                };
-                match catalog::start_catalog_download(
-                    dl_req,
-                    cfg_snap.clone(),
-                    Arc::clone(&state.catalog),
-                    Arc::clone(&state.arbiter),
-                    Arc::clone(&state.wsl),
-                    Arc::clone(&state.jobs),
-                    Arc::clone(&state.ledger),
-                )
-                .await
-                {
-                    Ok(resp) => {
-                        already_installed = resp.already_installed;
-                        job_id = resp.job_id;
-                        detail = if resp.already_installed {
-                            format!("Already installed & verified at {}", resp.target_dir)
-                        } else {
-                            format!(
-                                "Downloading on Mac ({}) -> {}",
-                                resp.backend.as_deref().unwrap_or("unified"),
-                                resp.target_dir
-                            )
-                        };
-                    }
-                    Err(unified_err) => {
-                        tracing::warn!(error = %unified_err, "unified Mac download preview/start failed; falling back to legacy Mac download job");
-                        let hf_endpoint = cfg_snap
-                            .nodes
-                            .get("wsl_cuda")
-                            .and_then(|n| n.hf_endpoint.clone())
-                            .unwrap_or_else(|| "https://hf-mirror.com".to_string());
-                        match catalog::spawn_mac_download_job(
-                            state.catalog.mac_mlx_cache_dir().to_path_buf(),
-                            hf_endpoint,
-                            saved.repo_or_url.clone(),
-                            Arc::clone(&state.jobs),
-                            Arc::clone(&state.ledger),
-                        ) {
-                            Ok(id) => {
-                                detail = "Downloading on Mac (ModelScope-first)".to_string();
-                                job_id = Some(id);
-                            }
-                            Err(err) => {
-                                return json_error(
-                                    &headers,
-                                    StatusCode::BAD_REQUEST,
-                                    err.to_string(),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            "wsl_cuda" => match state.wsl.spawn_download_job(saved.repo_or_url.clone()) {
-                Ok(id) => {
-                    detail = "Downloading on WSL CUDA (ModelScope-first)".to_string();
-                    job_id = Some(id);
-                }
-                Err(err) => {
-                    return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
-                }
-            },
-            "colab" => match state.colab.spawn_prepare_job() {
-                Ok(id) => {
-                    detail = "Triggered 0-CU Colab GDrive cache sync".to_string();
-                    job_id = Some(id);
-                }
-                Err(_) => {
-                    detail = "Registered for Colab. Run POST /api/colab/prepare to sync 0-CU GDrive cache.".to_string();
-                }
-            },
-            other if resolved_kind == Some(crate::nodes::KIND_REMOTE_SSH) => {
-                match state
-                    .wsl
-                    .spawn_download_job_on_node(Some(other), saved.repo_or_url.clone())
-                {
-                    Ok(id) => {
-                        detail = format!("Downloading on {other} (ModelScope-first)");
-                        job_id = Some(id);
-                    }
-                    Err(err) => {
-                        return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
-                    }
-                }
-            }
-            _ if resolved_kind == Some(crate::nodes::KIND_COLAB_GATE) => {
-                match state.colab.spawn_prepare_job() {
-                    Ok(id) => {
-                        detail = "Triggered 0-CU Colab GDrive cache sync".to_string();
-                        job_id = Some(id);
-                    }
-                    Err(_) => {
-                        detail = "Registered for Colab. Run POST /api/colab/prepare to sync 0-CU GDrive cache.".to_string();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
 
     let model_view = CatalogModel {
         id: saved.id,
@@ -236,13 +123,7 @@ pub(crate) async fn api_catalog_add(
         detail,
         format: saved.format,
         quantization: saved.quantization,
-        install_state: Some(if already_installed {
-            "installed".to_string()
-        } else if job_id.is_some() {
-            "downloading".to_string()
-        } else {
-            "remote".to_string()
-        }),
+        install_state: Some("remote".to_string()),
         runtime_state: Some(if is_provider {
             "ready".to_string()
         } else {
@@ -265,7 +146,7 @@ pub(crate) async fn api_catalog_add(
         serde_json::json!({
             "ok": true,
             "model": model_view,
-            "job_id": job_id,
+            "job_id": null,
         }),
     )
 }
@@ -1366,8 +1247,10 @@ mod tests {
 
         let state = make_test_state(&dir, cfg.clone(), cfg_path, None);
         let jobs_ref = Arc::clone(&state.jobs);
+        let catalog = Arc::clone(&state.catalog);
 
         let app = Router::new()
+            .route("/api/catalog/add", post(super::api_catalog_add))
             .route(
                 "/api/catalog/download-preview",
                 post(super::api_catalog_download_preview),
@@ -1415,6 +1298,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(no_confirm.status(), StatusCode::BAD_REQUEST);
+
+        // Legacy registration cannot initiate transfer, even for nodes with a separate sync API.
+        for node in ["mac_local", "colab"] {
+            let resp = client.post(format!("{base}/api/catalog/add"))
+                .bearer_auth(key)
+                .json(&serde_json::json!({
+                    "node": node, "repo_or_url": "acme/tiny", "modality": "chat", "download_now": true
+                }))
+                .send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                resp.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+                "download_preview_required"
+            );
+        }
+        assert!(catalog.list_custom().unwrap().is_empty());
+        assert!(jobs_ref.list_summaries().is_empty());
 
         // 3) Pause / Resume lifecycle on a pausable job
         let _cancel_rx = jobs_ref.create_job(
