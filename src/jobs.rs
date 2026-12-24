@@ -13,7 +13,7 @@ pub fn is_terminal_status(status: &str) -> bool {
 }
 
 pub fn is_active_status(status: &str) -> bool {
-    matches!(status, "queued" | "running" | "cancelling")
+    matches!(status, "queued" | "running" | "paused" | "cancelling")
 }
 
 pub fn is_cleanup_pending(job: &ActiveJob) -> bool {
@@ -26,6 +26,26 @@ pub enum CancelOutcome {
     AlreadyCancelling,
     AlreadyTerminal(String),
     NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PauseOutcome {
+    Updated,
+    AlreadyInState,
+    NotPausable,
+    AlreadyTerminal(String),
+    NotFound,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DownloadProgressUpdate {
+    pub progress_pct: Option<f64>,
+    pub bytes_done: Option<u64>,
+    pub bytes_total: Option<u64>,
+    pub speed_bps: Option<u64>,
+    pub eta_secs: Option<u64>,
+    pub phase: Option<String>,
+    pub step_info: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +78,20 @@ pub struct ActiveJob {
     pub delivery_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch_retryable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_done: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub pausable: bool,
+    #[serde(default)]
+    pub paused: bool,
 }
 
 /// Lightweight view of an active job without the up-to-400-line log ring,
@@ -81,6 +115,20 @@ pub struct ActiveJobSummary {
     pub delivery_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch_retryable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_done: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub pausable: bool,
+    #[serde(default)]
+    pub paused: bool,
 }
 
 impl From<&ActiveJob> for ActiveJobSummary {
@@ -100,6 +148,13 @@ impl From<&ActiveJob> for ActiveJobSummary {
             cleanup_state: job.cleanup_state.clone(),
             delivery_state: job.delivery_state.clone(),
             fetch_retryable: job.fetch_retryable,
+            bytes_done: job.bytes_done,
+            bytes_total: job.bytes_total,
+            speed_bps: job.speed_bps,
+            eta_secs: job.eta_secs,
+            phase: job.phase.clone(),
+            pausable: job.pausable,
+            paused: job.paused,
         }
     }
 }
@@ -108,6 +163,8 @@ struct JobEntry {
     info: ActiveJob,
     tx: broadcast::Sender<JobEvent>,
     cancel_tx: watch::Sender<bool>,
+    pause_tx: watch::Sender<bool>,
+    retry_spec: Option<serde_json::Value>,
 }
 
 pub struct JobRegistry {
@@ -130,6 +187,7 @@ impl JobRegistry {
     ) -> watch::Receiver<bool> {
         let (tx, _) = broadcast::channel(256);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (pause_tx, _) = watch::channel(false);
         let info = ActiveJob {
             id: id.clone(),
             modality,
@@ -146,6 +204,13 @@ impl JobRegistry {
             cleanup_state: None,
             delivery_state: None,
             fetch_retryable: None,
+            bytes_done: None,
+            bytes_total: None,
+            speed_bps: None,
+            eta_secs: None,
+            phase: None,
+            pausable: false,
+            paused: false,
         };
         let mut map = self.jobs.write();
         // Keep in-memory registry bounded to latest 100 jobs; never evict active or cleanup-pending jobs.
@@ -164,6 +229,8 @@ impl JobRegistry {
                 info,
                 tx,
                 cancel_tx,
+                pause_tx,
+                retry_spec: None,
             },
         );
         cancel_rx
@@ -197,7 +264,7 @@ impl JobRegistry {
                 return;
             }
             if (entry.info.status == "cancelling" || *entry.cancel_tx.borrow())
-                && matches!(status, "queued" | "running")
+                && matches!(status, "queued" | "running" | "paused")
             {
                 return;
             }
@@ -242,6 +309,187 @@ impl JobRegistry {
                 entry.info.step_info = Some(step_info);
             }
         }
+    }
+
+    fn status_event_payload(info: &ActiveJob) -> serde_json::Value {
+        let mut data = serde_json::json!({
+            "status": info.status,
+            "progress_pct": info.progress_pct.unwrap_or(0.0),
+            "pausable": info.pausable,
+            "paused": info.paused,
+        });
+        if let Some(v) = info.bytes_done {
+            data["bytes_done"] = serde_json::json!(v);
+        }
+        if let Some(v) = info.bytes_total {
+            data["bytes_total"] = serde_json::json!(v);
+        }
+        if let Some(v) = info.speed_bps {
+            data["speed_bps"] = serde_json::json!(v);
+        }
+        if let Some(v) = info.eta_secs {
+            data["eta_secs"] = serde_json::json!(v);
+        }
+        if let Some(ref p) = info.phase {
+            data["phase"] = serde_json::json!(p);
+        }
+        data
+    }
+
+    pub fn set_pausable(&self, job_id: &str, pausable: bool) -> Option<watch::Receiver<bool>> {
+        let mut map = self.jobs.write();
+        let entry = map.get_mut(job_id)?;
+        entry.info.pausable = pausable;
+        Some(entry.pause_tx.subscribe())
+    }
+
+    pub fn set_retry_spec(&self, job_id: &str, spec: serde_json::Value) {
+        let mut map = self.jobs.write();
+        if let Some(entry) = map.get_mut(job_id) {
+            entry.retry_spec = Some(spec);
+        }
+    }
+
+    pub fn get_retry_spec(&self, job_id: &str) -> Option<serde_json::Value> {
+        self.jobs
+            .read()
+            .get(job_id)
+            .and_then(|e| e.retry_spec.clone())
+    }
+
+    pub fn set_download_progress(&self, job_id: &str, update: DownloadProgressUpdate) {
+        let mut map = self.jobs.write();
+        let Some(entry) = map.get_mut(job_id) else {
+            return;
+        };
+        if is_terminal_status(&entry.info.status) {
+            return;
+        }
+        if let Some(done) = update.bytes_done {
+            entry.info.bytes_done = Some(done);
+        }
+        if let Some(total) = update.bytes_total {
+            entry.info.bytes_total = Some(total);
+        }
+        if update.speed_bps.is_some() {
+            entry.info.speed_bps = update.speed_bps;
+        }
+        if update.eta_secs.is_some() || update.speed_bps == Some(0) {
+            entry.info.eta_secs = update.eta_secs;
+        }
+        if let Some(phase) = update.phase {
+            entry.info.phase = Some(phase);
+        }
+        let computed_pct =
+            update
+                .progress_pct
+                .or_else(|| match (entry.info.bytes_done, entry.info.bytes_total) {
+                    (Some(done), Some(total)) if total > 0 => {
+                        Some((done as f64 / total as f64) * 100.0)
+                    }
+                    _ => None,
+                });
+        if let Some(pct) = computed_pct {
+            entry.info.progress_pct = Some(pct.clamp(0.0, 100.0));
+        }
+        if let Some(step) = update.step_info {
+            entry.info.step_info = Some(step);
+        }
+        if entry.tx.receiver_count() > 0 {
+            let msg = entry
+                .info
+                .step_info
+                .clone()
+                .or_else(|| entry.info.phase.clone())
+                .unwrap_or_else(|| entry.info.status.clone());
+            let data = Self::status_event_payload(&entry.info);
+            let _ = entry.tx.send(JobEvent {
+                job_id: job_id.to_string(),
+                ts: Utc::now().to_rfc3339(),
+                kind: "status".to_string(),
+                message: msg,
+                data: Some(data),
+            });
+        }
+    }
+
+    pub fn pause_job(&self, job_id: &str) -> PauseOutcome {
+        let mut map = self.jobs.write();
+        let Some(entry) = map.get_mut(job_id) else {
+            return PauseOutcome::NotFound;
+        };
+        if is_terminal_status(&entry.info.status) {
+            return PauseOutcome::AlreadyTerminal(entry.info.status.clone());
+        }
+        if entry.info.status == "cancelling" || *entry.cancel_tx.borrow() {
+            return PauseOutcome::AlreadyTerminal("cancelling".to_string());
+        }
+        if !entry.info.pausable {
+            return PauseOutcome::NotPausable;
+        }
+        if entry.info.paused {
+            return PauseOutcome::AlreadyInState;
+        }
+        entry.info.paused = true;
+        entry.info.status = "paused".to_string();
+        entry.info.phase = Some("paused".to_string());
+        entry.info.speed_bps = Some(0);
+        entry.info.eta_secs = None;
+        entry.info.step_info = Some("paused".to_string());
+        let _ = entry.pause_tx.send(true);
+        if entry.tx.receiver_count() > 0 {
+            let data = Self::status_event_payload(&entry.info);
+            let _ = entry.tx.send(JobEvent {
+                job_id: job_id.to_string(),
+                ts: Utc::now().to_rfc3339(),
+                kind: "status".to_string(),
+                message: "paused".to_string(),
+                data: Some(data),
+            });
+        }
+        PauseOutcome::Updated
+    }
+
+    pub fn resume_job(&self, job_id: &str) -> PauseOutcome {
+        let mut map = self.jobs.write();
+        let Some(entry) = map.get_mut(job_id) else {
+            return PauseOutcome::NotFound;
+        };
+        if is_terminal_status(&entry.info.status) {
+            return PauseOutcome::AlreadyTerminal(entry.info.status.clone());
+        }
+        if entry.info.status == "cancelling" || *entry.cancel_tx.borrow() {
+            return PauseOutcome::AlreadyTerminal("cancelling".to_string());
+        }
+        if !entry.info.pausable {
+            return PauseOutcome::NotPausable;
+        }
+        if !entry.info.paused {
+            return PauseOutcome::AlreadyInState;
+        }
+        entry.info.paused = false;
+        entry.info.status = "running".to_string();
+        entry.info.phase = Some("downloading".to_string());
+        entry.info.step_info = Some("resuming".to_string());
+        let _ = entry.pause_tx.send(false);
+        if entry.tx.receiver_count() > 0 {
+            let data = Self::status_event_payload(&entry.info);
+            let _ = entry.tx.send(JobEvent {
+                job_id: job_id.to_string(),
+                ts: Utc::now().to_rfc3339(),
+                kind: "status".to_string(),
+                message: "resuming".to_string(),
+                data: Some(data),
+            });
+        }
+        PauseOutcome::Updated
+    }
+
+    pub fn is_paused(&self, job_id: &str) -> bool {
+        self.jobs
+            .read()
+            .get(job_id)
+            .is_some_and(|e| e.info.paused || *e.pause_tx.borrow())
     }
 
     pub fn emit_telemetry(&self, job_id: &str, data: serde_json::Value) {
@@ -335,6 +583,19 @@ impl JobRegistry {
 
         entry.info.status = effective_status.to_string();
         entry.info.finished_at = Some(Utc::now().to_rfc3339());
+        entry.info.paused = false;
+        entry.info.speed_bps = None;
+        entry.info.eta_secs = None;
+        if entry.info.phase.is_some() {
+            entry.info.phase = Some(
+                match effective_status {
+                    "succeeded" => "installed",
+                    "cancelled" => "cancelled",
+                    _ => "failed",
+                }
+                .to_string(),
+            );
+        }
         entry.info.cleanup_state = if cleanup_ok {
             None
         } else {
@@ -344,12 +605,24 @@ impl JobRegistry {
         entry.info.fetch_retryable = effective_retryable;
         if effective_status == "succeeded" {
             entry.info.progress_pct = Some(100.0);
+            if let Some(total) = entry.info.bytes_total {
+                entry.info.bytes_done = Some(total);
+            }
         }
         if entry.tx.receiver_count() > 0 {
             let mut data = serde_json::json!({
                 "status": effective_status,
                 "artifacts": effective_artifacts,
             });
+            if let Some(ref p) = entry.info.phase {
+                data["phase"] = serde_json::json!(p);
+            }
+            if let Some(v) = entry.info.bytes_done {
+                data["bytes_done"] = serde_json::json!(v);
+            }
+            if let Some(v) = entry.info.bytes_total {
+                data["bytes_total"] = serde_json::json!(v);
+            }
             if let Some(ref cs) = entry.info.cleanup_state {
                 data["cleanup_state"] = serde_json::json!(cs);
             }
@@ -451,8 +724,12 @@ impl JobRegistry {
         }
 
         entry.info.status = "cancelling".to_string();
+        entry.info.paused = false;
+        entry.info.speed_bps = None;
+        entry.info.eta_secs = None;
         entry.info.finished_at = None;
         entry.info.step_info = Some("cancellation requested".to_string());
+        let _ = entry.pause_tx.send(false);
         let _ = entry.cancel_tx.send(true);
         if entry.tx.receiver_count() > 0 {
             let pct = entry.info.progress_pct.unwrap_or(0.0);
@@ -989,5 +1266,80 @@ mod tests {
         assert!(reg.remove("job-life"));
         assert!(!reg.remove("job-life"));
         assert!(reg.get("job-life").is_none());
+    }
+
+    #[tokio::test]
+    async fn download_progress_pause_resume_cancel_and_retry_spec_work() {
+        let reg = JobRegistry::new();
+        let mut cancel_rx = reg.create_job(
+            "dl-001".into(),
+            "download".into(),
+            "mac_local".into(),
+            "acme/model".into(),
+        );
+        // Non-pausable by default
+        assert_eq!(reg.pause_job("dl-001"), PauseOutcome::NotPausable);
+
+        let mut pause_rx = reg.set_pausable("dl-001", true).unwrap();
+        let mut ev_rx = reg.subscribe("dl-001").unwrap();
+        reg.set_retry_spec(
+            "dl-001",
+            serde_json::json!({ "node": "mac_local", "repo_or_url": "acme/model", "confirm": true }),
+        );
+        assert!(reg.get_retry_spec("dl-001").is_some());
+
+        reg.set_download_progress(
+            "dl-001",
+            DownloadProgressUpdate {
+                bytes_done: Some(500),
+                bytes_total: Some(1000),
+                speed_bps: Some(250),
+                eta_secs: Some(2),
+                phase: Some("downloading".into()),
+                step_info: Some("model.gguf".into()),
+                progress_pct: None,
+            },
+        );
+        let j = reg.get("dl-001").unwrap();
+        assert_eq!(j.bytes_done, Some(500));
+        assert_eq!(j.bytes_total, Some(1000));
+        assert_eq!(j.speed_bps, Some(250));
+        assert_eq!(j.eta_secs, Some(2));
+        assert_eq!(j.phase.as_deref(), Some("downloading"));
+        assert_eq!(j.progress_pct, Some(50.0));
+        assert!(j.pausable);
+        assert!(!j.paused);
+
+        let ev = ev_rx.recv().await.unwrap();
+        let data = ev.data.unwrap();
+        assert_eq!(data["bytes_done"], 500);
+        assert_eq!(data["bytes_total"], 1000);
+        assert_eq!(data["speed_bps"], 250);
+        assert_eq!(data["eta_secs"], 2);
+        assert_eq!(data["phase"], "downloading");
+
+        // Pause -> watch updates & status becomes paused (still active!)
+        assert_eq!(reg.pause_job("dl-001"), PauseOutcome::Updated);
+        assert_eq!(reg.pause_job("dl-001"), PauseOutcome::AlreadyInState);
+        pause_rx.changed().await.unwrap();
+        assert!(*pause_rx.borrow());
+        assert!(reg.is_paused("dl-001"));
+        assert_eq!(reg.get("dl-001").unwrap().status, "paused");
+        assert!(is_active_status(&reg.get("dl-001").unwrap().status));
+
+        // Resume -> watch clears & status returns to running
+        assert_eq!(reg.resume_job("dl-001"), PauseOutcome::Updated);
+        assert_eq!(reg.resume_job("dl-001"), PauseOutcome::AlreadyInState);
+        pause_rx.changed().await.unwrap();
+        assert!(!*pause_rx.borrow());
+        assert_eq!(reg.get("dl-001").unwrap().status, "running");
+
+        // Pause again and cancel directly from paused state
+        assert_eq!(reg.pause_job("dl-001"), PauseOutcome::Updated);
+        assert!(reg.cancel_job("dl-001"));
+        cancel_rx.changed().await.unwrap();
+        assert!(*cancel_rx.borrow());
+        assert!(!reg.is_paused("dl-001"));
+        assert_eq!(reg.get("dl-001").unwrap().status, "cancelling");
     }
 }

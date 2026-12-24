@@ -99,7 +99,7 @@ mira diagnose && mira serve
 mira serve [--host 127.0.0.1] [--port 8003]              # 启动 Rust 控制面与内置 Web Studio
 mira diagnose [--fix] [--network] [--json]               # 检查工具链、Splash、配置与节点连通性并自愈
 mira daemon [install | uninstall | status | logs [-f]]   # 管理 macOS LaunchAgent 后台守护进程
-mira mcp                                                 # 原生 stdio MCP JSON-RPC 服务端（14 项多模态工具）
+mira mcp                                                 # 原生 stdio MCP JSON-RPC 服务端（20 项多模态工具）
 mira status [--json]                                     # 实时多节点遥测与模型热驻状态
 mira gpu-share [50..100] [--json]                        # 查看或实时调整 Splash Energy Mode GPU 占比（100/75/50）
 mira chat "<prompt>" [--model ...] [--image FILE]        # 本机 Splash 或可选云端 VLM 对话/识图
@@ -112,7 +112,7 @@ mira asr <media_file> [--srt] [-o OUT]                   # 本地音视频转写
 mira jobs [list | get | wait | cancel | fetch]           # 管理异步生成任务与远程产物恢复拉取
 mira enhance "<prompt>" [--modality image|video]         # 调用热驻本机 LLM 扩写生图/生视频提示词
 mira nodes [list | probe <id>]                           # 管理并探测本机/SSH/弹性云端算力节点
-mira models [list | add | delete]                        # 统一模型目录管理与 ModelScope 优先后台拉取
+mira models [list|add|import|download-preview|download|test|compare|delete-plan|delete|default] # 统一模型中心：发现、预览下载、实测对比与两阶段安全卸载
 mira run --node wsl [--input FILE] script.py [-- args]   # 在 WSL 按需运行 PEP 723 Python CUDA 工作流
 mira cache [--prune]                                     # 查看或按 LRU 清理远端模型缓存
 mira skill [show | install --target auto|pi|agents|all]  # 查看或一键安装 Agent SKILL.md
@@ -127,7 +127,7 @@ mira update [--json]                                     # 检查 GitHub Release
 
 ### 01 · 极薄 Rust 控制面 + Apple Silicon 自适应显存仲裁
 - **零热路径税的单二进制核心**：基于 `Rust 2024 + axum + tokio + rusqlite (bundled)`，与 [Lumen](https://github.com/Surfire/Lumen) 同源的工程纪律——流式 LLM/VLM 代理路径零同步子进程、零逐请求磁盘遍历，遥测与账本全异步落盘。
-- **Splash 1.8.2 硬件自适应加速与 Energy Mode**：自动发现 `~/models` 与 HuggingFace 缓存中的量化权重（含 `Qwen4-35B-A3B`、`Qwen3.8-Flash-Next` 等家族），优先匹配官方 `incoai/Qwen4-35B-A3B-DFlash2` 草稿（兼容回退 `RadixArk`）；按本机芯片代际、统一内存与 Splash 能力自动适配 Qwen4 原生 **`nvfp4` KV**（1.71× 容量）、Apple **M5+ 8-bit 激活预填充加速**及 **≥96 GB 机型 8 路并发解码**（旧芯片/小内存机型与 Splash 1.7.x 自动保持安全默认值，所有参数均可在 `mira.toml` 显式覆盖），并支持跨会话 **SSD 持久化 KV 缓存**与实时 `100% / 75% / 50%` 节能降噪档位。
+- **Splash 1.9.1 硬件自适应加速、原生 GGUF 与 Energy Mode**：自动发现 `~/models` 与 HuggingFace 缓存中的 MLX 与原生 GGUF 权重（覆盖 `Qwen4-35B-A3B`、`Muse-Glimmer-1.5-30B`、`Qwen3.8-Flash-Next`、`Qwen3.8-27B`、`Qwen3.6-35B-A3B`、`Flint`、`Inkling-2-Mini` 等家族）；无需为 GGUF 伪造 `config.json`/`tokenizer.json`，直接复用 Splash 原生 `--model-dir <gguf>`、`--mmproj`、`--draft-model`（自动识别分片、视觉投影、DFlash2 草稿并拦截未完成稀疏下载）；按本机芯片代际、统一内存与 Splash 能力自动适配 Qwen4 原生 **`nvfp4` KV**（1.71× 容量）、Glimmer 可选 **`q4_gs32_zpf16` 4-bit KV**（Splash 1.9.1+，默认保持 INT8）、Apple **M5+ 8-bit 激活预填充加速**及高内存 **8 路并发解码**（旧芯片/小内存机型与旧版 Splash 自动保持安全默认值，所有参数均可在 `mira.toml` 显式覆盖），并支持跨会话 **SSD 持久化 KV 缓存**与实时 `100% / 75% / 50%` 节能降噪档位。
 - **确定性 `Arbiter` 状态机**：统一管理 `max_hot` LRU 热驻上限、`pinned_models` 常驻锁保护（重启持久化）、在途请求防驱逐（绝不打断正在生成的流）、`POST /v1/memory/release` 秒级释放权重与空闲自动回收。
 
 ### 02 · 远程 WSL / Linux CUDA 零常驻按需算力节点
@@ -216,7 +216,8 @@ flowchart LR
 
 | 工作负载 | 模型与引擎配置 | 实测指标 | 显存 / 缓存表现 |
 | :--- | :--- | :--- | :--- |
-| **本地 LLM 流式对话** | `Qwen4-35B-A3B-4bit`（`Splash 1.8.2` + `Inco DFlash2` + 自适应 `nvfp4`/`M5 auto`/8 槽） | 单流 **242–366 tok/s** · 8 路代码并发 **707.9 tok/s** · 4.8K 冷预填充 **5,830 tok/s** · TTFT **39–61 ms** | 原生 **1M 上下文** · `nvfp4` KV 容量 **3.17M tokens** · 支持实时 `gpu-share` 降噪 |
+| **本地 LLM 流式对话** | `Qwen4-35B-A3B-4bit`（`Splash 1.9.1` + `Inco DFlash2` + 自适应 `nvfp4`/`M5 auto`/8 槽） | 9 项基准中位 **352.5 tok/s**（219–486 tok/s） · 8 路并发 **707.9 tok/s** · TTFT **36 ms** | 原生 **1M 上下文** · `nvfp4` KV 容量 **3.17M tokens** · 支持实时 `gpu-share` 降噪 |
+| **本地原生 GGUF 多模态对话** | `Muse-Glimmer-1.5-30B` QAT `INT4-Q4_K` GGUF（`Splash 1.9.1` + `mmproj` + BF16 DFlash2） | 9 项基准中位 **152.4 tok/s**（57–190 tok/s） · 2 路并发 **147.5 tok/s** · TTFT **134 ms** · 支持 `image_url` / `video_url` | 实占 **19.6 GB** · 原生 **1M 上下文**（INT8 KV 容量 **3.69M tokens**，可选 `q4_gs32_zpf16`） |
 | **WSL 文生图 / 多图编辑** | `MiniMax-H3-Image`（16 GB `Q4_K_M` + SageAttention + Plato's Key） | `1024×1024` 6 步热态 **~27–30s**（冷启动 **~70–85s**） | 超过 Idle-TTL 后自动释放回 **298 MiB** 空闲显存 |
 | **WSL 音画同步视频** | `MiniMax-H3-Video`（16 GB `Q4_K_M` + 8 步 Turbo LoRA） | `832×480` 24fps 3 秒（含 **32 kHz 立体声**）**~81–100s** | 进程组级清理，任务结束归零不留孤儿显存 |
 | **本地语音合成与克隆** | `Qwen3-TTS` 1.7B 8-bit（Apple M5 Max MLX） | **RTF ~0.52**（约 2× 快于实时语速） | 闲置自动卸载，支持 Qwen3-ASR 同步复听核字 |
