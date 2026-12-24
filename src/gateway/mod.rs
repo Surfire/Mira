@@ -4538,6 +4538,10 @@ mod tests {
         assert_eq!(fetch1_resp.status(), StatusCode::OK);
         let fetch1_json: serde_json::Value = fetch1_resp.json().await.unwrap();
         assert_eq!(fetch1_json["status"], "succeeded");
+        assert_eq!(fetch1_json["modality"], "image");
+        assert_eq!(fetch1_json["node"], "colab");
+        assert_eq!(fetch1_json["model"], db_rec.model);
+        assert_eq!(fetch1_json["created_at"], db_rec.created_at);
         assert_eq!(fetch1_json["delivery_state"], "local");
         assert_eq!(
             fetch1_json["artifact_path"],
