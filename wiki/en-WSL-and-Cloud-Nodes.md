@@ -43,6 +43,8 @@ mira nodes probe wsl_cuda
 mira status
 ```
 
+If a completed job reports `fetch_failed`, restore local write access or connectivity and use `mira jobs fetch <job-id>` while the remote files are still available. Studio also offers **Retry Fetch** in the task drawer. A successful fetch updates workflow history without running the script again.
+
 ---
 
 ## 3. Ephemeral Idle-TTL ComfyUI-GGUF & MiniMax-H3
@@ -59,7 +61,7 @@ Mira runs `MiniMax-H3` workflows inside an **isolated on-demand Idle-TTL ComfyUI
 
 ### Automatic VRAM Release & LRU Disk Cache
 - **Process-Group Teardown**: After the last queued job finishes and remains idle for `idle_ttl` (default `3m`)—or immediately when you click **Release** in Overview—Mira tears down the ephemeral process group and re-probes `nvidia-smi`. On an RTX 4070 Ti SUPER, VRAM returns cleanly to **298 MiB** idle baseline.
-- **Bounded LRU Model Cache**: Downloaded weights live under remote `model_cache_dir` and can be inspected or pruned at any time:
+- Inspect cache usage under the configured remote node's `model_cache_dir`. Pruning follows the node's `model_cache_max_gb` and protects weights used by active jobs or shared by other entries.
   ```sh
   mira cache           # Inspect remote disk usage
   mira cache --prune   # Prune oldest models above model_cache_max_gb

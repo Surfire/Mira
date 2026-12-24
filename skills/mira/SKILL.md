@@ -8,6 +8,8 @@ description: >-
 
 # Mira Agent Skill
 
+Source contract for `v0.3.0-rc.1`.
+
 Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Music inference (`Splash 1.9.0 / 1.9.1` + `MLX`), ephemeral remote SSH/WSL CUDA image/video/Python workflows, and explicit-only Colab GPU & VLM routing.
 
 **Always prefer the `mira` CLI or native `mira mcp` stdio server first** (progress and structured errors print to `stderr`; final artifact path or global `--json` prints to `stdout`). Global flags `--json`, `--host`, `--port`, and `--config` work before or after any subcommand, with semantic exit codes (`1` general/API, `2` usage/validation, `3` daemon unreachable, `4` auth failed). Fall back to direct HTTP calls on `http://127.0.0.1:8003` only for custom raw endpoints.
@@ -54,8 +56,8 @@ Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Musi
 mira status --json
 mira nodes list
 mira models list
-mira gpu-share                                           # Show current Splash GPU share (50-100%)
-mira gpu-share 75                                        # Live Energy Mode: 100=Full, 75=Balanced, 50=Quiet
+mira gpu-share                                           # Show observed Splash GPU share when available
+mira gpu-share 75                                        # Set the 75% target (100=Full, 50=Quiet)
 mira tts --list-voices
 
 # 2. Text / Vision Chat & Stdin Piping (Local Apple Silicon Splash by default; Colab only if explicitly requested)
@@ -135,24 +137,28 @@ When asked to produce an AI short drama / multi-shot story video with consistent
 
 All `/v1/*` routes require `Authorization: Bearer <api_key>` (in `~/.config/mira/mira.toml`). `/api/*` accepts Bearer token or strict same-origin loopback session cookie.
 
-- **OpenAI-Compatible Inference**: `GET /v1/models`, `GET /v1/models/{*id}`, `POST /v1/chat/completions` (local Splash defaults `reasoning_effort: "none"`, passes explicit `"low"`/`"medium"`/`"none"` verbatim, and emits `X-Mira-*` / SSE `mira_telemetry` KV/TTFT metrics), `POST /v1/vision/cache` (`cache://<sha256>` loopback image deduplication, 128 MiB LRU + `409 VISION_CACHE_MISS`), `POST /v1/chat/prefill` (foreground-preemptible background Prefix KV-Cache warmup with `X-Mira-Session-Id` superseding), `WS /v1/audio/transcriptions/stream` (streaming local PCM16 ASR with VAD, monotonic `stable_prefix`, and `auto_eos`/`eos`/`reset`), `POST /v1/images/generations`, `POST /v1/videos/generations`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `POST /v1/audio/music`, `POST /v1/workflows/run`.
-- **Splash Control & Energy Mode**: `GET /api/models`, `POST /api/models/{id}/{pin|release|load}`, `GET /api/llm/gpu-share`, `POST /api/llm/gpu-share` (`{ "gpu_share": 50..=100 }` — live Splash 1.8+ `POST /v1/gpu-share` + atomic `mira.toml` persistence).
+- **OpenAI-Compatible Inference**: `GET /v1/models`, `GET /v1/models/{*id}`, `POST /v1/chat/completions` (default reasoning effort is model-specific, and emits `X-Mira-*` / SSE `mira_telemetry` KV/TTFT metrics), `POST /v1/vision/cache` (`cache://<sha256>` loopback image deduplication, 128 MiB LRU + `409 VISION_CACHE_MISS`), `POST /v1/chat/prefill` (foreground-preemptible background Prefix KV-Cache warmup with `X-Mira-Session-Id` superseding), `WS /v1/audio/transcriptions/stream` (streaming local PCM16 ASR with VAD, monotonic `stable_prefix`, and `auto_eos`/`eos`/`reset`), `POST /v1/images/generations`, `POST /v1/videos/generations`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `POST /v1/audio/music`, `POST /v1/workflows/run`.
+- **Splash Control & Energy Mode**: `GET /api/models`, `POST /api/models/{id}/{pin|release|load}`, `GET /api/llm/gpu-share` reports the target `gpu_share`, the observed `effective_gpu_share` (null for mixed or unavailable observations), and `gpu_share_mixed`. Send `gpu_share` as an integer from `50` to `100` to `POST /api/llm/gpu-share` to apply and persist a target. Check `failed` and `persisted` before reporting success.
 - **Jobs & Artifacts**: `GET /api/jobs`, `GET /api/jobs/{id}`, `GET /api/jobs/{id}/events` (SSE), `POST /api/jobs/{id}/cancel`, `POST /api/jobs/{id}/fetch` (retry remote artifact pull), `GET /api/artifacts/{job_id}/{filename}?format=flac|mp3|m4a|wav` (lazy cached `ffmpeg` export).
-- **Nodes, Catalog, Download & Eval**: `GET/POST /api/nodes`, `PUT/DELETE /api/nodes/{id}`, `POST /api/nodes/{id}/probe`, `GET/POST/DELETE /api/catalog`, `POST /api/catalog/download-preview`, `POST /api/catalog/download`, `POST /api/catalog/download/{job_id}/{pause|resume|retry}`, `POST /api/eval/run`, `GET /api/eval/runs`, `GET /api/eval/runs/{id}`, `POST /api/eval/compare`, `GET /api/colab/status`, `POST /api/colab/{wake|stop}`, `POST /api/colab/vlm/{load|unload|sleep|wake|status}`, `POST /api/colab/prepare`.
-- Adding a model only registers it. Run `mira models download` to preview the files, then use `--yes` after checking the source, revision and selection. Preview again if files change. Use `mira models delete-plan` before removing files. Unregistering leaves weights intact. Evaluation history is per node and model. Compare models on one node per batch. Current suites do not execute generated code. ASR checks connectivity only. For Web/API downloads, send the returned `manifest_digest` with the confirmed file list. Preserve confirmation boundaries when retrying.
+- **Catalog**: `GET/POST /api/catalog` lists or registers models. `POST /api/catalog/import` imports local weights in place. `DELETE /api/catalog/item` only unregisters. For file deletion, review `POST /api/catalog/delete-plan` and send the matching `plan_token` and `confirm=true` to `POST /api/catalog/delete-execute`. MCP uses `mira_model_delete_plan` and `mira_model_delete` for the same flow.
+- **Downloads**: `mira models download` previews unless `--yes` is set. After reviewing the source, revision and files, specify those choices with `--source`, `--revision` and repeated `--file` when confirming. The MCP download tool is preview-only. API clients should send the preview's `manifest_digest` and selected files with `confirm=true` to `POST /api/catalog/download`. Controls live at `POST /api/catalog/download/{job_id}/{pause|resume|retry}`. Respect the transfer's reported capabilities and preview again if the file identity changes.
+- **Evaluations**: `POST /api/eval/run`, `GET /api/eval/runs[/{id}]`, and `POST /api/eval/compare`. Runs identify a node and model. A comparison batch runs on one node. `quick` and `standard` use suite defaults. `scenario` requires a nonempty list, such as `reading`, `arithmetic`, or `logic`. Coding is unavailable and ASR checks connectivity only. Cloud wake is opt-in.
+- **Diagnostics and nodes**: `GET /api/version` includes `git_commit`, `web_hash`, and `git_dirty` (boolean or null). `GET /api/gallery?compact=true` returns the Studio's lightweight list. Use `GET/POST /api/nodes`, `PUT/DELETE /api/nodes/{id}` and `POST /api/nodes/{id}/probe` for node configuration. Colab controls are under `/api/colab`.
 - **Voice Profiles & Prompts**: `GET/POST /api/voices`, `POST /api/voice/synthesize` (supports `style`, `temperature`, `top_p`, `top_k`, `repetition_penalty`, `verify_asr`, `loudnorm`), `POST /api/prompts/enhance`, `POST /api/prompts/music`.
 - **PEP 723 Sandbox Env**: Injected `MIRA_OUT_DIR`, `MIRA_MODEL_CACHE`, `HF_HOME`, `MODELSCOPE_CACHE`, `HF_ENDPOINT`, `UV_CACHE_DIR`; emit `MIRA_PROGRESS {"step":i,"total":n,"pct":p,"phase":"..."}` for live UI progress; process-group teardown releases 100% of GPU VRAM on exit/cancel/timeout.
 
 ## CLI Quick Reference
 
 ```sh
+mira init-config                                         # Print starter configuration with a new key
+mira serve                                              # Start the configured gateway and Web Studio
 mira --json status                                       # Live multi-node telemetry + model residency
 mira diagnose [--fix] [--network] [--json]               # Toolchain, API key, daemon, node readiness & self-healing
 mira daemon [install|uninstall|status|logs [-f]]         # Manage macOS LaunchAgent (local.mira.gateway)
 mira mcp                                                 # Native stdio MCP JSON-RPC 2.0 server (20 multimodal tools)
 mira completions <zsh|bash|fish>                         # Lightweight shell completions
 mira chat ["<prompt>"|-] [--model ...] [--image FILE] [--reasoning-effort low|medium|high|xhigh|none] # Local Splash or Colab LLM/VLM chat (supports piped stdin)
-mira gpu-share [50..100] [--json]                        # Show or set live Splash Energy Mode GPU share percent
+mira gpu-share [50..100] [--json]                        # Show observed Splash share or set the target
 mira char [list|show|save|anchor|delete]                 # Manage local character profiles & 1024x1024 head anchors
 mira image "<prompt>" [--char ID] [--pose-ref FILE] [-o] # Generate or edit an image (SSE progress stream)
 mira video "<prompt>" [--char ID] [--ref FILE] [-o OUT]  # Generate T2V or I2V video (SSE progress stream)
@@ -166,6 +172,6 @@ mira colab [status|wake|stop|vlm <action>|prepare]       # Elastic Colab GPU, VL
 mira enhance ["<prompt>"|-] [--modality image|video]     # Enrich image/video prompts via warm local LLM
 mira run --node wsl [--input FILE] my_pipeline.py        # Run PEP 723 CUDA workflow with live SSE logs
 mira cache [--prune] [--json]                            # Inspect or prune remote SSH/WSL LRU cache
-mira skill [show|install --target auto|pi|agents|all]    # Print or install Mira SKILL.md for agents
+mira skill [show|install --target auto|pi|agents|claude|codex|all]    # Print or install Mira SKILL.md for agents
 mira update [--json]                                     # Check GitHub Releases for a newer Mira version
 ```

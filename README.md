@@ -48,13 +48,13 @@
 | :---: | :---: | :---: | :---: |
 | Splash 1.8.2 + Inco DFlash2 + `nvfp4` KV，p50 TTFT 31–72 ms | Idle-TTL 自动卸载，不抢日常桌面与游戏显存 | Qwen3-TTS 多风格克隆 + Qwen3-ASR + MiniMax-Music3 FLAC | 默认仅绑 `127.0.0.1`，零遥测上报 |
 
-> **版本说明**　上表的首字延迟来自 Splash 1.8.2。主线已适配 Splash 1.9.0 / 1.9.1，文末实测表按模型标注引擎版本。模型中心的预览下载与评测见[未发布变更](CHANGELOG.md)。排查版本差异时，请同时记录「关于 Mira」中的版本、提交、Web 摘要和本地修改标记。
+> **源码候选版**　`v0.3.0-rc.1` 包含统一模型管理、预览确认下载与删除、节点级评测和实时 ASR。[查看候选版变更](CHANGELOG.md#v030-rc1)。下方下载与 Homebrew 命令对应稳定通道。实测数字对应表内列出的引擎与硬件。排查构建差异时，请记录「关于 Mira」中的版本、提交、Web 摘要和本地修改标记。
 
 ---
 
 ## 30 秒快速上手
 
-### 1. 获取 Mira
+### 1. 安装稳定版
 
 - **桌面端直装（推荐 · macOS 14+ Apple Silicon）**：前往 [GitHub Releases](https://github.com/Surfire/Mira/releases/latest) 下载 **`Mira-macos-arm64.dmg`**（可配合同页 `SHA256SUMS.txt` 校验），将 **`Mira.app`**（内含菜单栏控制端、`WidgetKit` 桌面小组件与内嵌 `mira` 核心）拖入 `/Applications`。
   > 首次打开社区构建若提示“无法验证开发者”，在终端执行一次：
@@ -103,7 +103,7 @@ mira diagnose [--fix] [--network] [--json]               # 检查工具链、Spl
 mira daemon [install | uninstall | status | logs [-f]]   # 管理 macOS LaunchAgent 后台守护进程
 mira mcp                                                 # 原生 stdio MCP JSON-RPC 服务端（20 项多模态工具）
 mira status [--json]                                     # 实时多节点遥测与模型热驻状态
-mira gpu-share [50..100] [--json]                        # 查看或实时调整 Splash Energy Mode GPU 占比（100/75/50）
+mira gpu-share [50..100] [--json]                         # 查看 Splash 运行占比，或设置目标占比
 mira chat "<prompt>" [--model ...] [--image FILE]        # 本机 Splash 或可选云端 VLM 对话/识图
 mira char [list | show | save | anchor | delete]         # 管理角色一致性档案与 1024×1024 头部锚点
 mira image "<prompt>" [--char ID] [--pose-ref IMG] [-o]  # 文生图、角色一致与高保真多图参考编辑 (<Picture 1..9>)
@@ -256,9 +256,10 @@ open dist/Mira.app
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+python3 -B scripts/test-asr-worker.py -v  # 需要 NumPy
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
-python3 -B scripts/check-release-readiness.py
+python3 -B scripts/check-release-readiness.py --version 0.3.0-rc.1
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```
 
