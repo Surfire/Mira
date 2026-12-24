@@ -44,7 +44,7 @@ export function pill(st) {
   if (["loaded", "succeeded", "online", "ready", "drive_verified", "cached", "local"].includes(norm)) {
     return `<span class="pill pill-green">${escapeHtml(label)}</span>`;
   }
-  if (["released", "running", "queued", "cancelling", "waking", "sleeping", "remote", "fetch_failed"].includes(norm)) {
+  if (["released", "running", "queued", "paused", "cancelling", "waking", "sleeping", "remote", "fetch_failed"].includes(norm)) {
     return `<span class="pill pill-amber">${escapeHtml(label)}</span>`;
   }
   if (["failed", "offline", "expired"].includes(norm)) {

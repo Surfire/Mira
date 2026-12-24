@@ -779,6 +779,11 @@ impl Arbiter {
             return cached;
         }
 
+        self.scan_models_locked().await
+    }
+
+    /// Call with scan_lock held so other discovery requests can reuse the result.
+    async fn scan_models_locked(&self) -> (BTreeMap<String, ModelSpec>, Vec<String>) {
         let models_root = self.models_root.clone();
         let hf_cache = self.hf_cache.clone();
         let opts = self.discovery_options();
@@ -883,31 +888,31 @@ impl Arbiter {
     }
 
     pub fn default_model(&self) -> Option<String> {
-        let (specs, ordered) = self.refresh_models_sync(false);
-        let pref = self.inner.lock().default_model.clone();
-        if let Some(pref) = pref
-            && specs.contains_key(&pref)
-        {
-            return Some(pref);
-        }
-        ordered.into_iter().next()
+        self.refresh_models_sync(false);
+        self.lookup_default_cached()
     }
 
-    /// Fast in-memory default model lookup for the hot proxy path.
-    /// Avoids disk rescans whenever the model catalog is already populated.
-    pub fn default_model_cached(&self) -> Option<String> {
+    pub(crate) fn lookup_default_cached(&self) -> Option<String> {
+        let guard = self.inner.lock();
+        if let Some(pref) = &guard.default_model
+            && guard.specs.contains_key(pref)
         {
-            let guard = self.inner.lock();
-            if !guard.specs.is_empty() {
-                if let Some(pref) = &guard.default_model
-                    && guard.specs.contains_key(pref)
-                {
-                    return Some(pref.clone());
-                }
-                return guard.ordered_ids.first().cloned();
-            }
+            return Some(pref.clone());
         }
-        self.default_model()
+        guard.ordered_ids.first().cloned()
+    }
+
+    pub fn default_model_cached(&self) -> Option<String> {
+        self.lookup_default_cached()
+            .or_else(|| self.default_model())
+    }
+
+    pub(crate) async fn default_model_async(&self) -> Option<String> {
+        if let Some(model) = self.lookup_default_cached() {
+            return Some(model);
+        }
+        self.refresh_models_async(false).await;
+        self.lookup_default_cached()
     }
 
     /// Validate and switch the live in-memory default LLM model.
@@ -1038,10 +1043,23 @@ impl Arbiter {
     }
 
     pub async fn resolve_spec_async(&self, model: &str) -> Option<ModelSpec> {
-        if let Some(spec) = self.lookup_spec_cached(model) {
-            return Some(spec);
+        let previous_scan = {
+            let guard = self.inner.lock();
+            if let Some(spec) = Self::lookup_spec_in(&guard.specs, model) {
+                return Some(spec);
+            }
+            guard.last_scan
+        };
+
+        // A miss needs a fresh scan even within TTL, but concurrent misses share it.
+        let _scan_guard = self.scan_lock.lock().await;
+        {
+            let guard = self.inner.lock();
+            if guard.last_scan != previous_scan {
+                return Self::lookup_spec_in(&guard.specs, model);
+            }
         }
-        let (specs, _) = self.refresh_models_async(true).await;
+        let (specs, _) = self.scan_models_locked().await;
         Self::lookup_spec_in(&specs, model)
     }
 
@@ -1413,17 +1431,12 @@ impl Arbiter {
         }
 
         let _switch = self.switch_lock.lock().await;
-        let (specs, _) = self.refresh_models_async(force_check).await;
-        let spec = match specs.get(model).cloned() {
-            Some(s) => s,
-            None => {
-                let (specs2, _) = self.refresh_models_async(true).await;
-                specs2
-                    .get(model)
-                    .cloned()
-                    .ok_or_else(|| anyhow!("unknown model '{model}'"))?
-            }
-        };
+        let refresh = force_check || !self.inner.lock().specs.contains_key(model);
+        let (specs, _) = self.refresh_models_async(refresh).await;
+        let spec = specs
+            .get(model)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown model '{model}'"))?;
 
         if !force_check {
             let mut guard = self.inner.lock();
@@ -3408,6 +3421,17 @@ mod tests {
         assert_eq!(arbiter.test_residency_state(&spec.model_id), None);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn acquire_missing_model_checks_disk_once_even_if_cache_expired_or_forced() {
+        let arbiter = make_test_arbiter(2, Vec::new(), "off");
+        for force in [false, true] {
+            arbiter.set_test_last_scan(None);
+            arbiter.reset_test_scan_count();
+            assert!(arbiter.acquire("unknown", force).await.is_err());
+            assert_eq!(arbiter.test_scan_count(), 1);
+        }
     }
 
     #[tokio::test]

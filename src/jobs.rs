@@ -4,7 +4,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 
 const MAX_JOB_LOG_LINES: usize = 400;
 
@@ -24,6 +24,7 @@ pub fn is_cleanup_pending(job: &ActiveJob) -> bool {
 pub enum CancelOutcome {
     Requested,
     AlreadyCancelling,
+    Finalizing,
     AlreadyTerminal(String),
     NotFound,
 }
@@ -33,6 +34,8 @@ pub enum PauseOutcome {
     Updated,
     AlreadyInState,
     NotPausable,
+    Busy,
+    Failed(String),
     AlreadyTerminal(String),
     NotFound,
 }
@@ -164,6 +167,7 @@ struct JobEntry {
     tx: broadcast::Sender<JobEvent>,
     cancel_tx: watch::Sender<bool>,
     pause_tx: watch::Sender<bool>,
+    pause_ack: Option<oneshot::Sender<PauseOutcome>>,
     retry_spec: Option<serde_json::Value>,
 }
 
@@ -230,6 +234,7 @@ impl JobRegistry {
                 tx,
                 cancel_tx,
                 pause_tx,
+                pause_ack: None,
                 retry_spec: None,
             },
         );
@@ -311,7 +316,7 @@ impl JobRegistry {
         }
     }
 
-    fn status_event_payload(info: &ActiveJob) -> serde_json::Value {
+    pub(crate) fn status_event_payload(info: &ActiveJob) -> serde_json::Value {
         let mut data = serde_json::json!({
             "status": info.status,
             "progress_pct": info.progress_pct.unwrap_or(0.0),
@@ -336,11 +341,14 @@ impl JobRegistry {
         data
     }
 
-    pub fn set_pausable(&self, job_id: &str, pausable: bool) -> Option<watch::Receiver<bool>> {
+    pub(crate) fn enable_download_control(&self, job_id: &str) -> watch::Receiver<bool> {
         let mut map = self.jobs.write();
-        let entry = map.get_mut(job_id)?;
-        entry.info.pausable = pausable;
-        Some(entry.pause_tx.subscribe())
+        let entry = map
+            .get_mut(job_id)
+            .expect("a running download is registered");
+        entry.info.pausable =
+            entry.info.status != "cancelling" && !is_terminal_status(&entry.info.status);
+        entry.pause_tx.subscribe()
     }
 
     pub fn set_retry_spec(&self, job_id: &str, spec: serde_json::Value) {
@@ -362,8 +370,22 @@ impl JobRegistry {
         let Some(entry) = map.get_mut(job_id) else {
             return;
         };
-        if is_terminal_status(&entry.info.status) {
+        if is_terminal_status(&entry.info.status) || entry.info.status == "cancelling" {
             return;
+        }
+        // Only the transfer loop publishes observed states. A command by itself is not evidence.
+        if let Some(phase @ ("paused" | "downloading" | "verifying")) = update.phase.as_deref() {
+            let paused = phase == "paused";
+            entry.info.paused = paused;
+            entry.info.status = if paused { "paused" } else { "running" }.into();
+            if phase == "verifying" {
+                entry.info.pausable = false;
+                entry.pause_ack.take();
+            } else if *entry.pause_tx.borrow() == paused
+                && let Some(ack) = entry.pause_ack.take()
+            {
+                let _ = ack.send(PauseOutcome::Updated);
+            }
         }
         if let Some(done) = update.bytes_done {
             entry.info.bytes_done = Some(done);
@@ -413,83 +435,48 @@ impl JobRegistry {
         }
     }
 
-    pub fn pause_job(&self, job_id: &str) -> PauseOutcome {
-        let mut map = self.jobs.write();
-        let Some(entry) = map.get_mut(job_id) else {
-            return PauseOutcome::NotFound;
+    pub async fn set_download_paused(&self, job_id: &str, paused: bool) -> PauseOutcome {
+        let reply = {
+            let mut map = self.jobs.write();
+            let Some(entry) = map.get_mut(job_id) else {
+                return PauseOutcome::NotFound;
+            };
+            if is_terminal_status(&entry.info.status) || entry.info.status == "cancelling" {
+                return PauseOutcome::AlreadyTerminal(entry.info.status.clone());
+            }
+            if !entry.info.pausable {
+                return PauseOutcome::NotPausable;
+            }
+            if entry.pause_ack.as_ref().is_some_and(|ack| !ack.is_closed()) {
+                return PauseOutcome::Busy;
+            }
+            if entry.info.paused == paused {
+                return PauseOutcome::AlreadyInState;
+            }
+            let (ack, reply) = oneshot::channel();
+            if entry.pause_tx.send(paused).is_err() {
+                return PauseOutcome::NotPausable;
+            }
+            entry.pause_ack = Some(ack);
+            reply
         };
-        if is_terminal_status(&entry.info.status) {
-            return PauseOutcome::AlreadyTerminal(entry.info.status.clone());
+        // Bound the HTTP wait by the same budget as one Rayburst RPC. A late backend
+        // observation still updates the single live job, even if the caller disconnected.
+        match tokio::time::timeout(std::time::Duration::from_secs(10), reply).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => PauseOutcome::NotPausable,
+            Err(_) => {
+                PauseOutcome::Failed("Download state not confirmed. Refresh and retry.".into())
+            }
         }
-        if entry.info.status == "cancelling" || *entry.cancel_tx.borrow() {
-            return PauseOutcome::AlreadyTerminal("cancelling".to_string());
-        }
-        if !entry.info.pausable {
-            return PauseOutcome::NotPausable;
-        }
-        if entry.info.paused {
-            return PauseOutcome::AlreadyInState;
-        }
-        entry.info.paused = true;
-        entry.info.status = "paused".to_string();
-        entry.info.phase = Some("paused".to_string());
-        entry.info.speed_bps = Some(0);
-        entry.info.eta_secs = None;
-        entry.info.step_info = Some("paused".to_string());
-        let _ = entry.pause_tx.send(true);
-        if entry.tx.receiver_count() > 0 {
-            let data = Self::status_event_payload(&entry.info);
-            let _ = entry.tx.send(JobEvent {
-                job_id: job_id.to_string(),
-                ts: Utc::now().to_rfc3339(),
-                kind: "status".to_string(),
-                message: "paused".to_string(),
-                data: Some(data),
-            });
-        }
-        PauseOutcome::Updated
     }
 
-    pub fn resume_job(&self, job_id: &str) -> PauseOutcome {
-        let mut map = self.jobs.write();
-        let Some(entry) = map.get_mut(job_id) else {
-            return PauseOutcome::NotFound;
-        };
-        if is_terminal_status(&entry.info.status) {
-            return PauseOutcome::AlreadyTerminal(entry.info.status.clone());
+    pub(crate) fn fail_download_control(&self, job_id: &str, error: String) {
+        if let Some(entry) = self.jobs.write().get_mut(job_id)
+            && let Some(ack) = entry.pause_ack.take()
+        {
+            let _ = ack.send(PauseOutcome::Failed(error));
         }
-        if entry.info.status == "cancelling" || *entry.cancel_tx.borrow() {
-            return PauseOutcome::AlreadyTerminal("cancelling".to_string());
-        }
-        if !entry.info.pausable {
-            return PauseOutcome::NotPausable;
-        }
-        if !entry.info.paused {
-            return PauseOutcome::AlreadyInState;
-        }
-        entry.info.paused = false;
-        entry.info.status = "running".to_string();
-        entry.info.phase = Some("downloading".to_string());
-        entry.info.step_info = Some("resuming".to_string());
-        let _ = entry.pause_tx.send(false);
-        if entry.tx.receiver_count() > 0 {
-            let data = Self::status_event_payload(&entry.info);
-            let _ = entry.tx.send(JobEvent {
-                job_id: job_id.to_string(),
-                ts: Utc::now().to_rfc3339(),
-                kind: "status".to_string(),
-                message: "resuming".to_string(),
-                data: Some(data),
-            });
-        }
-        PauseOutcome::Updated
-    }
-
-    pub fn is_paused(&self, job_id: &str) -> bool {
-        self.jobs
-            .read()
-            .get(job_id)
-            .is_some_and(|e| e.info.paused || *e.pause_tx.borrow())
     }
 
     pub fn emit_telemetry(&self, job_id: &str, data: serde_json::Value) {
@@ -584,6 +571,8 @@ impl JobRegistry {
         entry.info.status = effective_status.to_string();
         entry.info.finished_at = Some(Utc::now().to_rfc3339());
         entry.info.paused = false;
+        entry.info.pausable = false;
+        entry.pause_ack.take();
         entry.info.speed_bps = None;
         entry.info.eta_secs = None;
         if entry.info.phase.is_some() {
@@ -710,6 +699,20 @@ impl JobRegistry {
         true
     }
 
+    /// Decide cancellation under the same lock as cancel_job_detailed, before
+    /// catalog registration or ledger I/O. The job stays active until both finish.
+    pub(crate) fn begin_download_commit(&self, job_id: &str) -> bool {
+        let mut map = self.jobs.write();
+        let entry = map.get_mut(job_id).expect("download is still registered");
+        if entry.info.status == "cancelling" {
+            return false;
+        }
+        entry.info.phase = Some("finalizing".into());
+        entry.info.pausable = false;
+        entry.pause_ack.take();
+        true
+    }
+
     pub fn cancel_job_detailed(&self, job_id: &str) -> CancelOutcome {
         let mut map = self.jobs.write();
         let Some(entry) = map.get_mut(job_id) else {
@@ -718,6 +721,9 @@ impl JobRegistry {
         if is_terminal_status(&entry.info.status) {
             return CancelOutcome::AlreadyTerminal(entry.info.status.clone());
         }
+        if entry.info.phase.as_deref() == Some("finalizing") {
+            return CancelOutcome::Finalizing;
+        }
         if entry.info.status == "cancelling" {
             let _ = entry.cancel_tx.send(true);
             return CancelOutcome::AlreadyCancelling;
@@ -725,11 +731,15 @@ impl JobRegistry {
 
         entry.info.status = "cancelling".to_string();
         entry.info.paused = false;
+        entry.info.pausable = false;
+        entry.pause_ack.take();
         entry.info.speed_bps = None;
         entry.info.eta_secs = None;
         entry.info.finished_at = None;
         entry.info.step_info = Some("cancellation requested".to_string());
-        let _ = entry.pause_tx.send(false);
+        if entry.info.phase.is_some() {
+            entry.info.phase = Some("cancelling".into());
+        }
         let _ = entry.cancel_tx.send(true);
         if entry.tx.receiver_count() > 0 {
             let pct = entry.info.progress_pct.unwrap_or(0.0);
@@ -1278,9 +1288,12 @@ mod tests {
             "acme/model".into(),
         );
         // Non-pausable by default
-        assert_eq!(reg.pause_job("dl-001"), PauseOutcome::NotPausable);
+        assert_eq!(
+            reg.set_download_paused("dl-001", true).await,
+            PauseOutcome::NotPausable
+        );
 
-        let mut pause_rx = reg.set_pausable("dl-001", true).unwrap();
+        let mut pause_rx = reg.enable_download_control("dl-001");
         let mut ev_rx = reg.subscribe("dl-001").unwrap();
         reg.set_retry_spec(
             "dl-001",
@@ -1318,28 +1331,39 @@ mod tests {
         assert_eq!(data["eta_secs"], 2);
         assert_eq!(data["phase"], "downloading");
 
-        // Pause -> watch updates & status becomes paused (still active!)
-        assert_eq!(reg.pause_job("dl-001"), PauseOutcome::Updated);
-        assert_eq!(reg.pause_job("dl-001"), PauseOutcome::AlreadyInState);
-        pause_rx.changed().await.unwrap();
-        assert!(*pause_rx.borrow());
-        assert!(reg.is_paused("dl-001"));
-        assert_eq!(reg.get("dl-001").unwrap().status, "paused");
-        assert!(is_active_status(&reg.get("dl-001").unwrap().status));
-
-        // Resume -> watch clears & status returns to running
-        assert_eq!(reg.resume_job("dl-001"), PauseOutcome::Updated);
-        assert_eq!(reg.resume_job("dl-001"), PauseOutcome::AlreadyInState);
-        pause_rx.changed().await.unwrap();
-        assert!(!*pause_rx.borrow());
-        assert_eq!(reg.get("dl-001").unwrap().status, "running");
-
-        // Pause again and cancel directly from paused state
-        assert_eq!(reg.pause_job("dl-001"), PauseOutcome::Updated);
+        for paused in [true, false, true] {
+            let control = reg.set_download_paused("dl-001", paused);
+            let observe = async {
+                pause_rx.changed().await.unwrap();
+                assert_eq!(*pause_rx.borrow(), paused);
+                assert_ne!(reg.get("dl-001").unwrap().paused, paused);
+                assert_eq!(
+                    reg.set_download_paused("dl-001", !paused).await,
+                    PauseOutcome::Busy
+                );
+                reg.set_download_progress(
+                    "dl-001",
+                    DownloadProgressUpdate {
+                        phase: Some(if paused { "paused" } else { "downloading" }.into()),
+                        ..Default::default()
+                    },
+                );
+            };
+            let (result, _) = tokio::join!(control, observe);
+            assert_eq!(result, PauseOutcome::Updated);
+            assert_eq!(
+                reg.set_download_paused("dl-001", paused).await,
+                PauseOutcome::AlreadyInState
+            );
+            let job = reg.get("dl-001").unwrap();
+            assert_eq!(job.paused, paused);
+            assert_eq!(job.status, if paused { "paused" } else { "running" });
+            assert!(is_active_status(&job.status));
+        }
         assert!(reg.cancel_job("dl-001"));
         cancel_rx.changed().await.unwrap();
         assert!(*cancel_rx.borrow());
-        assert!(!reg.is_paused("dl-001"));
+        assert!(!reg.get("dl-001").unwrap().paused);
         assert_eq!(reg.get("dl-001").unwrap().status, "cancelling");
     }
 }

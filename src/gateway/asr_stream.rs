@@ -1462,14 +1462,20 @@ mod tests {
         (gw_port, state, gw_srv, asr_srv)
     }
 
-    #[derive(Deserialize)]
+    #[derive(Debug, Clone, Deserialize)]
     struct MockPcmQuery {
+        #[serde(default)]
+        partial: String,
         #[serde(default)]
         language: String,
         #[serde(default)]
         sample_rate: u32,
         #[serde(default)]
-        partial: String,
+        session_id: String,
+        #[serde(rename = "gen", default)]
+        generation: Option<u64>,
+        #[serde(default)]
+        req_seq: Option<u64>,
     }
 
     #[tokio::test]
@@ -1477,14 +1483,29 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mira-asr-ws-10s-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let inflight_now = Arc::new(AtomicUsize::new(0));
-        let max_inflight = Arc::new(AtomicUsize::new(0));
-        let partial_calls = Arc::new(AtomicUsize::new(0));
+        #[derive(Default)]
+        struct MockState {
+            pcm_calls: parking_lot::Mutex<Vec<MockPcmQuery>>,
+            partial_inflight: AtomicUsize,
+            max_partial_inflight: AtomicUsize,
+            held_partial_aborted: Notify,
+        }
 
-        let inflight_c = Arc::clone(&inflight_now);
-        let max_c = Arc::clone(&max_inflight);
-        let pcalls_c = Arc::clone(&partial_calls);
+        struct PartialGuard<'a> {
+            state: &'a MockState,
+            held: bool,
+        }
 
+        impl Drop for PartialGuard<'_> {
+            fn drop(&mut self) {
+                self.state.partial_inflight.fetch_sub(1, Ordering::SeqCst);
+                if self.held {
+                    self.state.held_partial_aborted.notify_one();
+                }
+            }
+        }
+
+        let mock_state = Arc::new(MockState::default());
         let mock_asr = Router::new()
             .route(
                 "/health",
@@ -1492,53 +1513,52 @@ mod tests {
             )
             .route(
                 "/transcribe_pcm",
-                post(move |AxumQuery(q): AxumQuery<MockPcmQuery>, body: Bytes| {
-                    let inflight_c = Arc::clone(&inflight_c);
-                    let max_c = Arc::clone(&max_c);
-                    let pcalls_c = Arc::clone(&pcalls_c);
-                    async move {
+                post(
+                    |axum::extract::State(state): axum::extract::State<Arc<MockState>>,
+                     AxumQuery(q): AxumQuery<MockPcmQuery>,
+                     body: Bytes| async move {
                         assert_eq!(q.language, "zh");
                         assert_eq!(q.sample_rate, 16_000);
-
-                        struct InflightGuard(Arc<AtomicUsize>);
-                        impl Drop for InflightGuard {
-                            fn drop(&mut self) {
-                                self.0.fetch_sub(1, Ordering::SeqCst);
-                            }
-                        }
-
-                        let samples = body.len() / 2;
-                        let audio_ms = (samples as u64) * 1000 / 16_000;
                         let is_partial = q.partial == "true";
+                        let req_seq = q.req_seq;
+                        state.pcm_calls.lock().push(q);
 
                         let text = if is_partial {
-                            let cur = inflight_c.fetch_add(1, Ordering::SeqCst) + 1;
-                            let _guard = InflightGuard(Arc::clone(&inflight_c));
-                            max_c.fetch_max(cur, Ordering::SeqCst);
-                            let n = pcalls_c.fetch_add(1, Ordering::SeqCst) + 1;
-                            // Delay 45ms so single-flight coalescing is exercised realistically
+                            let cur = state.partial_inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                            state.max_partial_inflight.fetch_max(cur, Ordering::SeqCst);
+                            // Keep the fourth partial in flight until EOS drops the HTTP request.
+                            let held = req_seq == Some(4);
+                            let _guard = PartialGuard {
+                                state: &state,
+                                held,
+                            };
+                            if held {
+                                std::future::pending::<()>().await;
+                            }
+                            // Delay 45ms so single-flight coalescing is exercised realistically.
                             tokio::time::sleep(Duration::from_millis(45)).await;
-                            match n {
-                                1 => "今天天气".to_string(),
-                                2 => "今天天气真不错".to_string(),
-                                // Inject noisy mid-prefix homophone revision on partial #3!
-                                3 => "今天天汽真好啊".to_string(),
-                                4 => "今天天气真好啊朋友".to_string(),
-                                _ => "今天天气真好啊朋友们一起来测试流式语音识别".to_string(),
+                            match req_seq {
+                                Some(1) => "今天天气",
+                                Some(2) => "今天天气真不错",
+                                // Inject a noisy mid-prefix homophone revision.
+                                Some(3) => "今天天汽真好啊",
+                                _ => "unexpected partial",
                             }
                         } else {
-                            "今天天气真好啊朋友们一起来测试流式语音识别。".to_string()
+                            "今天天气真好啊朋友们一起来测试流式语音识别。"
                         };
 
+                        let audio_ms = ((body.len() / 2) as u64) * 1000 / 16_000;
                         axum::Json(serde_json::json!({
                             "ok": true,
                             "text": text,
                             "asr_ms": 18,
                             "audio_ms": audio_ms,
                         }))
-                    }
-                }),
-            );
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&mock_state));
 
         let (gw_port, _state, gw_srv, asr_srv) = spawn_gateway_with_mock_asr(&dir, mock_asr).await;
 
@@ -1657,8 +1677,33 @@ mod tests {
             "first partial must arrive in < 500ms, got {first_lat:?}"
         );
 
-        // Single-flight guarantee: mock worker concurrency never exceeded 1!
-        assert_eq!(max_inflight.load(Ordering::SeqCst), 1);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            mock_state.held_partial_aborted.notified(),
+        )
+        .await
+        .expect("EOS must abort the held partial");
+        assert_eq!(mock_state.max_partial_inflight.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_state.partial_inflight.load(Ordering::SeqCst), 0);
+
+        {
+            let calls = mock_state.pcm_calls.lock();
+            let (final_call, partial_calls) = calls.split_last().expect("PCM calls");
+            let first = partial_calls.first().expect("partial PCM call");
+            let partial_gen = first.generation.expect("partial lacks gen");
+            assert!(!first.session_id.is_empty());
+            assert_eq!(partial_calls.len(), 4);
+            for (idx, call) in partial_calls.iter().enumerate() {
+                assert_eq!(call.partial, "true");
+                assert_eq!(call.session_id, first.session_id);
+                assert_eq!(call.generation, Some(partial_gen));
+                assert_eq!(call.req_seq, Some((idx + 1) as u64));
+            }
+            assert_eq!(final_call.partial, "false");
+            assert_eq!(final_call.session_id, first.session_id);
+            assert_eq!(final_call.generation, Some(partial_gen + 1));
+            assert_eq!(final_call.req_seq, None);
+        }
 
         // Check exact event ordering & monotonic stable_prefix invariant
         assert_eq!(events[0]["type"], "vad");
@@ -1666,11 +1711,7 @@ mod tests {
 
         let partials: Vec<&serde_json::Value> =
             events.iter().filter(|e| e["type"] == "partial").collect();
-        assert!(
-            partials.len() >= 3,
-            "expected >= 3 partial events across 10s stream, got {}",
-            partials.len()
-        );
+        assert_eq!(partials.len(), 3, "the held partial must not emit a result");
         for (idx, p) in partials.iter().enumerate() {
             assert_eq!(p["seq"].as_u64(), Some((idx + 1) as u64));
         }
@@ -2089,18 +2130,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mira-asr-ws-cancel-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        #[derive(Debug, Clone, Deserialize)]
-        struct CancelMetaQuery {
-            partial: String,
-            #[serde(default)]
-            session_id: String,
-            #[serde(rename = "gen", default)]
-            generation: Option<u64>,
-            #[serde(default)]
-            req_seq: Option<u64>,
-        }
-
-        let seen_pcm: Arc<parking_lot::Mutex<Vec<(CancelMetaQuery, usize)>>> =
+        let seen_pcm: Arc<parking_lot::Mutex<Vec<(MockPcmQuery, usize)>>> =
             Arc::new(parking_lot::Mutex::new(Vec::new()));
         let seen_cancels: Arc<parking_lot::Mutex<Vec<(String, u64)>>> =
             Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -2140,27 +2170,25 @@ mod tests {
             )
             .route(
                 "/transcribe_pcm",
-                post(
-                    move |AxumQuery(q): AxumQuery<CancelMetaQuery>, body: Bytes| {
-                        let seen_pcm_c = Arc::clone(&seen_pcm_c);
-                        async move {
-                            seen_pcm_c.lock().push((q.clone(), body.len()));
-                            let audio_ms = ((body.len() / 2) as u64) * 1000 / 16_000;
-                            let text = if q.partial == "true" {
-                                "实时片段"
-                            } else {
-                                "实时片段完整结果"
-                            };
-                            axum::Json(serde_json::json!({
-                                "ok": true,
-                                "text": text,
-                                "asr_ms": 14,
-                                "audio_ms": audio_ms,
-                                "backend": "sherpa-onnx",
-                            }))
-                        }
-                    },
-                ),
+                post(move |AxumQuery(q): AxumQuery<MockPcmQuery>, body: Bytes| {
+                    let seen_pcm_c = Arc::clone(&seen_pcm_c);
+                    async move {
+                        seen_pcm_c.lock().push((q.clone(), body.len()));
+                        let audio_ms = ((body.len() / 2) as u64) * 1000 / 16_000;
+                        let text = if q.partial == "true" {
+                            "实时片段"
+                        } else {
+                            "实时片段完整结果"
+                        };
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "text": text,
+                            "asr_ms": 14,
+                            "audio_ms": audio_ms,
+                            "backend": "sherpa-onnx",
+                        }))
+                    }
+                }),
             );
 
         let (gw_port, _state, gw_srv, asr_srv) = spawn_gateway_with_mock_asr(&dir, mock_asr).await;

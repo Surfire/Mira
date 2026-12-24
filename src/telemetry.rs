@@ -140,8 +140,9 @@ pub struct TelemetryHub {
     wsl_nodes: RwLock<HashMap<String, (Instant, u64, WslGpuTelemetry)>>,
     config_version: AtomicU64,
     colab_state: RwLock<ColabTelemetry>,
-    latest: RwLock<Option<TelemetrySnapshot>>,
-    last_collected: RwLock<Option<Instant>>,
+    latest: RwLock<Option<(Instant, TelemetrySnapshot)>>,
+    collecting: tokio::sync::Mutex<()>,
+    refresh_requested: tokio::sync::Notify,
     last_mac_persisted: RwLock<Option<Instant>>,
     last_wsl_persisted: RwLock<Option<Instant>>,
     collection_count: AtomicU64,
@@ -178,7 +179,8 @@ impl TelemetryHub {
             config_version: AtomicU64::new(0),
             colab_state: RwLock::new(colab),
             latest: RwLock::new(None),
-            last_collected: RwLock::new(None),
+            collecting: tokio::sync::Mutex::new(()),
+            refresh_requested: tokio::sync::Notify::new(),
             last_mac_persisted: RwLock::new(None),
             last_wsl_persisted: RwLock::new(None),
             collection_count: AtomicU64::new(0),
@@ -209,12 +211,32 @@ impl TelemetryHub {
     }
 
     pub fn fresh_snapshot(&self, max_age: Duration) -> Option<TelemetrySnapshot> {
-        let collected = (*self.last_collected.read())?;
-        if collected.elapsed() <= max_age {
-            self.latest.read().clone()
-        } else {
-            None
+        let latest = self.latest.read();
+        let (at, snapshot) = latest.as_ref()?;
+        (at.elapsed() <= max_age).then(|| snapshot.clone())
+    }
+
+    /// Read-only views may use the last sample while the existing collector refreshes it.
+    /// Scheduling, activation and deletion continue to probe the live engine.
+    pub async fn display_snapshot(&self, force: bool) -> TelemetrySnapshot {
+        if force {
+            let _guard = self.collecting.lock().await;
+            return self.collect_models(true).await;
         }
+        if let Some((at, snapshot)) = self.latest.read().as_ref()
+            && at.elapsed() <= IDLE_WIDGET_FALLBACK_INTERVAL
+        {
+            if at.elapsed() >= WIDGET_REUSE_FRESHNESS {
+                self.refresh_requested.notify_one();
+            }
+            return snapshot.clone();
+        }
+        // Other readers can fill a cold cache while this one waits for the collector.
+        let _guard = self.collecting.lock().await;
+        if let Some(fresh) = self.fresh_snapshot(WIDGET_REUSE_FRESHNESS) {
+            return fresh;
+        }
+        self.collect_models(false).await
     }
 
     pub fn collection_count(&self) -> u64 {
@@ -345,11 +367,17 @@ impl TelemetryHub {
     }
 
     pub fn latest_snapshot(&self) -> Option<TelemetrySnapshot> {
-        self.latest.read().clone()
+        self.latest.read().as_ref().map(|(_, snap)| snap.clone())
     }
 
     pub async fn collect_once(&self) -> TelemetrySnapshot {
-        let models = self.arbiter.model_snapshots(false).await;
+        // Keep sampling and publishing ordered, including forced and widget refreshes.
+        let _guard = self.collecting.lock().await;
+        self.collect_models(false).await
+    }
+
+    async fn collect_models(&self, force: bool) -> TelemetrySnapshot {
+        let models = self.arbiter.model_snapshots_async(force).await;
         let thermal_state = models
             .iter()
             .find_map(|m| m.thermal_state.clone())
@@ -373,8 +401,7 @@ impl TelemetryHub {
             wsl: self.wsl_state.read().clone(),
             colab: self.colab_state.read().clone(),
         };
-        *self.latest.write() = Some(snap.clone());
-        *self.last_collected.write() = Some(now);
+        *self.latest.write() = Some((now, snap.clone()));
         self.collection_count.fetch_add(1, Ordering::Relaxed);
         let _ = self.tx.send(snap.clone());
 
@@ -447,11 +474,21 @@ impl TelemetryHub {
             let mut last_widget_write: Option<Instant> = None;
             loop {
                 tokio::select! {
+                    _ = hub.refresh_requested.notified() => {
+                        // Notify stores one permit, including while another collection is running.
+                        if hub.fresh_snapshot(WIDGET_REUSE_FRESHNESS).is_none() {
+                            hub.collect_once().await;
+                        }
+                    }
                     _ = sse_ticker.tick() => {
                         let has_subscribers = hub.tx.receiver_count() > 0;
                         let needs_initial_seed = hub.latest.read().is_none();
                         if has_subscribers || needs_initial_seed {
-                            let snap = hub.collect_once().await;
+                            // A refresh requested by a view may have just published to the stream.
+                            let snap = match hub.fresh_snapshot(Duration::from_secs(1)) {
+                                Some(fresh) => fresh,
+                                None => hub.collect_once().await,
+                            };
                             if last_widget_write
                                 .is_none_or(|t| t.elapsed() >= ACTIVE_WIDGET_WRITE_INTERVAL)
                             {
@@ -820,8 +857,9 @@ mod tests {
         let hub = TelemetryHub::new(arbiter, ledger, false, false);
         hub.set_widget_snapshot_path(dir.join("widget-snapshot.json"));
 
-        // Seed once before spawning background task; with 0 subscribers, 3s ticks must not collect.
-        let _ = hub.collect_once().await;
+        // A cold overview and SSE subscription should share their initial sample.
+        let (first, other) = tokio::join!(hub.display_snapshot(false), hub.display_snapshot(false));
+        assert_eq!(first.ts, other.ts);
         assert_eq!(hub.collection_count(), 1);
 
         let handle = hub.spawn_background();
@@ -831,7 +869,24 @@ mod tests {
             1,
             "zero-subscriber background loop must not spin on 3s ticks"
         );
+        // A burst of reads returns the last timestamp without blocking on the next scan.
+        let previous = hub.latest_snapshot().unwrap().ts;
+        let mut stream = hub.subscribe();
+        for _ in 0..8 {
+            assert_eq!(hub.display_snapshot(false).await.ts, previous);
+        }
+        assert_eq!(hub.collection_count(), 1);
+        let updated = tokio::time::timeout(Duration::from_secs(2), stream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(updated.ts, previous);
+        assert_eq!(hub.collection_count(), 2);
         handle.abort();
+        let forced = hub.display_snapshot(true).await;
+        assert_ne!(forced.ts, updated.ts);
+        assert_eq!(hub.display_snapshot(false).await.ts, forced.ts);
+        assert_eq!(hub.collection_count(), 3);
         let _ = fs::remove_dir_all(&dir);
     }
 

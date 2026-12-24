@@ -8,9 +8,9 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{LlmConfig, expand_tilde};
 use crate::gguf::{
-    self, GgufRole, MmprojCandidateCheck, detect_gguf_family, expected_projector_type,
-    gguf_target_stem, mmproj_precision_priority, parse_split_gguf_name, read_gguf_header,
-    validate_mmproj_candidate, weight_file_incomplete_reason,
+    self, GgufRole, GgufScan, MmprojCandidateCheck, detect_gguf_family, expected_projector_type,
+    gguf_target_stem, mmproj_precision_priority, parse_split_gguf_name,
+    weight_file_incomplete_reason,
 };
 
 fn is_python_venv(dir: &Path) -> bool {
@@ -968,6 +968,7 @@ fn is_same_parent_dir(a: &Path, b: &Path) -> bool {
 }
 
 fn collect_shared_mmprojs(
+    scan: &mut GgufScan,
     raw_candidates: &[CandidateDir],
     all_model_roots: &[PathBuf],
 ) -> HashMap<String, SharedMmprojCandidate> {
@@ -1018,7 +1019,7 @@ fn collect_shared_mmprojs(
             if weight_file_incomplete_reason(&path).is_some() {
                 continue;
             }
-            let Ok(hdr) = read_gguf_header(&path) else {
+            let Ok(hdr) = scan.header(&path) else {
                 continue;
             };
             if hdr.role(fname) != GgufRole::VisionProjector {
@@ -1057,11 +1058,11 @@ pub(crate) fn find_compatible_mmproj_in_dir(
     dir_ggufs: &[PathBuf],
     family: &str,
 ) -> (Option<String>, u64, String) {
-    let m = find_compatible_mmproj(dir_ggufs, family);
+    let m = find_compatible_mmproj(&mut GgufScan::default(), dir_ggufs, family);
     (m.path, m.size_bytes, m.vision_status)
 }
 
-fn find_compatible_mmproj(dir_ggufs: &[PathBuf], family: &str) -> MmprojMatch {
+fn find_compatible_mmproj(scan: &mut GgufScan, dir_ggufs: &[PathBuf], family: &str) -> MmprojMatch {
     let Some(expected_proj) = expected_projector_type(family) else {
         return MmprojMatch {
             path: None,
@@ -1076,7 +1077,7 @@ fn find_compatible_mmproj(dir_ggufs: &[PathBuf], family: &str) -> MmprojMatch {
     let mut compatible: Vec<(u8, String, u64)> = Vec::new();
 
     for path in dir_ggufs {
-        match validate_mmproj_candidate(path, expected_proj) {
+        match scan.validate_mmproj_candidate(path, expected_proj) {
             MmprojCandidateCheck::Compatible {
                 size_bytes,
                 priority,
@@ -1143,6 +1144,7 @@ fn lookup_mmproj_override<'a>(
 }
 
 fn resolve_gguf_mmproj(
+    scan: &mut GgufScan,
     model_id: &str,
     primary_path: &Path,
     dir_ggufs: &[PathBuf],
@@ -1174,7 +1176,7 @@ fn resolve_gguf_mmproj(
             };
         }
         let override_path = expand_tilde(trimmed);
-        return match validate_mmproj_candidate(&override_path, expected_proj) {
+        return match scan.validate_mmproj_candidate(&override_path, expected_proj) {
             MmprojCandidateCheck::Compatible { size_bytes, .. } => {
                 let shared = !is_same_parent_dir(&override_path, primary_path);
                 MmprojMatch {
@@ -1206,7 +1208,7 @@ fn resolve_gguf_mmproj(
     }
 
     // 2. Prefer compatible local mmproj in the model's own directory.
-    let local = find_compatible_mmproj(dir_ggufs, family);
+    let local = find_compatible_mmproj(scan, dir_ggufs, family);
     if local.path.is_some() {
         return local;
     }
@@ -1303,7 +1305,12 @@ pub fn discover_models_with_roots_and_options(
 
     // Pass 1b: collect complete, verified GGUF vision projectors across all scanned roots/caches
     // indexed by exact `clip.vision.projector_type` (deterministic BF16 > F16 > Q8_0 > INT4 priority).
-    let shared_mmproj_pool = collect_shared_mmprojs(&raw_candidates, &all_model_roots);
+    let mut scan = GgufScan::default();
+    let shared_mmproj_pool = if options.shared_mmproj {
+        collect_shared_mmprojs(&mut scan, &raw_candidates, &all_model_roots)
+    } else {
+        HashMap::new()
+    };
 
     let mut by_weight_key: HashMap<String, (u8, ModelSpec)> = HashMap::new();
     let mut skipped: Vec<SkippedModel> = Vec::new();
@@ -1551,7 +1558,7 @@ pub fn discover_models_with_roots_and_options(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(&target_stem);
-            let header = match read_gguf_header(primary_path) {
+            let header = match scan.header(primary_path) {
                 Ok(h) => h,
                 Err(err) => {
                     skipped.push(SkippedModel {
@@ -1588,6 +1595,7 @@ pub fn discover_models_with_roots_and_options(
 
             let model_id = build_gguf_model_id(cand.owner.as_deref(), basename, &target_stem);
             let mmproj = resolve_gguf_mmproj(
+                &mut scan,
                 &model_id,
                 primary_path,
                 &dir_ggufs,
