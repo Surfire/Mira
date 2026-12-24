@@ -1107,7 +1107,12 @@ pub(crate) async fn api_upsert_voice_style(
     let mut filename = "clip.wav".to_string();
     let mut opts = StyleUploadOptions::default();
 
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => return json_error(&headers, err.status(), err.body_text()),
+        };
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "file" => {
@@ -1118,9 +1123,7 @@ pub(crate) async fn api_upsert_voice_style(
                 }
                 match field.bytes().await {
                     Ok(b) => audio_bytes = Some(b.to_vec()),
-                    Err(err) => {
-                        return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
-                    }
+                    Err(err) => return json_error(&headers, err.status(), err.body_text()),
                 }
             }
             "style_id" => {
@@ -1395,7 +1398,12 @@ async fn handle_transcription_multipart(
     let mut language = "Chinese".to_string();
     let mut response_format = "json".to_string();
 
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => return json_error(&headers, err.status(), err.body_text()),
+        };
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "file" => {
@@ -1404,9 +1412,7 @@ async fn handle_transcription_multipart(
                 }
                 match field.bytes().await {
                     Ok(b) => audio_bytes = Some(b.to_vec()),
-                    Err(err) => {
-                        return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
-                    }
+                    Err(err) => return json_error(&headers, err.status(), err.body_text()),
                 }
             }
             "language" => {

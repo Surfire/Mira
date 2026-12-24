@@ -15,14 +15,22 @@ export async function apiJson(url, opts = {}) {
     ...opts,
     headers: authHeaders(opts.headers || {}),
   });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    const err = new Error(data?.error?.message || data?.message || `HTTP ${resp.status}`);
-    err.status = resp.status;
-    err.data = data;
-    throw err;
-  }
-  return data;
+  if (!resp.ok) throw await responseError(resp);
+  return resp.json().catch(() => ({}));
+}
+
+export function apiError(data, status) {
+  const message = [data?.error?.message, data?.message, data?.error, data]
+    .find((value) => typeof value === "string" && value.trim());
+  const error = new Error(message || (status ? `HTTP ${status}` : t("status.failed")));
+  error.status = status;
+  error.data = data;
+  return error;
+}
+
+export async function responseError(resp) {
+  const text = await resp.text();
+  return apiError(safeParseJson(text) ?? text, resp.status);
 }
 
 export function safeUrl(raw, { allowExternal = false } = {}) {

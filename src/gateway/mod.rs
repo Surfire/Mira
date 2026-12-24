@@ -2448,7 +2448,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, build_router(state)).await;
+            // Exercise the real multipart handlers without allocating a 160 MiB upload.
+            let limited = Router::new()
+                .route("/asr", post(api_media::api_voice_transcribe))
+                .route("/style/{id}", post(api_media::api_upsert_voice_style))
+                .layer(DefaultBodyLimit::max(128))
+                .with_state(state.clone());
+            let _ = axum::serve(listener, build_router(state).merge(limited)).await;
         });
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -2480,6 +2486,24 @@ mod tests {
             StatusCode::PAYLOAD_TOO_LARGE,
             "media route must allow >16MB up to 160MB"
         );
+
+        for path in ["asr", "style/sample"] {
+            let body = format!(
+                "--clip\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\n\r\n{}\r\n--clip--\r\n",
+                "a".repeat(256)
+            );
+            let resp = client
+                .post(format!("{base}/{path}"))
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=clip")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            let err = resp.json::<serde_json::Value>().await.unwrap();
+            assert_eq!(err["error"]["code"], "payload_too_large");
+            assert_eq!(err["error"]["retryable"], false);
+        }
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
