@@ -277,6 +277,97 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "mira_model_import",
+            "description": "Import existing local model weights (GGUF file or MLX/Splash directory) in-place into Mira Model Center without copying files.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "description": "Existing local filesystem path to model directory or GGUF file" },
+                    "node": { "type": "string", "description": "Target compute node (default: mac_local)" },
+                    "name": { "type": "string", "description": "Optional display name" },
+                    "modality": { "type": "string", "description": "Optional modality hint (chat, image, video, music, voice)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_model_delete_plan",
+            "description": "Preview a safe two-phase model deletion plan (exact files to delete, shared files kept intact, exclusive reclaimable bytes, block reasons, and plan_token) without deleting anything.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string", "description": "Model ID or repo identifier" },
+                    "node": { "type": "string", "description": "Target compute node (default: mac_local)" },
+                    "delete_files": { "type": "boolean", "description": "Preview deleting exclusive weight files on disk (default: false)" },
+                    "permanent": { "type": "boolean", "description": "Preview permanent deletion instead of recoverable quarantine/trash (default: false)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_model_delete",
+            "description": "Execute a previously previewed model deletion. Requires an explicit plan_token from mira_model_delete_plan and confirm=true; never auto-executes destructive deletion without a prior plan.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "plan_token", "confirm"],
+                "properties": {
+                    "id": { "type": "string", "description": "Model ID or repo identifier" },
+                    "plan_token": { "type": "string", "description": "Exact plan_token returned by mira_model_delete_plan" },
+                    "confirm": { "type": "boolean", "description": "Must be explicitly true to confirm executing the planned deletion" },
+                    "node": { "type": "string", "description": "Target compute node (default: mac_local)" },
+                    "delete_files": { "type": "boolean", "description": "Must match the plan's delete_files setting (default: false)" },
+                    "permanent": { "type": "boolean", "description": "Must match the plan's permanent setting (default: false)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_model_download_preview",
+            "description": "Preview repository files, target directory, free disk space, license/gated status, custom-code warnings, and recommended default weight files before downloading a model.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["repo_or_url"],
+                "properties": {
+                    "repo_or_url": { "type": "string", "description": "HuggingFace/ModelScope owner/repo or direct URL" },
+                    "node": { "type": "string", "description": "Target compute node (default: mac_local)" },
+                    "revision": { "type": "string", "description": "Optional git branch or commit revision" },
+                    "source": { "type": "string", "description": "Optional source override: huggingface or modelscope" },
+                    "modality": { "type": "string", "description": "Optional modality hint (chat, image, video, music, voice)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_model_test",
+            "description": "Start a real end-to-end model evaluation suite (quick, scenario, or standard) against a target model on its node. Defaults allow_cloud_wake=false so cloud GPUs are never woken unexpectedly.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["model_id"],
+                "properties": {
+                    "model_id": { "type": "string", "description": "Target model ID to test" },
+                    "node": { "type": "string", "description": "Target compute node (default: mac_local)" },
+                    "suite": { "type": "string", "enum": ["quick", "scenario", "standard"], "description": "Evaluation suite (default: quick)" },
+                    "scenarios": { "type": "array", "items": { "type": "string" }, "description": "Optional scenario list when suite='scenario'" },
+                    "reasoning_effort": { "type": "string", "description": "Optional reasoning effort tier (none, low, medium, high, xhigh)" },
+                    "allow_cloud_wake": { "type": "boolean", "description": "Allow waking a sleeping cloud node (default: false)" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_eval_results",
+            "description": "Inspect model evaluation results: list recent runs and latest_by_model summaries, fetch full per-case metrics for a specific run_id, or run a side-by-side comparison across run_ids or model_ids.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string", "description": "Specific evaluation run ID to fetch full per-case results for" },
+                    "model_id": { "type": "string", "description": "Optional model ID filter when listing recent runs" },
+                    "limit": { "type": "integer", "description": "Maximum runs to return when listing (default: 20)" },
+                    "compare_run_ids": { "type": "array", "items": { "type": "string" }, "description": "Compare specific evaluation run IDs side-by-side" },
+                    "compare_model_ids": { "type": "array", "items": { "type": "string" }, "description": "Compare 2+ models side-by-side on a node" },
+                    "node": { "type": "string", "description": "Target node for compare_model_ids (default: mac_local)" },
+                    "suite": { "type": "string", "enum": ["quick", "standard"], "description": "Optional suite for compare_model_ids" }
+                }
+            }
+        }),
+        json!({
             "name": "mira_nodes",
             "description": "List configured Mira compute nodes or probe a specific node's hardware readiness.",
             "inputSchema": {
@@ -299,7 +390,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "system": { "type": "string", "description": "Optional system instruction" },
                     "image_path": { "type": "string", "description": "Optional local image path for vision input" },
                     "temperature": { "type": "number" },
-                    "max_tokens": { "type": "integer" }
+                    "max_tokens": { "type": "integer" },
+                    "reasoning_effort": { "type": "string", "description": "Optional reasoning effort tier (e.g. low, medium, high, xhigh; or none for Qwen)" }
                 }
             }
         }),
@@ -524,6 +616,12 @@ fn is_known_tool(name: &str) -> bool {
         name,
         "mira_status"
             | "mira_models"
+            | "mira_model_import"
+            | "mira_model_delete_plan"
+            | "mira_model_delete"
+            | "mira_model_download_preview"
+            | "mira_model_test"
+            | "mira_eval_results"
             | "mira_nodes"
             | "mira_chat"
             | "mira_enhance"
@@ -593,6 +691,149 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
             }
             Ok(data)
         }
+        "mira_model_import" => {
+            let path = req_str(args, "path")?;
+            let node = opt_str(args, "node").unwrap_or_else(|| "mac_local".to_string());
+            let body = json!({
+                "node": node,
+                "path": path,
+                "name": opt_str(args, "name"),
+                "modality": opt_str(args, "modality"),
+            });
+            client
+                .post_json("/api/catalog/import", Some(&body), Duration::from_secs(30))
+                .await
+        }
+        "mira_model_delete_plan" => {
+            let id = req_str(args, "id")?;
+            let node = opt_str(args, "node").unwrap_or_else(|| "mac_local".to_string());
+            let delete_files = opt_bool(args, "delete_files", false);
+            let permanent = opt_bool(args, "permanent", false);
+            let body = json!({
+                "node": node,
+                "id": id,
+                "delete_files": delete_files,
+                "permanent": permanent,
+            });
+            client
+                .post_json(
+                    "/api/catalog/delete-plan",
+                    Some(&body),
+                    Duration::from_secs(30),
+                )
+                .await
+        }
+        "mira_model_delete" => {
+            let id = req_str(args, "id")?;
+            let plan_token = req_str(args, "plan_token")?;
+            if args.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+                return Err(CliError::Usage(
+                    "mira_model_delete requires confirm=true and a valid plan_token from mira_model_delete_plan"
+                        .to_string(),
+                )
+                .into());
+            }
+            let node = opt_str(args, "node").unwrap_or_else(|| "mac_local".to_string());
+            let delete_files = opt_bool(args, "delete_files", false);
+            let permanent = opt_bool(args, "permanent", false);
+            let body = json!({
+                "plan_token": plan_token,
+                "node": node,
+                "id": id,
+                "delete_files": delete_files,
+                "permanent": permanent,
+                "confirm": true,
+            });
+            client
+                .post_json(
+                    "/api/catalog/delete-execute",
+                    Some(&body),
+                    Duration::from_secs(60),
+                )
+                .await
+        }
+        "mira_model_download_preview" => {
+            let repo_or_url = req_str(args, "repo_or_url")?;
+            let node = opt_str(args, "node").unwrap_or_else(|| "mac_local".to_string());
+            let body = json!({
+                "repo_or_url": repo_or_url,
+                "node": node,
+                "revision": opt_str(args, "revision"),
+                "source": opt_str(args, "source"),
+                "modality": opt_str(args, "modality"),
+            });
+            client
+                .post_json(
+                    "/api/catalog/download-preview",
+                    Some(&body),
+                    Duration::from_secs(45),
+                )
+                .await
+        }
+        "mira_model_test" => {
+            let model_id = req_str(args, "model_id")?;
+            let node = opt_str(args, "node").unwrap_or_else(|| "mac_local".to_string());
+            let suite = opt_str(args, "suite").unwrap_or_else(|| "quick".to_string());
+            let scenarios = opt_str_list(args, "scenarios");
+            let scenarios_val = if scenarios.is_empty() {
+                Value::Null
+            } else {
+                json!(scenarios)
+            };
+            let body = json!({
+                "node": node,
+                "model_id": model_id,
+                "suite": suite,
+                "scenarios": scenarios_val,
+                "reasoning_effort": opt_str(args, "reasoning_effort"),
+                "allow_cloud_wake": opt_bool(args, "allow_cloud_wake", false),
+            });
+            client
+                .post_json("/api/eval/run", Some(&body), Duration::from_secs(60))
+                .await
+        }
+        "mira_eval_results" => {
+            if let Some(run_id) = opt_str(args, "run_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                return client
+                    .get_json(&format!("/api/eval/runs/{run_id}"), Duration::from_secs(20))
+                    .await;
+            }
+            let compare_run_ids = opt_str_list(args, "compare_run_ids");
+            let compare_model_ids = opt_str_list(args, "compare_model_ids");
+            if !compare_run_ids.is_empty() || !compare_model_ids.is_empty() {
+                let mut body = serde_json::Map::new();
+                if !compare_run_ids.is_empty() {
+                    body.insert("run_ids".to_string(), json!(compare_run_ids));
+                }
+                if !compare_model_ids.is_empty() {
+                    body.insert("model_ids".to_string(), json!(compare_model_ids));
+                    body.insert(
+                        "node".to_string(),
+                        json!(opt_str(args, "node").unwrap_or_else(|| "mac_local".to_string())),
+                    );
+                    if let Some(suite) = opt_str(args, "suite") {
+                        body.insert("suite".to_string(), json!(suite));
+                    }
+                }
+                let payload = Value::Object(body);
+                return client
+                    .post_json("/api/eval/compare", Some(&payload), Duration::from_secs(60))
+                    .await;
+            }
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20);
+            let mut path = format!("/api/eval/runs?limit={limit}");
+            if let Some(mid) = opt_str(args, "model_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                let encoded = mid.replace(' ', "%20").replace('/', "%2F");
+                path.push_str(&format!("&model_id={encoded}"));
+            }
+            client.get_json(&path, Duration::from_secs(20)).await
+        }
         "mira_nodes" => {
             let action = opt_str(args, "action").unwrap_or_else(|| "list".to_string());
             match action.as_str() {
@@ -626,6 +867,7 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                 .get("max_tokens")
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u32);
+            let reasoning_effort = opt_str(args, "reasoning_effort");
             execute_chat(
                 client,
                 prompt,
@@ -634,6 +876,7 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                 image,
                 temperature,
                 max_tokens,
+                reasoning_effort,
             )
             .await
         }
@@ -1306,14 +1549,20 @@ mod tests {
         assert_eq!(responses[1]["id"], 2);
         assert_eq!(responses[1]["result"], json!({}));
 
-        // 3. tools/list has all 14 tools
+        // 3. tools/list has all 20 tools
         assert_eq!(responses[2]["id"], 3);
         let tools = responses[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 20);
         let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
             "mira_status",
             "mira_models",
+            "mira_model_import",
+            "mira_model_delete_plan",
+            "mira_model_delete",
+            "mira_model_download_preview",
+            "mira_model_test",
+            "mira_eval_results",
             "mira_nodes",
             "mira_chat",
             "mira_enhance",
@@ -1949,6 +2198,404 @@ mod tests {
         assert_eq!(sent[0]["repetition_penalty"], 1.15);
         assert_eq!(sent[1]["voice"], "Vivian");
         assert_eq!(sent[1]["instruct"], "热情明快的播客语气");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_model_import_and_two_phase_delete_enforce_plan_token_and_confirm() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let execute_calls = Arc::new(AtomicUsize::new(0));
+        let execute_calls_srv = Arc::clone(&execute_calls);
+
+        let app = Router::new()
+            .route(
+                "/api/catalog/import",
+                post(|Json(body): Json<Value>| async move {
+                    Json(json!({
+                        "ok": true,
+                        "model": {
+                            "id": body["name"].as_str().unwrap_or("imported-model"),
+                            "node": body["node"],
+                            "path": body["path"]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/catalog/delete-plan",
+                post(|Json(body): Json<Value>| async move {
+                    Json(json!({
+                        "ok": true,
+                        "plan_token": "plan-xyz-999",
+                        "node": body["node"],
+                        "id": body["id"],
+                        "blocked": false,
+                        "block_reasons": [],
+                        "files_to_delete": ["/models/test.gguf"],
+                        "shared_kept_files": ["/models/shared-mmproj.gguf"],
+                        "logical_size_bytes": 2_000_000_000u64,
+                        "reclaimable_bytes": 1_500_000_000u64,
+                        "recoverable": !body["permanent"].as_bool().unwrap_or(false),
+                        "warning": ""
+                    }))
+                }),
+            )
+            .route(
+                "/api/catalog/delete-execute",
+                post(move |Json(body): Json<Value>| {
+                    let calls = Arc::clone(&execute_calls_srv);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(body["plan_token"], "plan-xyz-999");
+                        assert_eq!(body["confirm"], true);
+                        Json(json!({
+                            "ok": true,
+                            "deleted_files": ["/models/test.gguf"],
+                            "reclaimed_bytes": 1_500_000_000u64,
+                            "removed_custom": true,
+                            "remaining_refs": []
+                        }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = DaemonClient::new(
+            format!("http://{addr}"),
+            "test-key".into(),
+            MiraConfig::default(),
+        )
+        .unwrap();
+
+        // 1. Import works
+        let imp = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_model_import",
+                    "arguments": {
+                        "path": "/tmp/models/demo.gguf",
+                        "node": "mac_local",
+                        "name": "demo-gguf",
+                        "modality": "chat"
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(imp["result"]["isError"], false);
+        assert!(
+            imp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("demo-gguf")
+        );
+
+        // 2. Delete plan returns plan_token
+        let plan = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_model_delete_plan",
+                    "arguments": {
+                        "id": "demo-gguf",
+                        "delete_files": true
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan["result"]["isError"], false);
+        assert!(
+            plan["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("plan-xyz-999")
+        );
+
+        // 3. Delete without confirm=true MUST fail and NEVER hit /api/catalog/delete-execute
+        let rejected_confirm = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_model_delete",
+                    "arguments": {
+                        "id": "demo-gguf",
+                        "plan_token": "plan-xyz-999",
+                        "confirm": false,
+                        "delete_files": true
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rejected_confirm["result"]["isError"], true);
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 0);
+
+        // 4. Delete without plan_token MUST fail and NEVER hit /api/catalog/delete-execute
+        let rejected_token = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_model_delete",
+                    "arguments": {
+                        "id": "demo-gguf",
+                        "confirm": true,
+                        "delete_files": true
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rejected_token["result"]["isError"], true);
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 0);
+
+        // 5. Delete with valid plan_token + confirm=true succeeds
+        let ok = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_model_delete",
+                    "arguments": {
+                        "id": "demo-gguf",
+                        "plan_token": "plan-xyz-999",
+                        "confirm": true,
+                        "delete_files": true
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok["result"]["isError"], false);
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_download_preview_model_test_and_eval_results_work() {
+        use axum::{
+            Json, Router,
+            extract::Path as AxumPath,
+            routing::{get, post},
+        };
+
+        let app = Router::new()
+            .route(
+                "/api/catalog/download-preview",
+                post(|Json(body): Json<Value>| async move {
+                    Json(json!({
+                        "ok": true,
+                        "repo_or_url": body["repo_or_url"],
+                        "node": body["node"],
+                        "target_dir": "/tmp/models/owner/repo",
+                        "files": [{ "rfilename": "model-Q4_K.gguf", "selected_default": true }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/eval/run",
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(body["allow_cloud_wake"], false);
+                    Json(json!({
+                        "ok": true,
+                        "run_id": "run-42",
+                        "job_id": "job-42",
+                        "model_id": body["model_id"],
+                        "suite": body["suite"]
+                    }))
+                }),
+            )
+            .route(
+                "/api/eval/runs",
+                get(|| async {
+                    Json(json!({
+                        "ok": true,
+                        "runs": [{ "id": "run-42", "model_id": "demo-model", "passed_cases": 9, "total_cases": 9 }],
+                        "latest_by_model": {
+                            "demo-model": { "id": "run-42", "passed_cases": 9, "total_cases": 9 }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/eval/runs/{id}",
+                get(|AxumPath(id): AxumPath<String>| async move {
+                    Json(json!({
+                        "ok": true,
+                        "id": id,
+                        "cases": [{ "name": "json_schema", "passed": true, "ttft_ms": 48.0, "decode_tok_per_sec": 180.0 }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/eval/compare",
+                post(|Json(body): Json<Value>| async move {
+                    Json(json!({
+                        "ok": true,
+                        "compared": body["model_ids"]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = DaemonClient::new(
+            format!("http://{addr}"),
+            "test-key".into(),
+            MiraConfig::default(),
+        )
+        .unwrap();
+
+        // 1. mira_model_download_preview
+        let prev = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_model_download_preview",
+                    "arguments": { "repo_or_url": "owner/repo", "node": "mac_local" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(prev["result"]["isError"], false);
+        assert!(
+            prev["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("model-Q4_K.gguf")
+        );
+
+        // 2. mira_model_test
+        let tst = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_model_test",
+                    "arguments": { "model_id": "demo-model", "suite": "quick" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tst["result"]["isError"], false);
+        assert!(
+            tst["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("run-42")
+        );
+
+        // 3. mira_eval_results (list)
+        let list_res = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_eval_results",
+                    "arguments": { "model_id": "demo-model" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(list_res["result"]["isError"], false);
+        assert!(
+            list_res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("latest_by_model")
+        );
+
+        // 4. mira_eval_results (run_id)
+        let run_res = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_eval_results",
+                    "arguments": { "run_id": "run-42" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(run_res["result"]["isError"], false);
+        assert!(
+            run_res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("json_schema")
+        );
+
+        // 5. mira_eval_results (compare)
+        let cmp_res = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 105,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_eval_results",
+                    "arguments": { "compare_model_ids": ["m1", "m2"], "suite": "quick" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cmp_res["result"]["isError"], false);
+        assert!(
+            cmp_res["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("compared")
+        );
 
         server.abort();
     }
