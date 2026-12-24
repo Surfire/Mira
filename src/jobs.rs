@@ -850,6 +850,11 @@ impl Drop for JobTaskGuard {
         if self.disarmed {
             return;
         }
+        // Runtime teardown drops unfinished evaluations after the final ledger flush.
+        // Keep their durable active rows for restart recovery, while preserving real panics.
+        if self.modality == "eval" && self.ledger.is_shutting_down() && !std::thread::panicking() {
+            return;
+        }
         let err_msg = "job task terminated unexpectedly (panic or abort)".to_string();
         if self.jobs.finish_job_with_cleanup(
             &self.job_id,

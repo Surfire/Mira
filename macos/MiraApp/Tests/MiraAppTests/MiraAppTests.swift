@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Network
 import SwiftUI
 import Testing
 import WebKit
@@ -931,6 +932,95 @@ struct StudioWindowControllerTests {
         #expect(manager.isStudioURLReady)
 
         manager.shutdownForTermination()
+    }
+
+    @Test("WebKit retries an offline opening on gateway recovery and leaves a live document intact",
+          arguments: [false, true])
+    @MainActor
+    func studioRecoversOnGatewayReturn(hidden: Bool) async throws {
+        func waitFor(_ condition: () -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !condition(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try #require(condition(), sourceLocation: sourceLocation)
+        }
+
+        // Fail real provisional navigations, then serve a page that records native actions.
+        let parameters = NWParameters.tcp
+        parameters.requiredInterfaceType = .loopback
+        let listener = try NWListener(using: parameters)
+        defer { listener.cancel() }
+        @MainActor final class Page {
+            var serving = false
+            var rejected = 0
+
+            func respond(to connection: NWConnection) {
+                guard serving else {
+                    rejected += 1
+                    connection.cancel()
+                    return
+                }
+                connection.start(queue: .main)
+                connection.receive(minimumIncompleteLength: "GET /bridge.js ".utf8.count, maximumLength: 8192) { data, _, _, _ in
+                    let module = data?.starts(with: "GET /bridge.js ".utf8) == true
+                    let mime = module ? "text/javascript" : "text/html"
+                    let body = module ? """
+                    window.actions = [];
+                    window.__miraOpenJob = id => actions.push(id);
+                    window.__miraReceiveDrop = (kind, data, name) => actions.push(name);
+                    window.addEventListener('load', () => document.title = 'ready');
+                    """ : #"<textarea></textarea><script type="module">import "/bridge.js"</script>"#
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: \(mime)\r\nConnection: close\r\n\r\n" + body
+                    connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                }
+            }
+        }
+        let page = Page()
+        listener.newConnectionHandler = { connection in
+            Task { @MainActor in page.respond(to: connection) }
+        }
+        listener.start(queue: .main)
+        try await waitFor { (listener.port?.rawValue ?? 0) > 0 }
+        let port = try #require(listener.port)
+        let store = MiraStore(config: MiraConfig(host: "127.0.0.1", port: Int(port.rawValue)))
+        let manager = AppWindowManager(store: store)
+        defer { manager.shutdownForTermination() }
+        manager.openStudio(jobId: "job-42")
+        let view = try #require(manager.studioWebViewForTesting)
+        let image = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: image)
+        defer { try? FileManager.default.removeItem(at: image) }
+        manager.handleDroppedFileURLs([image])
+        try await waitFor { manager.pendingDrop != nil && !view.isLoading && view.url?.absoluteString == "about:blank" }
+        #expect(manager.pendingJobId == "job-42")
+        #expect(!manager.isStudioURLReady)
+
+        if hidden { manager.closeStudioWindow() }
+        page.serving = true
+        store.applyTelemetrySnapshot(sampleTelemetry())
+        if hidden {
+            #expect(!view.isLoading && manager.hasScheduledTeardown)
+            #expect(manager.pendingJobId == "job-42")
+            manager.openStudio()
+        }
+        try await waitFor { manager.isStudioURLReady && view.title == "ready" }
+        let actions = try await view.evaluateJavaScript("window.actions") as? [String]
+        #expect(actions == ["job-42", image.lastPathComponent])
+        #expect(manager.pendingJobId == nil && manager.pendingDrops.isEmpty)
+
+        _ = try await view.evaluateJavaScript("document.querySelector('textarea').value = 'draft'")
+        store.gatewayOnline = false
+        page.serving = false
+        let rejected = page.rejected
+        manager.reloadStudio()
+        try await waitFor { page.rejected > rejected && !view.isLoading }
+        #expect(manager.isStudioURLReady)
+        page.serving = true
+        store.applyTelemetrySnapshot(sampleTelemetry())
+        #expect(!view.isLoading)
+        let draft = try await view.evaluateJavaScript("document.querySelector('textarea').value") as? String
+        #expect(draft == "draft")
     }
 
     @Test("Grace timer cancels on warm reopen and destroys Studio WebView after expiry when idle")

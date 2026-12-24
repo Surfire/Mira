@@ -44,7 +44,13 @@ public final class MiraStore {
     public static let jobNotificationsDefaultsKey = "io.mira.studio.jobNotificationsEnabled"
 
     public var config: MiraConfig
-    public var gatewayOnline: Bool = false
+    public var gatewayOnline: Bool = false {
+        didSet {
+            if gatewayOnline && !oldValue {
+                onGatewayBecameOnline?()
+            }
+        }
+    }
     public var hasCompletedInitialProbe: Bool = false
     public var sseConnected: Bool = false
     public var telemetry: TelemetrySnapshot?
@@ -97,6 +103,7 @@ public final class MiraStore {
         }
     }
 
+    @ObservationIgnored var onGatewayBecameOnline: (() -> Void)?
     @ObservationIgnored public var onGlobalHotkeyPreferenceChanged: ((Bool) -> Void)?
     @ObservationIgnored public var onLocaleChanged: ((MiraLocale) -> Void)?
     @ObservationIgnored public var onJobCompleted: ((CompletedJobEvent) -> Void)?

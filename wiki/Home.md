@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/Surfire/Mira/main/docs/brand/mira-logo.svg" width="64" height="64" alt="Mira Logo">
 </p>
 
-<h1 align="center">Mira Wiki (v0.3.1)</h1>
+<h1 align="center">Mira Wiki (v0.3.2)</h1>
 
 <p align="center">
   <strong>简体中文使用文档</strong> · <strong>English Documentation</strong><br>
@@ -22,7 +22,7 @@
 
 ## 🇨🇳 简体中文文档导航
 
-**Mira v0.3.1** 改进工作台的错误提示，补充密钥轮换和重启后性能对比指南。
+**Mira v0.3.2** 在网关重启后自动恢复已打开的本机 Studio 实时连接，保留当前视图和草稿，无需手动重载页面。
 
 | 主题分类 | 文档页面 | 你将了解 |
 | :--- | :--- | :--- |
@@ -38,7 +38,7 @@
 
 ## 🇺🇸 English Documentation
 
-**Mira v0.3.1** improves Studio error recovery and explains key rotation and performance checks after restarts.
+**Mira v0.3.2** reconnects open local Studio pages automatically after a gateway restart, keeping the current view and draft in place.
 
 | Category | Guide | What You Will Learn |
 | :--- | :--- | :--- |

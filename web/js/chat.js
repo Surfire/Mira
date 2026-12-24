@@ -1,30 +1,68 @@
 import { state, $, escapeHtml, escapeAttr, hooks } from "./state.js";
 import { t } from "./i18n.js";
-import { authHeaders, apiError, responseError, normalizeApiError } from "./api.js";
 import { recoveryHint } from "./errors.js";
+import { apiJson, authHeaders, apiError, responseError, normalizeApiError } from "./api.js";
 import { renderMarkdown, createMarkdownStreamRenderer } from "./markdown.js";
-import { showToast } from "./modal.js";
+import { showToast, confirmDialog } from "./modal.js";
 
-const SESSIONS_KEY = "mira.chatSessions.v2";
-const MAX_SESSIONS = 16;
-const MAX_PERSISTED_MSGS = 60;
+const LEGACY_SESSIONS_KEY = "mira.chatSessions.v2";
+const ACTIVE_SESSION_KEY = "mira.activeChatSessionId";
+const MODEL_PREF_KEY = "mira.chatModelA";
+const RAIL_COLLAPSED_KEY = "mira.chatRailCollapsed";
+
 const MAX_CONTEXT_MESSAGES = 48;
 const MAX_HISTORY_IMAGES = 2;
-const MAX_STORAGE_CHARS = 1_800_000;
 const MAX_THUMB_CHARS = 160_000;
 
 let activeControllers = [];
 let autoScrollLocked = false;
-let isSyncingModelSelect = false;
 let pendingComposerFocusOnReturn = false;
+let modelPickerTarget = "A"; // "A" | "B"
+let searchQuery = "";
+let draftSession = null; // Unpersisted empty session until user sends a message
+let loadingSessions = false;
+let sessionListError = false;
+let openingSession = null;
+let editingSessionId = null;
 
 export function hasActiveStream() {
   return activeControllers.length > 0;
 }
 
-function hasAvailableChatModel(selA = $("chat-model-a")) {
-  if (!selA || !selA.options) return false;
-  return Array.from(selA.options).some((opt) => Boolean(String(opt.value || "").trim()) && !opt.dataset?.emptyPlaceholder);
+// The Mac app may discard a hidden WebView when this returns false.
+export function hasPendingChatWork() {
+  return hasActiveStream() || Boolean(draftSession?._saving) ||
+    state.chatSessions.some((session) => session._saving || session._saveError);
+}
+
+function makeSessionId() {
+  return `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function getSelectedModelMeta(modelId) {
+  if (!modelId) return null;
+  return state.models.find((m) => m.model_id === modelId) || null;
+}
+
+function getChatEntry(modelId) {
+  if (!modelId) return null;
+  return state.chatModelEntries.find((e) => e.id === modelId) || null;
+}
+
+function hasAvailableChatModel() {
+  return Array.isArray(state.chatModelEntries) && state.chatModelEntries.length > 0;
+}
+
+// Discovery may report Colab before local models. Never infer consent to send history off-device.
+function defaultLocalChatModel(exclude = "") {
+  const local = state.chatModelEntries.filter((e) => e.group === "local" && !e.id.startsWith("colab/") && e.id !== exclude);
+  return (local.find((e) => e.isDefault) || local.find((e) => e.state === "ready") || local[0])?.id || "";
+}
+
+function shortModelName(modelId) {
+  const entry = getChatEntry(modelId);
+  if (entry?.label) return entry.label;
+  return String(modelId || "").split("/").pop();
 }
 
 export function validateChatPreflight({
@@ -38,21 +76,26 @@ export function validateChatPreflight({
     return { ok: false, reason: "empty_input", message: "" };
   }
 
-  const selA = $("chat-model-a");
-  const selB = $("chat-model-b");
   const resolvedA =
-    modelA !== undefined ? String(modelA || "").trim() : String(selA?.value || "").trim();
+    modelA !== undefined ? String(modelA || "").trim() : String(state.chatModelA || "").trim();
   const resolvedB =
-    modelB !== undefined ? String(modelB || "").trim() : String(selB?.value || "").trim();
+    modelB !== undefined
+      ? String(modelB || "").trim()
+      : state.chatCompareMode
+        ? String(state.chatModelB || "").trim()
+        : "";
 
-  if (!resolvedA) {
+  if (!resolvedA || (modelA === undefined && !getChatEntry(resolvedA))) {
     return {
       ok: false,
       reason: "no_model",
-      message: t("chat.no_model", "请先选择一个对话模型"),
+      message: resolvedA ? t("chat.model_unavailable", { model: resolvedA }) : t("chat.no_model"),
     };
   }
 
+  if (modelB === undefined && state.chatCompareMode && !resolvedB) {
+    return { ok: false, reason: "invalid_compare_model", message: t("chat.pick_compare_model") };
+  }
   if (resolvedB) {
     if (resolvedB === resolvedA) {
       return {
@@ -61,15 +104,12 @@ export function validateChatPreflight({
         message: t("chat.compare_same_model", "对比模型不能与主模型相同，请选择不同的模型或切回单模型"),
       };
     }
-    if (modelB === undefined && selB?.options) {
-      const hasOptionB = Array.from(selB.options).some((opt) => String(opt.value || "").trim() === resolvedB);
-      if (!hasOptionB) {
-        return {
-          ok: false,
-          reason: "invalid_compare_model",
-          message: t("chat.no_model", "请先选择一个对话模型"),
-        };
-      }
+    if (modelB === undefined && !getChatEntry(resolvedB)) {
+      return {
+        ok: false,
+        reason: "invalid_compare_model",
+        message: t("chat.model_unavailable", { model: resolvedB }),
+      };
     }
   }
 
@@ -83,129 +123,928 @@ export function validateChatPreflight({
 
 function handlePreflightFailure(check) {
   if (!check || check.ok || check.reason === "empty_input") return;
-  if (check.reason === "no_model") {
-    syncChatModelReadiness();
-    return;
-  }
-  if (check.message) {
-    showToast({ message: check.message, type: "error" });
-  }
+  if (check.reason === "no_model") return syncChatModelReadiness();
+  if (check.message) showToast({ message: check.message, type: "error" });
 }
 
-function getSelectedModelMeta(modelId) {
-  if (!modelId) return null;
-  return state.models.find((m) => m.model_id === modelId) || null;
-}
+/* --- Reasoning Effort (Adaptive per Model) --- */
 
-export function syncChatReasoningOptions() {
-  const select = $("chat-reasoning");
-  if (!select) return;
-  const activeModelId = String($("chat-model-a")?.value || "").trim();
-  const meta = getSelectedModelMeta(activeModelId);
+function getReasoningSpec(modelId = state.chatModelA) {
+  const meta = getSelectedModelMeta(modelId);
   const supported =
     Array.isArray(meta?.reasoning_efforts) && meta.reasoning_efforts.length > 0
       ? meta.reasoning_efforts
       : ["none", "low", "medium", "high"];
   const defaultEffort = meta?.default_reasoning_effort || supported[0] || "none";
   const supportsNone = supported.includes("none");
-  const prevValue = select.value;
+  return { supported, defaultEffort, supportsNone };
+}
 
-  const labelFor = (effort) => {
-    switch (effort) {
-      case "none":
-        return t("chat.reasoning_none", "快速直出");
-      case "low":
-        return supportsNone
-          ? t("chat.reasoning_low", "轻度思考")
-          : t("chat.reasoning_low_fast", "快速 · 低思考");
-      case "medium":
-        return t("chat.reasoning_medium", "中度思考");
-      case "high":
-        return t("chat.reasoning_high", "深度思考");
-      case "xhigh":
-        return t("chat.reasoning_xhigh", "极深思考");
-      default:
-        return effort;
-    }
-  };
+function reasoningLabel(effort, supportsNone) {
+  switch (effort) {
+    case "none":
+      return t("chat.reasoning_none", "快速直出");
+    case "low":
+      return supportsNone
+        ? t("chat.reasoning_low", "轻度思考")
+        : t("chat.reasoning_low_fast", "低思考 · 快速");
+    case "medium":
+      return t("chat.reasoning_medium", "中度思考");
+    case "high":
+      return t("chat.reasoning_high", "深度思考");
+    case "xhigh":
+      return t("chat.reasoning_xhigh", "极深思考");
+    default:
+      return effort;
+  }
+}
 
-  const choices = supported.map((effort) => [effort, labelFor(effort)]);
-  const nextSignature = JSON.stringify(choices);
-  if (select.dataset.effortSig !== nextSignature) {
-    select.innerHTML = "";
-    for (const [effort, label] of choices) {
-      const opt = document.createElement("option");
-      opt.value = effort;
-      opt.textContent = label;
-      select.appendChild(opt);
-    }
-    select.dataset.effortSig = nextSignature;
+function reasoningDesc(effort, supportsNone) {
+  switch (effort) {
+    case "none":
+      return t("chat.reasoning_desc_none", "不启用思考链，响应最快");
+    case "low":
+      return supportsNone
+        ? t("chat.reasoning_desc_low", "简短推理，兼顾速度与质量")
+        : t("chat.reasoning_desc_low_fast", "默认快速档（保留轻度思考）");
+    case "medium":
+      return t("chat.reasoning_desc_medium", "均衡推理，适合日常复杂任务");
+    case "high":
+      return t("chat.reasoning_desc_high", "深度推理，适合编程与数学");
+    case "xhigh":
+      return t("chat.reasoning_desc_xhigh", "极限思考预算，复杂难题专用");
+    default:
+      return "";
+  }
+}
+
+export function syncChatReasoningOptions() {
+  const { supported, defaultEffort, supportsNone } = getReasoningSpec(state.chatModelA);
+  if (!state.chatReasoning || !supported.includes(state.chatReasoning)) {
+    state.chatReasoning = defaultEffort;
+  }
+  const labelEl = $("chat-reasoning-label");
+  if (labelEl) {
+    labelEl.textContent = reasoningLabel(state.chatReasoning, supportsNone);
+  }
+  const pop = $("chat-reasoning-popover");
+  if (pop && !pop.classList.contains("hidden")) {
+    renderReasoningPopover();
+  }
+}
+
+function renderReasoningPopover() {
+  const pop = $("chat-reasoning-popover");
+  if (!pop) return;
+  const { supported, supportsNone } = getReasoningSpec(state.chatModelA);
+  pop.innerHTML = supported
+    .map((effort) => {
+      const active = state.chatReasoning === effort;
+      return `<button type="button" class="chat-popover-item${active ? " is-selected" : ""}" role="option" aria-selected="${active ? "true" : "false"}" data-pick-reasoning="${escapeAttr(effort)}">
+        <span class="chat-reasoning-opt-copy">
+          <span>${escapeHtml(reasoningLabel(effort, supportsNone))}</span>
+          <span class="chat-reasoning-opt-desc">${escapeHtml(reasoningDesc(effort, supportsNone))}</span>
+        </span>
+        ${active ? `<span class="chat-popover-check" aria-hidden="true">✓</span>` : ""}
+      </button>`;
+    })
+    .join("");
+}
+
+/* --- Inline Model Switcher & Compare Mode --- */
+
+function syncModelButtonsUi() {
+  const entries = state.chatModelEntries || [];
+  const hasModels = entries.length > 0;
+  const btnA = $("btn-chat-model-a");
+  const dotA = $("chat-model-a-dot");
+  const labelA = $("chat-model-a-label");
+  const entryA = getChatEntry(state.chatModelA);
+
+  if (btnA) {
+    if (hasModels && entryA) delete btnA.dataset.empty;
+    else btnA.dataset.empty = "true";
+  }
+  if (dotA) {
+    dotA.className = "c-model-dot";
+    if (entryA?.state === "ready") dotA.classList.add("is-ready");
+    else if (entryA?.state === "loading") dotA.classList.add("is-loading");
+  }
+  if (labelA) {
+    labelA.textContent = entryA?.label || state.chatModelA ||
+      (hasModels ? t("chat.choose_model") : t("chat.no_models_option"));
   }
 
-  if (prevValue && supported.includes(prevValue)) {
-    select.value = prevValue;
-  } else {
-    select.value = defaultEffort;
+  const cmpPill = $("chat-compare-pill");
+  const cmpToggle = $("btn-chat-compare-toggle");
+  const labelB = $("chat-model-b-label");
+  const showCompare = Boolean(state.chatCompareMode && hasModels);
+
+  if (cmpPill) cmpPill.classList.toggle("hidden", !showCompare);
+  if (cmpToggle) {
+    cmpToggle.classList.toggle("is-active", showCompare);
+    cmpToggle.setAttribute("aria-pressed", showCompare ? "true" : "false");
+  }
+  if (labelB) {
+    const entryB = getChatEntry(state.chatModelB);
+    labelB.textContent = entryB?.label || state.chatModelB || t("chat.pick_compare_model");
   }
 }
 
 export function syncChatModelReadiness() {
-  if (isSyncingModelSelect) return;
+  syncModelButtonsUi();
   syncChatReasoningOptions();
-  const selA = $("chat-model-a");
-  const notice = $("chat-empty-model-notice");
-  if (!selA) return;
-
-  isSyncingModelSelect = true;
-  try {
-    const hasModels = hasAvailableChatModel(selA);
-    const placeholderText = t("chat.no_models_option", "暂无可用对话模型");
-    if (!hasModels) {
-      const existing = selA.querySelector("option[data-empty-placeholder='1']");
-      if (!existing || selA.options.length !== 1) {
-        selA.innerHTML = "";
-        const opt = document.createElement("option");
-        opt.value = "";
-        opt.disabled = true;
-        opt.selected = true;
-        opt.dataset.emptyPlaceholder = "1";
-        opt.textContent = placeholderText;
-        selA.appendChild(opt);
-      } else if (existing.textContent !== placeholderText) {
-        existing.textContent = placeholderText;
-      }
-      selA.value = "";
-      selA.dataset.empty = "true";
-    } else {
-      selA.querySelectorAll("option[data-empty-placeholder='1']").forEach((opt) => opt.remove());
-      delete selA.dataset.empty;
-    }
-
-    const modelSelected = Boolean(selA.value);
-    notice?.classList.toggle("hidden", modelSelected);
-    const reasoning = $("chat-reasoning");
-    if (reasoning) reasoning.disabled = !modelSelected;
-    setStreamingUi(hasActiveStream());
-  } finally {
-    isSyncingModelSelect = false;
+  const check = validateChatPreflight();
+  $("chat-empty-model-notice")?.classList.toggle("hidden", check.ok);
+  if (!check.ok) {
+    $("chat-empty-model-notice-text").textContent =
+      state.chatModelA || hasAvailableChatModel() ? check.message : t("chat.no_model_notice");
   }
+  $("btn-chat-reasoning").disabled = check.reason === "no_model";
+  setStreamingUi(hasActiveStream(), check.ok);
+  syncWelcomeText();
+}
 
-  const feed = $("chat-feed");
-  if (feed?.querySelector(".empty-canvas") && !hasActiveStream()) {
-    renderEmptyFeed();
+export function syncChatModels() {
+  if (!state.chatModelA) state.chatModelA = defaultLocalChatModel(state.chatModelB);
+  syncChatModelReadiness();
+  const pop = $("chat-model-popover");
+  if (pop && !pop.classList.contains("hidden")) {
+    renderModelPopover(modelPickerTarget);
   }
 }
 
+export function selectChatModel(preferredId, fallbackId = "") {
+  const entries = state.chatModelEntries || [];
+  let chosen = "";
+  if (preferredId && entries.some((e) => e.id === preferredId)) chosen = preferredId;
+  else if (fallbackId && entries.some((e) => e.id === fallbackId)) chosen = fallbackId;
+  if (!chosen) return;
+
+  state.chatModelA = chosen;
+  localStorage.setItem(MODEL_PREF_KEY, chosen);
+  if (state.chatModelB === chosen) {
+    state.chatModelB = defaultLocalChatModel(chosen);
+  }
+  syncChatModelReadiness();
+}
+
+function renderModelPopover(target = "A") {
+  const pop = $("chat-model-popover");
+  if (!pop) return;
+  const entries = state.chatModelEntries || [];
+  const selectedId = target === "B" ? state.chatModelB : state.chatModelA;
+  const disabledId = target === "B" ? state.chatModelA : "";
+
+  const groups = [
+    { key: "local", title: t("chat.model_group_local", "本机 Mac") },
+    { key: "colab", title: t("chat.model_group_colab", "Colab 云端") },
+    { key: "custom", title: t("chat.model_group_custom", "自定义") },
+  ];
+
+  let html = "";
+  for (const g of groups) {
+    const list = entries.filter((e) => e.group === g.key);
+    if (!list.length) continue;
+    html += `<div class="chat-popover-group">${escapeHtml(g.title)}</div>`;
+    for (const entry of list) {
+      const isSelected = entry.id === selectedId;
+      const isDisabled = Boolean(disabledId && entry.id === disabledId);
+      const dotCls =
+        entry.state === "ready" ? "is-ready" : entry.state === "loading" ? "is-loading" : "";
+      const tags = [];
+      if (entry.state === "ready") {
+        tags.push(`<span class="chat-cap-tag is-ready">${escapeHtml(t("chat.model_state_loaded", "已加载"))}</span>`);
+      } else if (entry.state === "loading") {
+        tags.push(`<span class="chat-cap-tag">${escapeHtml(t("chat.model_state_loading", "加载中"))}</span>`);
+      } else {
+        tags.push(`<span class="chat-cap-tag">${escapeHtml(t("chat.model_state_cold", "按需加载"))}</span>`);
+      }
+      if (entry.quant) tags.push(`<span class="chat-cap-tag">${escapeHtml(entry.quant)}</span>`);
+      if (entry.supportsVision) tags.push(`<span class="chat-cap-tag">${escapeHtml(t("chat.cap_vision", "视觉"))}</span>`);
+      if (entry.supportsVideo) tags.push(`<span class="chat-cap-tag">${escapeHtml(t("chat.cap_video", "视频"))}</span>`);
+
+      html += `<button type="button" class="chat-popover-item${isSelected ? " is-selected" : ""}" role="option" aria-selected="${isSelected ? "true" : "false"}" data-pick-model="${escapeAttr(entry.id)}"${isDisabled ? " disabled" : ""}>
+        <span class="chat-model-opt-main">
+          <span class="c-model-dot ${dotCls}" aria-hidden="true"></span>
+          <span class="chat-model-opt-copy">
+            <span class="chat-model-opt-name">${escapeHtml(entry.label)}</span>
+            <span class="chat-model-opt-tags">${tags.join("")}</span>
+          </span>
+        </span>
+        ${isSelected ? `<span class="chat-popover-check" aria-hidden="true">✓</span>` : ""}
+      </button>`;
+    }
+  }
+
+  if (!entries.length) {
+    html += `<div class="chat-session-empty">${escapeHtml(t("chat.no_models_option", "暂无可用对话模型"))}</div>`;
+  }
+
+  html += `<div class="chat-popover-sep"></div>
+    <button type="button" class="chat-popover-item" data-open-model-center="1">
+      <span>${escapeHtml(t("chat.manage_models", "前往模型中心"))}</span>
+      <span aria-hidden="true">→</span>
+    </button>`;
+
+  pop.innerHTML = html;
+}
+
+/* --- Popover Coordination --- */
+
+function closeAllChatPopovers({ blurTrigger = false } = {}) {
+  const map = [
+    ["chat-model-popover", "btn-chat-model-a"],
+    ["chat-model-popover", "btn-chat-model-b"],
+    ["chat-reasoning-popover", "btn-chat-reasoning"],
+    ["chat-opts-popover", "btn-chat-opts"],
+    ["chat-more-popover", "btn-chat-more-menu"],
+  ];
+  for (const [popId, btnId] of map) {
+    $(popId)?.classList.add("hidden");
+    const btn = $(btnId);
+    if (btn) {
+      btn.classList.remove("is-open");
+      btn.setAttribute("aria-expanded", "false");
+      if (blurTrigger && document.activeElement === btn) btn.blur();
+    }
+  }
+}
+
+function toggleModelPopover(target) {
+  const pop = $("chat-model-popover");
+  const btn = target === "B" ? $("btn-chat-model-b") : $("btn-chat-model-a");
+  if (!pop || !btn) return;
+  const wasOpenSame = !pop.classList.contains("hidden") && modelPickerTarget === target;
+  closeAllChatPopovers();
+  if (wasOpenSame) return;
+
+  modelPickerTarget = target;
+  renderModelPopover(target);
+  pop.classList.remove("hidden");
+  btn.classList.add("is-open");
+  btn.setAttribute("aria-expanded", "true");
+}
+
+function toggleReasoningPopover() {
+  const pop = $("chat-reasoning-popover");
+  const btn = $("btn-chat-reasoning");
+  if (!pop || !btn) return;
+  const wasOpen = !pop.classList.contains("hidden");
+  closeAllChatPopovers();
+  if (wasOpen) return;
+
+  renderReasoningPopover();
+  pop.classList.remove("hidden");
+  btn.classList.add("is-open");
+  btn.setAttribute("aria-expanded", "true");
+}
+
+function toggleOptsPopover() {
+  const pop = $("chat-opts-popover");
+  const btn = $("btn-chat-opts");
+  if (!pop || !btn) return;
+  const wasOpen = !pop.classList.contains("hidden");
+  closeAllChatPopovers();
+  if (wasOpen) return;
+
+  pop.classList.remove("hidden");
+  btn.classList.add("is-open");
+  btn.setAttribute("aria-expanded", "true");
+}
+
+function toggleMorePopover() {
+  const pop = $("chat-more-popover");
+  const btn = $("btn-chat-more-menu");
+  if (!pop || !btn) return;
+  const wasOpen = !pop.classList.contains("hidden");
+  closeAllChatPopovers();
+  if (wasOpen) return;
+
+  const session = getActiveSession();
+  const pinBtn = $("btn-chat-menu-pin");
+  if (pinBtn) {
+    pinBtn.textContent = session?.pinned
+      ? t("chat.unpin_session", "取消置顶")
+      : t("chat.pin_session", "置顶");
+    pinBtn.disabled = !session || Boolean(session._draft);
+  }
+  const delBtn = $("btn-chat-menu-delete");
+  if (delBtn) delBtn.disabled = !session || Boolean(session._draft);
+  const renBtn = $("btn-chat-menu-rename");
+  if (renBtn) renBtn.disabled = !session || Boolean(session._draft);
+  const expBtn = $("btn-chat-menu-export");
+  if (expBtn) expBtn.disabled = !session || !(session.turns?.length > 0);
+  const clrBtn = $("btn-chat-clear");
+  if (clrBtn) clrBtn.disabled = !session?.turns?.length || sessionBusy(session);
+
+  pop.classList.remove("hidden");
+  btn.classList.add("is-open");
+  btn.setAttribute("aria-expanded", "true");
+}
+
+function syncOptsOverrideIndicator() {
+  const temp = String($("chat-temp")?.value || "0.7").trim();
+  const maxTok = String($("chat-max-tokens")?.value || "").trim();
+  const sys = String($("chat-system")?.value || "").trim();
+  const hasOverride = (temp !== "" && temp !== "0.7") || Boolean(maxTok) || Boolean(sys);
+  $("chat-opts-dot")?.classList.toggle("hidden", !hasOverride);
+}
+
 function openModelCatalogFromChat() {
+  closeAllChatPopovers();
   pendingComposerFocusOnReturn = true;
   hooks.switchView("models");
   const localTab = document.querySelector('#models-tabs .seg-tab[data-mtab="local"]');
   if (localTab) localTab.click();
 }
 
-function makeSessionId() {
-  return `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+/* --- SQLite sessions and optional browser history import --- */
+
+function createDraftSession() {
+  const now = Date.now();
+  return {
+    id: makeSessionId(),
+    title: "",
+    model_id: state.chatModelA || "",
+    compare_model_id: state.chatCompareMode ? state.chatModelB || "" : "",
+    pinned: false,
+    turns: [],
+    turn_count: 0,
+    preview: "",
+    created_at_ms: now,
+    updated_at_ms: now,
+    _draft: true,
+    _loaded: true,
+  };
 }
+
+function chatErrorFields(val) {
+  if (!val?.error) return {};
+  const hint = val.errorDetail?.hint ?? val.errorHint ?? "";
+  const retryable =
+    typeof val.errorDetail?.retryable === "boolean"
+      ? val.errorDetail.retryable
+      : typeof val.errorRetryable === "boolean"
+        ? val.errorRetryable
+        : undefined;
+  return {
+    error: true,
+    errorMessage: String(val.errorMessage || "").slice(0, 500),
+    errorStatus: Number(val.errorStatus) || undefined,
+    errorDetail: {
+      code: String(val.errorDetail?.code || "").slice(0, 64),
+      retryable,
+      hint: String(hint || "").slice(0, 500),
+    },
+  };
+}
+
+function compactComparePayload(compare) {
+  if (!compare || typeof compare !== "object") return null;
+  const compactSide = (val) => {
+    return {
+      content: String(val?.content || ""),
+      reasoning: val?.reasoning ? String(val.reasoning) : "",
+      metrics: val?.metrics ? String(val.metrics) : "",
+      ...chatErrorFields(val),
+    };
+  };
+  return {
+    modelA: compare.modelA || null,
+    valA: compactSide(compare.valA),
+    modelB: compare.modelB || null,
+    valB: compactSide(compare.valB),
+    picked: compare.picked === "A" || compare.picked === "B" ? compare.picked : null,
+  };
+}
+
+function compactTurnForApi(turn) {
+  const rawThumb = turn.thumb ? String(turn.thumb) : null;
+  const safeThumb = rawThumb?.startsWith("data:image/") && rawThumb.length <= MAX_THUMB_CHARS ? rawThumb : null;
+  const out = {
+    role: turn.role,
+    text: String(turn.text || ""),
+    thumb: safeThumb,
+    model: turn.model || null,
+    metrics: turn.metrics || null,
+    reasoning: turn.reasoning ? String(turn.reasoning) : null,
+  };
+  if (turn.error) Object.assign(out, chatErrorFields(turn));
+  if (turn.compare) out.compare = compactComparePayload(turn.compare);
+  return out;
+}
+
+function getActiveSession() {
+  if (draftSession && state.activeChatSessionId === draftSession.id) {
+    return draftSession;
+  }
+  const found = state.chatSessions.find((s) => s.id === state.activeChatSessionId);
+  if (found) return found;
+  if (!draftSession) draftSession = createDraftSession();
+  state.activeChatSessionId = draftSession.id;
+  return draftSession;
+}
+
+function sortSessionsInMemory() {
+  state.chatSessions.sort((a, b) => {
+    const pDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+    if (pDiff !== 0) return pDiff;
+    return (b.updated_at_ms || 0) - (a.updated_at_ms || 0);
+  });
+}
+
+function rememberSession(session) {
+  if (!state.chatSessions.includes(session)) state.chatSessions.unshift(session);
+}
+
+function stashComposer() {
+  const current = getActiveSession();
+  current._text = $("chat-input").value;
+  current._image = state.attachedImageDataUrl;
+  if (current._text || current._image || current._reader || current.turns.length) rememberSession(current);
+}
+
+function activateSession(session) {
+  openingSession = null;
+  draftSession = session._draft ? session : null;
+  state.activeChatSessionId = session.id;
+  if (session._draft) localStorage.removeItem(ACTIVE_SESSION_KEY);
+  else localStorage.setItem(ACTIVE_SESSION_KEY, session.id);
+  $("chat-input").value = session._text || "";
+  autoResizeChatInput();
+  clearAttachedImage();
+  if (session._image) setAttachedImage(session._image);
+  closeMobileChatRail();
+  renderSessionList();
+  renderActiveSessionFeed();
+  syncChatModelReadiness();
+}
+
+async function saveSession(session, patch = null, replacement = null) {
+  if (session._saving || session._deleting || (!patch && !session._loaded)) return;
+  const payload = patch ? { ...patch } : {
+    title: session.title,
+    model_id: session.model_id,
+    compare_model_id: session.compare_model_id,
+    pinned: session.pinned,
+    turns: (replacement ?? session.turns).filter((turn) => !turn.failedDraft).map(compactTurnForApi),
+    created_at_ms: session.created_at_ms,
+  };
+  if (!session._draft) payload.expected_updated_at_ms = session.updated_at_ms;
+  session._saving = true;
+  setStreamingUi(hasActiveStream());
+  try {
+    const { session: saved } = await apiJson(`/api/chat/sessions/${encodeURIComponent(session.id)}`, {
+      method: patch ? "PATCH" : "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!Number.isSafeInteger(saved?.updated_at_ms)) throw new Error(t("chat.save_failed"));
+    Object.assign(session, patch || {}, saved);
+    if (replacement) session.turns = replacement;
+    if (!patch) {
+      rememberSession(session);
+      session._draft = false;
+      session._saveError = null;
+      if (draftSession === session) draftSession = null;
+      if (session.id === state.activeChatSessionId) localStorage.setItem(ACTIVE_SESSION_KEY, session.id);
+    }
+    sortSessionsInMemory();
+    return true;
+  } catch (err) {
+    if (replacement) {
+      showToast({ message: err.message || t("status.failed"), type: "error" });
+      return false;
+    }
+    if (!patch) {
+      rememberSession(session);
+      session._saveError = err.status === 409 ? "chat.save_copy" : "chat.save_failed";
+    }
+    showToast({ message: patch ? err.message : t(session._saveError), type: "error" });
+    return false;
+  } finally {
+    session._saving = false;
+    setStreamingUi(hasActiveStream());
+    renderSessionList();
+    syncTopbarTitle();
+  }
+}
+
+async function retrySave(session) {
+  if (!session?._saveError || sessionBusy(session)) return;
+  const copy = session._saveError === "chat.save_copy";
+  if (copy) {
+    const active = session.id === state.activeChatSessionId;
+    session.id = makeSessionId();
+    session._draft = true;
+    session._saveError = "chat.save_failed";
+    if (active) state.activeChatSessionId = session.id;
+  }
+  await saveSession(session);
+  if (copy) hydrateSessionsFromServer();
+}
+
+async function readSession(id) {
+  const { session } = await apiJson(`/api/chat/sessions/${encodeURIComponent(id)}`);
+  if (session?.id !== id || !Array.isArray(session.turns) || !Number.isSafeInteger(session.updated_at_ms)) {
+    throw new Error(t("chat.load_failed"));
+  }
+  return session;
+}
+
+async function importDestination(original, updated, turns) {
+  // A second import must also recognize a previously created conflict copy.
+  const suffix = `_local_${updated}`;
+  const copy = original.slice(0, 128 - suffix.length) + suffix;
+  for (const id of [original, copy]) {
+    try {
+      const existing = await readSession(id);
+      if (JSON.stringify(existing.turns.map(compactTurnForApi)) === JSON.stringify(turns)) return null;
+    } catch (err) {
+      if (err.status === 404) return id;
+      throw err;
+    }
+  }
+  // Neither version is a safe destination. Keep the original browser data untouched.
+  throw new Error(t("chat.import_failed"));
+}
+
+// The old browser store can outlive a gateway or a deletion. Import only on explicit confirmation.
+async function importLocalSessions() {
+  const btn = $("btn-chat-import");
+  if (!await confirmDialog(t("chat.import_confirm"), {
+    title: t("chat.import_local"), confirmLabel: t("chat.import_local"),
+  })) return;
+  btn.disabled = true;
+  try {
+    const local = JSON.parse(localStorage.getItem(LEGACY_SESSIONS_KEY));
+    const sessions = [];
+    for (const item of local) {
+      if (!Array.isArray(item.turns) || typeof item.id !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(item.id)) throw new Error();
+      if (!item.turns.length) continue;
+      const turns = item.turns.map(compactTurnForApi);
+      const updated = Number.isSafeInteger(item.updatedAt) ? item.updatedAt : 0;
+      const id = await importDestination(item.id, updated, turns);
+      if (!id) continue;
+      sessions.push({
+        id, title: String(item.title || ""), turns,
+        model_id: turns.findLast((turn) => turn.model)?.model || "",
+        created_at_ms: updated, updated_at_ms: updated,
+      });
+    }
+    let imported = 0;
+    if (sessions.length) {
+      const res = await apiJson("/api/chat/sessions/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessions }),
+      });
+      if (!res.ok || res.imported + res.skipped !== sessions.length) throw new Error();
+      if (res.skipped) {
+        // Another tab may have created an ID since our read.
+        for (const item of sessions) {
+          const saved = await readSession(item.id);
+          if (JSON.stringify(saved.turns.map(compactTurnForApi)) !== JSON.stringify(item.turns)) throw new Error();
+        }
+      }
+      imported = res.imported;
+    }
+    showToast({ message: imported ? t("chat.migrated_sessions", { n: imported }) : t("chat.import_unchanged"), type: "ok" });
+    await hydrateSessionsFromServer();
+  } catch {
+    showToast({ message: t("chat.import_failed"), type: "error" });
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+export function retryChatSessionList() {
+  if (sessionListError) hydrateSessionsFromServer();
+}
+
+async function hydrateSessionsFromServer(restoreActive = false) {
+  if (loadingSessions) return;
+  loadingSessions = true;
+  const initial = draftSession;
+  try {
+    const { sessions } = await apiJson("/api/chat/sessions?limit=500");
+    if (!Array.isArray(sessions)) throw new Error(t("chat.load_failed"));
+    const byId = new Map(state.chatSessions.map((s) => [s.id, s]));
+    for (const row of sessions) {
+      if (!byId.has(row.id)) state.chatSessions.push({ ...row, turns: [], _loaded: false });
+    }
+    sortSessionsInMemory();
+    sessionListError = false;
+    const savedId = localStorage.getItem(ACTIVE_SESSION_KEY);
+    if (restoreActive && initial === draftSession && !initial?.turns.length && !openingSession &&
+        !hasActiveStream() && !$("chat-input").value && !state.attachedImageDataUrl && savedId) {
+      await openChatSession(savedId, true);
+    }
+  } catch {
+    sessionListError = true;
+  } finally {
+    loadingSessions = false;
+    renderSessionList();
+  }
+}
+
+async function openChatSession(sessionId, restoring = false) {
+  const target = state.chatSessions.find((s) => s.id === sessionId);
+  if (!target || target._deleting || target._saving) return;
+  const request = {};
+  openingSession = request;
+  setStreamingUi(hasActiveStream());
+  try {
+    if (!target._loaded) {
+      const data = await readSession(target.id);
+      if (openingSession !== request || !state.chatSessions.includes(target) || target._deleting) return;
+      Object.assign(target, data, { _loaded: true });
+    }
+    if (restoring && ($("chat-input").value || state.attachedImageDataUrl || draftSession?._reader || hasActiveStream())) return;
+  } catch (err) {
+    if (openingSession === request) showToast({ message: err.message, type: "error" });
+    return;
+  } finally {
+    if (openingSession === request) openingSession = null;
+    setStreamingUi(hasActiveStream());
+  }
+  if (hasActiveStream()) stopActiveStreams();
+  stashComposer();
+
+  // Keep unavailable selections visible until discovery catches up or the user changes them.
+  state.chatModelB = target.compare_model_id || "";
+  state.chatCompareMode = Boolean(state.chatModelB);
+  state.chatModelA = target.model_id || defaultLocalChatModel(state.chatModelB);
+  activateSession(target);
+}
+
+/* --- Session Sidebar Rendering & Actions --- */
+
+function classifySessionGroup(session, startOfTodayMs, sevenDaysAgoMs) {
+  if (session.pinned) return "pinned";
+  const ts = session.updated_at_ms || session.created_at_ms || 0;
+  if (ts >= startOfTodayMs) return "today";
+  if (ts >= sevenDaysAgoMs) return "week";
+  return "earlier";
+}
+
+export function renderSessionSelect() {
+  renderSessionList();
+}
+
+function renderSessionList() {
+  const listEl = $("chat-session-list");
+  if (!listEl) return;
+
+  const retry = sessionListError
+    ? `<button type="button" class="link-btn" data-chat-reload>${escapeHtml(t("chat.load_failed"))}</button>`
+    : "";
+  const q = searchQuery.trim().toLowerCase();
+  const filtered = q
+    ? state.chatSessions.filter((s) => {
+        const hay = `${s.title || ""} ${s.preview || ""} ${s.model_id || ""}`.toLowerCase();
+        return hay.includes(q);
+      })
+    : state.chatSessions;
+
+  if (!filtered.length) {
+    const emptyMsg = q
+      ? t("chat.no_sessions_match", "没有匹配的会话")
+      : t("chat.no_sessions_yet", "暂无历史会话");
+    listEl.innerHTML = `${retry}<div class="chat-session-empty">${escapeHtml(emptyMsg)}</div>`;
+    return;
+  }
+
+  const now = new Date();
+  const startOfTodayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const sevenDaysAgoMs = startOfTodayMs - 6 * 24 * 60 * 60 * 1000;
+
+  const buckets = { pinned: [], today: [], week: [], earlier: [] };
+  for (const s of filtered) {
+    buckets[classifySessionGroup(s, startOfTodayMs, sevenDaysAgoMs)].push(s);
+  }
+
+  const groups = [
+    { key: "pinned", label: t("chat.group_pinned", "已置顶") },
+    { key: "today", label: t("chat.group_today", "今天") },
+    { key: "week", label: t("chat.group_7d", "近 7 天") },
+    { key: "earlier", label: t("chat.group_earlier", "更早") },
+  ];
+
+  let html = retry;
+  for (const g of groups) {
+    const items = buckets[g.key];
+    if (!items.length) continue;
+    html += `<div class="chat-session-group-label">${escapeHtml(g.label)}</div>`;
+    for (const s of items) {
+      const isActive = s.id === state.activeChatSessionId;
+      const title = s.title || s.preview || s._text?.slice(0, 36) || t("chat.new_session", "新对话");
+      const metaModel = s.model_id ? shortModelName(s.model_id) : "";
+      const pinTitle = s.pinned ? t("chat.unpin_session", "取消置顶") : t("chat.pin_session", "置顶");
+      const renTitle = t("chat.rename_session", "重命名");
+      const delTitle = t("chat.delete_session", "删除会话");
+
+      html += `<div class="chat-session-item${isActive ? " is-active" : ""}" role="listitem" data-session-id="${escapeAttr(s.id)}">
+        <div class="chat-session-main">
+          <div class="chat-session-title">${escapeHtml(title)}</div>
+          ${s._saveError ? `<button type="button" class="link-btn" data-sess-act="save">${escapeHtml(t(s._saveError))}</button>` : ""}
+          ${metaModel ? `<div class="chat-session-meta">${escapeHtml(metaModel)}</div>` : ""}
+        </div>
+        <div class="chat-session-actions">
+          <button type="button" ${s._draft ? "disabled" : ""} class="chat-session-act-btn${s.pinned ? " is-pinned" : ""}" data-sess-act="pin" title="${escapeAttr(pinTitle)}" aria-label="${escapeAttr(pinTitle)}">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="${s.pinned ? "currentColor" : "none"}" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+          </button>
+          <button type="button" ${s._draft ? "disabled" : ""} class="chat-session-act-btn" data-sess-act="rename" title="${escapeAttr(renTitle)}" aria-label="${escapeAttr(renTitle)}">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          </button>
+          <button type="button" class="chat-session-act-btn is-danger" data-sess-act="delete" title="${escapeAttr(delTitle)}" aria-label="${escapeAttr(delTitle)}">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+          </button>
+        </div>
+      </div>`;
+    }
+  }
+  listEl.innerHTML = html;
+}
+
+function syncTopbarTitle() {
+  const titleEl = $("chat-active-title");
+  if (!titleEl) return;
+  const s = getActiveSession();
+  const label = s?.title || t("chat.new_session", "新对话");
+  titleEl.textContent = label;
+  const btn = $("btn-chat-title");
+  if (btn) btn.title = label;
+}
+
+function beginInlineRename(sessionId) {
+  const session = state.chatSessions.find((s) => s.id === sessionId);
+  if (!session || session._draft || sessionBusy(session) || editingSessionId === sessionId) return;
+  closeAllChatPopovers();
+
+  // Prefer inline edit inside the topbar if renaming active session, else inside the rail item
+  const isActive = session.id === state.activeChatSessionId;
+  const host = isActive
+    ? $("btn-chat-title")
+    : document.querySelector(`.chat-session-item[data-session-id="${CSS.escape(sessionId)}"] .chat-session-title`);
+  if (!host) return;
+
+  editingSessionId = sessionId;
+  const prevTitle = session.title || "";
+  const input = document.createElement("input");
+  input.type = "text";
+  input.value = prevTitle;
+  input.maxLength = 120;
+  input.style.cssText =
+    "height:28px;padding:0 8px;border-radius:6px;font-size:13px;font-weight:600;width:220px;max-width:100%;";
+
+  let finished = false;
+  const finish = async (commit) => {
+    if (finished) return;
+    finished = true;
+    editingSessionId = null;
+    const next = input.value.trim();
+    if (isActive) {
+      host.innerHTML = `<span id="chat-active-title">${escapeHtml((commit && next) || prevTitle || t("chat.new_session", "新对话"))}</span>`;
+    } else {
+      renderSessionList();
+    }
+    if (commit && next && next !== prevTitle && !sessionBusy(session)) {
+      if (await saveSession(session, { title: next })) {
+        showToast({ message: t("chat.session_renamed", "已重命名"), type: "ok", durationMs: 1800 });
+      }
+    }
+    syncTopbarTitle();
+  };
+
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      finish(true);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      finish(false);
+    }
+  });
+  input.addEventListener("blur", () => finish(true));
+
+  host.innerHTML = "";
+  host.appendChild(input);
+  input.focus();
+  input.select();
+}
+
+function sessionBusy(session) {
+  return Boolean(session._saving || session._deleting || openingSession ||
+    (session.id === state.activeChatSessionId && hasActiveStream()));
+}
+
+function togglePinSession(sessionId) {
+  const session = state.chatSessions.find((s) => s.id === sessionId);
+  if (!session || session._draft || sessionBusy(session)) return;
+  closeAllChatPopovers();
+  saveSession(session, { pinned: !session.pinned });
+}
+
+async function deleteSessionById(sessionId) {
+  const session = state.chatSessions.find((s) => s.id === sessionId);
+  if (!session || session._saving || session._deleting) return;
+  closeAllChatPopovers();
+  const confirmed = await confirmDialog(
+    t("chat.delete_confirm", "确定删除该会话及其全部消息？"),
+    {
+      title: t("chat.delete_session", "删除会话"),
+      confirmLabel: t("action.delete", "删除"),
+    }
+  );
+  if (!confirmed || session._saving || session.id !== sessionId) return;
+  if (state.activeChatSessionId === sessionId && hasActiveStream()) stopActiveStreams();
+  session._deleting = true;
+  setStreamingUi(hasActiveStream());
+  try {
+    if (!session._draft) {
+      const path = `/api/chat/sessions/${encodeURIComponent(sessionId)}`;
+      await apiJson(`${path}?expected_updated_at_ms=${session.updated_at_ms}`, { method: "DELETE" });
+    }
+    state.chatSessions = state.chatSessions.filter((row) => row !== session);
+    if (state.activeChatSessionId === sessionId) activateSession(createDraftSession());
+    else renderSessionList();
+    showToast({ message: t("chat.session_deleted", "会话已删除"), type: "ok", durationMs: 2000 });
+  } catch (err) {
+    showToast({ message: err?.message || t("status.failed", "失败"), type: "error" });
+  } finally {
+    session._deleting = false;
+    setStreamingUi(hasActiveStream());
+  }
+}
+
+function exportActiveSessionMarkdown() {
+  closeAllChatPopovers();
+  const session = getActiveSession();
+  if (!session?.turns?.length) return;
+  const title = session.title || "mira-chat";
+  const lines = [`# ${title}`, ""];
+  for (const turn of session.turns) {
+    if (turn.role === "user") {
+      lines.push("## User", "", turn.text || "[image]", "");
+    } else if (turn.role === "assistant") {
+      lines.push(`## Assistant (${turn.model || "Model"})`, "");
+      if (turn.reasoning) {
+        lines.push("<details><summary>Reasoning</summary>", "", turn.reasoning, "", "</details>", "");
+      }
+      lines.push(turn.text || "", "");
+    }
+  }
+  const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${title.replace(/[^\w\u4e00-\u9fa5-]+/g, "_").slice(0, 48) || "mira-chat"}.md`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  showToast({ message: t("chat.exported_md", "已导出 Markdown"), type: "ok", durationMs: 2000 });
+}
+
+/* --- Sidebar Collapse / Mobile Overlay --- */
+
+function isNarrowChatViewport() {
+  return window.innerWidth <= 1120;
+}
+
+function applyChatRailState() {
+  const ws = $("chat-workspace");
+  const toggleBtn = $("btn-chat-rail-toggle");
+  if (!ws) return;
+  const mobile = isNarrowChatViewport();
+  const open = mobile ? ws.classList.contains("is-rail-open-mobile") : !state.chatRailCollapsed;
+  ws.classList.toggle("is-rail-open-mobile", mobile && open);
+  ws.classList.toggle("is-rail-collapsed", !mobile && !open);
+  $("chat-rail-backdrop")?.classList.toggle("hidden", !mobile || !open);
+  toggleBtn?.setAttribute("aria-expanded", String(open));
+  const rail = $("chat-rail");
+  if (!open && rail.contains(document.activeElement)) toggleBtn?.focus();
+  rail.inert = !open;
+}
+
+function closeMobileChatRail() {
+  $("chat-workspace")?.classList.remove("is-rail-open-mobile");
+  applyChatRailState();
+}
+
+function toggleChatRail() {
+  if (isNarrowChatViewport()) {
+    $("chat-workspace")?.classList.toggle("is-rail-open-mobile");
+  } else {
+    state.chatRailCollapsed = !state.chatRailCollapsed;
+    localStorage.setItem(RAIL_COLLAPSED_KEY, String(state.chatRailCollapsed));
+  }
+  applyChatRailState();
+}
+
+/* --- History Context & Thumbnails --- */
 
 async function createLightThumbnail(dataUrl, maxDim = 640, quality = 0.78) {
   if (!dataUrl || !dataUrl.startsWith("data:image/")) return null;
@@ -237,221 +1076,13 @@ async function createLightThumbnail(dataUrl, maxDim = 640, quality = 0.78) {
   });
 }
 
-function chatErrorFields(val) {
-  if (!val?.error) return {};
-  const hint = val.errorDetail?.hint ?? val.errorHint ?? "";
-  const retryable =
-    typeof val.errorDetail?.retryable === "boolean"
-      ? val.errorDetail.retryable
-      : typeof val.errorRetryable === "boolean"
-        ? val.errorRetryable
-        : undefined;
-  return {
-    error: true,
-    errorMessage: String(val.errorMessage || "").slice(0, 500),
-    errorStatus: Number(val.errorStatus) || undefined,
-    errorDetail: {
-      code: String(val.errorDetail?.code || "").slice(0, 64),
-      retryable,
-      hint: String(hint || "").slice(0, 500),
-    },
-  };
-}
-
-function compactComparePayload(compare, maxText, maxReasoning) {
-  if (!compare || typeof compare !== "object") return null;
-  const compactSide = (val) => {
-    return {
-      content: String(val?.content || "").slice(0, maxText),
-      reasoning: val?.reasoning ? String(val.reasoning).slice(0, maxReasoning) : "",
-      metrics: val?.metrics ? String(val.metrics) : "",
-      ...chatErrorFields(val),
-    };
-  };
-  return {
-    modelA: compare.modelA || null,
-    valA: compactSide(compare.valA),
-    modelB: compare.modelB || null,
-    valB: compactSide(compare.valB),
-    picked: compare.picked === "A" || compare.picked === "B" ? compare.picked : null,
-  };
-}
-
-function compactTurnForStorage(turn, { maxText, maxReasoning, keepThumb }) {
-  const rawThumb = keepThumb && turn.thumb ? String(turn.thumb) : null;
-  const safeThumb = rawThumb && rawThumb.length <= MAX_THUMB_CHARS ? rawThumb : null;
-  const out = {
-    role: turn.role,
-    ...chatErrorFields(turn),
-    text: String(turn.text || "").slice(0, maxText),
-    thumb: safeThumb,
-    model: turn.model || null,
-    metrics: turn.metrics || null,
-    reasoning: turn.reasoning ? String(turn.reasoning).slice(0, maxReasoning) : null,
-  };
-  if (turn.compare) {
-    out.compare = compactComparePayload(turn.compare, maxText, maxReasoning);
-  }
-  return out;
-}
-
-/**
- * Serialize chat sessions under a strict character budget by progressively trimming
- * oldest non-active sessions first, then oldest thumbnails, then oldest turns,
- * while always preserving truncated `reasoning` and `compare` metadata.
- */
-export function serializeSessionsWithinBudget(
-  sessions,
-  {
-    maxChars = MAX_STORAGE_CHARS,
-    activeSessionId = null,
-    maxSessions = MAX_SESSIONS,
-    maxTurns = MAX_PERSISTED_MSGS,
-    maxText = 60_000,
-    maxReasoning = 16_000,
-    keepThumbs = true,
-  } = {}
-) {
-  const list = (Array.isArray(sessions) ? sessions : []).slice(0, maxSessions).map((s) => ({
-    id: s.id,
-    title: s.title || "",
-    updatedAt: s.updatedAt || 0,
-    turns: (s.turns || []).slice(-maxTurns).map((turn) =>
-      compactTurnForStorage(turn, { maxText, maxReasoning, keepThumb: keepThumbs })
-    ),
-  }));
-
-  let json = JSON.stringify(list);
-  if (json.length <= maxChars) return json;
-
-  // Stage 1: Drop oldest non-active sessions from the back
-  while (json.length > maxChars && list.length > 1) {
-    let dropIdx = list.length - 1;
-    while (dropIdx >= 0 && activeSessionId && list[dropIdx].id === activeSessionId) {
-      dropIdx -= 1;
-    }
-    if (dropIdx < 0) break;
-    list.splice(dropIdx, 1);
-    json = JSON.stringify(list);
-  }
-  if (json.length <= maxChars) return json;
-
-  // Stage 2: Drop thumbnails from oldest turns first (keep newest images when possible)
-  for (let sIdx = list.length - 1; sIdx >= 0 && json.length > maxChars; sIdx--) {
-    const turns = list[sIdx].turns;
-    for (let tIdx = 0; tIdx < turns.length && json.length > maxChars; tIdx++) {
-      if (turns[tIdx].thumb) {
-        turns[tIdx].thumb = null;
-        json = JSON.stringify(list);
-      }
-    }
-  }
-  if (json.length <= maxChars) return json;
-
-  // Stage 3: Trim oldest turns from remaining sessions (keep at least last 2 turns)
-  for (let sIdx = list.length - 1; sIdx >= 0 && json.length > maxChars; sIdx--) {
-    const turns = list[sIdx].turns;
-    while (turns.length > 2 && json.length > maxChars) {
-      turns.shift();
-      json = JSON.stringify(list);
-    }
-  }
-  if (json.length <= maxChars) return json;
-
-  // Stage 4: Progressively cap long text/reasoning while preserving reasoning
-  const caps = [
-    [20_000, 8_000],
-    [8_000, 4_000],
-    [3_000, 1_500],
-  ];
-  for (const [tCap, rCap] of caps) {
-    for (const s of list) {
-      s.turns = s.turns.map((turn) =>
-        compactTurnForStorage(turn, { maxText: tCap, maxReasoning: rCap, keepThumb: false })
-      );
-    }
-    json = JSON.stringify(list);
-    if (json.length <= maxChars) return json;
-  }
-
-  return json;
-}
-
-function loadSessionsFromStorage() {
-  try {
-    const raw = localStorage.getItem(SESSIONS_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    if (Array.isArray(parsed) && parsed.length) {
-      state.chatSessions = parsed.slice(0, MAX_SESSIONS);
-      state.activeChatSessionId = state.chatSessions[0].id;
-      return;
-    }
-  } catch {
-    // ignore corrupted storage
-  }
-  const initial = { id: makeSessionId(), title: "", updatedAt: Date.now(), turns: [] };
-  state.chatSessions = [initial];
-  state.activeChatSessionId = initial.id;
-}
-
-function saveSessionsToStorage() {
-  const activeId = state.activeChatSessionId;
-  try {
-    const payload = serializeSessionsWithinBudget(state.chatSessions, {
-      maxChars: MAX_STORAGE_CHARS,
-      activeSessionId: activeId,
-    });
-    localStorage.setItem(SESSIONS_KEY, payload);
-  } catch {
-    // Storage quota tighter than 1.8MB — degrade gracefully while preserving truncated reasoning
-    try {
-      const trimmed = serializeSessionsWithinBudget(state.chatSessions, {
-        maxChars: 600_000,
-        activeSessionId: activeId,
-        maxSessions: 6,
-        maxTurns: 16,
-        maxText: 20_000,
-        maxReasoning: 8_000,
-        keepThumbs: false,
-      });
-      localStorage.setItem(SESSIONS_KEY, trimmed);
-    } catch {
-      try {
-        const activeOnly = state.chatSessions.filter((s) => s.id === activeId);
-        const minimal = serializeSessionsWithinBudget(activeOnly.length ? activeOnly : state.chatSessions.slice(0, 1), {
-          maxChars: 160_000,
-          activeSessionId: activeId,
-          maxSessions: 1,
-          maxTurns: 6,
-          maxText: 12_000,
-          maxReasoning: 4_000,
-          keepThumbs: false,
-        });
-        localStorage.setItem(SESSIONS_KEY, minimal);
-      } catch {
-        // noop
-      }
-    }
-  }
-}
-
-function getActiveSession() {
-  let s = state.chatSessions.find((x) => x.id === state.activeChatSessionId);
-  if (!s) {
-    s = { id: makeSessionId(), title: "", updatedAt: Date.now(), turns: [] };
-    state.chatSessions.unshift(s);
-    state.activeChatSessionId = s.id;
-  }
-  return s;
-}
-
 export function buildHistoryMessagesFromTurns(turns) {
-  // Keep text history clean; cap embedded images to last MAX_HISTORY_IMAGES turns to prevent memory bloat
   const list = Array.isArray(turns) ? turns : [];
   let imgCount = 0;
   const result = [];
   for (let i = list.length - 1; i >= 0; i--) {
     const turn = list[i];
+    if (turn.failedDraft) continue;
     if (turn.role === "user") {
       const imgUrl = turn.fullImage || turn.thumb;
       if (imgUrl && imgCount < MAX_HISTORY_IMAGES) {
@@ -467,7 +1098,6 @@ export function buildHistoryMessagesFromTurns(turns) {
         result.unshift({ role: "user", content: turn.text || "[image]" });
       }
     } else if (turn.role === "assistant" && turn.text && !turn.error) {
-      // NEVER mix reasoning into chatHistory, and never include broken/failed turns!
       result.unshift({ role: "assistant", content: turn.text });
     }
   }
@@ -479,17 +1109,7 @@ export function rebuildChatHistoryFromSession(session) {
   return state.chatHistory;
 }
 
-export function renderSessionSelect() {
-  const sel = $("chat-session-select");
-  if (!sel) return;
-  sel.innerHTML = state.chatSessions
-    .map((s, idx) => {
-      const label = s.title || t("chat.untitled_session", { n: idx + 1 }, `会话 ${idx + 1}`);
-      return `<option value="${escapeAttr(s.id)}">${escapeHtml(label)}</option>`;
-    })
-    .join("");
-  if (state.activeChatSessionId) sel.value = state.activeChatSessionId;
-}
+/* --- Feed & Welcome State --- */
 
 function updateJumpPill() {
   const feed = $("chat-feed");
@@ -512,32 +1132,40 @@ function scrollFeedToBottom(force = false) {
   }
 }
 
-function renderEmptyFeed() {
-  const feed = $("chat-feed");
-  if (!feed) return;
-  const selA = $("chat-model-a");
-  const activeModel = hasAvailableChatModel(selA) ? String(selA?.value || "").trim() : "";
-  const shortModel = activeModel ? activeModel.split("/").pop() : "";
-  const title = activeModel
-    ? t("chat.empty_title_ready", { model: shortModel }, `对话已就绪 · ${shortModel}`)
-    : t("chat.empty_title", "本地多模态对话与识图");
-  const sub = activeModel
-    ? t("chat.empty_sub", "输入问题、粘贴或拖入图片开始对话，也可在右上角选择第二个模型并行测速对比。")
-    : "";
-  feed.innerHTML = `<div class="empty-canvas">
-    <div class="empty-title">${escapeHtml(title)}</div>
-    ${sub ? `<div class="empty-sub">${escapeHtml(sub)}</div>` : ""}
-  </div>`;
+function syncWelcomeText() {
+  const titleEl = $("chat-welcome-title");
+  const subEl = $("chat-welcome-sub");
+  if (!titleEl || !subEl) return;
+  if (hasAvailableChatModel()) {
+    titleEl.textContent = t("chat.welcome_heading", "有什么可以帮你的？");
+    subEl.textContent = t(
+      "chat.empty_sub",
+      "输入问题、粘贴或拖入图片开始对话，可在下方直接切换模型与思考深度。"
+    );
+  } else {
+    titleEl.textContent = t("chat.empty_title_unconfigured", "尚未加载可用对话模型");
+    subEl.textContent = "";
+  }
+}
+
+function setEmptyLayoutState(isEmpty) {
+  $("chat-main")?.classList.toggle("is-empty", Boolean(isEmpty));
+  if (isEmpty) {
+    $("btn-chat-jump")?.classList.add("hidden");
+    syncWelcomeText();
+  }
 }
 
 export function refreshChatLocale() {
-  syncChatReasoningOptions();
-  renderSessionSelect();
   syncChatModelReadiness();
+  renderSessionList();
+  syncTopbarTitle();
   if (!hasActiveStream()) {
     renderActiveSessionFeed();
   }
 }
+
+/* --- Message Rendering --- */
 
 function clearCardErrorBanner(card) {
   card.box.classList.remove("is-error");
@@ -575,9 +1203,9 @@ function renderCardErrorBanner(card, failure, { retryAction = "regen", compareSi
   if (errorStatus === 401) {
     action = `<button type="button" class="btn-soft" data-open-settings>${escapeHtml(t("action.update_token", "配置 Token"))}</button>`;
   } else if (missingModel) {
-    action = `<button type="button" class="btn-soft" data-chat-configure>${escapeHtml(t("chat.configure_models", "配置模型"))}</button>`;
-  } else if (isRetryable) {
-    action = `<button type="button" class="msg-action-btn is-retry" data-chat-retry="${escapeAttr(retryAction)}"${sideAttr}>${escapeHtml(t("chat.retry", "重试"))}</button>`;
+    action = `<button type="button" class="btn-soft" data-chat-configure>${escapeHtml(t("chat.configure_models"))}</button>`;
+  } else if (retryAction && isRetryable) {
+    action = `<button type="button" class="msg-action-btn is-retry" data-chat-retry="${escapeAttr(retryAction)}"${sideAttr}>${escapeHtml(t("chat.retry"))}</button>`;
   }
   banner.innerHTML = `<div class="msg-error-copy"><span class="msg-error-text">${escapeHtml(errorMessage || t("status.failed", "失败"))}</span>${hintHtml}</div>${action}`;
   if (card.actionsEl && card.actionsEl.parentNode === card.box) {
@@ -644,19 +1272,18 @@ function attachComparePickButtons(session, turn, cardA, cardB) {
   };
 
   const applyPick = (side, modelId, val) => {
-    if (!val?.content) return;
+    if (!val?.content || sessionBusy(session)) return;
     cmp.picked = side;
     turn.text = val.content || "";
     turn.reasoning = val.reasoning || "";
     turn.model = modelId;
     turn.metrics = val.metrics || "";
     turn.error = Boolean(val.error && !val.content);
-    session.updatedAt = Date.now();
     syncPickedUi();
     rebuildChatHistoryFromSession(session);
-    saveSessionsToStorage();
+    saveSession(session);
     showToast({
-      message: t("chat.picked_model", { model: String(modelId || "").split("/").pop() }, `已选用 ${String(modelId || "").split("/").pop()} 继续对话`),
+      message: t("chat.picked_model", { model: shortModelName(modelId) }, `已选用 ${shortModelName(modelId)} 继续对话`),
       type: "ok",
       durationMs: 2200,
     });
@@ -672,23 +1299,39 @@ function attachComparePickButtons(session, turn, cardA, cardB) {
 
 export function extractCleanPromptFromMessage(rawText) {
   let text = String(rawText ?? "");
-  // Strip <think>...</think> blocks and any unclosed trailing <think>... block
   text = text.replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, "");
   text = text.replace(/<think\b[^>]*>[\s\S]*$/gi, "");
   text = text.trim();
-  // Unwrap a single outer fenced code block (``` or ~~~)
   const fenceMatch = text.match(/^(?:`{3,}|~{3,})[^\n]*\r?\n([\s\S]*?)\r?\n(?:`{3,}|~{3,})[ \t]*$/);
-  if (fenceMatch) {
-    text = fenceMatch[1].trim();
-  }
+  if (fenceMatch) text = fenceMatch[1].trim();
   return text.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function createUserMessageElement(text, thumbUrl) {
+  const div = document.createElement("div");
+  div.className = "msg user";
+  const bubble = document.createElement("div");
+  bubble.className = "msg-user-bubble";
+  if (String(thumbUrl).startsWith("data:image/")) {
+    const img = document.createElement("img");
+    img.className = "msg-thumb";
+    img.src = thumbUrl;
+    img.alt = "attached";
+    bubble.appendChild(img);
+  }
+  const body = document.createElement("div");
+  body.className = "msg-body";
+  body.textContent = text || t("chat.attached_image_tag", "[已附图片]");
+  bubble.appendChild(body);
+  div.appendChild(bubble);
+  return div;
 }
 
 function createAssistantMessageCard(modelId, { turnIndex = -1, showRegenerate = true, streaming = false } = {}) {
   const box = document.createElement("div");
   box.className = streaming ? "msg is-streaming" : "msg";
   box.dataset.turnIndex = String(turnIndex);
-  const shortName = String(modelId || "Model").split("/").pop();
+  const shortName = shortModelName(modelId || "Model");
   box.innerHTML = `
     <div class="msg-head">
       <strong>${escapeHtml(shortName)}</strong>
@@ -723,29 +1366,28 @@ function renderActiveSessionFeed() {
   if (!feed) return;
   const session = getActiveSession();
   rebuildChatHistoryFromSession(session);
-  if (!session.turns.length) {
-    renderEmptyFeed();
+  syncTopbarTitle();
+  if (!session.turns || !session.turns.length) {
+    feed.innerHTML = "";
+    setEmptyLayoutState(true);
     return;
   }
+  setEmptyLayoutState(false);
   feed.innerHTML = "";
   session.turns.forEach((turn, idx) => {
+    const showRegenerate = idx === session.turns.length - 1 && session.turns[idx - 1]?.role === "user";
     if (turn.role === "user") {
-      const div = document.createElement("div");
-      div.className = "msg user";
-      const thumbHtml = turn.thumb ? `<img class="msg-thumb" src="${escapeAttr(turn.thumb)}" alt="attached" />` : "";
-      div.innerHTML = `${thumbHtml}<div class="msg-body"></div>`;
-      div.querySelector(".msg-body").textContent = turn.text || t("chat.attached_image_tag", "[已附图片]");
-      feed.appendChild(div);
+      feed.appendChild(createUserMessageElement(turn.text, turn.thumb));
       for (const [model, failure] of turn.failedDraft || []) {
-        const card = createAssistantMessageCard(model);
+        const card = createAssistantMessageCard(model, { showRegenerate: false });
         populateAssistantCard(card, failure);
         feed.appendChild(card.box);
       }
     } else if (turn.compare && turn.compare.modelA && turn.compare.modelB) {
       const wrap = document.createElement("div");
       wrap.className = "compare-grid";
-      const cardA = createAssistantMessageCard(turn.compare.modelA, { turnIndex: idx, showRegenerate: true });
-      const cardB = createAssistantMessageCard(turn.compare.modelB, { turnIndex: idx, showRegenerate: true });
+      const cardA = createAssistantMessageCard(turn.compare.modelA, { turnIndex: idx, showRegenerate });
+      const cardB = createAssistantMessageCard(turn.compare.modelB, { turnIndex: idx, showRegenerate });
       cardA.box.dataset.compareSide = "A";
       cardB.box.dataset.compareSide = "B";
       populateAssistantCard(cardA, turn.compare.valA, { retryAction: "compare", compareSide: "A" });
@@ -755,13 +1397,16 @@ function renderActiveSessionFeed() {
       wrap.appendChild(cardB.box);
       feed.appendChild(wrap);
     } else {
-      const card = createAssistantMessageCard(turn.model || "Assistant", { turnIndex: idx });
-      populateAssistantCard(card, turn, { retryAction: "regen" });
+      const card = createAssistantMessageCard(turn.model || "Assistant", { turnIndex: idx, showRegenerate });
+      populateAssistantCard(card, turn, { retryAction: showRegenerate ? "regen" : null });
       feed.appendChild(card.box);
     }
   });
   scrollFeedToBottom(true);
+  requestAnimationFrame(() => scrollFeedToBottom(true));
 }
+
+/* --- Image Attachments --- */
 
 export function setAttachedImage(dataUrl, filename = "image.png") {
   if (!dataUrl || !String(dataUrl).startsWith("data:image/")) return;
@@ -784,14 +1429,22 @@ export function clearAttachedImage() {
   }
 }
 
-function readImageFile(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(new Error("Failed to read image"));
-    reader.readAsDataURL(file);
-  });
+function attachImageFile(file) {
+  const session = getActiveSession();
+  const reader = new FileReader();
+  session._reader?.abort();
+  session._reader = reader;
+  reader.onload = () => {
+    const url = String(reader.result || "");
+    if (session.id === state.activeChatSessionId) setAttachedImage(url, file.name || "image.png");
+    else session._image = url;
+  };
+  reader.onerror = () => showToast({ message: t("toast.image_read_failed", "读取图片失败"), type: "error" });
+  reader.onloadend = () => { session._reader = null; };
+  reader.readAsDataURL(file);
 }
+
+/* --- Streaming Completion --- */
 
 export async function streamCompletion(
   model,
@@ -808,6 +1461,7 @@ export async function streamCompletion(
   let usageTokens = null;
   let reportedTps = null;
   let finishReason = null;
+  let sawDone = false;
   let aborted = false;
   let failed = false;
   let rafId = null;
@@ -854,7 +1508,7 @@ export async function streamCompletion(
     else mdStream.update(content);
     card.box.dataset.rawText = content;
     card.metricsEl.textContent = formatMetrics();
-    scrollFeedToBottom(false);
+    if (card.box.isConnected) scrollFeedToBottom(false);
   };
 
   const scheduleFlush = () => {
@@ -878,13 +1532,11 @@ export async function streamCompletion(
   };
 
   try {
-    const modelMeta = getSelectedModelMeta(model);
-    const chosenEffort = $("chat-reasoning")?.value;
-    const supportedEfforts = modelMeta?.reasoning_efforts;
+    const { supported, defaultEffort } = getReasoningSpec(model);
+    const chosenEffort = state.chatReasoning;
     const effectiveReasoning =
-      chosenEffort && (!Array.isArray(supportedEfforts) || supportedEfforts.includes(chosenEffort))
-        ? chosenEffort
-        : modelMeta?.default_reasoning_effort || "none";
+      chosenEffort && supported.includes(chosenEffort) ? chosenEffort : defaultEffort;
+
     const reqPayload = {
       model,
       messages,
@@ -917,7 +1569,11 @@ export async function streamCompletion(
       const line = raw.trim();
       if (!line.startsWith("data:")) return;
       const payload = line.slice(5).trim();
-      if (!payload || payload === "[DONE]") return;
+      if (!payload) return;
+      if (payload === "[DONE]") {
+        sawDone = true;
+        return;
+      }
       let chunk;
       try {
         chunk = JSON.parse(payload);
@@ -1033,28 +1689,50 @@ export async function streamCompletion(
     card.box.classList.remove("is-streaming");
   }
 
-  return { content, reasoning, metrics: card.metricsEl.textContent, error: false, errorMessage: "", partial: false };
+  if (aborted && !content) {
+    const failure = { error: true, errorMessage: t("chat.stopped") };
+    renderCardErrorBanner(card, failure, { retryAction, compareSide });
+    return { content, reasoning, metrics: card.metricsEl.textContent, ...failure, partial: false };
+  }
+  const complete = !aborted && (sawDone || Boolean(finishReason));
+  return { content, reasoning, metrics: card.metricsEl.textContent, error: false, errorMessage: "", partial: false, complete };
 }
 
-function setStreamingUi(isStreaming) {
-  const send = $("btn-chat-send");
-  if (send) send.disabled = isStreaming || !$("chat-model-a")?.value;
-  $("btn-chat-stop")?.classList.toggle("hidden", !isStreaming);
+function replacementFailure(result, signal) {
+  if (signal.aborted) return { error: true, errorMessage: t("chat.stopped") };
+  if (result.error) return result;
+  if (!result.complete || !result.content?.trim()) return { error: true, errorMessage: t("chat.stream_interrupted") };
+  return null;
+}
+
+function setStreamingUi(isStreaming, modelReady = validateChatPreflight().ok) {
+  const sendBtn = $("btn-chat-send");
+  const stopBtn = $("btn-chat-stop");
+  if (sendBtn) {
+    sendBtn.classList.toggle("hidden", isStreaming);
+    sendBtn.disabled = isStreaming || sessionBusy(getActiveSession()) || !modelReady;
+  }
+  stopBtn?.classList.toggle("hidden", !isStreaming);
 }
 
 export function stopActiveStreams() {
-  for (const ctrl of activeControllers) {
-    try {
-      ctrl.abort();
-    } catch {
-      // noop
+  const session = getActiveSession();
+  const pending = session.turns.at(-1);
+  if (hasActiveStream() && pending?.role === "user" && !pending.failedDraft) {
+    // Switching away must not add an unanswered request to the next prompt.
+    pending.failedDraft = [[session.model_id, { error: true, errorMessage: t("chat.stopped") }]];
+    if (!$("chat-input").value && !state.attachedImageDataUrl) {
+      $("chat-input").value = pending.text;
+      if (pending.fullImage) setAttachedImage(pending.fullImage);
     }
   }
+  for (const ctrl of activeControllers) ctrl.abort();
   activeControllers = [];
   setStreamingUi(false);
 }
 
-async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) {
+async function runChatTurn(text, imageDataUrl, retryUserIndex = null) {
+  const skipAppendUser = retryUserIndex !== null;
   const preflight = validateChatPreflight();
   if (!preflight.ok) {
     handlePreflightFailure(preflight);
@@ -1064,7 +1742,7 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
 
   const session = getActiveSession();
   const feed = $("chat-feed");
-  if (feed.querySelector(".empty-canvas")) feed.innerHTML = "";
+  setEmptyLayoutState(false);
 
   const userContent = imageDataUrl
     ? [
@@ -1077,44 +1755,47 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
   activeControllers = [ctrlA];
   setStreamingUi(true);
   const thumb = !skipAppendUser && imageDataUrl ? await createLightThumbnail(imageDataUrl) : null;
-  if (ctrlA.signal.aborted) return false;
+  if (ctrlA.signal.aborted) {
+    if (activeControllers[0] === ctrlA) {
+      activeControllers = [];
+      setStreamingUi(false);
+      renderActiveSessionFeed();
+    }
+    return false;
+  }
 
   if (!skipAppendUser) {
-    const userDiv = document.createElement("div");
-    userDiv.className = "msg user";
-    if (thumb) {
-      const img = document.createElement("img");
-      img.className = "msg-thumb";
-      img.src = thumb;
-      img.alt = "attached";
-      userDiv.appendChild(img);
+    const input = $("chat-input");
+    if (input.value.trim() === text && state.attachedImageDataUrl === imageDataUrl) {
+      input.value = "";
+      autoResizeChatInput();
+      clearAttachedImage();
     }
-    const body = document.createElement("div");
-    body.className = "msg-body";
-    body.textContent = text || t("chat.attached_image_tag", "[已附图片]");
-    userDiv.appendChild(body);
-    feed.appendChild(userDiv);
+    feed.querySelectorAll('[data-chat-regen], [data-chat-retry="regen"]').forEach((button) => button.remove());
+    feed.appendChild(createUserMessageElement(text, thumb));
 
     if (!session.title) {
-      session.title = (text || t("chat.attached_image_tag", "[已附图片]")).slice(0, 28);
-      renderSessionSelect();
+      session.title = (text || t("chat.attached_image_tag", "[已附图片]")).replace(/\s+/g, " ").trim().slice(0, 36);
     }
+    session.model_id = modelA;
+    session.compare_model_id = isCompare ? modelB : "";
     session.turns.push({ role: "user", text, thumb, fullImage: imageDataUrl || null });
-    session.updatedAt = Date.now();
+    syncTopbarTitle();
   }
 
   const messages = [];
   const sys = $("chat-system")?.value.trim();
   if (sys) messages.push({ role: "system", content: sys });
-  for (const h of state.chatHistory.slice(-MAX_CONTEXT_MESSAGES)) messages.push(h);
+  const turnIdx = skipAppendUser ? retryUserIndex + 1 : session.turns.length;
+  const replacing = turnIdx < session.turns.length;
+  for (const h of buildHistoryMessagesFromTurns(session.turns.slice(0, turnIdx - 1))) messages.push(h);
   messages.push({ role: "user", content: userContent });
 
   scrollFeedToBottom(true);
 
+  let answer;
   try {
     if (isCompare) {
-      // True parallel A/B dual-model compare via Promise.allSettled
-      const turnIdx = session.turns.length;
       const wrap = document.createElement("div");
       wrap.className = "compare-grid";
       const cardA = createAssistantMessageCard(modelA, { turnIndex: turnIdx, showRegenerate: true, streaming: true });
@@ -1140,6 +1821,7 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
         }),
       ]);
 
+      if (activeControllers[0] !== ctrlA) return false;
       const valA =
         resA.status === "fulfilled"
           ? resA.value
@@ -1149,6 +1831,17 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
           ? resB.value
           : { content: "", reasoning: "", metrics: t("status.failed", "失败"), error: true, errorMessage: "Stream error", errorHint: "", errorRetryable: true };
 
+      if (replacing) {
+        const failureA = replacementFailure(valA, ctrlA.signal);
+        const failure = failureA || replacementFailure(valB, ctrlB.signal);
+        if (failure) {
+          wrap.remove();
+          const failed = createAssistantMessageCard(failureA ? modelA : modelB, { showRegenerate: false });
+          populateAssistantCard(failed, failure);
+          feed.appendChild(failed.box);
+          return false;
+        }
+      }
       const bothEmptyFailed = Boolean(valA.error && !valA.content && valB.error && !valB.content);
       if (bothEmptyFailed) {
         session.turns.at(-1).failedDraft = [[modelA, valA], [modelB, valB]];
@@ -1177,7 +1870,7 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
         };
         const primaryVal = !valA.error && valA.content ? valA : !valB.error && valB.content ? valB : valA;
         const primaryModel = primaryVal === valB ? modelB : modelA;
-        const assistantTurn = {
+        answer = {
           role: "assistant",
           text: primaryVal.content || valA.content || valB.content || "",
           reasoning: primaryVal.reasoning || "",
@@ -1193,54 +1886,74 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
             : {}),
           compare,
         };
-        session.turns.push(assistantTurn);
-        attachComparePickButtons(session, assistantTurn, cardA, cardB);
+        if (!replacing) attachComparePickButtons(session, answer, cardA, cardB);
       }
     } else {
-      const turnIdx = session.turns.length;
       const card = createAssistantMessageCard(modelA, { turnIndex: turnIdx, streaming: true });
       feed.appendChild(card.box);
       scrollFeedToBottom(true);
 
       const res = await streamCompletion(modelA, messages, card, ctrlA.signal, { retryAction: "regen" });
+      if (activeControllers[0] !== ctrlA) return false;
+      if (replacing) {
+        const failure = replacementFailure(res, ctrlA.signal);
+        if (failure) {
+          renderCardErrorBanner(card, failure);
+          return false;
+        }
+      }
       if (res.error && !res.content) {
         session.turns.at(-1).failedDraft = [[modelA, res]];
         // Failed before any tokens arrived: do not store broken empty assistant turn
         card.box.dataset.turnIndex = "-1";
       } else {
-        session.turns.push({
+        answer = {
           role: "assistant",
           text: res.content || "",
           reasoning: res.reasoning || "",
           model: modelA,
           metrics: res.metrics || "",
           ...chatErrorFields(res),
-        });
+        };
       }
     }
 
+    // Keep the original answer and its prompt intact until the replacement is committed.
+    if (replacing) {
+      const saved = await saveSession(session, null, [...session.turns.slice(0, turnIdx), answer]);
+      if (activeControllers[0] === ctrlA) renderActiveSessionFeed();
+      hooks.markOverviewDirty();
+      return saved;
+    }
+    if (answer) session.turns.push(answer);
     // Keep newer edits intact if the user started another draft during the request.
     const input = $("chat-input");
-    if (session.turns.at(-1)?.failedDraft && session.id === state.activeChatSessionId && !input.value && !state.attachedImageDataUrl) {
-      input.value = text;
-      if (imageDataUrl) setAttachedImage(imageDataUrl);
+    if (session.turns.at(-1)?.failedDraft) {
+      if (!input.value && !state.attachedImageDataUrl) {
+        input.value = text;
+        autoResizeChatInput();
+        if (imageDataUrl) setAttachedImage(imageDataUrl);
+      }
+      return false;
     }
-    session.updatedAt = Date.now();
     rebuildChatHistoryFromSession(session);
-    saveSessionsToStorage();
+    await saveSession(session);
     hooks.markOverviewDirty();
     return true;
   } finally {
-    activeControllers = [];
-    setStreamingUi(false);
-    scrollFeedToBottom(false);
+    if (activeControllers[0] === ctrlA) {
+      activeControllers = [];
+      setStreamingUi(false);
+      scrollFeedToBottom(false);
+    }
   }
 }
 
 async function retryCompareSide(turnIndex, side, cardBox) {
-  if (hasActiveStream()) return;
   const session = getActiveSession();
-  const turn = session.turns[turnIndex];
+  if (sessionBusy(session)) return;
+  const original = session.turns[turnIndex];
+  const turn = original?.compare && { ...original, compare: { ...original.compare } };
   if (!turn?.compare) {
     await regenerateLastTurn();
     return;
@@ -1297,6 +2010,13 @@ async function retryCompareSide(turnIndex, side, cardBox) {
       retryAction: "compare",
       compareSide: side,
     });
+    if (activeControllers[0] !== ctrl) return;
+    const failure = replacementFailure(res, ctrl.signal);
+    if (failure) {
+      populateAssistantCard(card, side === "B" ? original.compare.valB : original.compare.valA);
+      renderCardErrorBanner(card, failure, { retryAction: "compare", compareSide: side });
+      return;
+    }
     const nextVal = {
       content: res.content || "",
       reasoning: res.reasoning || "",
@@ -1326,23 +2046,31 @@ async function retryCompareSide(turnIndex, side, cardBox) {
     }
     turn.error = Boolean(valA.error && valB.error);
 
-    const pickBtn = cardBox.querySelector(`button[data-pick-side="${side}"]`);
-    if (pickBtn) pickBtn.disabled = !nextVal.content;
-
-    session.updatedAt = Date.now();
-    rebuildChatHistoryFromSession(session);
-    saveSessionsToStorage();
+    const replacement = session.turns.slice();
+    replacement[turnIndex] = turn;
+    await saveSession(session, null, replacement);
+    if (activeControllers[0] === ctrl) renderActiveSessionFeed();
     hooks.markOverviewDirty();
   } finally {
-    activeControllers = [];
-    setStreamingUi(false);
-    scrollFeedToBottom(false);
+    if (activeControllers[0] === ctrl) {
+      activeControllers = [];
+      setStreamingUi(false);
+      scrollFeedToBottom(false);
+    }
   }
+}
+
+function autoResizeChatInput() {
+  const input = $("chat-input");
+  if (!input) return;
+  input.style.height = "auto";
+  input.style.height = `${Math.min(200, Math.max(44, input.scrollHeight))}px`;
 }
 
 async function handleChatSubmit(e) {
   e.preventDefault();
-  if (hasActiveStream()) return;
+  if (sessionBusy(getActiveSession())) return;
+  closeAllChatPopovers();
   const input = $("chat-input");
   const text = input?.value?.trim() || "";
   const imgData = state.attachedImageDataUrl;
@@ -1357,14 +2085,12 @@ async function handleChatSubmit(e) {
     session.turns.pop();
     renderActiveSessionFeed();
   }
-  input.value = "";
-  clearAttachedImage();
   await runChatTurn(text, imgData);
 }
 
 async function regenerateLastTurn() {
-  if (hasActiveStream()) return;
   const session = getActiveSession();
+  if (sessionBusy(session)) return;
   if (!session.turns.length) return;
   const preflight = validateChatPreflight();
   if (!preflight.ok) {
@@ -1386,53 +2112,267 @@ async function regenerateLastTurn() {
       clearAttachedImage();
     }
   }
-  // Drop trailing assistant turn(s) only after preflight and user-turn lookup succeed
-  session.turns.length = lastUserIdx + 1;
   renderActiveSessionFeed();
-  const prevTurns = session.turns.slice(0, -1);
-  rebuildChatHistoryFromSession({ turns: prevTurns });
-  await runChatTurn(lastUser.text, lastUser.fullImage || lastUser.thumb || null, { skipAppendUser: true });
+  await runChatTurn(lastUser.text, lastUser.fullImage || lastUser.thumb || null, lastUserIdx);
 }
 
 export function startNewChatSession() {
   if (hasActiveStream()) stopActiveStreams();
-  const s = { id: makeSessionId(), title: "", updatedAt: Date.now(), turns: [] };
-  state.chatSessions.unshift(s);
-  if (state.chatSessions.length > MAX_SESSIONS) state.chatSessions.pop();
-  state.activeChatSessionId = s.id;
-  saveSessionsToStorage();
-  renderSessionSelect();
-  renderActiveSessionFeed();
-  clearAttachedImage();
+  closeAllChatPopovers();
+  stashComposer();
+  activateSession(createDraftSession());
   $("chat-input")?.focus();
 }
 
-export function bindChatEvents() {
-  loadSessionsFromStorage();
-  renderSessionSelect();
+function toggleCompareMode() {
+  closeAllChatPopovers();
+  if (!hasAvailableChatModel()) return;
+  if (state.chatCompareMode) {
+    state.chatCompareMode = false;
+    state.chatModelB = "";
+    syncChatModelReadiness();
+    return;
+  }
+  state.chatCompareMode = true;
+  if (!state.chatModelB || state.chatModelB === state.chatModelA) {
+    state.chatModelB = defaultLocalChatModel(state.chatModelA);
+  }
   syncChatModelReadiness();
+  if (!state.chatModelB) {
+    toggleModelPopover("B");
+  }
+}
+
+export function bindChatEvents() {
+  draftSession = createDraftSession();
+  state.activeChatSessionId = draftSession.id;
+  applyChatRailState();
+  syncChatModelReadiness();
+  syncOptsOverrideIndicator();
+  renderSessionList();
   renderActiveSessionFeed();
 
+  // Hydrate SQLite sessions asynchronously without blocking first paint
+  hydrateSessionsFromServer(true);
+  const importBtn = $("btn-chat-import");
+  const legacy = localStorage.getItem(LEGACY_SESSIONS_KEY);
+  if (legacy && legacy !== "[]") importBtn.classList.remove("hidden");
+  importBtn.addEventListener("click", importLocalSessions);
+
   $("chat-form")?.addEventListener("submit", handleChatSubmit);
-  $("btn-chat-stop")?.addEventListener("click", stopActiveStreams);
+  $("btn-chat-stop")?.addEventListener("click", () => {
+    for (const controller of activeControllers) controller.abort();
+  });
   $("btn-chat-jump")?.addEventListener("click", () => scrollFeedToBottom(true));
   $("chat-feed")?.addEventListener("scroll", updateJumpPill, { passive: true });
   $("btn-chat-configure-models")?.addEventListener("click", openModelCatalogFromChat);
 
-  const selA = $("chat-model-a");
-  if (selA) {
-    selA.addEventListener("change", syncChatModelReadiness);
-    if (typeof MutationObserver !== "undefined") {
-      const modelObserver = new MutationObserver(() => syncChatModelReadiness());
-      modelObserver.observe(selA, { childList: true });
-    }
-  }
+  // Sidebar & topbar controls
+  $("btn-chat-new-session")?.addEventListener("click", startNewChatSession);
+  $("btn-chat-rail-toggle")?.addEventListener("click", toggleChatRail);
+  $("btn-chat-rail-close")?.addEventListener("click", toggleChatRail);
+  $("chat-rail-backdrop")?.addEventListener("click", closeMobileChatRail);
+  window.addEventListener("resize", applyChatRailState);
 
+  $("chat-session-search")?.addEventListener("input", (e) => {
+    searchQuery = e.target.value || "";
+    renderSessionList();
+  });
+
+  $("btn-chat-title")?.addEventListener("click", () => {
+    const session = getActiveSession();
+    if (session && !session._draft) beginInlineRename(session.id);
+  });
+
+  $("btn-chat-compare-toggle")?.addEventListener("click", toggleCompareMode);
+  $("btn-chat-compare-exit")?.addEventListener("click", () => {
+    state.chatCompareMode = false;
+    state.chatModelB = "";
+    syncChatModelReadiness();
+  });
+
+  // Popover triggers
+  $("btn-chat-model-a")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleModelPopover("A");
+  });
+  $("btn-chat-model-b")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleModelPopover("B");
+  });
+  $("btn-chat-reasoning")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleReasoningPopover();
+  });
+  $("btn-chat-opts")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleOptsPopover();
+  });
+  $("btn-chat-more-menu")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleMorePopover();
+  });
+
+  // Model popover selection
+  $("chat-model-popover")?.addEventListener("click", (e) => {
+    const openCenter = e.target.closest("button[data-open-model-center]");
+    if (openCenter) {
+      openModelCatalogFromChat();
+      return;
+    }
+    const pick = e.target.closest("button[data-pick-model]");
+    if (!pick || pick.disabled) return;
+    const id = pick.dataset.pickModel;
+    if (modelPickerTarget === "B") {
+      state.chatModelB = id;
+      state.chatCompareMode = true;
+      syncChatModelReadiness();
+    } else {
+      selectChatModel(id);
+    }
+    closeAllChatPopovers();
+  });
+
+  // Reasoning popover selection
+  $("chat-reasoning-popover")?.addEventListener("click", (e) => {
+    const pick = e.target.closest("button[data-pick-reasoning]");
+    if (!pick) return;
+    state.chatReasoning = pick.dataset.pickReasoning;
+    closeAllChatPopovers();
+    syncChatReasoningOptions();
+  });
+
+  // Params popover inputs & reset
+  for (const id of ["chat-temp", "chat-max-tokens", "chat-system"]) {
+    $(id)?.addEventListener("input", syncOptsOverrideIndicator);
+  }
+  $("btn-chat-opts-reset")?.addEventListener("click", () => {
+    if ($("chat-temp")) $("chat-temp").value = "0.7";
+    if ($("chat-max-tokens")) $("chat-max-tokens").value = "";
+    if ($("chat-system")) $("chat-system").value = "";
+    syncOptsOverrideIndicator();
+  });
+
+  // Topbar More menu actions
+  $("btn-chat-menu-rename")?.addEventListener("click", () => {
+    const s = getActiveSession();
+    if (s && !s._draft) beginInlineRename(s.id);
+  });
+  $("btn-chat-menu-pin")?.addEventListener("click", () => {
+    const s = getActiveSession();
+    if (s && !s._draft) togglePinSession(s.id);
+  });
+  $("btn-chat-menu-export")?.addEventListener("click", exportActiveSessionMarkdown);
+  $("btn-chat-menu-delete")?.addEventListener("click", () => {
+    const s = getActiveSession();
+    if (s && !s._draft) deleteSessionById(s.id);
+  });
+  $("btn-chat-clear")?.addEventListener("click", async () => {
+    closeAllChatPopovers();
+    const session = getActiveSession();
+    if (!session.turns.length || sessionBusy(session)) return;
+    const confirmed = await confirmDialog(t("chat.clear_confirm"), {
+      title: t("action.clear"), confirmLabel: t("action.clear"),
+    });
+    if (!confirmed || getActiveSession() !== session || sessionBusy(session)) return;
+    if (session._draft) {
+      session.turns = [];
+      session.preview = "";
+      session._saveError = null;
+    } else if (!await saveSession(session, null, [])) {
+      return;
+    }
+    if (getActiveSession() === session) renderActiveSessionFeed();
+  });
+
+  // Session sidebar list delegation
+  $("chat-session-list")?.addEventListener("click", (e) => {
+    if (e.target.closest("[data-chat-reload]")) return hydrateSessionsFromServer();
+    const item = e.target.closest(".chat-session-item");
+    if (!item) return;
+    const sessionId = item.dataset.sessionId;
+    if (!sessionId) return;
+
+    const actBtn = e.target.closest("button[data-sess-act]");
+    if (actBtn) {
+      e.stopPropagation();
+      const act = actBtn.dataset.sessAct;
+      if (act === "save") retrySave(state.chatSessions.find((s) => s.id === sessionId));
+      else if (act === "pin") togglePinSession(sessionId);
+      else if (act === "rename") beginInlineRename(sessionId);
+      else if (act === "delete") deleteSessionById(sessionId);
+      return;
+    }
+
+    if (sessionId !== state.activeChatSessionId) {
+      openChatSession(sessionId);
+    } else {
+      openingSession = null;
+      setStreamingUi(hasActiveStream());
+      closeMobileChatRail();
+    }
+  });
+
+  // Welcome starter chips
+  $("chat-starter-row")?.addEventListener("click", (e) => {
+    const chip = e.target.closest("button[data-starter]");
+    if (!chip) return;
+    const key = chip.dataset.starter;
+    const promptMap = {
+      summarize: t(
+        "chat.starter_summarize_prompt",
+        "请帮我提炼下面这段内容的 3 个核心要点，并指出潜在风险：\n"
+      ),
+      code: t(
+        "chat.starter_code_prompt",
+        "请审查下面这段代码，指出潜在 bug、边界条件和更简洁的改写方案：\n"
+      ),
+      translate: t(
+        "chat.starter_translate_prompt",
+        "请将下面内容翻译成自然地道的英文/中文，保留专业术语准确性：\n"
+      ),
+      vision: t(
+        "chat.starter_vision_prompt",
+        "请详细描述这张图片的内容，并提取关键文字与信息。"
+      ),
+    };
+    const input = $("chat-input");
+    if (!input) return;
+    const prompt = promptMap[key] || "";
+    input.setRangeText(prompt, input.selectionStart, input.selectionEnd, "end");
+    autoResizeChatInput();
+    input.focus();
+    if (key === "vision") {
+      $("chat-image-file")?.click();
+    }
+  });
+
+  // Dismiss popovers on outside click / Escape; ⌘B toggles chat rail
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".chat-popover, .chat-popover-anchor, .chat-menu-anchor")) {
+      closeAllChatPopovers();
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeAllChatPopovers({ blurTrigger: true });
+      closeMobileChatRail();
+    } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && state.activeView === "chat") {
+      e.preventDefault();
+      toggleChatRail();
+    }
+  });
+
+  // Return-from-Model-Center focus & lazy refresh
   const chatViewEl = $("view-chat");
   if (chatViewEl && typeof MutationObserver !== "undefined") {
     const viewObserver = new MutationObserver(() => {
-      if (!chatViewEl.classList.contains("active")) return;
+      if (!chatViewEl.classList.contains("active")) {
+        closeAllChatPopovers();
+        return;
+      }
       syncChatModelReadiness();
+      applyChatRailState();
       if (pendingComposerFocusOnReturn) {
         pendingComposerFocusOnReturn = false;
         requestAnimationFrame(() => $("chat-input")?.focus());
@@ -1441,43 +2381,10 @@ export function bindChatEvents() {
     viewObserver.observe(chatViewEl, { attributes: true, attributeFilter: ["class"] });
   }
 
-  $("chat-session-select")?.addEventListener("change", (e) => {
-    if (hasActiveStream()) stopActiveStreams();
-    state.activeChatSessionId = e.target.value;
-    renderActiveSessionFeed();
-  });
-
-  $("btn-chat-new-session")?.addEventListener("click", startNewChatSession);
-
-  $("btn-chat-clear")?.addEventListener("click", () => {
-    if (hasActiveStream()) stopActiveStreams();
-    const session = getActiveSession();
-    session.turns = [];
-    session.title = "";
-    session.updatedAt = Date.now();
-    state.chatHistory = [];
-    saveSessionsToStorage();
-    renderSessionSelect();
-    renderEmptyFeed();
-    clearAttachedImage();
-  });
-
-  $("btn-chat-opts")?.addEventListener("click", () => {
-    const drawer = $("chat-opts-drawer");
-    if (!drawer) return;
-    const isNowHidden = drawer.classList.toggle("hidden");
-    $("btn-chat-opts")?.setAttribute("aria-expanded", isNowHidden ? "false" : "true");
-  });
-
-  $("btn-chat-mobile-controls")?.addEventListener("click", () => {
-    const extra = $("chat-secondary-controls");
-    const btn = $("btn-chat-mobile-controls");
-    if (!extra || !btn) return;
-    const open = extra.classList.toggle("is-mobile-open");
-    btn.setAttribute("aria-expanded", open ? "true" : "false");
-  });
-
-  $("chat-input")?.addEventListener("keydown", (e) => {
+  // Textarea keyboard & auto-resize
+  const chatInput = $("chat-input");
+  chatInput?.addEventListener("input", autoResizeChatInput);
+  chatInput?.addEventListener("keydown", (e) => {
     if (e.isComposing || $("btn-chat-send")?.disabled) return;
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
@@ -1489,34 +2396,24 @@ export function bindChatEvents() {
   });
 
   // Clipboard ⌘V image paste into Chat
-  $("chat-input")?.addEventListener("paste", async (e) => {
+  chatInput?.addEventListener("paste", (e) => {
     const items = Array.from(e.clipboardData?.items || []);
     const imgItem = items.find((it) => it.type.startsWith("image/"));
     if (!imgItem) return;
     e.preventDefault();
     const file = imgItem.getAsFile();
     if (!file) return;
-    try {
-      const dataUrl = await readImageFile(file);
-      setAttachedImage(dataUrl, file.name || "pasted-image.png");
-    } catch {
-      showToast({ message: t("toast.image_read_failed", "读取图片失败"), type: "error" });
-    }
+    attachImageFile(file);
   });
 
   // File picker
-  $("chat-image-file")?.addEventListener("change", async (e) => {
+  $("chat-image-file")?.addEventListener("change", (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    try {
-      const dataUrl = await readImageFile(f);
-      setAttachedImage(dataUrl, f.name);
-    } catch {
-      showToast({ message: t("toast.image_read_failed", "读取图片失败"), type: "error" });
-    }
+    attachImageFile(f);
   });
 
-  // Real Drag-and-Drop onto Chat view
+  // Drag-and-Drop onto Chat view
   const chatView = $("view-chat");
   const composer = $("chat-form");
   if (chatView) {
@@ -1529,21 +2426,16 @@ export function bindChatEvents() {
     chatView.addEventListener("dragleave", (e) => {
       if (!chatView.contains(e.relatedTarget)) composer?.classList.remove("is-dragover");
     });
-    chatView.addEventListener("drop", async (e) => {
+    chatView.addEventListener("drop", (e) => {
       composer?.classList.remove("is-dragover");
       const file = Array.from(e.dataTransfer?.files || []).find((f) => f.type.startsWith("image/"));
       if (!file) return;
       e.preventDefault();
-      try {
-        const dataUrl = await readImageFile(file);
-        setAttachedImage(dataUrl, file.name);
-      } catch {
-        showToast({ message: t("toast.image_read_failed", "读取图片失败"), type: "error" });
-      }
+      attachImageFile(file);
     });
   }
 
-  // Delegated Copy code block, Copy message, Regenerate
+  // Delegated Copy code block, Copy message, Regenerate, Studio handoff
   $("chat-feed")?.addEventListener("click", async (e) => {
     const codeCopy = e.target.closest("button[data-copy-code]");
     if (codeCopy) {
@@ -1612,8 +2504,8 @@ export function bindChatEvents() {
         target === "image"
           ? t("nav.image", "生图")
           : target === "video"
-          ? t("nav.video", "生视频")
-          : t("nav.music", "音乐");
+            ? t("nav.video", "生视频")
+            : t("nav.music", "音乐");
       showToast({
         message: t("chat.handoff_ready", { target: targetName }, `已填入「${targetName}」提示词，可直接生成`),
         type: "ok",
