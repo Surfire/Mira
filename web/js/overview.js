@@ -1,6 +1,7 @@
-import { state, $, escapeHtml, escapeAttr, hooks, modelsFingerprint } from "./state.js";
+import { state, $, escapeHtml, escapeAttr, hooks, modelsFingerprint, getLoadState, beginLoad } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson } from "./api.js";
+import { renderLoadNotice } from "./errors.js";
 import { renderOverviewCharts } from "./charts.js";
 import { openModal, closeModal, isModalOpen, showToast, scheduleSoftDelete } from "./modal.js";
 
@@ -38,6 +39,12 @@ export function toggleLedgerCollapse() {
 export function syncOverviewOnboarding() {
   const banner = $("overview-onboarding-banner");
   if (!banner) return;
+  const modelsLoaded = getLoadState("v1Models").hasValue ||
+    (getLoadState("models").hasValue && getLoadState("catalog").hasValue);
+  if (!modelsLoaded) {
+    banner.classList.add("hidden");
+    return;
+  }
   const hasChatModel =
     (Array.isArray(state.models) && state.models.length > 0) ||
     (Array.isArray(state.v1Models) && state.v1Models.some((m) => Boolean(m?.id))) ||
@@ -109,6 +116,7 @@ function renderColabFallbackTrack(colab) {
 
 export function renderTelemetry(snap) {
   if (!snap) return;
+  if (Date.parse(snap.ts) < Date.parse(state.lastTelemetrySnap?.ts)) return;
   state.lastTelemetrySnap = snap;
   // Pause DOM updates while tab is hidden; will sync immediately on visibilitychange
   if (document.hidden) return;
@@ -128,6 +136,7 @@ export function renderTelemetry(snap) {
   }
   if ($("mac-thermal")) {
     const th = mac.thermal_state || "nominal";
+    $("mac-thermal").className = th === "nominal" ? "pill pill-green" : "pill pill-amber";
     $("mac-thermal").textContent = th === "nominal" ? t("status.nominal", "正常") : th;
   }
 
@@ -400,15 +409,101 @@ export function renderOverviewSummary(summary, today = state.lastOverviewToday) 
   }
 }
 
+function syncChartsCompactClass() {
+  const charts = state.overviewCharts || {};
+  const hasMem = Array.isArray(charts.memory_series) && charts.memory_series.length > 0;
+  const hasLlm = Array.isArray(charts.llm_series) && charts.llm_series.some((r) => Number(r.tok_per_sec) > 0);
+  const hasMod =
+    (Array.isArray(charts.modality_counts) && charts.modality_counts.some((r) => Number(r.total ?? r.succeeded ?? 0) > 0)) ||
+    (Array.isArray(state.lastOverviewSummary?.by_modality) &&
+      state.lastOverviewSummary.by_modality.some((r) => Number(r.total_jobs ?? 0) > 0));
+  $("overview-charts")?.classList.toggle("is-all-empty", !hasMem && !hasLlm && !hasMod);
+}
+
+const ledgerUnavailable = { code: "ledger_unavailable" };
+
+function renderOverviewErrorState() {
+  const overviewLoad = getLoadState("overview");
+  const chartLoad = getLoadState("charts");
+  const error = overviewLoad.error || chartLoad.error;
+  const overviewFailed = Boolean(overviewLoad.error);
+  const ledgerFailed = overviewLoad.error === ledgerUnavailable;
+  renderLoadNotice($("overview-error-banner"), error, {
+    resource: overviewFailed ? (ledgerFailed && !chartLoad.error ? "ledger" : "overview") : "charts",
+    title: ledgerFailed
+      ? t("error.ledger_title", "任务统计与历史暂不可用")
+      : overviewFailed
+      ? t("error.overview_title", "无法加载算力总览")
+      : t("error.charts_refresh_title", "无法加载图表数据"),
+    cached: overviewFailed
+      ? Boolean(state.lastOverviewSummary || (!ledgerFailed && state.lastTelemetrySnap))
+      : chartLoad.hasValue,
+  });
+
+  $("overview-charts")?.classList.toggle("hidden", Boolean(chartLoad.error && !chartLoad.hasValue));
+
+  if (!state.lastTelemetrySnap && overviewLoad.error && $("mac-thermal")) {
+    $("mac-thermal").className = "pill";
+    $("mac-thermal").textContent = "—";
+  }
+}
+
 export function renderOverviewLocaleRefresh() {
   if (state.lastTelemetrySnap) renderTelemetry(state.lastTelemetrySnap);
   if (state.lastOverviewSummary) renderOverviewSummary(state.lastOverviewSummary, state.lastOverviewToday);
   renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
+  syncChartsCompactClass();
+  renderOverviewErrorState();
   applyLedgerCollapseState();
   if (lastRenderedJobs.length) renderLedgerRows(lastRenderedJobs);
   updateGlobalJobsBadge();
   syncOverviewOnboarding();
   if (isModalOpen("task-drawer-modal")) renderTaskDrawerBody();
+}
+
+export async function refreshOverviewCharts() {
+  const finish = beginLoad("charts");
+  try {
+    const charts = await apiJson("/api/overview/charts");
+    if (!Array.isArray(charts?.memory_series) || !Array.isArray(charts.llm_series) || !Array.isArray(charts.modality_counts)) {
+      throw new Error("Invalid overview charts");
+    }
+    if (!finish()) return;
+    state.overviewCharts = charts;
+    renderOverviewCharts(charts, state.lastOverviewSummary);
+    syncChartsCompactClass();
+  } catch (error) {
+    if (!finish(error)) return;
+  }
+  renderOverviewErrorState();
+}
+
+export async function refreshOverviewData() {
+  const finish = beginLoad("overview");
+  try {
+    const data = await apiJson("/api/overview");
+    if (!data?.telemetry || !Array.isArray(data.active_jobs)) throw new Error("Invalid overview");
+    if (!finish(data.summary == null ? ledgerUnavailable : null)) return;
+    renderTelemetry(data.telemetry);
+    state.lastOverviewActiveJobs = data.active_jobs;
+    if (data.summary != null) {
+      state.lastOverviewSummary = data.summary;
+      state.lastOverviewToday = data.today || null;
+      state.lastOverviewRecentJobs = Array.isArray(data.recent_jobs) ? data.recent_jobs : [];
+      renderOverviewSummary(data.summary, data.today);
+      const jobs = state.lastOverviewRecentJobs;
+      if ($("ledger-count-badge")) $("ledger-count-badge").textContent = String(data.summary.total_jobs ?? jobs.length);
+      applyLedgerCollapseState();
+      renderLedgerRows(jobs);
+      renderOverviewCharts(state.overviewCharts, data.summary);
+      syncChartsCompactClass();
+    }
+    updateGlobalJobsBadge();
+  } catch (error) {
+    if (!finish(error)) return;
+  }
+  renderOverviewErrorState();
+  syncOverviewOnboarding();
 }
 
 export async function refreshOverview(force = false) {
@@ -417,45 +512,7 @@ export async function refreshOverview(force = false) {
     return;
   }
   state.overviewDirty = false;
-  try {
-    const [overviewRes, chartsRes] = await Promise.allSettled([
-      apiJson("/api/overview"),
-      apiJson("/api/overview/charts"),
-    ]);
-    if (overviewRes.status !== "fulfilled") throw overviewRes.reason;
-    const data = overviewRes.value;
-    state.lastOverviewSummary = data.summary || null;
-    state.lastOverviewToday = data.today || null;
-    state.lastOverviewActiveJobs = Array.isArray(data.active_jobs) ? data.active_jobs : [];
-    state.lastOverviewRecentJobs = Array.isArray(data.recent_jobs) ? data.recent_jobs : [];
-
-    if (chartsRes.status === "fulfilled") {
-      state.overviewCharts = chartsRes.value;
-    }
-
-    renderTelemetry(data.telemetry);
-    if (data.summary) renderOverviewSummary(data.summary, data.today);
-    renderOverviewCharts(state.overviewCharts, state.lastOverviewSummary);
-
-    // Compact charts container if all 3 charts have zero samples
-    const charts = state.overviewCharts || {};
-    const hasMem = Array.isArray(charts.memory_series) && charts.memory_series.length > 0;
-    const hasLlm = Array.isArray(charts.llm_series) && charts.llm_series.some((r) => Number(r.tok_per_sec) > 0);
-    const hasMod =
-      (Array.isArray(charts.modality_counts) && charts.modality_counts.some((r) => Number(r.total ?? r.succeeded ?? 0) > 0)) ||
-      (Array.isArray(data.summary?.by_modality) && data.summary.by_modality.some((r) => Number(r.total_jobs ?? 0) > 0));
-    $("overview-charts")?.classList.toggle("is-all-empty", !hasMem && !hasLlm && !hasMod);
-
-    const jobs = state.lastOverviewRecentJobs;
-    const totalCount = data.summary?.total_jobs ?? jobs.length;
-    if ($("ledger-count-badge")) $("ledger-count-badge").textContent = String(totalCount);
-    applyLedgerCollapseState();
-    renderLedgerRows(jobs);
-    updateGlobalJobsBadge(state.lastOverviewActiveJobs, state.lastOverviewRecentJobs);
-    syncOverviewOnboarding();
-  } catch (e) {
-    console.error("overview refresh failed", e);
-  }
+  await Promise.all([refreshOverviewData(), refreshOverviewCharts()]);
 }
 
 /* --- Global Task Drawer --- */

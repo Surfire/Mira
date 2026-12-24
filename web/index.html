@@ -168,6 +168,8 @@
           <button type="button" class="btn-cta" id="btn-overview-configure-models" data-i18n="chat.configure_models">配置模型</button>
         </section>
 
+        <div class="hidden" id="overview-error-banner" role="alert"></div>
+
         <div class="nodes-grid" id="overview-nodes-grid" data-visible-count="3">
           <article class="surface node-card" id="node-card-mac">
             <div class="node-top">
@@ -467,6 +469,7 @@
           </div>
         </div>
 
+        <div class="hidden" id="image-gallery-error" role="alert"></div>
         <div class="gallery-stage surface" id="img-preview">
           <div class="empty-canvas">
             <div class="empty-title" data-i18n="image.gallery_title">作品画廊</div>
@@ -548,6 +551,7 @@
           </div>
         </div>
 
+        <div class="hidden" id="video-gallery-error" role="alert"></div>
         <div class="gallery-stage surface" id="vid-preview">
           <div class="empty-canvas">
             <div class="empty-title" data-i18n="video.gallery_title">视频放映台</div>
@@ -653,11 +657,14 @@
             </div>
           </div>
 
-          <div class="surface music-stage" id="music-preview">
-            <div class="empty-canvas">
-              <div class="vinyl-icon" aria-hidden="true">♪</div>
-              <div class="empty-title" data-i18n="music.stage_title">MiniMax-Music3 44.1kHz 立体声试听</div>
-              <div class="empty-sub" data-i18n="music.stage_sub">首次运行会自动从 ModelScope 国内直连缓存 13.2 GB 8-bit 权重（零代理流量）。</div>
+          <div class="stack">
+            <div class="hidden" id="music-gallery-error" role="alert"></div>
+            <div class="surface music-stage" id="music-preview">
+              <div class="empty-canvas">
+                <div class="vinyl-icon" aria-hidden="true">♪</div>
+                <div class="empty-title" data-i18n="music.stage_title">MiniMax-Music3 44.1kHz 立体声试听</div>
+                <div class="empty-sub" data-i18n="music.stage_sub">首次运行会自动从 ModelScope 国内直连缓存 13.2 GB 8-bit 权重（零代理流量）。</div>
+              </div>
             </div>
           </div>
         </div>
@@ -681,6 +688,7 @@
           </div>
         </header>
 
+        <div class="hidden" id="voice-error" role="alert"></div>
         <div class="voice-pane active" id="vtab-tts">
           <div class="surface stack">
             <div class="inline-row">
@@ -1168,6 +1176,8 @@
               <details class="log-toggle" open><summary data-i18n="studio.runtime_logs">运行日志</summary><pre class="log-box" id="catalog-job-logs"></pre></details>
             </div>
 
+            <div class="hidden" id="models-error-banner" role="alert"></div>
+
             <div class="table-wrap">
               <table>
                 <thead>
@@ -1214,6 +1224,7 @@ print("GPU:", gpu)
 
             <section class="surface">
               <div class="section-head"><h2 data-i18n="flows.history_title">历史工作流（可回放）</h2></div>
+              <div class="hidden" id="workflows-error-banner" role="alert"></div>
               <div class="table-wrap">
                 <table>
                   <thead>

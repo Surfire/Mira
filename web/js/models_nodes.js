@@ -1,6 +1,7 @@
-import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, modelsFingerprint } from "./state.js";
+import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, modelsFingerprint, getLoadState, beginLoad } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson, safeUrl, watchJobEvents } from "./api.js";
+import { renderLoadNotice } from "./errors.js";
 import { openModal, closeModal, showToast, confirmDialog } from "./modal.js";
 
 let pendingSelectRefresh = false;
@@ -778,7 +779,22 @@ export function renderModelsTable({ patchOnly = false } = {}) {
 
   const visible = items.filter((m) => matchesCatalogFilters(m, splashById));
 
+  const catalogLoad = getLoadState("catalog");
+  const modelsLoad = getLoadState("models");
+  const error = catalogLoad.error || modelsLoad.error;
+  renderLoadNotice($("models-error-banner"), error, {
+    resource: "models",
+    title: t("error.models_title", "无法加载模型目录"),
+    cached: Boolean(items.length || catalogLoad.hasValue || modelsLoad.hasValue),
+  });
+
   if (!visible.length) {
+    if (!items.length && (error || catalogLoad.pending || modelsLoad.pending)) {
+      tbody.innerHTML = error
+        ? ""
+        : `<tr><td colspan="7" class="empty-row">${escapeHtml(t("status.loading", "加载中"))}</td></tr>`;
+      return;
+    }
     if (items.length === 0) {
       tbody.innerHTML = `<tr><td colspan="7" class="empty-row">
         <div class="catalog-empty-state">
@@ -896,26 +912,41 @@ export function renderCustomStudioChips() {
 }
 
 export async function refreshV1Models() {
+  const finish = beginLoad("v1Models");
   try {
     const data = await apiJson("/v1/models");
-    state.v1Models = Array.isArray(data?.data) ? data.data : [];
+    if (!Array.isArray(data?.data)) throw new Error("Invalid model list");
+    if (!finish()) return;
+    state.v1Models = data.data;
     populateModelSelects();
+    hooks.syncOverviewOnboarding?.();
   } catch (e) {
+    if (!finish(e)) return;
     console.warn("v1/models fetch failed", e);
+    hooks.syncOverviewOnboarding?.();
   }
 }
 
-export async function refreshModels() {
+export async function refreshModels({ force = false } = {}) {
+  const finish = beginLoad("models");
+  if (!getLoadState("models").hasValue) renderModelsTable();
   try {
-    const data = await apiJson("/api/models");
-    state.models = data.models || [];
+    const data = await apiJson(force ? "/api/models?refresh=true" : "/api/models");
+    if (!Array.isArray(data?.models)) throw new Error("Invalid model list");
+    if (!finish()) return false;
+    state.models = data.models;
     currentGpuShare = normalizeGpuShare(data.gpu_share ?? 100);
     syncGpuSharePills(currentGpuShare);
     state.lastModelsFingerprint = modelsFingerprint(state.models);
     populateModelSelects();
     renderModelsTable();
+    hooks.syncOverviewOnboarding?.();
+    return true;
   } catch (e) {
-    console.error(e);
+    if (!finish(e)) return false;
+    renderModelsTable();
+    hooks.syncOverviewOnboarding?.();
+    return false;
   }
 }
 
@@ -942,19 +973,25 @@ export async function refreshEvalSummary() {
 export async function refreshCatalog(refreshWsl = false) {
   const wslBtn = $("btn-catalog-refresh-wsl");
   if (refreshWsl && wslBtn) wslBtn.disabled = true;
+  const finish = beginLoad("catalog");
+  if (!getLoadState("catalog").hasValue) renderModelsTable();
   try {
     const url = refreshWsl ? "/api/catalog?refresh_wsl=true" : "/api/catalog";
     const data = await apiJson(url);
-    state.catalog = Array.isArray(data.models) ? data.models : [];
+    if (!Array.isArray(data?.models)) throw new Error("Invalid model catalog");
+    if (!finish()) return;
+    state.catalog = data.models;
     state.catalogSummary = data.summary || null;
     state.catalogLoaded = true;
     renderModelsTable();
     renderCustomStudioChips();
     populateModelSelects();
+    hooks.syncOverviewOnboarding?.();
     refreshEvalSummary();
   } catch (e) {
-    console.warn("catalog fetch failed", e);
+    if (!finish(e)) return;
     renderModelsTable();
+    hooks.syncOverviewOnboarding?.();
   } finally {
     if (refreshWsl && wslBtn) wslBtn.disabled = false;
   }
@@ -3141,28 +3178,47 @@ async function saveNodeDraft(e) {
 }
 
 /* --- Agent Workflows (stored cleanly in state.workflows) --- */
-export async function refreshWorkflows() {
-  try {
-    const data = await apiJson("/api/workflows");
-    const list = data.workflows || [];
-    state.workflows = list;
-    const tbody = $("workflows-tbody");
-    if (!tbody) return;
-    tbody.innerHTML = list.length
-      ? list
-          .map(
-            (w) => `<tr>
+export function renderWorkflowsTable() {
+  const tbody = $("workflows-tbody");
+  if (!tbody) return;
+  const list = Array.isArray(state.workflows) ? state.workflows : [];
+  const load = getLoadState("workflows");
+  renderLoadNotice($("workflows-error-banner"), load.error, {
+    resource: "workflows",
+    title: t("error.workflows_title", "无法加载历史工作流"),
+    cached: load.hasValue,
+  });
+  if (load.error && !load.hasValue) {
+    tbody.innerHTML = "";
+    return;
+  }
+
+  tbody.innerHTML = list.length
+    ? list
+        .map(
+          (w) => `<tr>
             <td class="mono-input">${escapeHtml(w.job_id)}</td>
             <td>${escapeHtml(w.name)}</td>
             <td>${pill(w.status)}</td>
             <td>${w.duration_ms ? `${(w.duration_ms / 1000).toFixed(1)}s` : "-"}</td>
             <td><button type="button" class="link-btn" data-wf-load="${escapeAttr(w.id)}">${escapeHtml(t("flows.load_script", "载入"))}</button></td>
           </tr>`
-          )
-          .join("")
-      : `<tr><td colspan="5" class="empty-row">${escapeHtml(t("flows.empty", "暂无历史工作流"))}</td></tr>`;
+        )
+        .join("")
+    : `<tr><td colspan="5" class="empty-row">${escapeHtml(t("flows.empty", "暂无历史工作流"))}</td></tr>`;
+}
+
+export async function refreshWorkflows() {
+  const finish = beginLoad("workflows");
+  try {
+    const data = await apiJson("/api/workflows");
+    if (!Array.isArray(data?.workflows)) throw new Error("Invalid workflow list");
+    if (!finish()) return;
+    state.workflows = data.workflows;
+    renderWorkflowsTable();
   } catch (e) {
-    console.error("workflows load failed", e);
+    if (!finish(e)) return;
+    renderWorkflowsTable();
   }
 }
 
@@ -3558,11 +3614,7 @@ export function bindModelsNodesEvents() {
       if (act === "scan") {
         emptyAct.disabled = true;
         try {
-          const data = await apiJson("/api/models?refresh=true");
-          state.models = data.models || [];
-          currentGpuShare = normalizeGpuShare(data.gpu_share ?? 100);
-          syncGpuSharePills(currentGpuShare);
-          state.lastModelsFingerprint = modelsFingerprint(state.models);
+          if (!(await refreshModels({ force: true }))) return;
           await Promise.all([refreshCatalog(false), refreshV1Models()]);
           renderModelsTable();
           showToast({

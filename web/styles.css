@@ -4477,6 +4477,34 @@ html.mira-macos-app .page-head .kicker {
   }
 }
 
+.inline-error-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: 8px;
+  background: var(--red-soft);
+  border: 1px solid var(--red-border);
+}
+.inline-error-copy {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.inline-error-copy span {
+  color: var(--text-secondary);
+}
+.inline-error-copy span:empty {
+  display: none;
+}
+.inline-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 /* --- Reduced Motion Accessibility --- */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
