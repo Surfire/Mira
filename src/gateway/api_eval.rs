@@ -19,10 +19,10 @@ use crate::config::expand_tilde;
 use crate::discovery::ModelSpec;
 use crate::eval::{
     EVAL_SUITE_VERSION, EvalCaseResult, EvalCaseSpec, EvalParams, EvalRun, ToolCallEntry,
-    build_suite_cases, compare_eval_runs, compute_prompt_hash, finalize_eval_run,
-    generate_synthetic_red_blue_png, generate_synthetic_sine_wav, generate_synthetic_video_mp4,
-    latest_eval_by_model_filtered, list_eval_runs, load_eval_run, normalize_suite_name,
-    run_python_merge_ranges_unit_tests, save_eval_run, truncate_preview, validate_case_response,
+    build_scenario_cases, build_suite_cases, compare_eval_runs, compute_prompt_hash,
+    finalize_eval_run, generate_synthetic_red_blue_png, generate_synthetic_sine_wav,
+    generate_synthetic_video_mp4, latest_eval_by_model_filtered, list_eval_runs, load_eval_run,
+    normalize_suite_name, save_eval_run, truncate_preview, validate_case_response,
     validate_image_bytes, validate_safe_run_id, validate_video_bytes, validate_wav_bytes,
     verify_model_match,
 };
@@ -189,6 +189,25 @@ async fn resolve_eval_target(
 
     let suite = normalize_suite_name(req.suite.as_deref())
         .map_err(|e| MiraError::bad_request(e.to_string()).with_code("invalid_eval_suite"))?;
+    if req
+        .scenarios
+        .iter()
+        .any(|name| name.trim().eq_ignore_ascii_case("coding"))
+    {
+        return Err(MiraError::bad_request(
+            "The 'coding' scenario is unavailable because Mira does not execute model-generated code on the host.",
+        )
+        .with_code("invalid_eval_scenarios"));
+    }
+    let max_tokens = req.max_tokens.unwrap_or(1024).clamp(64, 4096);
+    let invalid_scenarios = |e: anyhow::Error| {
+        MiraError::bad_request(e.to_string()).with_code("invalid_eval_scenarios")
+    };
+    let requested_cases = if suite == "scenario" {
+        Some(build_scenario_cases(&req.scenarios, max_tokens).map_err(invalid_scenarios)?)
+    } else {
+        None
+    };
     let allow_cloud_wake = req.allow_cloud_wake.unwrap_or(false);
     let requested_node = req
         .node
@@ -401,7 +420,6 @@ async fn resolve_eval_target(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .or(default_reasoning);
-    let max_tokens = req.max_tokens.unwrap_or(1024).clamp(64, 4096);
     let temperature = req.temperature.unwrap_or(0.0).clamp(0.0, 2.0);
     let params = EvalParams {
         temperature,
@@ -410,15 +428,18 @@ async fn resolve_eval_target(
         allow_cloud_wake,
     };
 
-    let cases = build_suite_cases(
-        suite,
-        &modality,
-        supports_vision,
-        supports_video,
-        &req.scenarios,
-        max_tokens,
-    )
-    .map_err(|e| MiraError::bad_request(e.to_string()).with_code("invalid_eval_scenarios"))?;
+    let cases = match requested_cases {
+        Some(cases) => cases,
+        None => build_suite_cases(
+            suite,
+            &modality,
+            supports_vision,
+            supports_video,
+            &[],
+            max_tokens,
+        )
+        .map_err(invalid_scenarios)?,
+    };
 
     let prompt_hash = compute_prompt_hash(suite, &cases);
 
@@ -1732,29 +1753,20 @@ async fn run_eval_target_lifecycle(
                                 if let Some(rate) = out.draft_acceptance_rate {
                                     draft_rates.push(rate);
                                 }
-                                let model_check = verify_model_match(
+                                let validation = verify_model_match(
                                     &target.model_id,
                                     out.actual_model.as_deref(),
-                                );
-                                let (passed, err_msg, detail_preview) = match model_check {
-                                    Err(mismatch) => (false, Some(mismatch.to_string()), None),
-                                    Ok(()) => {
-                                        let validation = if case.name == "coding" {
-                                            run_python_merge_ranges_unit_tests(&out.content).await
-                                        } else {
-                                            validate_case_response(
-                                                &case.name,
-                                                &out.content,
-                                                &out.tool_calls,
-                                            )
-                                        };
-                                        match validation {
-                                            Ok(summary) => (true, None, Some(summary)),
-                                            Err(val_err) => {
-                                                (false, Some(val_err.to_string()), None)
-                                            }
-                                        }
-                                    }
+                                )
+                                .and_then(|()| {
+                                    validate_case_response(
+                                        &case.name,
+                                        &out.content,
+                                        &out.tool_calls,
+                                    )
+                                });
+                                let (passed, err_msg, detail_preview) = match validation {
+                                    Ok(summary) => (true, None, Some(summary)),
+                                    Err(err) => (false, Some(err.to_string()), None),
                                 };
                                 let raw_snippet = if !out.content.trim().is_empty() {
                                     truncate_preview(&out.content, 400)
@@ -2267,7 +2279,6 @@ mod tests {
     #[derive(Clone)]
     struct MockUpstreamState {
         return_wrong_model: Arc<AtomicBool>,
-        buggy_coding: Arc<AtomicBool>,
         release_hits: Arc<AtomicUsize>,
     }
 
@@ -2321,18 +2332,6 @@ mod tests {
                 r#"{"city":"武汉","rooms":3,"date":"2027-01-04"}"#.to_string(),
                 None,
             )
-        } else if prompt.contains("merge_ranges") {
-            if st.buggy_coding.load(Ordering::SeqCst) {
-                (
-                    "```python\ndef merge_ranges(intervals: list[list[int]]) -> list[list[int]]:\n    if not intervals:\n        return []\n    s = sorted([list(x) for x in intervals])\n    out = [s[0]]\n    for a, b in s[1:]:\n        if a <= out[-1][1] + 1:\n            out[-1][1] = max(out[-1][1], b)\n        else:\n            out.append([a, b])\n    return out\n```".to_string(),
-                    None,
-                )
-            } else {
-                (
-                    "```python\ndef merge_ranges(intervals: list[list[int]]) -> list[list[int]]:\n    if not intervals:\n        return []\n    s = sorted([list(x) for x in intervals])\n    out = [s[0]]\n    for a, b in s[1:]:\n        if a <= out[-1][1]:\n            out[-1][1] = max(out[-1][1], b)\n        else:\n            out.append([a, b])\n    return out\n```".to_string(),
-                    None,
-                )
-            }
         } else if prompt.contains("左半边和右半边") {
             ("左半边是红色，右半边是蓝色".to_string(), None)
         } else {
@@ -2422,7 +2421,6 @@ mod tests {
     async fn eval_e2e_sse_run_mismatch_detection_contention_colab_guard_and_compare() {
         let mock_state = MockUpstreamState {
             return_wrong_model: Arc::new(AtomicBool::new(false)),
-            buggy_coding: Arc::new(AtomicBool::new(false)),
             release_hits: Arc::new(AtomicUsize::new(0)),
         };
         let (mock_port, mock_handle) = spawn_mock_splash(mock_state.clone()).await;
@@ -2485,6 +2483,7 @@ mod tests {
             .arbiter
             .set_test_model_state("incoai/Qwen4-35B-A3B-Splash", ResidencyState::Loaded);
 
+        let jobs = Arc::clone(&state.jobs);
         let arbiter_ref = Arc::clone(&state.arbiter);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2512,6 +2511,50 @@ mod tests {
         let cb_json: Value = colab_blocked.json().await.unwrap();
         assert_eq!(cb_json["error"]["code"], "cloud_wake_blocked");
 
+        // Reject the whole request before creating any job or history, including mixed batches.
+        for (endpoint, request) in [
+            (
+                "run",
+                serde_json::json!({
+                    "model_id": "incoai/Qwen4-35B-A3B-Splash",
+                    "suite": "scenario", "scenarios": ["coding"]
+                }),
+            ),
+            (
+                "run",
+                serde_json::json!({
+                    "model_id": "missing-model",
+                    "suite": "standard", "scenarios": ["coding"]
+                }),
+            ),
+            (
+                "compare",
+                serde_json::json!({
+                    "model_ids": ["incoai/Qwen4-35B-A3B-Splash", "mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF"],
+                    "suite": "scenario", "scenarios": ["arithmetic", " Coding "]
+                }),
+            ),
+        ] {
+            let rejected = client
+                .post(format!("{base}/api/eval/{endpoint}"))
+                .bearer_auth(key)
+                .json(&request)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+            let body: Value = rejected.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "invalid_eval_scenarios");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("coding")
+            );
+        }
+        assert!(jobs.list().is_empty());
+        assert!(!evals_dir(&dir).exists());
+
         // 2) Full quick VLM run against mock SSE server succeeds & persists to <data_dir>/evals/
         let start_resp = client
             .post(format!("{base}/api/eval/run"))
@@ -2531,8 +2574,9 @@ mod tests {
 
         let run1 = wait_for_eval_done(&client, &base, key, &run1_id).await;
         assert_eq!(run1["status"], "succeeded", "run1={run1}");
-        assert_eq!(run1["passed_cases"], 5);
-        assert_eq!(run1["total_cases"], 5);
+        assert_eq!(run1["passed_cases"], 4);
+        assert_eq!(run1["total_cases"], 4);
+        assert_eq!(run1["skipped_cases"], 0);
         assert_eq!(run1["contended"], false);
         assert_eq!(run1["median_decode_tok_per_sec"], 152.4);
         assert_eq!(run1["peak_memory_mb"], 19600.0);
@@ -2569,9 +2613,7 @@ mod tests {
         );
         mock_state.return_wrong_model.store(false, Ordering::SeqCst);
 
-        // 4) Buggy coding implementation fails boundary test + active inflight marks contended=true!
-        mock_state.buggy_coding.store(true, Ordering::SeqCst);
-        // Simulate another concurrent inflight request on Qwen4
+        // 4) A concurrent request on another model marks this run as contended.
         let _active_spec = arbiter_ref
             .acquire("incoai/Qwen4-35B-A3B-Splash", false)
             .await
@@ -2582,7 +2624,7 @@ mod tests {
             .json(&serde_json::json!({
                 "model_id": "mrfakename/Muse-Glimmer-1.5-30B-abliterated-GGUF",
                 "suite": "scenario",
-                "scenarios": ["coding"]
+                "scenarios": ["arithmetic"]
             }))
             .send()
             .await
@@ -2593,16 +2635,9 @@ mod tests {
         let run2_id = contended_start["run_id"].as_str().unwrap().to_string();
         let run2 = wait_for_eval_done(&client, &base, key, &run2_id).await;
         arbiter_ref.release_inflight("incoai/Qwen4-35B-A3B-Splash");
-        mock_state.buggy_coding.store(false, Ordering::SeqCst);
 
-        assert_eq!(run2["status"], "failed");
+        assert_eq!(run2["status"], "succeeded");
         assert_eq!(run2["contended"], true);
-        assert!(
-            run2["cases"][0]["error"]
-                .as_str()
-                .unwrap()
-                .contains("disjoint_adjacent_integers")
-        );
 
         // 5) GET /api/eval/runs returns runs + latest_by_model
         let list_json: Value = client
@@ -2703,7 +2738,6 @@ mod tests {
         let cold_release_hits = Arc::new(AtomicUsize::new(0));
         let rel_mock_state = MockUpstreamState {
             return_wrong_model: Arc::new(AtomicBool::new(false)),
-            buggy_coding: Arc::new(AtomicBool::new(false)),
             release_hits: Arc::clone(&cold_release_hits),
         };
         let rel_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
