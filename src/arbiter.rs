@@ -358,6 +358,7 @@ pub struct ModelStatusSnapshot {
     pub model_dir: String,
     pub max_memory: String,
     pub state: ResidencyState,
+    pub is_default: bool,
     pub pinned: bool,
     pub inflight: usize,
     pub thermal_state: Option<String>,
@@ -419,6 +420,7 @@ pub struct SplashProbe {
 struct ArbiterInner {
     core: ArbiterCore,
     default_model: Option<String>,
+    managed_roots: Vec<String>,
     specs: BTreeMap<String, ModelSpec>,
     /// Retained specs for `retiring` models absent from the latest catalog scan so idle/manual
     /// release and eviction can still reach their Splash port without exposing them for new allocations.
@@ -531,6 +533,7 @@ impl Arbiter {
             .expect("failed to build reqwest client");
 
         let initial_default_model = cfg.default_model.clone();
+        let initial_managed_roots = cfg.managed_roots.clone();
         let arbiter = Arc::new(Self {
             cfg,
             gpu_share: AtomicU8::new(initial_gpu_share),
@@ -541,6 +544,7 @@ impl Arbiter {
             inner: Mutex::new(ArbiterInner {
                 core,
                 default_model: initial_default_model,
+                managed_roots: initial_managed_roots,
                 specs: BTreeMap::new(),
                 retiring_specs: BTreeMap::new(),
                 ordered_ids: Vec::new(),
@@ -755,7 +759,7 @@ impl Arbiter {
             return self.apply_catalog_scan(specs, ordered_ids, Vec::new());
         }
 
-        let opts = DiscoveryOptions::from_llm_config(&self.cfg);
+        let opts = self.discovery_options();
         let res = discover_models_with_options(&self.models_root, &self.hf_cache, &opts);
         self.apply_catalog_scan(res.specs, res.ordered_ids, res.skipped)
     }
@@ -777,7 +781,7 @@ impl Arbiter {
 
         let models_root = self.models_root.clone();
         let hf_cache = self.hf_cache.clone();
-        let opts = DiscoveryOptions::from_llm_config(&self.cfg);
+        let opts = self.discovery_options();
         #[cfg(test)]
         let (test_override, delay_ms) = {
             self.test_scan_count.fetch_add(1, Ordering::SeqCst);
@@ -823,12 +827,40 @@ impl Arbiter {
         &self.cfg
     }
 
+    fn discovery_options(&self) -> DiscoveryOptions {
+        let mut opts = DiscoveryOptions::from_llm_config(&self.cfg);
+        let live_roots = self.inner.lock().managed_roots.clone();
+        opts.managed_roots = live_roots
+            .iter()
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty())
+            .map(expand_tilde)
+            .collect();
+        opts
+    }
+
+    /// Register a new local managed model root into live Arbiter discovery (deduplicated).
+    pub fn add_managed_root(&self, root: String) -> Vec<String> {
+        let trimmed = root.trim().to_string();
+        let mut guard = self.inner.lock();
+        if !trimmed.is_empty() && !guard.managed_roots.iter().any(|r| r == &trimmed) {
+            guard.managed_roots.push(trimmed);
+        }
+        guard.last_scan = None;
+        guard.managed_roots.clone()
+    }
+
+    pub fn managed_roots(&self) -> Vec<String> {
+        self.inner.lock().managed_roots.clone()
+    }
+
     /// Return all authorized local model roots for safe deletion/import checks:
-    /// `models_root`, `hf_cache`, configured `[llm].managed_roots`, plus any caller-supplied roots
+    /// `models_root`, `hf_cache`, live `[llm].managed_roots`, plus any caller-supplied roots
     /// (such as `mac_mlx_cache_dir`).
     pub fn authorized_roots(&self, extra_roots: &[PathBuf]) -> Vec<PathBuf> {
         let mut roots = vec![self.models_root.clone(), self.hf_cache.clone()];
-        for r in &self.cfg.managed_roots {
+        let live_managed = self.inner.lock().managed_roots.clone();
+        for r in &live_managed {
             let trimmed = r.trim();
             if !trimmed.is_empty() {
                 roots.push(expand_tilde(trimmed));
@@ -1629,9 +1661,16 @@ impl Arbiter {
 
         let mut out = Vec::with_capacity(probed.len());
         let mut guard = self.inner.lock();
+        let active_default = guard
+            .default_model
+            .as_deref()
+            .filter(|d| guard.specs.contains_key(*d))
+            .or_else(|| guard.ordered_ids.first().map(String::as_str))
+            .map(ToString::to_string);
         let hw = detect_host_hardware();
         for (spec, probe) in probed {
             let effective_state = guard.core.sync_probed_state(&spec.model_id, probe.state);
+            let is_default = active_default.as_deref() == Some(spec.model_id.as_str());
             let pinned = guard.core.is_pinned(&spec.model_id);
             let inflight = guard.core.inflight_count(&spec.model_id);
             let effective_max_mem = resolve_max_memory(&spec, &self.cfg, hw);
@@ -1659,6 +1698,7 @@ impl Arbiter {
                 model_dir: spec.model_dir,
                 max_memory: effective_max_mem,
                 state: effective_state,
+                is_default,
                 pinned,
                 inflight,
                 thermal_state: probe.thermal_state,

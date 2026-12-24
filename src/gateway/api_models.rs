@@ -1,16 +1,12 @@
-use std::fs;
-use std::io::Write;
 use std::path::Path as StdPath;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use bytes::Bytes;
 use chrono::Utc;
 use serde::Deserialize;
-use uuid::Uuid;
 
 use super::AppState;
 use super::auth::{check_access, json_error, json_with_cors};
@@ -175,13 +171,8 @@ pub(crate) async fn api_list_models(
     }
     let force = is_truthy_query(q.refresh.as_deref());
     let models = state.arbiter.model_snapshots_async(force).await;
-    let cfg_snap = state.cfg_snapshot();
-    let max_hot = cfg_snap.llm.max_hot;
-    let default_model = cfg_snap
-        .llm
-        .default_model
-        .filter(|m| models.iter().any(|snap| snap.model_id == *m))
-        .or_else(|| state.arbiter.default_model_cached());
+    let max_hot = state.cfg_snapshot().llm.max_hot;
+    let default_model = state.arbiter.default_model_cached();
     json_with_cors(
         &headers,
         StatusCode::OK,
@@ -194,67 +185,9 @@ pub(crate) async fn api_list_models(
     )
 }
 
-fn persist_default_model_atomic(
-    cfg_snapshot: &crate::config::MiraConfig,
-    path: &StdPath,
-    default_model: &str,
-) -> Result<()> {
-    let mut root: toml::Table = if path.exists() {
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("failed to read config at {}", path.display()))?;
-        toml::from_str(&raw)
-            .with_context(|| format!("failed to parse existing TOML at {}", path.display()))?
-    } else {
-        match toml::Value::try_from(cfg_snapshot).context("failed to encode config")? {
-            toml::Value::Table(t) => t,
-            _ => toml::Table::new(),
-        }
-    };
-
-    let llm_tbl = root
-        .entry("llm".to_string())
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    if let toml::Value::Table(tbl) = llm_tbl {
-        tbl.insert(
-            "default_model".to_string(),
-            toml::Value::String(default_model.to_string()),
-        );
-    }
-
-    let serialized =
-        toml::to_string_pretty(&root).context("failed to serialize updated mira.toml")?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create config dir {}", parent.display()))?;
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("mira.toml");
-    let tmp_path = path.with_file_name(format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        &Uuid::new_v4().to_string()[..8]
-    ));
-    let write_res = (|| -> Result<()> {
-        let mut file = fs::File::create(&tmp_path)
-            .with_context(|| format!("failed to create temp config {}", tmp_path.display()))?;
-        file.write_all(serialized.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
-}
-
-/// Validate that `model_id` exists and is runnable on local Splash, then atomically persist
-/// `[llm].default_model` into `mira.toml` (rolling back on error; never silently falling back).
+/// Validate that `model_id` exists and is runnable on local Splash, atomically persist
+/// `[llm].default_model` into `mira.toml`, and update live `Arbiter` + `AppState.config`
+/// ONLY after disk persistence succeeds (rolling back on error; never silently falling back).
 pub(crate) async fn api_set_default_model(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -300,22 +233,23 @@ pub(crate) async fn api_set_default_model(
 
     let canonical_id = spec.model_id.clone();
     let _persist_guard = state.config_write_lock.lock().await;
-    let prev_default = state.cfg_snapshot().llm.default_model;
+    let prev_default = state.arbiter.default_model_cached();
     let cfg_snap = state.cfg_snapshot();
     let cfg_path = state.config_path.clone();
+    let arbiter_ref = Arc::clone(&state.arbiter);
     let canonical_for_io = canonical_id.clone();
 
     let persist_res = tokio::task::spawn_blocking(move || {
-        persist_default_model_atomic(&cfg_snap, &cfg_path, &canonical_for_io)
+        arbiter_ref.set_default_model_persisted(&canonical_for_io, &cfg_snap, &cfg_path)
     })
     .await;
 
     match persist_res {
-        Ok(Ok(())) => {
+        Ok(Ok(_)) => {
             state.config.write().unwrap().llm.default_model = Some(canonical_id.clone());
         }
         Ok(Err(err)) => {
-            // Rollback invariant: state.config was NOT mutated on disk failure!
+            // Rollback invariant: neither Arbiter nor state.config was mutated on disk failure!
             return json_error(
                 &headers,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -498,6 +432,7 @@ pub(crate) async fn api_set_gpu_share(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
 
     use axum::http::StatusCode;
     use uuid::Uuid;
@@ -552,6 +487,7 @@ mod tests {
             vec!["acme/Model-A".to_string(), "acme/Model-B".to_string()],
         );
 
+        let arbiter_ref = Arc::clone(&state.arbiter);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -602,8 +538,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(list_after["default_model"], "acme/Model-B");
+        assert_eq!(
+            arbiter_ref.default_model_cached().as_deref(),
+            Some("acme/Model-B"),
+            "Arbiter live default_model must update immediately (no split-brain)"
+        );
+        let models_arr = list_after["models"].as_array().unwrap();
+        assert_eq!(
+            models_arr
+                .iter()
+                .find(|m| m["model_id"] == "acme/Model-B")
+                .unwrap()["is_default"],
+            true
+        );
+        assert_eq!(
+            models_arr
+                .iter()
+                .find(|m| m["model_id"] == "acme/Model-A")
+                .unwrap()["is_default"],
+            false
+        );
 
-        // 3) Broken config path (directory instead of file) fails and rolls back state.config!
+        // 3) Broken config path (directory instead of file) fails and rolls back BOTH Arbiter & state.config!
         fs::remove_file(&cfg_path).unwrap();
         fs::create_dir_all(&cfg_path).unwrap();
         let err_res = client
@@ -615,6 +571,11 @@ mod tests {
             .unwrap();
         assert_eq!(err_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
+        assert_eq!(
+            arbiter_ref.default_model_cached().as_deref(),
+            Some("acme/Model-B"),
+            "Arbiter default_model must roll back on persistence failure"
+        );
         let list_rolled_back: serde_json::Value = client
             .get(format!("{base}/api/models"))
             .bearer_auth(key)

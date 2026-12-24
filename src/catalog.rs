@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const COLAB_OVERVIEW_CACHE_TTL: Duration = Duration::from_secs(15);
 
@@ -19,13 +19,9 @@ use uuid::Uuid;
 use crate::arbiter::{Arbiter, ResidencyState};
 use crate::colab::ColabClient;
 use crate::config::{MiraConfig, expand_tilde};
-use crate::discovery::ModelSpec;
-use crate::gguf::{
-    GgufRole, detect_gguf_family, parse_split_gguf_name, read_gguf_header,
-    weight_file_incomplete_reason,
-};
 use crate::jobs::{JobRegistry, is_active_status};
 use crate::ledger::{JobRecord, Ledger};
+pub use crate::model_assets::ImportInspection;
 use crate::wsl::{WslCacheReport, WslRunner};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +103,8 @@ pub struct CatalogModel {
     pub size_gb: Option<f64>,
     pub status: String, // loaded | released | cached | drive_verified | vm_cached | gpu_loaded | sleeping | unavailable | offline | remote | stopped
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_default: Option<bool>,
     pub deletable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_steps: Option<u32>,
@@ -241,22 +239,6 @@ pub struct CatalogImportRequest {
     pub name: Option<String>,
     #[serde(default)]
     pub modality: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ImportInspection {
-    pub path: String,
-    pub canonical_path: String,
-    pub format: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quantization: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub family: Option<String>,
-    pub logical_size_bytes: u64,
-    pub supports_vision: bool,
-    pub supports_video: bool,
-    pub vision_status: String,
-    pub assets: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1699,544 +1681,70 @@ pub fn disk_usage_for_path(path: &Path) -> Option<(f64, f64)> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum InodeKey {
-    #[cfg(unix)]
-    DevIno(u64, u64),
-    #[cfg(not(unix))]
-    Path(String),
+fn find_mac_mlx_cache_target(cache_root: &Path, id: &str) -> Option<PathBuf> {
+    let clean = validate_catalog_item_id(id).ok()?;
+    let ms_models = cache_root.join("modelscope").join("models");
+    let hf_hub = cache_root.join("hf").join("hub");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if clean.starts_with("models--") {
+        candidates.push(hf_hub.join(&clean));
+    } else if let Some(repo) = normalize_cache_key_to_repo(&clean) {
+        let parts: Vec<&str> = repo.split('/').collect();
+        if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+            candidates.push(ms_models.join(parts[0]).join(parts[1]));
+            candidates.push(hf_hub.join(format!("models--{}--{}", parts[0], parts[1])));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|c| c.exists() || fs::symlink_metadata(c).is_ok())
 }
 
-fn inode_key_for(path: &Path, meta: &fs::Metadata) -> InodeKey {
-    #[cfg(unix)]
-    {
-        let _ = path;
-        use std::os::unix::fs::MetadataExt;
-        InodeKey::DevIno(meta.dev(), meta.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        InodeKey::Path(
-            fs::canonicalize(path)
-                .unwrap_or_else(|_| path.to_path_buf())
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
-}
-
-fn file_mtime_nanos(meta: &fs::Metadata) -> i128 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as i128)
-        .unwrap_or(0)
-}
-
-#[derive(Debug, Clone)]
-struct RawAssetItem {
-    role: String,
-    path: PathBuf,
-    canonical_path: PathBuf,
-    inode: Option<InodeKey>,
-    size_bytes: u64,
-    mtime_nanos: i128,
-    is_symlink: bool,
-    /// True if deleting this model should unlink the symlink itself rather than delete the target file.
-    unlink_only: bool,
-    /// True if this component belongs to a shared/companion resource (e.g. external mmproj or family draft dir).
-    force_shared: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-struct MacModelAssetInfo {
-    logical_size_bytes: u64,
-    reclaimable_bytes: u64,
-    assets_json: Vec<serde_json::Value>,
-    files_to_delete: Vec<(CatalogDeleteFileEntry, i128)>,
-    shared_kept_files: Vec<CatalogDeleteFileEntry>,
-    mmproj_shared: bool,
-    all_delete_targets_in_authorized_roots: bool,
-    outside_paths: Vec<String>,
-}
-
-fn collect_gguf_target_files(target_path: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let Some(name) = target_path.file_name().and_then(|n| n.to_str()) else {
-        if target_path.exists() {
-            files.push(target_path.to_path_buf());
-        }
-        return files;
-    };
-    if let Some((split_stem, _, split_total)) = parse_split_gguf_name(name)
-        && let Some(parent) = target_path.parent()
-        && let Ok(entries) = fs::read_dir(parent)
-    {
-        for ent in entries.flatten() {
-            let fname = ent.file_name().to_string_lossy().into_owned();
-            if let Some((other_stem, _, other_total)) = parse_split_gguf_name(&fname)
-                && other_stem == split_stem
-                && other_total == split_total
-            {
-                files.push(ent.path());
-            }
-        }
-        files.sort();
-    }
-    if files.is_empty() && (target_path.exists() || fs::symlink_metadata(target_path).is_ok()) {
-        files.push(target_path.to_path_buf());
-    }
-    files
-}
-
-fn classify_dir_file_role(file_name: &str) -> &'static str {
-    let lower = file_name.to_ascii_lowercase();
-    if lower.contains("lora") || lower.contains("adapter") {
-        "lora"
-    } else if lower.contains("tokenizer")
-        || lower == "vocab.json"
-        || lower == "merges.txt"
-        || lower == "special_tokens_map.json"
-    {
-        "tokenizer"
-    } else if lower.contains("mmproj") {
-        "mmproj"
-    } else {
-        "target"
-    }
-}
-
-fn collect_dir_assets(
-    dir: &Path,
-    role_override: Option<&str>,
-    force_shared: bool,
-    max_depth: usize,
-    out: &mut Vec<RawAssetItem>,
-) {
-    let Ok(root_sym) = fs::symlink_metadata(dir) else {
-        return;
-    };
-    let root_is_symlink = root_sym.file_type().is_symlink();
-    let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    if root_is_symlink {
-        out.push(RawAssetItem {
-            role: "wrapper_link".to_string(),
-            path: dir.to_path_buf(),
-            canonical_path: canonical_dir.clone(),
-            inode: None,
-            size_bytes: 0,
-            mtime_nanos: file_mtime_nanos(&root_sym),
-            is_symlink: true,
-            unlink_only: true,
-            force_shared: false,
-        });
-    }
-
-    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
-    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
-    while let Some((cur, depth)) = stack.pop() {
-        let canon_cur = fs::canonicalize(&cur).unwrap_or_else(|_| cur.clone());
-        if !visited_dirs.insert(canon_cur) {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(&cur) else {
-            continue;
-        };
-        for ent in entries.flatten() {
-            let p = ent.path();
-            let Ok(sym_meta) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            let is_symlink = sym_meta.file_type().is_symlink();
-            let resolved_meta = if is_symlink {
-                fs::metadata(&p).ok()
-            } else {
-                Some(sym_meta.clone())
-            };
-            let Some(real_meta) = resolved_meta else {
-                continue;
-            };
-            if real_meta.is_dir() {
-                if depth < max_depth {
-                    stack.push((p, depth + 1));
-                }
-                continue;
-            }
-            if !real_meta.is_file() {
-                continue;
-            }
-            let fname = ent.file_name().to_string_lossy().into_owned();
-            let role = role_override
-                .unwrap_or_else(|| classify_dir_file_role(&fname))
-                .to_string();
-            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-            let inode = Some(inode_key_for(&canon, &real_meta));
-            // If either the directory itself is a symlink OR this file is a symlink pointing
-            // to a target file outside the model dir, never delete the target file directly via
-            // symlink traversal — only unlink the wrapper symlink if appropriate.
-            let target_outside_dir = !canon.starts_with(&canonical_dir);
-            let unlink_only = is_symlink && target_outside_dir;
-            out.push(RawAssetItem {
-                role,
-                path: p,
-                canonical_path: canon,
-                inode,
-                size_bytes: real_meta.len(),
-                mtime_nanos: file_mtime_nanos(&real_meta),
-                is_symlink: is_symlink || root_is_symlink,
-                unlink_only,
-                force_shared: force_shared || root_is_symlink,
-            });
-        }
-    }
-}
-
-fn collect_single_file_asset(
-    path: &Path,
-    role: &str,
-    force_shared: bool,
-    out: &mut Vec<RawAssetItem>,
-) {
-    let Ok(sym_meta) = fs::symlink_metadata(path) else {
-        return;
-    };
-    let is_symlink = sym_meta.file_type().is_symlink();
-    let Ok(real_meta) = fs::metadata(path) else {
-        return;
-    };
-    if !real_meta.is_file() {
-        return;
-    }
-    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    out.push(RawAssetItem {
-        role: role.to_string(),
-        path: path.to_path_buf(),
-        canonical_path: canon.clone(),
-        inode: Some(inode_key_for(&canon, &real_meta)),
-        size_bytes: real_meta.len(),
-        mtime_nanos: file_mtime_nanos(&real_meta),
-        is_symlink,
-        unlink_only: is_symlink,
-        force_shared,
-    });
-}
-
-fn collect_model_raw_assets_from_spec(spec: &ModelSpec) -> Vec<RawAssetItem> {
-    let mut items = Vec::new();
-    let model_path = PathBuf::from(&spec.model_dir);
-    let model_parent = model_path.parent().and_then(|p| fs::canonicalize(p).ok());
-
-    if spec.format.eq_ignore_ascii_case("gguf") || model_path.is_file() {
-        for f in collect_gguf_target_files(&model_path) {
-            collect_single_file_asset(&f, "target", false, &mut items);
-        }
-    } else if model_path.exists() || fs::symlink_metadata(&model_path).is_ok() {
-        collect_dir_assets(&model_path, None, false, 4, &mut items);
-    }
-
-    if let Some(ref mmproj) = spec.mmproj_path {
-        let mm_path = PathBuf::from(mmproj);
-        let mm_parent = mm_path.parent().and_then(|p| fs::canonicalize(p).ok());
-        let is_external = spec.vision_status == "shared_mmproj"
-            || (model_parent.is_some() && mm_parent.is_some() && model_parent != mm_parent);
-        collect_single_file_asset(&mm_path, "mmproj", is_external, &mut items);
-    }
-
-    if let Some(ref draft) = spec.draft_dir {
-        let d_path = PathBuf::from(draft);
-        // Draft checkpoints (like Muse-Glimmer-1.5-30B-assistant) live in a separate directory
-        // shared by the family; always mark force_shared so deleting a main model keeps draft intact.
-        collect_dir_assets(&d_path, Some("draft"), true, 3, &mut items);
-    }
-
-    items
-}
-
-fn is_path_within_authorized_roots(path: &Path, authorized_roots: &[PathBuf]) -> bool {
-    if authorized_roots.is_empty() {
-        return false;
-    }
-    // For symlinks, check the symlink's parent directory (never follow a malicious symlink outside).
-    let check_path = match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => path
-            .parent()
-            .and_then(|p| fs::canonicalize(p).ok())
-            .map(|parent| path.file_name().map(|n| parent.join(n)).unwrap_or(parent)),
-        _ => fs::canonicalize(path).ok(),
-    };
-    let Some(resolved) = check_path else {
-        return false;
-    };
-    authorized_roots
-        .iter()
-        .any(|root| resolved.starts_with(root) && resolved != *root && resolved != Path::new("/"))
-}
-
-fn inspect_mac_asset_graph(
-    specs: &BTreeMap<String, ModelSpec>,
-    mac_mlx_cache_dir: &Path,
-    custom_entries: &[CustomModelEntry],
-    authorized_roots: &[PathBuf],
-) -> HashMap<String, MacModelAssetInfo> {
-    let mut raw_by_model: BTreeMap<String, Vec<RawAssetItem>> = BTreeMap::new();
-
-    for (id, spec) in specs {
-        raw_by_model.insert(id.clone(), collect_model_raw_assets_from_spec(spec));
-    }
-
-    // Include Mac MLX cached models in the same inode reference graph
-    let ms_models = mac_mlx_cache_dir.join("modelscope").join("models");
-    if ms_models.is_dir()
-        && let Ok(owners) = fs::read_dir(&ms_models)
-    {
-        for owner_ent in owners.flatten() {
-            let owner_path = owner_ent.path();
-            if !owner_path.is_dir() {
-                continue;
-            }
-            let owner_name = owner_ent.file_name().to_string_lossy().to_string();
-            if owner_name.starts_with('.') || owner_name.contains("--") {
-                continue;
-            }
-            if let Ok(repos) = fs::read_dir(&owner_path) {
-                for repo_ent in repos.flatten() {
-                    let repo_path = repo_ent.path();
-                    if !repo_path.is_dir() {
-                        continue;
-                    }
-                    let repo_name = repo_ent.file_name().to_string_lossy().to_string();
-                    if repo_name.starts_with('.') {
-                        continue;
-                    }
-                    let id = format!("{owner_name}/{repo_name}");
-                    if raw_by_model.contains_key(&id) {
-                        continue;
-                    }
-                    let mut items = Vec::new();
-                    collect_dir_assets(&repo_path, None, false, 4, &mut items);
-                    let mirror = ms_models.join(format!("{owner_name}--{repo_name}"));
-                    if mirror.is_dir() {
-                        collect_dir_assets(&mirror, None, false, 4, &mut items);
-                    }
-                    raw_by_model.insert(id, items);
-                }
-            }
-        }
-    }
-    let hf_hub = mac_mlx_cache_dir.join("hf").join("hub");
-    if hf_hub.is_dir()
-        && let Ok(entries) = fs::read_dir(&hf_hub)
-    {
-        for ent in entries.flatten() {
-            let path = ent.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let dir_name = ent.file_name().to_string_lossy().to_string();
-            if !dir_name.starts_with("models--") {
-                continue;
-            }
-            let id = normalize_cache_key_to_repo(&dir_name).unwrap_or(dir_name);
-            if raw_by_model.contains_key(&id) {
-                continue;
-            }
-            let mut items = Vec::new();
-            collect_dir_assets(&path, None, false, 5, &mut items);
-            raw_by_model.insert(id, items);
-        }
-    }
-
-    // Include locally imported managed paths
-    for entry in custom_entries {
-        if entry.node != "mac_local" {
-            continue;
-        }
-        let Some(ref managed) = entry.managed_path else {
-            continue;
-        };
-        if raw_by_model.contains_key(&entry.id) {
-            continue;
-        }
-        let p = PathBuf::from(managed);
-        let mut items = Vec::new();
-        if p.is_file() {
-            for f in collect_gguf_target_files(&p) {
-                collect_single_file_asset(&f, "target", false, &mut items);
-            }
-        } else if p.exists() || fs::symlink_metadata(&p).is_ok() {
-            collect_dir_assets(&p, None, false, 4, &mut items);
-        }
-        if !items.is_empty() {
-            raw_by_model.insert(entry.id.clone(), items);
-        }
-    }
-
-    // Count global inode references across all Mac models
-    let mut inode_owners: HashMap<InodeKey, Vec<String>> = HashMap::new();
-    for (model_id, items) in &raw_by_model {
-        let mut seen_for_model: HashSet<InodeKey> = HashSet::new();
-        for item in items {
-            if let Some(ref key) = item.inode
-                && seen_for_model.insert(key.clone())
-            {
-                inode_owners
-                    .entry(key.clone())
-                    .or_default()
-                    .push(model_id.clone());
-            }
-        }
-    }
-
-    let mut result = HashMap::new();
-    for (model_id, items) in &raw_by_model {
-        let mut logical_seen: HashSet<InodeKey> = HashSet::new();
-        let mut logical_size_bytes: u64 = 0;
-        let mut reclaim_seen: HashSet<InodeKey> = HashSet::new();
-        let mut reclaimable_bytes: u64 = 0;
-        let mut assets_json = Vec::new();
-        let mut files_to_delete = Vec::new();
-        let mut shared_kept_files = Vec::new();
-        let mut mmproj_shared = false;
-        let mut outside_paths = Vec::new();
-
-        for item in items {
-            let shared_by: Vec<String> = item
-                .inode
-                .as_ref()
-                .and_then(|k| inode_owners.get(k))
-                .map(|owners| owners.iter().filter(|o| *o != model_id).cloned().collect())
-                .unwrap_or_default();
-
-            let is_shared = !shared_by.is_empty() || item.force_shared;
-            if item.role == "mmproj" && is_shared {
-                mmproj_shared = true;
-            }
-
-            // Logical size: deduplicated target + mmproj + tokenizer + lora (excludes separate shared draft dir)
-            if item.role != "draft"
-                && item.role != "wrapper_link"
-                && let Some(ref key) = item.inode
-                && logical_seen.insert(key.clone())
-            {
-                logical_size_bytes = logical_size_bytes.saturating_add(item.size_bytes);
-            }
-
-            let path_str = item.path.to_string_lossy().into_owned();
-            let canon_str = item.canonical_path.to_string_lossy().into_owned();
-
-            assets_json.push(serde_json::json!({
-                "role": item.role,
-                "path": path_str,
-                "canonical_path": canon_str,
-                "size_bytes": item.size_bytes,
-                "is_symlink": item.is_symlink,
-                "shared_by": shared_by,
-            }));
-
-            let file_entry = CatalogDeleteFileEntry {
-                path: path_str.clone(),
-                canonical_path: canon_str.clone(),
-                role: item.role.clone(),
-                size_bytes: if item.unlink_only { 0 } else { item.size_bytes },
-                is_symlink: item.is_symlink,
-                shared_by: shared_by.clone(),
-            };
-
-            if item.unlink_only {
-                // Wrapper symlink (dir symlink or symlink to external weights):
-                // Deleting the wrapper unlinks ONLY the symlink (0 reclaimed bytes) and keeps the target!
-                if !is_path_within_authorized_roots(&item.path, authorized_roots) {
-                    outside_paths.push(path_str.clone());
-                } else {
-                    files_to_delete.push((file_entry, item.mtime_nanos));
-                }
-                if item.role != "wrapper_link" {
-                    shared_kept_files.push(CatalogDeleteFileEntry {
-                        path: canon_str.clone(),
-                        canonical_path: canon_str,
-                        role: item.role.clone(),
-                        size_bytes: item.size_bytes,
-                        is_symlink: false,
-                        shared_by,
-                    });
-                }
-            } else if is_shared {
-                shared_kept_files.push(file_entry);
-            } else {
-                if !is_path_within_authorized_roots(&item.path, authorized_roots) {
-                    outside_paths.push(path_str.clone());
-                } else {
-                    if let Some(ref key) = item.inode
-                        && reclaim_seen.insert(key.clone())
-                    {
-                        reclaimable_bytes = reclaimable_bytes.saturating_add(item.size_bytes);
-                    }
-                    files_to_delete.push((file_entry, item.mtime_nanos));
-                }
-            }
-        }
-
-        // Deduplicate shared_kept_files by canonical_path
-        let mut seen_kept: HashSet<String> = HashSet::new();
-        shared_kept_files.retain(|f| seen_kept.insert(f.canonical_path.clone()));
-
-        files_to_delete.sort_by(|a, b| a.0.path.cmp(&b.0.path));
-        shared_kept_files.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
-
-        result.insert(
-            model_id.clone(),
-            MacModelAssetInfo {
-                logical_size_bytes,
-                reclaimable_bytes,
-                assets_json,
-                files_to_delete,
-                shared_kept_files,
-                mmproj_shared,
-                all_delete_targets_in_authorized_roots: outside_paths.is_empty(),
-                outside_paths,
-            },
-        );
-    }
-
-    result
-}
-
-fn collect_authorized_mac_roots(
+fn build_mac_delete_context(
     store: &CatalogStore,
-    cfg: Option<&MiraConfig>,
+    arbiter: &Arbiter,
+    jobs: &JobRegistry,
+    cfg: &MiraConfig,
     extra_managed_path: Option<&str>,
-) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    let mut push_root = |p: PathBuf| {
-        if let Ok(c) = fs::canonicalize(&p)
-            && c != Path::new("/")
-            && !roots.contains(&c)
-        {
-            roots.push(c);
-        }
-    };
-    if let Some(c) = cfg {
-        push_root(expand_tilde(&c.llm.models_root));
-        push_root(expand_tilde(&c.llm.hf_cache));
-    } else {
-        push_root(expand_tilde("~/models"));
-        push_root(expand_tilde("~/dev/models"));
-        push_root(expand_tilde("~/.cache/huggingface/hub"));
-    }
-    push_root(store.mac_mlx_cache_dir().to_path_buf());
+    loaded_models: HashSet<String>,
+) -> crate::model_assets::MacDeleteContext {
+    let mut extra_roots = vec![store.mac_mlx_cache_dir().to_path_buf()];
     if let Some(managed) = extra_managed_path {
         let mp = PathBuf::from(managed);
         if let Some(parent) = mp.parent()
             && let Ok(c) = fs::canonicalize(parent)
             && c != Path::new("/")
             && Some(c.as_path()) != std::env::var_os("HOME").map(PathBuf::from).as_deref()
-            && !roots.contains(&c)
         {
-            roots.push(c);
+            extra_roots.push(c);
         }
     }
-    roots
+    let active_job_models: HashSet<String> = jobs
+        .list_summaries()
+        .into_iter()
+        .filter(|j| is_active_status(&j.status) && j.node == "mac_local")
+        .map(|j| j.model)
+        .collect();
+    crate::model_assets::MacDeleteContext {
+        authorized_roots: arbiter.authorized_roots(&extra_roots),
+        data_dir: expand_tilde(&cfg.storage.data_dir),
+        default_model: arbiter.default_model_cached(),
+        pinned_models: arbiter.pinned_models().into_iter().collect(),
+        inflight_counts: arbiter.inflight_counts(),
+        loaded_models,
+        active_job_models,
+    }
+}
+
+fn delete_plan_file_to_catalog(f: crate::model_assets::DeletePlanFile) -> CatalogDeleteFileEntry {
+    CatalogDeleteFileEntry {
+        path: f.path,
+        canonical_path: f.canonical_path,
+        role: f.role,
+        size_bytes: f.size_bytes,
+        is_symlink: f.is_symlink,
+        shared_by: f.shared_by,
+    }
 }
 
 /// Build the unified live model inventory across `mac_local`, all enabled `remote_ssh` nodes,
@@ -2262,40 +1770,32 @@ pub async fn build_unified_catalog_with_context(
 ) -> CatalogResponse {
     let custom_entries = store.list_custom().unwrap_or_default();
     let mac_cache_dir = store.mac_mlx_cache_dir().to_path_buf();
-    let default_model_id = cfg
-        .and_then(|c| c.llm.default_model.clone())
-        .or_else(|| arbiter.default_model_cached());
-    let authorized_mac_roots = collect_authorized_mac_roots(store, cfg, None);
     let mac_models_root = cfg
         .map(|c| expand_tilde(&c.llm.models_root))
         .unwrap_or_else(|| expand_tilde("~/models"));
+    let authorized_mac_roots: Vec<PathBuf> = arbiter
+        .authorized_roots(std::slice::from_ref(&mac_cache_dir))
+        .into_iter()
+        .filter_map(|r| fs::canonicalize(&r).ok())
+        .collect();
 
     let active_jobs = jobs.map(|j| j.list_summaries()).unwrap_or_default();
     let active_jobs_mac = active_jobs.clone();
-    let custom_for_mac = custom_entries.clone();
 
     let mac_fut = async move {
         let splash_snaps = arbiter.model_snapshots(false).await;
-        let (specs_map, _) = arbiter.current_specs();
         tokio::task::spawn_blocking(move || {
-            let asset_graph = inspect_mac_asset_graph(
-                &specs_map,
-                &mac_cache_dir,
-                &custom_for_mac,
-                &authorized_mac_roots,
-            );
             let mut local_models: Vec<CatalogModel> = Vec::with_capacity(splash_snaps.len() + 8);
             for snap in splash_snaps {
-                let asset_info = asset_graph.get(&snap.model_id);
-                let logical_bytes = asset_info
-                    .map(|a| a.logical_size_bytes)
-                    .filter(|&b| b > 0)
+                let logical_bytes = (snap.logical_size_bytes > 0)
+                    .then_some(snap.logical_size_bytes)
                     .or(snap.size_bytes);
                 let logical_gb = logical_bytes
                     .filter(|&b| b > 0)
                     .map(|b| round2(b as f64 / (1024.0 * 1024.0 * 1024.0)));
-                let reclaimable_gb = asset_info
-                    .map(|a| round2(a.reclaimable_bytes as f64 / (1024.0 * 1024.0 * 1024.0)));
+                let reclaimable_gb = Some(round2(
+                    snap.exclusive_reclaimable_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                ));
                 let size_gb = logical_gb.or_else(|| {
                     let dir_path = PathBuf::from(&snap.model_dir);
                     if dir_path.is_dir() {
@@ -2311,15 +1811,27 @@ pub async fn build_unified_catalog_with_context(
                     }
                 });
 
-                let mmproj_shared = snap.vision_status == "shared_mmproj"
-                    || asset_info.is_some_and(|a| a.mmproj_shared);
-                let is_default = default_model_id.as_deref() == Some(snap.model_id.as_str());
+                let mmproj_shared = snap.mmproj_shared || snap.vision_status == "shared_mmproj";
                 let has_active_job = active_jobs_mac.iter().any(|j| {
                     is_active_status(&j.status) && j.node == "mac_local" && j.model == snap.model_id
                 });
-                let in_roots = asset_info.is_some_and(|a| a.all_delete_targets_in_authorized_roots);
+                let model_path = Path::new(&snap.model_dir);
+                let in_roots = {
+                    let check_path = match fs::symlink_metadata(model_path) {
+                        Ok(m) if m.file_type().is_symlink() => model_path
+                            .parent()
+                            .and_then(|p| fs::canonicalize(p).ok())
+                            .map(|par| model_path.file_name().map(|n| par.join(n)).unwrap_or(par)),
+                        _ => fs::canonicalize(model_path).ok(),
+                    };
+                    check_path.is_some_and(|resolved| {
+                        authorized_mac_roots
+                            .iter()
+                            .any(|r| resolved.starts_with(r) && resolved != *r)
+                    })
+                };
 
-                let delete_block_reason = if is_default {
+                let delete_block_reason = if snap.is_default {
                     Some("Default model: switch default model before deleting".to_string())
                 } else if snap.pinned {
                     Some("Pinned model: unpin before deleting".to_string())
@@ -2375,6 +1887,13 @@ pub async fn build_unified_catalog_with_context(
                     ResidencyState::Stopped => "stopped",
                     _ => snap.state.as_str(),
                 };
+                let assets_val: Option<Vec<serde_json::Value>> =
+                    (!snap.assets.is_empty()).then(|| {
+                        snap.assets
+                            .iter()
+                            .filter_map(|a| serde_json::to_value(a).ok())
+                            .collect()
+                    });
                 local_models.push(CatalogModel {
                     id: snap.model_id.clone(),
                     name: snap.model_id.clone(),
@@ -2385,6 +1904,7 @@ pub async fn build_unified_catalog_with_context(
                     size_gb,
                     status: snap.state.as_str().to_string(),
                     pinned: snap.pinned,
+                    is_default: Some(snap.is_default),
                     deletable: can_delete_files,
                     default_steps: None,
                     default_guidance: None,
@@ -2411,9 +1931,7 @@ pub async fn build_unified_catalog_with_context(
                     runtime_state: Some(runtime_state.to_string()),
                     can_delete_files: Some(can_delete_files),
                     delete_block_reason,
-                    assets: asset_info
-                        .filter(|a| !a.assets_json.is_empty())
-                        .map(|a| a.assets_json.clone()),
+                    assets: assets_val,
                     ..Default::default()
                 });
             }
@@ -2623,6 +2141,11 @@ pub async fn build_unified_catalog_with_context(
     for (idx, m) in models.iter().enumerate() {
         index_by_key.insert((m.node.clone(), m.id.clone()), idx);
         index_by_key.insert((m.node.clone(), m.repo_or_url.clone()), idx);
+        if m.node == "mac_local"
+            && let Ok(canon) = fs::canonicalize(&m.repo_or_url)
+        {
+            index_by_key.insert((m.node.clone(), canon.to_string_lossy().into_owned()), idx);
+        }
     }
 
     let mut custom_count = 0usize;
@@ -2642,10 +2165,18 @@ pub async fn build_unified_catalog_with_context(
                 .and_then(|n| crate::nodes::canonical_node_kind(&n.kind))
                 == Some(crate::nodes::KIND_OPENAI_PROVIDER);
 
-        if let Some(&idx) = index_by_key
+        let matched_idx = index_by_key
             .get(&(entry.node.clone(), entry.id.clone()))
             .or_else(|| index_by_key.get(&(entry.node.clone(), entry.repo_or_url.clone())))
-        {
+            .or_else(|| {
+                entry.managed_path.as_deref().and_then(|mp| {
+                    let canon = fs::canonicalize(mp)
+                        .map(|c| c.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| mp.to_string());
+                    index_by_key.get(&(entry.node.clone(), canon))
+                })
+            });
+        if let Some(&idx) = matched_idx {
             let existing = &mut models[idx];
             if is_provider {
                 existing.source = "provider".to_string();
@@ -2695,11 +2226,16 @@ pub async fn build_unified_catalog_with_context(
             let (size_gb, install_state, last_error, assets) = match inspection {
                 Some(ref insp) => {
                     let gb = round2(insp.logical_size_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+                    let assets_json: Vec<serde_json::Value> = insp
+                        .assets
+                        .iter()
+                        .filter_map(|a| serde_json::to_value(a).ok())
+                        .collect();
                     (
                         Some(gb),
                         "installed".to_string(),
                         None,
-                        Some(insp.assets.clone()),
+                        (!assets_json.is_empty()).then_some(assets_json),
                     )
                 }
                 None => (
@@ -2927,8 +2463,8 @@ pub async fn build_unified_catalog_with_context(
     CatalogResponse { models, summary }
 }
 
-/// Inspect an existing local file or directory in-place without copying or downloading.
-/// Validates readability, weight completeness (`weight_file_incomplete_reason`), and GGUF/MLX structure.
+/// Inspect an existing local file or directory in-place without copying or downloading,
+/// delegating directly to `crate::model_assets::inspect_import_path` as the single source of truth.
 pub fn inspect_local_import_path(raw_path: &Path) -> Result<ImportInspection> {
     let expanded = expand_tilde(&raw_path.to_string_lossy());
     if !expanded.exists() {
@@ -2948,192 +2484,21 @@ pub fn inspect_local_import_path(raw_path: &Path) -> Result<ImportInspection> {
     {
         return Err(anyhow!("refusing to import home directory directly"));
     }
-
-    if canonical.is_file() {
-        let is_gguf = canonical
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-        if !is_gguf {
-            return Err(anyhow!(
-                "single-file import requires a .gguf weight file (got {})",
-                canonical.display()
-            ));
-        }
-        if let Some(reason) = weight_file_incomplete_reason(&canonical) {
-            return Err(anyhow!("GGUF weight file is incomplete: {reason}"));
-        }
-        let fname = canonical.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let header = read_gguf_header(&canonical)
-            .map_err(|e| anyhow!("invalid or unreadable GGUF header: {e}"))?;
-        match header.role(fname) {
-            GgufRole::TargetModel => {}
-            GgufRole::VisionProjector => {
-                return Err(anyhow!(
-                    "file is a vision projector (mmproj), not a primary model weight"
-                ));
-            }
-            GgufRole::CompanionDraft => {
-                return Err(anyhow!(
-                    "file is a speculative draft weight, not a primary model weight"
-                ));
-            }
-            GgufRole::CompanionOther => {
-                return Err(anyhow!(
-                    "file is a companion GGUF asset, not a primary model weight"
-                ));
-            }
-        }
-        let family = detect_gguf_family(&header).map(ToString::to_string);
-        let quantization = header.quantization_label(fname);
-        let shards = collect_gguf_target_files(&canonical);
-        let mut total_bytes = 0u64;
-        let mut assets = Vec::new();
-        for shard in &shards {
-            if let Some(reason) = weight_file_incomplete_reason(shard) {
-                return Err(anyhow!(
-                    "split GGUF shard '{}' is incomplete: {reason}",
-                    shard.display()
-                ));
-            }
-            let meta = fs::metadata(shard)?;
-            total_bytes = total_bytes.saturating_add(meta.len());
-            let shard_canon = fs::canonicalize(shard).unwrap_or_else(|_| shard.clone());
-            assets.push(serde_json::json!({
-                "role": "target",
-                "path": shard.to_string_lossy(),
-                "canonical_path": shard_canon.to_string_lossy(),
-                "size_bytes": meta.len(),
-                "is_symlink": fs::symlink_metadata(shard).is_ok_and(|m| m.file_type().is_symlink()),
-                "shared_by": [],
-            }));
-        }
-        return Ok(ImportInspection {
-            path: expanded.to_string_lossy().into_owned(),
-            canonical_path: canonical.to_string_lossy().into_owned(),
-            format: "gguf".to_string(),
-            quantization,
-            family,
-            logical_size_bytes: total_bytes,
-            supports_vision: false,
-            supports_video: false,
-            vision_status: "text_only".to_string(),
-            assets,
-        });
+    let insp = crate::model_assets::inspect_import_path(&expanded);
+    if !insp.valid {
+        let msg = if !insp.errors.is_empty() {
+            insp.errors.join("; ")
+        } else if let Some(ref reason) = insp.incomplete_reason {
+            reason.clone()
+        } else {
+            format!(
+                "invalid or incomplete local model at {}",
+                expanded.display()
+            )
+        };
+        return Err(anyhow!(msg));
     }
-
-    if !canonical.is_dir() {
-        return Err(anyhow!(
-            "import path must be a model directory or .gguf file"
-        ));
-    }
-
-    let entries: Vec<fs::DirEntry> = fs::read_dir(&canonical)
-        .with_context(|| format!("directory is not readable: {}", canonical.display()))?
-        .filter_map(|e| e.ok())
-        .collect();
-
-    let mut safetensors_files = Vec::new();
-    let mut gguf_files = Vec::new();
-    let mut has_config_json = false;
-    for ent in &entries {
-        let name = ent.file_name().to_string_lossy().into_owned();
-        let lower = name.to_ascii_lowercase();
-        let path = ent.path();
-        if lower == "config.json" && path.is_file() {
-            has_config_json = true;
-        } else if lower.ends_with(".safetensors") && path.is_file() {
-            safetensors_files.push(path);
-        } else if lower.ends_with(".gguf") && path.is_file() {
-            gguf_files.push(path);
-        }
-    }
-
-    if !safetensors_files.is_empty() {
-        if !has_config_json {
-            return Err(anyhow!(
-                "MLX/safetensors directory is missing config.json: {}",
-                canonical.display()
-            ));
-        }
-        for sf in &safetensors_files {
-            if let Some(reason) = weight_file_incomplete_reason(sf) {
-                return Err(anyhow!(
-                    "weight file '{}' is incomplete: {reason}",
-                    sf.display()
-                ));
-            }
-        }
-        let cfg_raw = fs::read_to_string(canonical.join("config.json")).unwrap_or_default();
-        let cfg_json: serde_json::Value = serde_json::from_str(&cfg_raw).unwrap_or_default();
-        let family = cfg_json
-            .get("model_type")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-        let quantization = cfg_json
-            .pointer("/quantization/bits")
-            .and_then(|v| v.as_u64())
-            .map(|b| format!("{b}bit"));
-        let supports_vision = cfg_json.get("vision_config").is_some();
-
-        let mut raw_assets = Vec::new();
-        collect_dir_assets(&expanded, None, false, 3, &mut raw_assets);
-        let mut seen = HashSet::new();
-        let mut total_bytes = 0u64;
-        let mut assets = Vec::new();
-        for item in &raw_assets {
-            if item.role != "wrapper_link"
-                && let Some(ref key) = item.inode
-                && seen.insert(key.clone())
-            {
-                total_bytes = total_bytes.saturating_add(item.size_bytes);
-            }
-            assets.push(serde_json::json!({
-                "role": item.role,
-                "path": item.path.to_string_lossy(),
-                "canonical_path": item.canonical_path.to_string_lossy(),
-                "size_bytes": item.size_bytes,
-                "is_symlink": item.is_symlink,
-                "shared_by": [],
-            }));
-        }
-        return Ok(ImportInspection {
-            path: expanded.to_string_lossy().into_owned(),
-            canonical_path: canonical.to_string_lossy().into_owned(),
-            format: "mlx".to_string(),
-            quantization,
-            family,
-            logical_size_bytes: total_bytes,
-            supports_vision,
-            supports_video: false,
-            vision_status: if supports_vision {
-                "ready".to_string()
-            } else {
-                "text_only".to_string()
-            },
-            assets,
-        });
-    }
-
-    if !gguf_files.is_empty() {
-        gguf_files.sort();
-        for gf in &gguf_files {
-            let fname = gf.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if let Ok(header) = read_gguf_header(gf)
-                && header.role(fname) == GgufRole::TargetModel
-            {
-                return inspect_local_import_path(gf);
-            }
-        }
-        return Err(anyhow!(
-            "directory contains only companion .gguf files (mmproj/draft) and no primary target weight"
-        ));
-    }
-
-    Err(anyhow!(
-        "no complete model weights (.gguf or .safetensors) found at {}",
-        canonical.display()
-    ))
+    Ok(insp)
 }
 
 /// Import an existing local model path in-place into `models.json` without copying or downloading.
@@ -3152,29 +2517,37 @@ pub fn import_local_model(
         ));
     }
     let inspection = inspect_local_import_path(Path::new(req.path.trim()))?;
-    let canon = Path::new(&inspection.canonical_path);
-    let derived_id = {
-        let leaf = canon
-            .file_stem()
-            .or_else(|| canon.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("imported-model");
-        let parent = canon
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty() && !s.starts_with('.'));
-        let raw_id = match parent {
-            Some(p) => format!("{p}/{leaf}"),
-            None => format!("local/{leaf}"),
-        };
-        validate_catalog_item_id(&raw_id).unwrap_or_else(|_| {
-            format!(
-                "local/{}",
-                crate::nodes::slugify_node_id(leaf, crate::nodes::KIND_LOCAL_MAC)
-            )
-        })
-    };
+    let canonical_str = inspection
+        .canonical_path
+        .clone()
+        .unwrap_or_else(|| inspection.path.clone());
+    let canon = Path::new(&canonical_str);
+    let derived_id = inspection
+        .suggested_model_id
+        .as_deref()
+        .and_then(|s| validate_catalog_item_id(s).ok())
+        .unwrap_or_else(|| {
+            let leaf = canon
+                .file_stem()
+                .or_else(|| canon.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("imported-model");
+            let parent = canon
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && !s.starts_with('.'));
+            let raw_id = match parent {
+                Some(p) => format!("{p}/{leaf}"),
+                None => format!("local/{leaf}"),
+            };
+            validate_catalog_item_id(&raw_id).unwrap_or_else(|_| {
+                format!(
+                    "local/{}",
+                    crate::nodes::slugify_node_id(leaf, crate::nodes::KIND_LOCAL_MAC)
+                )
+            })
+        });
     let name = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(n) => {
             if n.len() > 120 || n.chars().any(|c| c.is_control()) {
@@ -3205,12 +2578,12 @@ pub fn import_local_model(
         name: name.clone(),
         node: node.clone(),
         modality: modality.clone(),
-        repo_or_url: inspection.canonical_path.clone(),
+        repo_or_url: canonical_str.clone(),
         default_steps: None,
         default_guidance: None,
         added_at: Utc::now().to_rfc3339(),
         source: Some("imported".to_string()),
-        managed_path: Some(inspection.canonical_path.clone()),
+        managed_path: Some(canonical_str.clone()),
         endpoint_url: None,
         format: Some(inspection.format.clone()),
         quantization: inspection.quantization.clone(),
@@ -3218,13 +2591,18 @@ pub fn import_local_model(
     store.upsert_custom(entry)?;
 
     let size_gb = round2(inspection.logical_size_bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+    let assets_json: Vec<serde_json::Value> = inspection
+        .assets
+        .iter()
+        .filter_map(|a| serde_json::to_value(a).ok())
+        .collect();
     let model = CatalogModel {
         id: derived_id,
         name,
         node,
         modality,
         source: "imported".to_string(),
-        repo_or_url: inspection.canonical_path.clone(),
+        repo_or_url: canonical_str,
         size_gb: Some(size_gb),
         status: "stopped".to_string(),
         pinned: false,
@@ -3246,7 +2624,7 @@ pub fn import_local_model(
         install_state: Some("installed".to_string()),
         runtime_state: Some("stopped".to_string()),
         can_delete_files: Some(true),
-        assets: Some(inspection.assets.clone()),
+        assets: (!assets_json.is_empty()).then_some(assets_json),
         ..Default::default()
     };
 
@@ -3311,7 +2689,7 @@ pub async fn build_catalog_delete_plan(
 
     let mut block_reasons: Vec<String> = Vec::new();
     let mut files_to_delete_timed: Vec<(CatalogDeleteFileEntry, i128)> = Vec::new();
-    let mut shared_kept_files: Vec<CatalogDeleteFileEntry> = Vec::new();
+    let shared_kept_files: Vec<CatalogDeleteFileEntry> = Vec::new();
     let mut logical_size_bytes: u64 = 0;
     let mut reclaimable_bytes: u64 = 0;
     let mut recoverable = !req.permanent;
@@ -3427,18 +2805,69 @@ pub async fn build_catalog_delete_plan(
     if node == "mac_local" {
         let splash_snaps = arbiter.model_snapshots_async(false).await;
         let (specs_map, _) = arbiter.current_specs();
-        let default_model = cfg
-            .llm
-            .default_model
-            .clone()
-            .or_else(|| arbiter.default_model_cached());
+        let loaded_models: HashSet<String> = splash_snaps
+            .iter()
+            .filter(|s| s.state == ResidencyState::Loaded)
+            .map(|s| s.model_id.clone())
+            .collect();
 
+        if req.delete_files {
+            let extra_managed = custom_match.and_then(|e| e.managed_path.as_deref());
+            let extra_target: Option<PathBuf> = extra_managed
+                .map(PathBuf::from)
+                .or_else(|| find_mac_mlx_cache_target(store.mac_mlx_cache_dir(), &id));
+            let ctx =
+                build_mac_delete_context(store, arbiter, jobs, cfg, extra_managed, loaded_models);
+            let id_clone = id.clone();
+            let permanent = req.permanent;
+            let plan = tokio::task::spawn_blocking(move || {
+                crate::model_assets::build_mac_delete_plan(
+                    &id_clone,
+                    &specs_map,
+                    extra_target.as_deref(),
+                    &ctx,
+                    permanent,
+                )
+            })
+            .await
+            .map_err(|e| {
+                CatalogDeleteError::IoOrRemote(format!("mac delete plan task failed: {e}"))
+            })?;
+
+            return Ok(CatalogDeletePlanResponse {
+                ok: true,
+                plan_token: plan.plan_token,
+                node: plan.node,
+                id: plan.id,
+                delete_files: true,
+                permanent,
+                blocked: plan.blocked,
+                block_reasons: plan.block_reasons,
+                files_to_delete: plan
+                    .files_to_delete
+                    .into_iter()
+                    .map(delete_plan_file_to_catalog)
+                    .collect(),
+                shared_kept_files: plan
+                    .shared_kept_files
+                    .into_iter()
+                    .map(delete_plan_file_to_catalog)
+                    .collect(),
+                logical_size_bytes: plan.logical_size_bytes,
+                reclaimable_bytes: plan.reclaimable_bytes,
+                recoverable: plan.recoverable,
+                warning: plan.warning,
+            });
+        }
+
+        // Unregister-only plan on mac_local (delete_files == false): never deletes physical files.
+        let default_model = arbiter.default_model_cached();
+        if default_model.as_deref() == Some(id.as_str()) {
+            block_reasons
+                .push("Model is the active default model; switch default model first".to_string());
+        }
         if let Some(snap) = splash_snaps.iter().find(|s| s.model_id == id) {
-            if default_model.as_deref() == Some(id.as_str()) {
-                block_reasons.push(
-                    "Model is the active default model; switch default model first".to_string(),
-                );
-            }
+            logical_size_bytes = snap.logical_size_bytes;
             if snap.pinned {
                 block_reasons.push("Model is pinned; unpin it before deleting".to_string());
             }
@@ -3448,72 +2877,12 @@ pub async fn build_catalog_delete_plan(
                     snap.inflight
                 ));
             }
-            if req.delete_files && snap.state == ResidencyState::Loaded {
-                block_reasons.push(
-                    "Model is currently loaded in memory; release it before deleting files"
-                        .to_string(),
-                );
-            }
-        } else if default_model.as_deref() == Some(id.as_str()) {
-            block_reasons
-                .push("Model is the active default model; switch default model first".to_string());
         }
-
-        let extra_managed = custom_match.and_then(|e| e.managed_path.as_deref());
-        let authorized_roots = collect_authorized_mac_roots(store, Some(cfg), extra_managed);
-        let mac_cache_dir = store.mac_mlx_cache_dir().to_path_buf();
-        let custom_clone = custom_entries.clone();
-        let id_clone = id.clone();
-
-        let asset_info = tokio::task::spawn_blocking(move || {
-            let mut graph = inspect_mac_asset_graph(
-                &specs_map,
-                &mac_cache_dir,
-                &custom_clone,
-                &authorized_roots,
+        if custom_match.is_none() {
+            warning = Some(
+                "Auto-discovered on-disk model has no custom registry entry; enable delete_files to remove weights."
+                    .to_string(),
             );
-            graph.remove(&id_clone)
-        })
-        .await
-        .ok()
-        .flatten();
-
-        if let Some(info) = asset_info {
-            logical_size_bytes = info.logical_size_bytes;
-            shared_kept_files = info.shared_kept_files;
-            if req.delete_files {
-                if !info.all_delete_targets_in_authorized_roots {
-                    block_reasons.push(format!(
-                        "Refusing to delete unmanaged path(s) outside authorized model roots: {}",
-                        info.outside_paths.join(", ")
-                    ));
-                } else {
-                    reclaimable_bytes = info.reclaimable_bytes;
-                    files_to_delete_timed = info.files_to_delete;
-                }
-                if !shared_kept_files.is_empty() {
-                    warning = Some(format!(
-                        "{} shared dependency file(s) will be kept intact for other models.",
-                        shared_kept_files.len()
-                    ));
-                }
-            } else if custom_match.is_none() {
-                warning = Some(
-                    "Auto-discovered on-disk model has no custom registry entry; enable delete_files to remove weights."
-                        .to_string(),
-                );
-            }
-        } else if req.delete_files {
-            // Check if a raw Mac MLX cache entry exists even if empty
-            warning = Some("No physical model files found on Mac for this ID.".to_string());
-        }
-
-        if req.delete_files && req.permanent {
-            let perm_msg = "Permanent deletion cannot be recovered. Verify file list carefully before confirming.";
-            warning = Some(match warning {
-                Some(w) => format!("{w} {perm_msg}"),
-                None => perm_msg.to_string(),
-            });
         }
     } else if node == "wsl_cuda" || resolved_kind == Some(crate::nodes::KIND_REMOTE_SSH) {
         if req.delete_files {
@@ -3598,64 +2967,6 @@ pub async fn build_catalog_delete_plan(
     })
 }
 
-fn move_to_quarantine(src: &Path, trash_root: &Path, root_hint: Option<&Path>) -> Result<PathBuf> {
-    let rel = root_hint
-        .and_then(|r| src.strip_prefix(r).ok())
-        .or_else(|| src.file_name().map(Path::new))
-        .unwrap_or_else(|| Path::new("item"));
-    let dest = trash_root.join(rel);
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if fs::rename(src, &dest).is_ok() {
-        return Ok(dest);
-    }
-    // Cross-device fallback: preserve symlink as symlink without touching target; otherwise copy+remove
-    let sym_meta = fs::symlink_metadata(src)?;
-    if sym_meta.file_type().is_symlink() {
-        #[cfg(unix)]
-        {
-            let target = fs::read_link(src)?;
-            std::os::unix::fs::symlink(&target, &dest)?;
-            fs::remove_file(src)?;
-            return Ok(dest);
-        }
-    }
-    fs::copy(src, &dest)?;
-    fs::remove_file(src)?;
-    Ok(dest)
-}
-
-fn prune_empty_ancestors(start_dir: &Path, authorized_roots: &[PathBuf]) {
-    let mut cur = start_dir.to_path_buf();
-    for _ in 0..4 {
-        let Ok(canon) = fs::canonicalize(&cur) else {
-            break;
-        };
-        if authorized_roots.contains(&canon)
-            || !authorized_roots.iter().any(|r| canon.starts_with(r))
-        {
-            break;
-        }
-        // Never remove modelscope/models or hf/hub top-level containers
-        if canon.ends_with("modelscope/models") || canon.ends_with("hf/hub") {
-            break;
-        }
-        let is_empty = fs::read_dir(&canon)
-            .map(|mut it| it.next().is_none())
-            .unwrap_or(false);
-        if !is_empty {
-            break;
-        }
-        if fs::remove_dir(&canon).is_err() {
-            break;
-        }
-        if !cur.pop() {
-            break;
-        }
-    }
-}
-
 /// Phase 2 of two-phase safe deletion:
 /// 1) Require `confirm == true`.
 /// 2) Re-validate plan fresh right before execution; return `Conflict` (409) if blocked or stale token.
@@ -3679,6 +2990,89 @@ pub async fn execute_catalog_delete_plan(
         ));
     }
 
+    let norm_node = normalize_catalog_node_for_config(&req.node, cfg)
+        .map_err(|e| CatalogDeleteError::BadRequest(e.to_string()))?;
+    let clean_id = validate_catalog_item_id(&req.id)
+        .map_err(|e| CatalogDeleteError::BadRequest(e.to_string()))?;
+
+    // Single source of truth for mac_local physical deletion: delegate directly to `model_assets::execute_mac_delete_plan`.
+    if norm_node == "mac_local" && req.delete_files {
+        let splash_snaps = arbiter.model_snapshots_async(false).await;
+        let (specs_map, _) = arbiter.current_specs();
+        let loaded_models: HashSet<String> = splash_snaps
+            .iter()
+            .filter(|s| s.state == ResidencyState::Loaded)
+            .map(|s| s.model_id.clone())
+            .collect();
+        let custom_entries = store.list_custom().unwrap_or_default();
+        let custom_match = custom_entries.iter().find(|e| {
+            e.node == "mac_local"
+                && (e.id == clean_id
+                    || e.repo_or_url == clean_id
+                    || normalize_cache_key_to_repo(&clean_id).as_deref() == Some(e.id.as_str()))
+        });
+        let extra_managed = custom_match.and_then(|e| e.managed_path.as_deref());
+        let extra_target: Option<PathBuf> = extra_managed
+            .map(PathBuf::from)
+            .or_else(|| find_mac_mlx_cache_target(store.mac_mlx_cache_dir(), &clean_id));
+        let ctx = build_mac_delete_context(store, arbiter, jobs, cfg, extra_managed, loaded_models);
+        let expected_token = req.plan_token.trim().to_string();
+        let id_for_exec = clean_id.clone();
+        let permanent = req.permanent;
+        let confirm = req.confirm;
+
+        let outcome = tokio::task::spawn_blocking(move || {
+            crate::model_assets::execute_mac_delete_plan(
+                &expected_token,
+                &id_for_exec,
+                &specs_map,
+                extra_target.as_deref(),
+                &ctx,
+                permanent,
+                confirm,
+            )
+        })
+        .await
+        .map_err(|e| CatalogDeleteError::IoOrRemote(format!("delete worker panicked: {e}")))?
+        .map_err(|err| match err {
+            crate::model_assets::DeleteExecuteError::NotConfirmed => {
+                CatalogDeleteError::BadRequest(err.to_string())
+            }
+            crate::model_assets::DeleteExecuteError::PlanBlocked(reasons) => {
+                CatalogDeleteError::Conflict {
+                    message: format!("deletion blocked: {}", reasons.join("; ")),
+                    block_reasons: reasons,
+                }
+            }
+            crate::model_assets::DeleteExecuteError::StalePlanToken { .. } => {
+                CatalogDeleteError::Conflict {
+                    message: "delete plan is stale or target files changed since preview; regenerate delete-plan".to_string(),
+                    block_reasons: vec!["stale_plan_token".to_string()],
+                }
+            }
+            crate::model_assets::DeleteExecuteError::Io(msg) => {
+                CatalogDeleteError::IoOrRemote(msg)
+            }
+        })?;
+
+        // Only remove custom catalog registration AFTER physical deletion succeeded!
+        let removed_custom = store.remove_custom("mac_local", &clean_id).map_err(|e| {
+            CatalogDeleteError::IoOrRemote(format!("failed to update models.json: {e}"))
+        })?;
+        let _ = arbiter.refresh_models_async(true).await;
+
+        return Ok(CatalogDeleteExecuteResponse {
+            ok: true,
+            node: "mac_local".to_string(),
+            id: clean_id,
+            deleted_files: outcome.deleted_files,
+            reclaimed_bytes: outcome.reclaimed_bytes,
+            removed_custom,
+            remaining_refs: outcome.remaining_refs,
+            trash_dir: outcome.trash_dir,
+        });
+    }
+
     let fresh_plan = build_catalog_delete_plan(
         store,
         arbiter,
@@ -3686,8 +3080,8 @@ pub async fn execute_catalog_delete_plan(
         jobs,
         cfg,
         &CatalogDeletePlanRequest {
-            node: req.node.clone(),
-            id: req.id.clone(),
+            node: norm_node,
+            id: clean_id,
             delete_files: req.delete_files,
             permanent: req.permanent,
         },
@@ -3721,100 +3115,16 @@ pub async fn execute_catalog_delete_plan(
     let mut trash_dir_out: Option<String> = None;
 
     // CRITICAL ORDER: execute physical deletion BEFORE removing custom registry entry!
-    if req.delete_files {
-        if node == "mac_local" {
-            let custom_entries = store.list_custom().unwrap_or_default();
-            let extra_managed = custom_entries
-                .iter()
-                .find(|e| e.node == "mac_local" && e.id == id)
-                .and_then(|e| e.managed_path.as_deref());
-            let authorized_roots = collect_authorized_mac_roots(store, Some(cfg), extra_managed);
-            let files_plan = fresh_plan.files_to_delete.clone();
-            let permanent = req.permanent;
-            let data_dir = expand_tilde(&cfg.storage.data_dir);
-
-            let (del_list, reclaimed, tdir) = tokio::task::spawn_blocking(
-                move || -> Result<(Vec<String>, u64, Option<String>)> {
-                    let trash_root = if !permanent && !files_plan.is_empty() {
-                        let tag = format!(
-                            "{}-{}",
-                            Utc::now().format("%Y%m%d-%H%M%S"),
-                            &Uuid::new_v4().to_string()[..8]
-                        );
-                        let dir = data_dir.join("trash").join(tag);
-                        fs::create_dir_all(&dir)?;
-                        Some(dir)
-                    } else {
-                        None
-                    };
-
-                    let mut deleted = Vec::new();
-                    let mut reclaimed_total: u64 = 0;
-                    let mut parent_dirs_to_prune: Vec<PathBuf> = Vec::new();
-
-                    for entry in &files_plan {
-                        let p = PathBuf::from(&entry.path);
-                        if !is_path_within_authorized_roots(&p, &authorized_roots) {
-                            return Err(anyhow!(
-                                "refusing to delete path outside authorized roots: {}",
-                                p.display()
-                            ));
-                        }
-                        let Ok(sym_meta) = fs::symlink_metadata(&p) else {
-                            continue;
-                        };
-                        if let Some(parent) = p.parent() {
-                            parent_dirs_to_prune.push(parent.to_path_buf());
-                        }
-                        if permanent {
-                            if sym_meta.is_dir() && !sym_meta.file_type().is_symlink() {
-                                fs::remove_dir_all(&p)?;
-                            } else {
-                                fs::remove_file(&p)?;
-                            }
-                        } else if let Some(ref tr) = trash_root {
-                            let root_hint = authorized_roots
-                                .iter()
-                                .find(|r| {
-                                    fs::canonicalize(&p).ok().is_some_and(|c| c.starts_with(r))
-                                        || p.parent()
-                                            .and_then(|par| fs::canonicalize(par).ok())
-                                            .is_some_and(|c| c.starts_with(r))
-                                })
-                                .map(PathBuf::as_path);
-                            move_to_quarantine(&p, tr, root_hint)?;
-                        }
-                        deleted.push(entry.path.clone());
-                        reclaimed_total = reclaimed_total.saturating_add(entry.size_bytes);
-                    }
-
-                    for parent in parent_dirs_to_prune {
-                        prune_empty_ancestors(&parent, &authorized_roots);
-                    }
-
-                    Ok((
-                        deleted,
-                        reclaimed_total,
-                        trash_root.map(|d| d.to_string_lossy().into_owned()),
-                    ))
-                },
-            )
+    if req.delete_files
+        && (node == "wsl_cuda" || resolved_kind == Some(crate::nodes::KIND_REMOTE_SSH))
+    {
+        let outcome = wsl
+            .delete_cached_model_for_node_with_mode(Some(&node), &id, req.permanent)
             .await
-            .map_err(|e| CatalogDeleteError::IoOrRemote(format!("delete worker panicked: {e}")))?
             .map_err(|e| CatalogDeleteError::IoOrRemote(e.to_string()))?;
-
-            deleted_files = del_list;
-            reclaimed_bytes = reclaimed;
-            trash_dir_out = tdir;
-        } else if node == "wsl_cuda" || resolved_kind == Some(crate::nodes::KIND_REMOTE_SSH) {
-            let outcome = wsl
-                .delete_cached_model_for_node_with_mode(Some(&node), &id, req.permanent)
-                .await
-                .map_err(|e| CatalogDeleteError::IoOrRemote(e.to_string()))?;
-            deleted_files = outcome.deleted_files;
-            reclaimed_bytes = outcome.reclaimed_bytes;
-            trash_dir_out = outcome.trash_dir;
-        }
+        deleted_files = outcome.deleted_files;
+        reclaimed_bytes = outcome.reclaimed_bytes;
+        trash_dir_out = outcome.trash_dir;
     }
 
     // Only remove custom catalog registration AFTER physical deletion succeeded!
@@ -4466,7 +3776,7 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(
             saved[0].managed_path.as_deref(),
-            Some(insp.canonical_path.as_str())
+            insp.canonical_path.as_deref()
         );
 
         // Reject directory with config.json only (no weights)
@@ -4490,28 +3800,18 @@ mod tests {
     }
 
     #[test]
-    fn mac_asset_graph_deduplicates_shared_mmproj_draft_and_wrapper_symlinks() {
+    fn mac_asset_graph_and_wrapper_delete_keep_external_draft_and_target_intact() {
         let dir = std::env::temp_dir().join(format!("mira-asset-graph-{}", Uuid::new_v4()));
         let models_root = dir.join("models");
-        let official_dir = models_root.join("meta-models").join("Glimmer-GGUF");
-        let community_dir = models_root.join("community").join("Glimmer-Abliterated");
-        let draft_dir = models_root.join("meta-models").join("Glimmer-Draft");
+        let external_draft_dir = dir.join("outside-hf-cache").join("DFlash2-Draft");
         let real_mlx = models_root.join("dsif2012").join("Qwen4-Real");
         let wrapper_mlx = models_root.join("splash-wrappers").join("Qwen4-Wrapper");
-        fs::create_dir_all(&official_dir).unwrap();
-        fs::create_dir_all(&community_dir).unwrap();
-        fs::create_dir_all(&draft_dir).unwrap();
+        fs::create_dir_all(&external_draft_dir).unwrap();
         fs::create_dir_all(&real_mlx).unwrap();
         fs::create_dir_all(&wrapper_mlx).unwrap();
 
-        let official_gguf = official_dir.join("glimmer-official.gguf");
-        let shared_mmproj = official_dir.join("mmproj-glimmer.gguf");
-        let community_gguf = community_dir.join("glimmer-community.gguf");
-        let draft_weights = draft_dir.join("draft.safetensors");
+        let draft_weights = external_draft_dir.join("draft.safetensors");
         let real_weights = real_mlx.join("model.safetensors");
-        fs::write(&official_gguf, vec![1u8; 10_000]).unwrap();
-        fs::write(&shared_mmproj, vec![2u8; 4_000]).unwrap();
-        fs::write(&community_gguf, vec![3u8; 12_000]).unwrap();
         fs::write(&draft_weights, vec![4u8; 2_000]).unwrap();
         fs::write(&real_weights, vec![5u8; 20_000]).unwrap();
         fs::write(wrapper_mlx.join("config.json"), b"{}").unwrap();
@@ -4520,75 +3820,51 @@ mod tests {
 
         let mut specs = BTreeMap::new();
         specs.insert(
-            "official/glimmer".to_string(),
-            ModelSpec {
-                model_id: "official/glimmer".to_string(),
-                model_dir: official_gguf.to_string_lossy().into_owned(),
-                mmproj_path: Some(shared_mmproj.to_string_lossy().into_owned()),
-                draft_dir: Some(draft_dir.to_string_lossy().into_owned()),
-                format: "gguf".to_string(),
-                supports_vision: true,
-                vision_status: "ready".to_string(),
-                ..Default::default()
-            },
-        );
-        specs.insert(
-            "community/glimmer".to_string(),
-            ModelSpec {
-                model_id: "community/glimmer".to_string(),
-                model_dir: community_gguf.to_string_lossy().into_owned(),
-                mmproj_path: Some(shared_mmproj.to_string_lossy().into_owned()),
-                draft_dir: Some(draft_dir.to_string_lossy().into_owned()),
-                format: "gguf".to_string(),
-                supports_vision: true,
-                vision_status: "shared_mmproj".to_string(),
-                ..Default::default()
-            },
-        );
-        specs.insert(
             "wrapper/qwen4".to_string(),
-            ModelSpec {
+            crate::discovery::ModelSpec {
                 model_id: "wrapper/qwen4".to_string(),
                 model_dir: wrapper_mlx.to_string_lossy().into_owned(),
+                // External draft_dir outside authorized_roots must NEVER block wrapper deletion!
+                draft_dir: Some(external_draft_dir.to_string_lossy().into_owned()),
                 format: "mlx".to_string(),
                 ..Default::default()
             },
         );
 
-        let auth_roots = vec![fs::canonicalize(&models_root).unwrap()];
-        let graph = inspect_mac_asset_graph(&specs, &dir.join("mac-mlx"), &[], &auth_roots);
-
-        let off = &graph["official/glimmer"];
-        assert_eq!(off.logical_size_bytes, 14_000); // 10k target + 4k mmproj
-        assert_eq!(off.reclaimable_bytes, 10_000); // shared mmproj & draft excluded!
-        assert!(off.mmproj_shared);
-        assert!(
-            off.shared_kept_files
-                .iter()
-                .any(|f| f.canonical_path.ends_with("mmproj-glimmer.gguf"))
-        );
-        assert!(
-            off.shared_kept_files
-                .iter()
-                .any(|f| f.canonical_path.ends_with("draft.safetensors"))
-        );
-        assert_eq!(off.files_to_delete.len(), 1);
-        assert!(
-            off.files_to_delete[0]
-                .0
-                .path
-                .ends_with("glimmer-official.gguf")
-        );
-
+        let graph = crate::model_assets::compute_mac_asset_graph(&specs);
         #[cfg(unix)]
         {
             let wrap = &graph["wrapper/qwen4"];
-            assert_eq!(wrap.logical_size_bytes, 20_002); // 20k symlinked weight + 2b config.json
-            assert_eq!(wrap.reclaimable_bytes, 2); // only config.json reclaimed, real weight kept!
+            assert_eq!(wrap.logical_size_bytes, 20_002);
+            assert_eq!(wrap.exclusive_reclaimable_bytes, 2);
+
+            let ctx = crate::model_assets::MacDeleteContext {
+                authorized_roots: vec![models_root.clone()],
+                data_dir: dir.join("data"),
+                ..Default::default()
+            };
+            let plan = crate::model_assets::build_mac_delete_plan(
+                "wrapper/qwen4",
+                &specs,
+                None,
+                &ctx,
+                false,
+            );
             assert!(
-                wrap.shared_kept_files
+                !plan.blocked,
+                "external draft_dir must NOT block wrapper delete: {:?}",
+                plan.block_reasons
+            );
+            assert_eq!(plan.reclaimable_bytes, 2);
+            assert!(
+                plan.shared_kept_files
                     .iter()
                     .any(|f| f.canonical_path.ends_with("model.safetensors"))
+            );
+            assert!(
+                plan.shared_kept_files
+                    .iter()
+                    .any(|f| f.canonical_path.ends_with("draft.safetensors"))
             );
         }
 

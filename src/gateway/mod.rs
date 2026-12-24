@@ -365,10 +365,12 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         Arc::clone(&ledger),
         outputs_dir.clone(),
     );
-    let catalog = CatalogStore::new(
-        catalog::default_custom_models_path(),
-        catalog::default_mac_mlx_cache_dir(),
-    );
+    let custom_models_path = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("models.json"))
+        .unwrap_or_else(catalog::default_custom_models_path);
+    let catalog = CatalogStore::new(custom_models_path, catalog::default_mac_mlx_cache_dir());
 
     telemetry.spawn_background();
 

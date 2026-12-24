@@ -137,6 +137,8 @@ pub struct MacDeleteContext {
     pub pinned_models: HashSet<String>,
     /// Active in-flight request count per model ID (blocks deletion when > 0).
     pub inflight_counts: HashMap<String, usize>,
+    /// Currently loaded model IDs in memory (blocks physical deletion until released).
+    pub loaded_models: HashSet<String>,
     /// Model IDs referenced by currently active jobs (blocks deletion when matched).
     pub active_job_models: HashSet<String>,
 }
@@ -792,6 +794,11 @@ pub fn build_mac_delete_plan(
     }
     if ctx.inflight_counts.get(id).copied().unwrap_or(0) > 0 {
         block_reasons.push("model has active in-flight inference requests".to_string());
+    }
+    if ctx.loaded_models.contains(id) {
+        block_reasons.push(
+            "model is currently loaded in memory; release it before deleting files".to_string(),
+        );
     }
     if ctx.active_job_models.contains(id) {
         block_reasons.push("model is referenced by an active background job".to_string());
@@ -2286,6 +2293,7 @@ mod tests {
             default_model: Some(model_id.clone()),
             pinned_models: pinned,
             inflight_counts: inflight,
+            loaded_models: HashSet::new(),
             active_job_models: active_jobs,
         };
         let plan = build_mac_delete_plan(&model_id, &disc.specs, None, &blocked_ctx, false);

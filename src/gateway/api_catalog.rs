@@ -237,7 +237,7 @@ pub(crate) async fn api_catalog_import(
     })
     .await;
 
-    let (model, inspection) = match import_res {
+    let (mut model, inspection) = match import_res {
         Ok(Ok(pair)) => pair,
         Ok(Err(err)) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
         Err(err) => {
@@ -249,7 +249,59 @@ pub(crate) async fn api_catalog_import(
         }
     };
 
-    let _ = state.arbiter.refresh_models_async(true).await;
+    // Register imported path into [llm].managed_roots & live Arbiter so imported external weights
+    // immediately become discoverable & runnable in Splash (and survive daemon restarts).
+    if let Some(ref canon_str) = inspection.canonical_path {
+        let canon_path = std::path::Path::new(canon_str);
+        let root_to_register = if canon_path.is_file() {
+            canon_path
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| canon_str.clone())
+        } else {
+            canon_str.clone()
+        };
+
+        let _persist_guard = state.config_write_lock.lock().await;
+        let mut next_roots = state.arbiter.managed_roots();
+        if !next_roots.iter().any(|r| r == &root_to_register) {
+            next_roots.push(root_to_register.clone());
+        }
+        let cfg_for_io = state.cfg_snapshot();
+        let cfg_path = state.config_path.clone();
+        let roots_for_io = next_roots.clone();
+        match tokio::task::spawn_blocking(move || {
+            cfg_for_io.persist_managed_roots(&cfg_path, &roots_for_io)
+        })
+        .await
+        {
+            Ok(Ok(())) => {
+                state.config.write().unwrap().llm.managed_roots = next_roots;
+                state.arbiter.add_managed_root(root_to_register);
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "failed to persist managed_roots to mira.toml; keeping live root in Arbiter");
+                state.arbiter.add_managed_root(root_to_register);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "managed_roots persistence task failed");
+                state.arbiter.add_managed_root(root_to_register);
+            }
+        }
+        drop(_persist_guard);
+    }
+
+    let (specs, _) = state.arbiter.refresh_models_async(true).await;
+    if let Some(ref canon_str) = inspection.canonical_path {
+        let imported_canon = std::fs::canonicalize(canon_str).ok();
+        if let Some((disc_id, _)) = specs.iter().find(|(_, spec)| {
+            std::fs::canonicalize(&spec.model_dir)
+                .ok()
+                .is_some_and(|c| imported_canon.as_ref() == Some(&c))
+        }) {
+            model.id = disc_id.clone();
+        }
+    }
 
     json_with_cors(
         &headers,
@@ -797,10 +849,12 @@ mod tests {
         fs::create_dir_all(&import_dir).unwrap();
         fs::write(
             import_dir.join("config.json"),
-            r#"{"model_type":"qwen3","quantization":{"bits":4}}"#,
+            r#"{"model_type":"flint","quantization":{"bits":4}}"#,
         )
         .unwrap();
         fs::write(import_dir.join("model.safetensors"), vec![7u8; 4096]).unwrap();
+        fs::write(import_dir.join("tokenizer.json"), "{}").unwrap();
+        fs::write(import_dir.join("tokenizer_config.json"), "{}").unwrap();
 
         let receipt = serde_json::json!({
             "drive": {
@@ -880,7 +934,7 @@ mod tests {
         let cfg_path = dir.join("mira.toml");
         fs::write(&cfg_path, toml::to_string_pretty(&cfg).unwrap()).unwrap();
 
-        let state = make_test_state(&dir, cfg.clone(), cfg_path, None);
+        let state = make_test_state(&dir, cfg.clone(), cfg_path.clone(), None);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -936,6 +990,38 @@ mod tests {
         assert_eq!(imp["model"]["source"], "imported");
         assert_eq!(imp["inspection"]["format"], "mlx");
 
+        // Bug #5 verification: imported external directory persisted to managed_roots AND immediately discoverable in Arbiter / GET /api/models!
+        let reloaded_cfg = MiraConfig::load_or_default(&cfg_path).unwrap();
+        let canonical_import = fs::canonicalize(&import_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            reloaded_cfg
+                .llm
+                .managed_roots
+                .iter()
+                .any(|r| r == &canonical_import),
+            "imported path must be persisted in [llm].managed_roots: {:?}",
+            reloaded_cfg.llm.managed_roots
+        );
+        let models_resp: serde_json::Value = client
+            .get(format!("{base}/api/models"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let discovered_arr = models_resp["models"].as_array().unwrap();
+        assert_eq!(
+            discovered_arr.len(),
+            1,
+            "imported external model must immediately become discoverable in Arbiter"
+        );
+        assert_eq!(discovered_arr[0]["is_default"], true);
+
         // 3) GET /api/catalog: Colab must distinguish gpu_loaded vs vm_cached & NEVER wake!
         let cat: serde_json::Value = client
             .get(format!("{base}/api/catalog"))
@@ -969,6 +1055,16 @@ mod tests {
             .find(|m| m["id"] == "colab/qwen3.8-27b")
             .unwrap();
         assert_eq!(vlm["status"], "vm_cached");
+
+        // Bug #7 verification: imported & discovered default Mac model carries is_default: true and is not duplicated!
+        let mac_models: Vec<&serde_json::Value> =
+            models.iter().filter(|m| m["node"] == "mac_local").collect();
+        assert_eq!(
+            mac_models.len(),
+            1,
+            "imported model discovered by Arbiter must merge into one row"
+        );
+        assert_eq!(mac_models[0]["is_default"], true);
 
         // Provider delete-plan blocks delete_files=true, allows delete_files=false
         let prov_del_files: serde_json::Value = client
