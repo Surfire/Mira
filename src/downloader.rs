@@ -2868,11 +2868,15 @@ fn spawn_filtered_remote_ssh_download(
             started,
         );
 
+        tokio::select! {
+            _ = wsl.wait_for_cache_maintenance(&node_id) => {}
+            _ = cancel_rx.changed() => {}
+        }
         let direct = payload["source"] == "url";
         if direct && !*cancel_rx.borrow() {
             wsl.ensure_remote_disk_space(
-                Some(&node_id),
-                Some(&job_id_bg),
+                &node_id,
+                &job_id_bg,
                 &node_cfg,
                 &host,
                 crate::wsl::WSL_MIN_FREE_DISK_GB,
