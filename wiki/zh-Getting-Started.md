@@ -2,7 +2,7 @@
 
 # 快速安装与首次启动
 
-本指南适用于 Apple Silicon macOS 上的 **Mira v0.3.1**。
+本指南适用于 Apple Silicon macOS 上的 **Mira v0.3.2**。
 
 ---
 
@@ -44,7 +44,7 @@
 ```sh
 git clone https://github.com/Surfire/Mira.git
 cd Mira
-git switch --detach v0.3.1
+git switch --detach v0.3.2
 cargo build --release --locked
 # 可选：构建原生 macOS 菜单栏应用与桌面小组件
 MIRA_EMBED_DAEMON=1 bash scripts/build-macos-app.sh
@@ -87,7 +87,15 @@ mira diagnose --fix
 
 右键桌面 → **编辑小组件** → 搜索 **Mira**，可添加使用本机遥测快照的小组件。
 
+### 网关重启后恢复本机 Studio
+
+保留已打开的本机 Studio 页面。网关重新可用后，工作台会自动恢复实时连接，保留当前视图和草稿，不重发原请求。若操作在重启时中断，重新提交前先检查对话或任务历史。自动续期仅适用于在网关本机通过回环地址打开的 Studio。
+
+Mac 首次打开遇到网关离线时，窗口会在网关恢复后自动加载。此版本提交的评测若因重启中断，任务历史与评测报告会标明取消原因。如需继续，请核对记录后重新发起。
+
 ### 从旧版升级
+
+升级前先保存旧工作台里的草稿。完成切换后，重新打开 Studio 以加载新版页面。
 
 1. 等当前请求与任务结束，再退出 Mira.app。旧核心若是前台进程，用原终端停止。若是常驻服务，核对服务标签、可执行路径和监听进程后停止旧核心，并确认端口释放。
 2. 通过原安装渠道替换 App 或 CLI。保留 `mira.toml`、已配置的模型路径和数据目录。已有 `local.mira.gateway` 的环境可用新版 `mira daemon install --bin /Applications/Mira.app/Contents/Helpers/mira` 重新安装服务。自建 LaunchAgent 沿用其标签并指向新版核心。
@@ -96,7 +104,7 @@ mira diagnose --fix
 ### 轮换已有 API 密钥
 
 1. 等当前请求与任务结束，再停止核心。在密码管理器生成新的随机密钥，只替换核心实际使用的配置文件中的 `[server].api_key`。配置文件权限保持为 `0600`。验证完成前，把新旧密钥都保存在密码管理器中。
-2. 用同一份配置重启核心。CLI 下次执行时会读取该配置。在 Mira.app 中选择 **设置 → 重新加载配置**，或重新打开应用。刷新本机 Web Studio 以获取新的会话 Cookie。如果曾在 Studio 设置中填写 API Bearer Token，使用本机自动认证时清空该字段，需要显式认证时填入新密钥。其他 API 客户端和脚本通过原有的密钥存储更新。
+2. 用同一份配置重启核心。CLI 下次执行时会读取该配置。在 Mira.app 中选择 **设置 → 重新加载配置**，或重新打开应用。本机 Studio 会自动更新会话 Cookie。如果曾在 Studio 设置中填写 API Bearer Token，使用本机自动认证时清空该字段，需要显式认证时填入新密钥。其他 API 客户端和脚本通过原有的密钥存储更新。
 3. 在交互式终端中运行以下检查。若本机核心使用其他端口，请修改端口。输入密钥时终端不回显，检查只输出 HTTP 状态码。请求不带 Cookie，已有的浏览器会话不会掩盖无效密钥。
 
    ```sh

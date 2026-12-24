@@ -205,8 +205,17 @@ export function watchJobEvents(jobId, handlers = {}) {
       if (reason === "poll" && es.readyState === EventSource.CLOSED) {
         schedulePoll(3000);
       }
-    } catch {
+    } catch (err) {
       if (closed || finished || requestedVersion !== statusVersion) return;
+      // Only an authoritative lookup can end tracking without a terminal job state.
+      if (err?.status === 404 && err.data?.error?.code === "job_not_found") {
+        finalize({
+          kind: "error",
+          data: { status: "unknown" },
+          message: t("job.not_found", "未找到该任务详情"),
+        });
+        return;
+      }
       pollErrors += 1;
       // Never declare a server job failed solely because a browser fetch/SSE failed!
       emitConnectionLost();

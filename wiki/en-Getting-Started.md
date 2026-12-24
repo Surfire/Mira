@@ -2,7 +2,7 @@
 
 # Installation & Quick Start
 
-This guide covers **Mira v0.3.1** on Apple Silicon macOS.
+This guide covers **Mira v0.3.2** on Apple Silicon macOS.
 
 ---
 
@@ -44,7 +44,7 @@ Ideal for terminal-first workflows or headless API serving:
 ```sh
 git clone https://github.com/Surfire/Mira.git
 cd Mira
-git switch --detach v0.3.1
+git switch --detach v0.3.2
 cargo build --release --locked
 # Optional: build native SwiftUI MenuBar app & WidgetKit bundle
 MIRA_EMBED_DAEMON=1 bash scripts/build-macos-app.sh
@@ -87,7 +87,15 @@ Open `Mira.app` and start the gateway from the menu-bar workbench. With a DMG in
 
 To add a widget, right-click the desktop, choose **Edit Widgets**, and search for **Mira**. Widgets read a local telemetry snapshot.
 
+### Reconnect Local Studio After a Gateway Restart
+
+Leave the local Studio page open. When the gateway becomes available again, Studio reconnects automatically and keeps the current view and draft in place. Reconnecting does not replay the original request. If a restart interrupted an operation, check the conversation or job history before resubmitting. Automatic session renewal requires a loopback address on the gateway host.
+
+If the Mac window first opens offline, it loads when the gateway comes back. For evaluations started on this version, history and reports indicate cancellation due to a restart. Review the result before starting another run.
+
 ### Upgrade an Existing Installation
+
+Save drafts from the old Studio page before upgrading. Reopen Studio after switching versions to load the new page.
 
 1. Let active requests and jobs finish and quit Mira.app. Stop a foreground gateway in its terminal. For a background service, identify the service label, executable, and listening process before stopping it. Confirm the port is free.
 2. Replace the app or CLI through its original installation channel. Keep your `mira.toml`, model paths, and data directory. If you use `local.mira.gateway`, reinstall it with the new CLI using `mira daemon install --bin /Applications/Mira.app/Contents/Helpers/mira`. Keep the original label of a custom LaunchAgent and point it at the new executable.
@@ -96,7 +104,7 @@ To add a widget, right-click the desktop, choose **Edit Widgets**, and search fo
 ### Rotate an Existing API Key
 
 1. Let active requests and jobs finish, then stop the gateway. Generate a new random key in your password manager and replace only `[server].api_key` in the configuration the gateway actually uses. Keep the file private with mode `0600`. Keep both keys in the password manager until verification is complete.
-2. Restart the gateway using the same configuration. The CLI reads that file on its next invocation. In Mira.app, choose **Settings → Reload Config** or relaunch the app. Reload the local Web Studio to obtain a fresh session cookie. If you previously entered an API Bearer Token in Studio settings, clear it for local automatic authentication or replace it if you need explicit authentication. Update other API clients and scripts through their usual secret storage.
+2. Restart the gateway using the same configuration. The CLI reads that file on its next invocation. In Mira.app, choose **Settings → Reload Config** or relaunch the app. Local Studio renews its session cookie automatically. If you previously entered an API Bearer Token in Studio settings, clear it for local automatic authentication or replace it if you need explicit authentication. Update other API clients and scripts through their usual secret storage.
 3. From an interactive terminal, run this check against the local gateway. Change the port if yours differs. The prompts hide both keys and the check prints HTTP statuses only. It sends no cookies, so an active browser session cannot mask an invalid key.
 
    ```sh

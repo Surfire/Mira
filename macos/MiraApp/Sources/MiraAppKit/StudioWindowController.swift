@@ -114,7 +114,10 @@ public final class AppWindowManager: NSObject {
     public private(set) var pendingJobId: String?
     public private(set) var pendingDrops: [DroppedFilePayload] = []
     public var pendingDrop: DroppedFilePayload? { pendingDrops.first }
-    public private(set) var isStudioURLReady: Bool = false
+    private enum StudioPage { case loading, offline, ready }
+    private var studioPage: StudioPage = .loading
+    private var canRetryOnCurrentConnection = true
+    public var isStudioURLReady: Bool { studioPage == .ready }
 
     /// Test hooks for deterministic unit verification without requiring a live gateway.
     public var activeStreamCheckOverride: (() async -> Bool)?
@@ -128,6 +131,10 @@ public final class AppWindowManager: NSObject {
         self.store = store
         self.teardownGraceInterval = teardownGraceInterval
         super.init()
+        store.onGatewayBecameOnline = { [weak self] in
+            self?.canRetryOnCurrentConnection = true
+            self?.recoverOfflineStudio()
+        }
     }
 
     public var hasVisibleDesktopWindow: Bool {
@@ -241,7 +248,7 @@ public final class AppWindowManager: NSObject {
             promoteToRegularAndActivate(existing)
             if isStudioURLReady {
                 flushPendingStudioActions()
-            } else if let webView, !Self.isStudioURL(webView.url, matching: store.config.baseURL) {
+            } else if let webView, !webView.isLoading, !Self.isStudioURL(webView.url, matching: store.config.baseURL) {
                 loadStudioBaseURL(in: webView)
             }
             return
@@ -296,7 +303,7 @@ public final class AppWindowManager: NSObject {
         self.webView = wv
         self.dragStrip = strip
         self.studioWindow = window
-        self.isStudioURLReady = false
+        canRetryOnCurrentConnection = true
 
         loadStudioBaseURL(in: wv)
         promoteToRegularAndActivate(window)
@@ -441,10 +448,11 @@ public final class AppWindowManager: NSObject {
     /// when `url` is NOT the real Studio origin (e.g., inline offline error HTML `about:blank`).
     public func handleDidFinishNavigation(url: URL?) {
         guard Self.isStudioURL(url, matching: store.config.baseURL) else {
-            isStudioURLReady = false
+            if studioPage == .ready { studioPage = .loading }
+            recoverOfflineStudio()
             return
         }
-        isStudioURLReady = true
+        studioPage = .ready
         flushPendingStudioActions()
     }
 
@@ -490,7 +498,18 @@ public final class AppWindowManager: NSObject {
 
     // MARK: - Private Helpers
 
+    // A probe may already have succeeded while WebKit was rendering the offline page.
+    // Consume that signal once, even if the next navigation also fails.
+    private func recoverOfflineStudio() {
+        guard studioPage == .offline, store.gatewayOnline, canRetryOnCurrentConnection,
+              let window = studioWindow, window.isVisible, !window.isMiniaturized,
+              let webView, !webView.isLoading else { return }
+        canRetryOnCurrentConnection = false
+        loadStudioBaseURL(in: webView)
+    }
+
     private func loadStudioBaseURL(in webView: WKWebView) {
+        studioPage = .loading
         // Rely on Wave 1 backend strong ETag + Cache-Control: must-revalidate (no destructive cache wipes).
         let request = URLRequest(
             url: store.config.baseURL,
@@ -557,7 +576,7 @@ public final class AppWindowManager: NSObject {
     private func destroyStudioWebView() {
         dragStrip?.removeFromSuperview()
         dragStrip = nil
-        isStudioURLReady = false
+        studioPage = .loading
         guard let wv = webView else { return }
         wv.shouldPassDropsToWeb = nil
         wv.onReceiveDroppedFileURLs = nil
@@ -669,6 +688,12 @@ public final class AppWindowManager: NSObject {
 // MARK: - NSWindowDelegate
 
 extension AppWindowManager: NSWindowDelegate {
+    public func windowDidBecomeKey(_ notification: Notification) {
+        if notification.object as? NSWindow === studioWindow {
+            recoverOfflineStudio()
+        }
+    }
+
     public func windowWillClose(_ notification: Notification) {
         guard let closed = notification.object as? NSWindow else { return }
 
@@ -737,7 +762,19 @@ extension AppWindowManager: NSToolbarDelegate {
 
 extension AppWindowManager: WKNavigationDelegate {
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        handleDidFinishNavigation(url: webView.url)
+        guard Self.isStudioURL(webView.url, matching: store.config.baseURL) else {
+            handleDidFinishNavigation(url: webView.url)
+            return
+        }
+        // WebKit can finish navigation before Studio's ES modules install the deep-link and drop handlers.
+        webView.callAsyncJavaScript("""
+            if (document.readyState !== 'complete') {
+              await new Promise(resolve => window.addEventListener('load', () => resolve(), { once: true }));
+            }
+            """, in: nil, in: .page) { [weak self, weak webView] result in
+            guard case .success = result, let self, let webView, webView === self.webView else { return }
+            self.handleDidFinishNavigation(url: webView.url)
+        }
     }
 
     public func webView(
@@ -777,8 +814,9 @@ extension AppWindowManager: WKNavigationDelegate {
 
     public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let nsError = error as NSError
-        if nsError.code == NSURLErrorCancelled { return }
-        isStudioURLReady = false
+        // A failed provisional navigation leaves the previous document (and drafts) intact.
+        guard nsError.code != NSURLErrorCancelled, webView === self.webView, !isStudioURLReady else { return }
+        studioPage = .offline
         let strings = store.strings
         let address = store.config.displayAddress
         let lang = store.locale.rawValue

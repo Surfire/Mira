@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -304,10 +305,17 @@ pub struct Ledger {
     read_conn: Mutex<Connection>,
     tx: mpsc::Sender<LedgerCmd>,
     _gateway_lock: std::fs::File,
+    shutting_down: AtomicBool,
 }
 
 impl Ledger {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Arc<Self>> {
+        Self::open_with_recovery(db_path).map(|(ledger, _)| ledger)
+    }
+
+    pub(crate) fn open_with_recovery(
+        db_path: impl AsRef<Path>,
+    ) -> Result<(Arc<Self>, Vec<JobRecord>)> {
         let db_path = db_path.as_ref().to_path_buf();
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -334,7 +342,7 @@ impl Ledger {
         }
         configure_sqlite_pragmas(&write_conn, true)?;
         init_schema(&write_conn)?;
-        let reconciled = reconcile_interrupted_jobs(&write_conn)?;
+        let (reconciled, interrupted_evals) = reconcile_interrupted_jobs(&write_conn)?;
         if reconciled > 0 {
             tracing::info!(
                 reconciled,
@@ -398,12 +406,14 @@ impl Ledger {
             })
             .context("failed to spawn ledger writer thread")?;
 
-        Ok(Arc::new(Self {
+        let ledger = Arc::new(Self {
             db_path,
             read_conn: Mutex::new(read_conn),
             _gateway_lock: gateway_lock,
+            shutting_down: AtomicBool::new(false),
             tx,
-        }))
+        });
+        Ok((ledger, interrupted_evals))
     }
 
     pub fn db_path(&self) -> &Path {
@@ -451,7 +461,12 @@ impl Ledger {
         }
     }
 
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Relaxed)
+    }
+
     pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Relaxed);
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         if self.tx.send(LedgerCmd::Flush(ack_tx)).await.is_ok() {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), ack_rx).await;
@@ -1150,17 +1165,25 @@ fn ensure_jobs_columns(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn reconcile_interrupted_jobs(conn: &Connection) -> Result<usize> {
-    let now = Utc::now().to_rfc3339();
-    let updated = conn.execute(
+fn reconcile_interrupted_jobs(conn: &Connection) -> Result<(usize, Vec<JobRecord>)> {
+    let mut stmt = conn.prepare(&format!(
         "UPDATE jobs
          SET status = 'cancelled',
              finished_at = COALESCE(finished_at, ?1),
              error = COALESCE(NULLIF(error, ''), 'interrupted by daemon restart')
-         WHERE status IN ('running', 'queued', 'cancelling')",
-        params![now],
-    )?;
-    Ok(updated)
+         WHERE status IN ('running', 'queued', 'cancelling')
+         RETURNING {JOB_SELECT_COLUMNS}"
+    ))?;
+    let mut rows = stmt.query([Utc::now().to_rfc3339()])?;
+    let mut updated = 0;
+    let mut evals = Vec::new();
+    while let Some(row) = rows.next()? {
+        updated += 1;
+        if row.get_ref(1)?.as_str()? == "eval" {
+            evals.push(row_to_job_record(row)?);
+        }
+    }
+    Ok((updated, evals))
 }
 
 fn upsert_job(conn: &Connection, job: &JobRecord) -> Result<()> {

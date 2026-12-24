@@ -8,7 +8,7 @@ description: >-
 
 # Mira Agent Skill
 
-CLI and MCP reference for Mira `v0.3.1`.
+CLI and MCP reference for Mira `v0.3.2`.
 
 Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Music inference (`Splash 1.9.0 / 1.9.1` + `MLX`), ephemeral remote SSH/WSL CUDA image/video/Python workflows, and explicit-only Colab GPU & VLM routing.
 
@@ -17,6 +17,12 @@ Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Musi
 Existing installations can use `mira diagnose --fix` to initialize missing files while preserving the existing configuration and key. Use a single gateway on the configured port. After key rotation, reload long-running clients and test the new Bearer token without a session cookie. Refresh the installed skill with the upgraded CLI.
 
 已有安装可用 `mira diagnose --fix` 补齐缺失文件，保留原配置与密钥。同一配置端口只运行一个核心。升级 CLI 后，可执行 `mira skill install --target all` 刷新已安装的技能。模型下载和权重删除先预览再确认，云端任务须显式授权。
+
+After a restart, check job history before resubmitting. New interrupted evaluations report `cancelled` with the restart reason. For job details and events, `404 job_not_found` ends tracking with unknown status. A temporary `503 ledger_unavailable` allows another read.
+
+Local Studio reconnects after gateway restarts and preserves the current view and draft without replaying requests. Update explicit credentials after manual key rotation. Session renewal requires a loopback address. Save drafts before upgrading from an older version, then reopen Studio.
+
+本机 Studio 会在网关重启后自动恢复实时连接，保留当前视图和草稿，不重发原请求。手动轮换密钥后更新显式配置的凭据，自动续期仅限本机回环地址。升级旧版前请保存草稿，切换后重新打开工作台。
 
 ## Native MCP Server (`mira mcp`), Daemon & Diagnostics
 
