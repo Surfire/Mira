@@ -1699,9 +1699,9 @@ html[data-theme="dark"] .chat-session-item.is-active {
   font-weight: 600;
 }
 
+.chat-menu-anchor { position: relative; }
 .chat-menu-anchor,
 .chat-popover-anchor {
-  position: relative;
   display: inline-flex;
   align-items: center;
 }
@@ -2099,6 +2099,8 @@ html[data-theme="dark"] .composer-shell:focus-within {
 }
 
 .chat-composer-left {
+  /* Anchor menus to the whole tool row, even when comparison mode wraps it. */
+  position: relative;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2291,19 +2293,22 @@ html[data-theme="dark"] .c-send-btn:hover:not(:disabled) {
   flex-direction: column;
   gap: 2px;
 }
+.chat-composer-left .chat-popover {
+  max-width: 100%;
+  max-height: min(360px, 40dvh);
+  overflow-y: auto;
+}
 .chat-model-popover {
   bottom: calc(100% + 8px);
   left: 0;
   width: 320px;
-  max-height: 360px;
-  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 .chat-reasoning-popover {
   bottom: calc(100% + 8px);
-  left: 0;
+  right: 0;
   width: 248px;
   display: flex;
   flex-direction: column;
@@ -2311,7 +2316,7 @@ html[data-theme="dark"] .c-send-btn:hover:not(:disabled) {
 }
 .chat-opts-popover {
   bottom: calc(100% + 8px);
-  left: 0;
+  right: 0;
   width: 320px;
   padding: 12px;
   display: flex;
@@ -2485,6 +2490,12 @@ html[data-theme="dark"] .c-send-btn:hover:not(:disabled) {
   color: var(--text-tertiary);
 }
 
+.chat-inline-notice-body {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.chat-inline-notice-icon { flex-shrink: 0; }
 .chat-inline-notice {
   display: flex;
   align-items: center;
@@ -4397,7 +4408,11 @@ html.mira-macos-app .page-head .kicker {
   color: var(--red);
 }
 
-/* --- Responsive: Chat History Rail Overlay (<=1120px) --- */
+/* The top bar toggles the desktop rail. The overlay needs its own close button. */
+@media (min-width: 1121px) {
+  #btn-chat-rail-close { display: none; }
+}
+
 @media (max-width: 1120px) {
   .chat-rail {
     position: absolute;
@@ -4599,8 +4614,6 @@ html.mira-macos-app .page-head .kicker {
   .c-model-btn { max-width: 138px; padding: 0 8px; font-size: 12px; }
   .c-compare-pill .c-model-btn.is-compare { max-width: 116px; padding: 0 4px 0 6px; font-size: 12px; }
   .msg-metrics { font-size: 11px; }
-  .chat-model-popover { width: min(310px, calc(100vw - 28px)); }
-  .chat-opts-popover { width: min(300px, calc(100vw - 28px)); left: auto; right: -44px; }
   .msg.user .msg-user-bubble { max-width: 90%; }
   .compare-grid { grid-template-columns: 1fr; }
 
