@@ -118,6 +118,81 @@ pub enum ModelsAction {
         /// Model ID to set as default
         model_id: String,
     },
+    /// Preview repository files, target directory, disk space, license, and custom-code flags before downloading
+    DownloadPreview {
+        /// HuggingFace/ModelScope owner/repo or direct URL
+        repo_or_url: String,
+        /// Target node (default: mac_local)
+        #[arg(long, default_value = "mac_local")]
+        node: String,
+        /// Optional branch/commit revision
+        #[arg(long)]
+        revision: Option<String>,
+        /// Optional download source override (huggingface or modelscope)
+        #[arg(long)]
+        source: Option<String>,
+        /// Optional modality hint (chat, image, video, music, voice)
+        #[arg(long)]
+        modality: Option<String>,
+    },
+    /// Download selected model weights (prints preview first unless --yes is passed)
+    Download {
+        /// HuggingFace/ModelScope owner/repo or direct URL
+        repo_or_url: String,
+        /// Target node (default: mac_local)
+        #[arg(long, default_value = "mac_local")]
+        node: String,
+        /// Optional branch/commit revision
+        #[arg(long)]
+        revision: Option<String>,
+        /// Optional download source override (huggingface or modelscope)
+        #[arg(long)]
+        source: Option<String>,
+        /// Optional modality hint (chat, image, video, music, voice)
+        #[arg(long)]
+        modality: Option<String>,
+        /// Optional display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Specific relative filenames to download (repeatable; defaults to recommended files)
+        #[arg(long = "file")]
+        files: Vec<String>,
+        /// Confirm execution of the download (required to start downloading)
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Run a real end-to-end evaluation suite against a specific model on its target node
+    Test {
+        /// Model ID to evaluate
+        model_id: String,
+        /// Target node (default: mac_local)
+        #[arg(long, default_value = "mac_local")]
+        node: String,
+        /// Evaluation suite: quick, scenario, or standard
+        #[arg(long, default_value = "quick")]
+        suite: String,
+        /// Specific scenarios when using --suite scenario (repeatable)
+        #[arg(long = "scenario")]
+        scenarios: Vec<String>,
+        /// Optional reasoning effort override (none, low, medium, high, xhigh)
+        #[arg(long)]
+        reasoning_effort: Option<String>,
+        /// Explicitly allow waking a sleeping cloud node (default: false)
+        #[arg(long)]
+        allow_cloud_wake: bool,
+    },
+    /// Compare 2 or more models side-by-side on the same node
+    Compare {
+        /// Two or more model IDs to compare
+        #[arg(required = true, num_args = 2..)]
+        model_ids: Vec<String>,
+        /// Target node (default: mac_local)
+        #[arg(long, default_value = "mac_local")]
+        node: String,
+        /// Evaluation suite: quick or standard
+        #[arg(long, default_value = "quick")]
+        suite: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -472,6 +547,209 @@ pub(crate) async fn set_default_model(
     client
         .post_json("/api/models/default", Some(&body), Duration::from_secs(15))
         .await
+}
+
+pub(crate) async fn preview_catalog_download(
+    client: &DaemonClient,
+    repo_or_url: &str,
+    node: &str,
+    revision: Option<&str>,
+    source: Option<&str>,
+    modality: Option<&str>,
+) -> Result<serde_json::Value> {
+    let body = serde_json::json!({
+        "repo_or_url": repo_or_url,
+        "node": node,
+        "revision": revision,
+        "source": source,
+        "modality": modality,
+    });
+    client
+        .post_json(
+            "/api/catalog/download-preview",
+            Some(&body),
+            Duration::from_secs(45),
+        )
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_catalog_download(
+    client: &DaemonClient,
+    repo_or_url: &str,
+    node: &str,
+    revision: Option<&str>,
+    source: Option<&str>,
+    modality: Option<&str>,
+    name: Option<&str>,
+    files: &[String],
+) -> Result<serde_json::Value> {
+    let files_val = if files.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!(files)
+    };
+    let body = serde_json::json!({
+        "node": node,
+        "repo_or_url": repo_or_url,
+        "source": source,
+        "revision": revision,
+        "files": files_val,
+        "modality": modality,
+        "name": name,
+        "confirm": true,
+    });
+    client
+        .post_json(
+            "/api/catalog/download",
+            Some(&body),
+            Duration::from_secs(45),
+        )
+        .await
+}
+
+pub(crate) async fn run_model_eval(
+    client: &DaemonClient,
+    node: &str,
+    model_id: &str,
+    suite: &str,
+    scenarios: &[String],
+    reasoning_effort: Option<&str>,
+    allow_cloud_wake: bool,
+) -> Result<serde_json::Value> {
+    let scenarios_val = if scenarios.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!(scenarios)
+    };
+    let body = serde_json::json!({
+        "node": node,
+        "model_id": model_id,
+        "suite": suite,
+        "scenarios": scenarios_val,
+        "reasoning_effort": reasoning_effort,
+        "allow_cloud_wake": allow_cloud_wake,
+    });
+    client
+        .post_json("/api/eval/run", Some(&body), Duration::from_secs(60))
+        .await
+}
+
+pub(crate) async fn compare_model_evals(
+    client: &DaemonClient,
+    node: &str,
+    model_ids: &[String],
+    suite: &str,
+) -> Result<serde_json::Value> {
+    let body = serde_json::json!({
+        "node": node,
+        "model_ids": model_ids,
+        "suite": suite,
+    });
+    client
+        .post_json("/api/eval/compare", Some(&body), Duration::from_secs(60))
+        .await
+}
+
+fn print_download_preview(preview: &serde_json::Value) {
+    let repo = preview
+        .get("repo_or_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("?");
+    let node = preview.get("node").and_then(|v| v.as_str()).unwrap_or("?");
+    let source = preview
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+    let revision = preview
+        .get("revision")
+        .and_then(|v| v.as_str())
+        .unwrap_or("main");
+    let target_dir = preview
+        .get("target_dir")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+    let disk_free = preview
+        .get("disk_free_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let est_total = preview
+        .get("estimated_total_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let license = preview
+        .get("license")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+    let gated = preview
+        .get("gated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let custom_code = preview
+        .get("requires_custom_code")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    println!("Download Preview for '{repo}' -> {node}:");
+    println!("  Source / Rev:  {source} @ {revision}");
+    println!("  Target Dir:    {target_dir}");
+    println!(
+        "  Est. / Free:   {} / {}",
+        format_bytes_human(est_total),
+        format_bytes_human(disk_free)
+    );
+    println!(
+        "  License:       {} ({})",
+        license,
+        if gated { "GATED" } else { "public" }
+    );
+    if custom_code {
+        let cc_files: Vec<&str> = preview
+            .get("custom_code_files")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        println!(
+            "  WARNING:       requires custom code (disabled by default): {}",
+            cc_files.join(", ")
+        );
+    }
+    if let Some(files) = preview.get("files").and_then(|v| v.as_array()) {
+        println!("  Files ({}):", files.len());
+        for f in files {
+            let sel = f
+                .get("selected_default")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let present = f
+                .get("already_present")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let name = f.get("rfilename").and_then(|v| v.as_str()).unwrap_or("?");
+            let bytes = f.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+            let role = f.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            let quant = f.get("quant_tag").and_then(|v| v.as_str()).unwrap_or("");
+            let mark = if sel { "[x]" } else { "[ ]" };
+            let extra: Vec<&str> = [
+                (!role.is_empty()).then_some(role),
+                (!quant.is_empty()).then_some(quant),
+                present.then_some("present"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let extra_str = if extra.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", extra.join(", "))
+            };
+            println!(
+                "    {mark} {:48} {:>9}{extra_str}",
+                name,
+                format_bytes_human(bytes)
+            );
+        }
+    }
 }
 
 pub(crate) fn format_delete_file_entry(entry: &serde_json::Value) -> Option<String> {
@@ -849,6 +1127,167 @@ pub async fn run_models(ctx: &CliContext, action: Option<ModelsAction>) -> Resul
                     .and_then(|v| v.as_str())
                     .unwrap_or(&model_id);
                 println!("Default LLM model set to '{active}'");
+            }
+        }
+        ModelsAction::DownloadPreview {
+            repo_or_url,
+            node,
+            revision,
+            source,
+            modality,
+        } => {
+            let preview = preview_catalog_download(
+                &client,
+                &repo_or_url,
+                &node,
+                revision.as_deref(),
+                source.as_deref(),
+                modality.as_deref(),
+            )
+            .await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&preview)?);
+            } else {
+                print_download_preview(&preview);
+            }
+        }
+        ModelsAction::Download {
+            repo_or_url,
+            node,
+            revision,
+            source,
+            modality,
+            name,
+            files,
+            yes,
+        } => {
+            if !yes {
+                let preview = preview_catalog_download(
+                    &client,
+                    &repo_or_url,
+                    &node,
+                    revision.as_deref(),
+                    source.as_deref(),
+                    modality.as_deref(),
+                )
+                .await?;
+                if ctx.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "executed": false,
+                            "requires_yes": true,
+                            "preview": preview,
+                        }))?
+                    );
+                } else {
+                    print_download_preview(&preview);
+                    println!("\nPreview only — pass --yes to confirm and start downloading.");
+                }
+                return Ok(());
+            }
+            let data = start_catalog_download(
+                &client,
+                &repo_or_url,
+                &node,
+                revision.as_deref(),
+                source.as_deref(),
+                modality.as_deref(),
+                name.as_deref(),
+                &files,
+            )
+            .await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else if data.get("already_installed").and_then(|v| v.as_bool()) == Some(true) {
+                println!(
+                    "Already installed at {}",
+                    data.get("target_dir")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("-")
+                );
+            } else {
+                println!(
+                    "Started download job {} for '{}' on {} (target={})",
+                    data.get("job_id").and_then(|v| v.as_str()).unwrap_or("-"),
+                    repo_or_url,
+                    node,
+                    data.get("target_dir")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("-"),
+                );
+            }
+        }
+        ModelsAction::Test {
+            model_id,
+            node,
+            suite,
+            scenarios,
+            reasoning_effort,
+            allow_cloud_wake,
+        } => {
+            let data = run_model_eval(
+                &client,
+                &node,
+                &model_id,
+                &suite,
+                &scenarios,
+                reasoning_effort.as_deref(),
+                allow_cloud_wake,
+            )
+            .await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                println!(
+                    "Started eval run '{}' (job_id={}) for '{}' on {} [suite={}]",
+                    data.get("run_id").and_then(|v| v.as_str()).unwrap_or("-"),
+                    data.get("job_id").and_then(|v| v.as_str()).unwrap_or("-"),
+                    model_id,
+                    node,
+                    suite,
+                );
+            }
+        }
+        ModelsAction::Compare {
+            model_ids,
+            node,
+            suite,
+        } => {
+            let data = compare_model_evals(&client, &node, &model_ids, &suite).await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else if let Some(runs) = data
+                .get("runs")
+                .or_else(|| data.get("entries"))
+                .and_then(|v| v.as_array())
+            {
+                println!(
+                    "Model Comparison on {node} [suite={suite}] ({}):",
+                    runs.len()
+                );
+                for r in runs {
+                    let mid = r
+                        .get("model_id")
+                        .or_else(|| r.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?");
+                    let passed = r.get("passed_cases").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let total = r.get("total_cases").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let ttft = r
+                        .get("median_ttft_ms")
+                        .and_then(|v| v.as_f64())
+                        .map(|ms| format!("{ms:.0}ms"))
+                        .unwrap_or_else(|| "-".to_string());
+                    let tps = r
+                        .get("median_decode_tok_per_sec")
+                        .and_then(|v| v.as_f64())
+                        .map(|s| format!("{s:.1} tok/s"))
+                        .unwrap_or_else(|| "-".to_string());
+                    println!("  - {:40} {passed}/{total}  TTFT={ttft}  decode={tps}", mid);
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&data)?);
             }
         }
     }
@@ -1566,5 +2005,256 @@ mod tests {
         assert!(rendered_shared.contains("[mmproj]"));
         assert!(rendered_shared.contains("shared across models"));
         assert!(rendered_shared.contains("community/glimmer"));
+    }
+
+    #[test]
+    fn parses_models_download_preview_download_test_and_compare_subcommands() {
+        use clap::Parser;
+
+        #[derive(Parser, Debug)]
+        struct ModelsCli {
+            #[command(subcommand)]
+            action: ModelsAction,
+        }
+
+        let prev = ModelsCli::try_parse_from([
+            "models",
+            "download-preview",
+            "Qwen/Qwen3-8B-MLX-4bit",
+            "--node",
+            "mac_local",
+            "--revision",
+            "main",
+        ])
+        .unwrap();
+        match prev.action {
+            ModelsAction::DownloadPreview {
+                repo_or_url,
+                node,
+                revision,
+                ..
+            } => {
+                assert_eq!(repo_or_url, "Qwen/Qwen3-8B-MLX-4bit");
+                assert_eq!(node, "mac_local");
+                assert_eq!(revision.as_deref(), Some("main"));
+            }
+            other => panic!("expected DownloadPreview, got {other:?}"),
+        }
+
+        let dl = ModelsCli::try_parse_from([
+            "models",
+            "download",
+            "owner/repo",
+            "--node",
+            "wsl_cuda",
+            "--file",
+            "model-Q4_K.gguf",
+            "--file",
+            "mmproj.gguf",
+            "--yes",
+        ])
+        .unwrap();
+        match dl.action {
+            ModelsAction::Download {
+                repo_or_url,
+                node,
+                files,
+                yes,
+                ..
+            } => {
+                assert_eq!(repo_or_url, "owner/repo");
+                assert_eq!(node, "wsl_cuda");
+                assert_eq!(files, vec!["model-Q4_K.gguf", "mmproj.gguf"]);
+                assert!(yes);
+            }
+            other => panic!("expected Download, got {other:?}"),
+        }
+
+        let tst = ModelsCli::try_parse_from([
+            "models",
+            "test",
+            "incoai/Qwen4-35B-A3B-Splash",
+            "--suite",
+            "scenario",
+            "--scenario",
+            "code",
+            "--scenario",
+            "tool_calls",
+            "--reasoning-effort",
+            "low",
+        ])
+        .unwrap();
+        match tst.action {
+            ModelsAction::Test {
+                model_id,
+                node,
+                suite,
+                scenarios,
+                reasoning_effort,
+                allow_cloud_wake,
+            } => {
+                assert_eq!(model_id, "incoai/Qwen4-35B-A3B-Splash");
+                assert_eq!(node, "mac_local");
+                assert_eq!(suite, "scenario");
+                assert_eq!(scenarios, vec!["code", "tool_calls"]);
+                assert_eq!(reasoning_effort.as_deref(), Some("low"));
+                assert!(!allow_cloud_wake);
+            }
+            other => panic!("expected Test, got {other:?}"),
+        }
+
+        let cmp = ModelsCli::try_parse_from([
+            "models",
+            "compare",
+            "model-a",
+            "model-b",
+            "--node",
+            "mac_local",
+            "--suite",
+            "standard",
+        ])
+        .unwrap();
+        match cmp.action {
+            ModelsAction::Compare {
+                model_ids,
+                node,
+                suite,
+            } => {
+                assert_eq!(model_ids, vec!["model-a", "model-b"]);
+                assert_eq!(node, "mac_local");
+                assert_eq!(suite, "standard");
+            }
+            other => panic!("expected Compare, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn models_download_preview_start_eval_and_compare_endpoints() {
+        use axum::{Json, Router, routing::post};
+
+        let app = Router::new()
+            .route(
+                "/api/catalog/download-preview",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "source": "huggingface",
+                        "repo_or_url": body["repo_or_url"],
+                        "revision": "main",
+                        "node": body["node"],
+                        "target_dir": "/tmp/models/owner/repo",
+                        "disk_free_bytes": 100_000_000_000u64,
+                        "estimated_total_bytes": 4_000_000_000u64,
+                        "license": "apache-2.0",
+                        "gated": false,
+                        "requires_custom_code": false,
+                        "custom_code_files": [],
+                        "recommended_files": ["model-Q4_K.gguf"],
+                        "files": [{
+                            "rfilename": "model-Q4_K.gguf",
+                            "size_bytes": 4_000_000_000u64,
+                            "role": "weights",
+                            "quant_tag": "Q4_K",
+                            "selected_default": true,
+                            "already_present": false
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/catalog/download",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    assert_eq!(body["confirm"], true);
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "already_installed": false,
+                        "target_dir": "/tmp/models/owner/repo",
+                        "job_id": "dl-job-1"
+                    }))
+                }),
+            )
+            .route(
+                "/api/eval/run",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    assert_eq!(body["allow_cloud_wake"], false);
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "run_id": "eval-run-1",
+                        "job_id": "eval-job-1",
+                        "model_id": body["model_id"],
+                        "suite": body["suite"]
+                    }))
+                }),
+            )
+            .route(
+                "/api/eval/compare",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "runs": [
+                            { "model_id": body["model_ids"][0], "passed_cases": 9, "total_cases": 9, "median_ttft_ms": 42.0, "median_decode_tok_per_sec": 350.0 },
+                            { "model_id": body["model_ids"][1], "passed_cases": 9, "total_cases": 9, "median_ttft_ms": 130.0, "median_decode_tok_per_sec": 152.0 }
+                        ]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = DaemonClient::new(
+            format!("http://{addr}"),
+            "test-key".into(),
+            MiraConfig::default(),
+        )
+        .unwrap();
+
+        let prev = preview_catalog_download(&client, "owner/repo", "mac_local", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(prev["ok"], true);
+        assert_eq!(prev["files"][0]["rfilename"], "model-Q4_K.gguf");
+
+        let dl = start_catalog_download(
+            &client,
+            "owner/repo",
+            "mac_local",
+            Some("main"),
+            None,
+            Some("chat"),
+            None,
+            &["model-Q4_K.gguf".to_string()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl["job_id"], "dl-job-1");
+
+        let ev = run_model_eval(
+            &client,
+            "mac_local",
+            "incoai/Qwen4-35B-A3B-Splash",
+            "quick",
+            &[],
+            Some("none"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ev["run_id"], "eval-run-1");
+
+        let cmp = compare_model_evals(
+            &client,
+            "mac_local",
+            &["m1".to_string(), "m2".to_string()],
+            "quick",
+        )
+        .await
+        .unwrap();
+        assert_eq!(cmp["runs"].as_array().unwrap().len(), 2);
+
+        server.abort();
     }
 }
