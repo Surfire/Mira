@@ -109,6 +109,7 @@ public struct MiraStrings: Sendable, Equatable {
         // Active Jobs
         case sectionActiveJobs
         case jobCancel
+        case jobPaused
         case jobCancelling
 
         // Footer
@@ -474,8 +475,9 @@ public struct MiraStrings: Sendable, Equatable {
         .modelUnpinHelp: "点击取消常驻",
         .modelPinHelp: "固定在热驻槽位，避免 LRU 自动淘汰",
 
-        .sectionActiveJobs: "运行中作业",
+        .sectionActiveJobs: "当前任务",
         .jobCancel: "取消",
+        .jobPaused: "已暂停",
         .jobCancelling: "取消中…",
 
         .openDesktopStudio: "打开 Mira 桌面工坊",
@@ -636,6 +638,7 @@ public struct MiraStrings: Sendable, Equatable {
 
         .sectionActiveJobs: "Active Jobs",
         .jobCancel: "Cancel",
+        .jobPaused: "Paused",
         .jobCancelling: "Cancelling…",
 
         .openDesktopStudio: "Open Mira Studio",

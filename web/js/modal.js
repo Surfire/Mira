@@ -299,7 +299,7 @@ export function initModalManager() {
     const pop = $("settings-popover");
     const btn = $("btn-settings");
     if (!pop || pop.classList.contains("hidden")) return;
-    if (pop.contains(e.target) || btn?.contains(e.target)) return;
+    if (pop.contains(e.target) || btn?.contains(e.target) || e.target.closest("[data-open-settings]")) return;
     pop.classList.add("hidden");
     btn?.setAttribute("aria-expanded", "false");
   });

@@ -170,6 +170,10 @@ function safeParseJson(raw) {
   }
 }
 
+export function isActiveJobStatus(st) {
+  return ["running", "queued", "paused", "cancelling"].includes(String(st || "").toLowerCase());
+}
+
 export function isTerminalJobStatus(st) {
   const norm = String(st || "").toLowerCase();
   return norm === "succeeded" || norm === "failed" || norm === "cancelled";
@@ -200,6 +204,7 @@ export function watchJobEvents(jobId, handlers = {}) {
   let reconnectErrors = 0;
   let pollErrors = 0;
   let reconcileInFlight = false;
+  let statusVersion = 0;
   let pollTimer = null;
   let initTimer = null;
   let safetyTimer = null;
@@ -263,9 +268,10 @@ export function watchJobEvents(jobId, handlers = {}) {
   const reconcileOnce = async (reason = "poll") => {
     if (closed || finished || reconcileInFlight) return;
     reconcileInFlight = true;
+    const requestedVersion = statusVersion;
     try {
       const data = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`);
-      if (closed || finished) return;
+      if (closed || finished || requestedVersion !== statusVersion) return;
       pollErrors = 0;
       reconnectErrors = 0;
       lastEventAt = Date.now();
@@ -277,6 +283,7 @@ export function watchJobEvents(jobId, handlers = {}) {
           kind: st === "succeeded" ? "done" : "error",
           data: {
             status: st,
+            cleanup_state: job?.cleanup_state || null,
             delivery_state: job?.delivery_state || null,
             fetch_retryable: Boolean(job?.fetch_retryable),
             artifact_missing: Boolean(job?.artifact_missing),
@@ -294,6 +301,7 @@ export function watchJobEvents(jobId, handlers = {}) {
         onStatus({
           message: job?.step_info || t("studio.job_running", { id: jobId }, `任务 ${jobId} 运行中...`),
           data: {
+            ...job,
             status: st || "running",
             progress_pct: job?.progress_pct ?? undefined,
             reconciled: true,
@@ -305,7 +313,7 @@ export function watchJobEvents(jobId, handlers = {}) {
         schedulePoll(3000);
       }
     } catch {
-      if (closed || finished) return;
+      if (closed || finished || requestedVersion !== statusVersion) return;
       pollErrors += 1;
       // Never declare a server job failed solely because a browser fetch/SSE failed!
       emitConnectionLost();
@@ -326,6 +334,7 @@ export function watchJobEvents(jobId, handlers = {}) {
   });
 
   es.addEventListener("status", (ev) => {
+    statusVersion += 1;
     reconnectErrors = 0;
     pollErrors = 0;
     connectionDegraded = false;

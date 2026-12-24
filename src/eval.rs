@@ -3,7 +3,6 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
@@ -12,14 +11,13 @@ use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use uuid::Uuid;
 
-pub const EVAL_SUITE_VERSION: &str = "2026.12.v1";
+pub const EVAL_SUITE_VERSION: &str = "2026.12.v2";
 pub const MAX_PERSISTED_EVAL_RUNS: usize = 200;
 
 pub const SUPPORTED_SCENARIOS: &[&str] = &[
     "arithmetic",
     "json",
     "reading",
-    "coding",
     "translation",
     "chinese",
     "logic",
@@ -208,6 +206,8 @@ pub struct EvalCompareRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_model_returned: Option<String>,
     pub node: String,
+    #[serde(default)]
+    pub modality: String,
     pub suite: String,
     pub status: String,
     pub passed_cases: usize,
@@ -288,7 +288,6 @@ pub fn normalize_scenario_name(raw: &str) -> Option<&'static str> {
         "arithmetic" => Some("arithmetic"),
         "json" | "json_schema" => Some("json"),
         "reading" => Some("reading"),
-        "coding" => Some("coding"),
         "translation" => Some("translation"),
         "chinese" => Some("chinese"),
         "logic" => Some("logic"),
@@ -372,15 +371,6 @@ pub fn build_case_spec(name: &str, default_max_tokens: u32) -> Result<EvalCaseSp
             name: "reading".to_string(),
             modality: "llm".to_string(),
             prompt: "只依据以下记录回答，先给出结论再说明。甲组入组100人，20人排除，64人达标；乙组入组80人，10人排除，63人达标。问哪组净达标率更高，各是多少？".to_string(),
-            max_tokens: max_tok,
-            expects_tool_call: false,
-            requires_vision: false,
-            requires_video: false,
-        },
-        "coding" => EvalCaseSpec {
-            name: "coding".to_string(),
-            modality: "llm".to_string(),
-            prompt: "写一个 Python 函数 merge_ranges(intervals)，合并有重叠或端点相接的闭区间，不修改原列表，返回按起点排序的二维列表。只输出代码，包含类型标注。".to_string(),
             max_tokens: max_tok,
             expects_tool_call: false,
             requires_vision: false,
@@ -508,6 +498,27 @@ pub fn build_case_spec(name: &str, default_max_tokens: u32) -> Result<EvalCaseSp
     Ok(spec)
 }
 
+pub(crate) fn build_scenario_cases(
+    scenarios: &[String],
+    default_max_tokens: u32,
+) -> Result<Vec<EvalCaseSpec>> {
+    if scenarios.is_empty() {
+        return Err(anyhow!(
+            "suite 'scenario' requires a non-empty 'scenarios' list"
+        ));
+    }
+    let mut seen = HashSet::new();
+    let mut cases = Vec::new();
+    for raw in scenarios {
+        let name =
+            normalize_scenario_name(raw).ok_or_else(|| anyhow!("unknown eval scenario '{raw}'"))?;
+        if seen.insert(name) {
+            cases.push(build_case_spec(name, default_max_tokens)?);
+        }
+    }
+    Ok(cases)
+}
+
 pub fn build_suite_cases(
     suite: &str,
     modality: &str,
@@ -518,32 +529,16 @@ pub fn build_suite_cases(
 ) -> Result<Vec<EvalCaseSpec>> {
     let suite = normalize_suite_name(Some(suite))?;
     let selected: Vec<&'static str> = match suite {
-        "scenario" => {
-            if scenarios.is_empty() {
-                return Err(anyhow!(
-                    "suite 'scenario' requires a non-empty 'scenarios' list"
-                ));
-            }
-            let mut out = Vec::new();
-            let mut seen = HashSet::new();
-            for raw in scenarios {
-                let norm = normalize_scenario_name(raw)
-                    .ok_or_else(|| anyhow!("unknown eval scenario '{raw}'"))?;
-                if seen.insert(norm) {
-                    out.push(norm);
-                }
-            }
-            out
-        }
+        "scenario" => return build_scenario_cases(scenarios, default_max_tokens),
         "quick" => match modality {
             "asr" => vec!["asr"],
             "tts" => vec!["tts"],
             "image" => vec!["image_gen"],
             "video" => vec!["video_gen"],
             "music" => vec!["music_gen"],
-            "vlm" => vec!["arithmetic", "json", "coding", "tool_calls", "image_url"],
+            "vlm" => vec!["arithmetic", "json", "tool_calls", "image_url"],
             _ => {
-                let mut list = vec!["arithmetic", "json", "coding", "tool_calls"];
+                let mut list = vec!["arithmetic", "json", "tool_calls"];
                 if supports_vision {
                     list.push("image_url");
                 }
@@ -561,7 +556,6 @@ pub fn build_suite_cases(
                     "arithmetic",
                     "json",
                     "reading",
-                    "coding",
                     "translation",
                     "chinese",
                     "logic",
@@ -642,114 +636,7 @@ fn strip_think_tags(raw: &str) -> String {
     s.trim().to_string()
 }
 
-/// Extract Python source code from a model reply (unwrapping markdown code fences if present).
-pub fn extract_python_code(raw: &str) -> String {
-    let cleaned = strip_think_tags(raw);
-    if let Some(fence_start) = cleaned.find("```") {
-        let after_ticks = &cleaned[fence_start + 3..];
-        let body_start = after_ticks.find('\n').map(|i| i + 1).unwrap_or(0);
-        let body = &after_ticks[body_start..];
-        if let Some(fence_end) = body.find("```") {
-            return body[..fence_end].trim().to_string();
-        }
-        return body.trim().to_string();
-    }
-    cleaned
-}
-
-/// Execute real Python unit tests against an extracted `merge_ranges(intervals)` implementation.
-/// Explicitly tests the closed-interval boundary trap `[[1,2],[3,4]] -> [[1,2],[3,4]]`
-/// (catches buggy `start <= merged[-1][1] + 1`), touching `[1,3],[3,5] -> [[1,5]]`,
-/// unsorted overlaps, nested intervals, empty list, and input immutability.
-pub async fn run_python_merge_ranges_unit_tests(raw_reply: &str) -> Result<String> {
-    let code = extract_python_code(raw_reply);
-    if !code.contains("def merge_ranges") {
-        return Err(anyhow!(
-            "coding output does not define `def merge_ranges(...)`"
-        ));
-    }
-
-    let harness = r#"
-import copy, json, sys
-
-user_code = sys.stdin.read()
-ns = {}
-try:
-    exec(compile(user_code, "<eval_merge_ranges>", "exec"), ns, ns)
-except Exception as exc:
-    print(f"COMPILE_OR_EXEC_ERROR: {type(exc).__name__}: {exc}")
-    sys.exit(2)
-
-fn = ns.get("merge_ranges")
-if not callable(fn):
-    print("MISSING_FUNCTION: merge_ranges is not defined or callable")
-    sys.exit(2)
-
-cases = [
-    ("disjoint_adjacent_integers", [[1, 2], [3, 4]], [[1, 2], [3, 4]]),
-    ("touching_endpoints", [[1, 3], [3, 5]], [[1, 5]]),
-    ("overlapping_unsorted", [[5, 8], [1, 4], [2, 6]], [[1, 8]]),
-    ("nested_interval", [[1, 10], [2, 5]], [[1, 10]]),
-    ("empty_input", [], []),
-    ("single_point_interval", [[4, 4]], [[4, 4]]),
-    ("negative_disjoint_adjacent", [[-5, -3], [-2, 0]], [[-5, -3], [-2, 0]]),
-    ("negative_touching_and_overlap", [[-1, 2], [-5, -1], [4, 6], [5, 7]], [[-5, 2], [4, 7]]),
-]
-
-for name, inp, expected in cases:
-    snap = copy.deepcopy(inp)
-    try:
-        got = fn(inp)
-    except Exception as exc:
-        print(f"CASE_EXCEPTION[{name}]: {type(exc).__name__}: {exc}")
-        sys.exit(3)
-    if inp != snap:
-        print(f"INPUT_MUTATED[{name}]: original={snap!r} mutated_to={inp!r}")
-        sys.exit(4)
-    if got != expected:
-        print(f"CASE_MISMATCH[{name}]: input={snap!r} expected={expected!r} got={got!r}")
-        sys.exit(5)
-
-print("ALL_8_BOUNDARY_TESTS_PASSED")
-"#;
-
-    let mut child = Command::new("python3")
-        .args(["-I", "-c", harness])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("failed to spawn python3 for coding boundary unit test")?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        stdin.write_all(code.as_bytes()).await?;
-        stdin.shutdown().await?;
-    }
-
-    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
-        .await
-        .map_err(|_| anyhow!("python3 coding unit test timed out after 10s"))??;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-    if output.status.success() && stdout.contains("ALL_8_BOUNDARY_TESTS_PASSED") {
-        Ok("8/8 merge_ranges boundary tests passed".to_string())
-    } else {
-        let detail = if !stdout.is_empty() {
-            stdout
-        } else if !stderr.is_empty() {
-            stderr
-        } else {
-            format!("python3 exited with status {}", output.status)
-        };
-        Err(anyhow!("coding boundary unit test failed: {detail}"))
-    }
-}
-
-/// Validate a non-coding text/tool/vision case response strictly.
+/// Validate text, tool and vision responses as data only.
 /// Never passes on bare HTTP 200.
 pub fn validate_case_response(
     case_name: &str,
@@ -1459,6 +1346,9 @@ pub fn compare_eval_runs(runs: &[EvalRun]) -> EvalCompareReport {
             r.params.max_tokens,
             r.params.reasoning_effort.as_deref().unwrap_or("default")
         ));
+        if r.modality == "asr" {
+            warnings.push(format!("run '{}' is an ASR connectivity check only. Recognition accuracy was not measured.", r.id));
+        }
         if r.contended {
             any_contended = true;
             warnings.push(format!(
@@ -1516,6 +1406,7 @@ pub fn compare_eval_runs(runs: &[EvalRun]) -> EvalCompareReport {
                 model_id: r.model_id.clone(),
                 actual_model_returned: r.actual_model_returned.clone(),
                 node: r.node.clone(),
+                modality: r.modality.clone(),
                 suite: r.suite.clone(),
                 status: r.status.clone(),
                 passed_cases: r.passed_cases,
@@ -1615,29 +1506,53 @@ pub fn validate_safe_run_id(id: &str) -> Result<()> {
 /// Atomically persist an `EvalRun` under `<data_dir>/evals/<run_id>.json`
 /// and cap history to the latest `MAX_PERSISTED_EVAL_RUNS` (200) runs.
 pub fn save_eval_run(data_dir: &Path, run: &EvalRun) -> Result<PathBuf> {
-    validate_safe_run_id(&run.id)?;
     let dir = evals_dir(data_dir);
-    fs::create_dir_all(&dir)
-        .with_context(|| format!("failed to create evals dir {}", dir.display()))?;
+    fs::create_dir_all(&dir)?;
+    let path = write_eval_run(&dir, run, false)?;
+    prune_old_eval_runs(&dir, MAX_PERSISTED_EVAL_RUNS);
+    Ok(path)
+}
 
+/// Persist the complete batch before exposing any jobs. Delay pruning until all
+/// writes succeed so a failed submission cannot evict existing history.
+pub(crate) fn save_initial_eval_batch(data_dir: &Path, runs: &[EvalRun]) -> Result<()> {
+    let dir = evals_dir(data_dir);
+    fs::create_dir_all(&dir)?;
+    let mut saved = Vec::with_capacity(runs.len());
+    for run in runs {
+        match write_eval_run(&dir, run, true) {
+            Ok(path) => saved.push(path),
+            Err(err) => {
+                for path in saved {
+                    if let Err(cleanup) = fs::remove_file(path) {
+                        tracing::warn!(%cleanup, "failed to roll back queued eval run");
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    prune_old_eval_runs(&dir, MAX_PERSISTED_EVAL_RUNS);
+    Ok(())
+}
+
+fn write_eval_run(dir: &Path, run: &EvalRun, new_only: bool) -> Result<PathBuf> {
+    validate_safe_run_id(&run.id)?;
     let final_path = dir.join(format!("{}.json", run.id));
+    if new_only && final_path.try_exists()? {
+        return Err(anyhow!("eval run already exists"));
+    }
     let tmp_path = dir.join(format!(".tmp-{}-{}.json", run.id, Uuid::new_v4().simple()));
     let json = serde_json::to_vec_pretty(run).context("failed to serialize EvalRun")?;
-    {
-        let mut f = fs::File::create(&tmp_path)
-            .with_context(|| format!("failed to create temp eval file {}", tmp_path.display()))?;
-        f.write_all(&json)?;
-        f.sync_all()?;
+    let mut f = fs::File::create_new(&tmp_path)?;
+    let result = f
+        .write_all(&json)
+        .and_then(|()| f.sync_all())
+        .and_then(|()| fs::rename(&tmp_path, &final_path));
+    if let Err(err) = result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
-    fs::rename(&tmp_path, &final_path).with_context(|| {
-        format!(
-            "failed to atomically move {} -> {}",
-            tmp_path.display(),
-            final_path.display()
-        )
-    })?;
-
-    prune_old_eval_runs(&dir, MAX_PERSISTED_EVAL_RUNS);
     Ok(final_path)
 }
 
@@ -1743,9 +1658,13 @@ pub fn latest_eval_by_model_filtered(
     node: Option<&str>,
 ) -> BTreeMap<String, EvalSummary> {
     let runs = list_eval_runs(data_dir, None, node, MAX_PERSISTED_EVAL_RUNS);
+    latest_eval_summaries(&runs)
+}
+
+/// Input is sorted newest first, including currently queued or running tests.
+pub(crate) fn latest_eval_summaries(runs: &[EvalRun]) -> BTreeMap<String, EvalSummary> {
     let mut out = BTreeMap::new();
-    for run in &runs {
-        // `runs` is already sorted newest-first; keep the newest completed (or newest overall) per model_id
+    for run in runs {
         out.entry(run.model_id.clone())
             .or_insert_with(|| EvalSummary::from(run));
     }
@@ -1756,75 +1675,18 @@ pub fn latest_eval_by_model_filtered(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn coding_boundary_unit_test_catches_off_by_one_bug_and_passes_correct_impl() {
-        // Buggy implementation: `start <= merged[-1][1] + 1` wrongly merges disjoint [1,2] and [3,4]!
-        let buggy_code = r#"```python
-from typing import List
-
-def merge_ranges(intervals: List[List[int]]) -> List[List[int]]:
-    if not intervals:
-        return []
-    ordered = sorted([list(x) for x in intervals], key=lambda p: (p[0], p[1]))
-    merged = [ordered[0]]
-    for start, end in ordered[1:]:
-        if start <= merged[-1][1] + 1:
-            merged[-1][1] = max(merged[-1][1], end)
-        else:
-            merged.append([start, end])
-    return merged
-```"#;
-        let err = run_python_merge_ranges_unit_tests(buggy_code)
-            .await
-            .expect_err("buggy start <= end + 1 implementation MUST fail disjoint [1,2],[3,4]");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("disjoint_adjacent_integers"),
-            "expected disjoint_adjacent_integers failure, got: {msg}"
-        );
-
-        // Mutating implementation MUST also fail immutability assertion!
-        let mutating_code = r#"
-def merge_ranges(intervals: list[list[int]]) -> list[list[int]]:
-    if not intervals:
-        return []
-    intervals.sort()
-    merged = [intervals[0]]
-    for start, end in intervals[1:]:
-        if start <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], end)
-        else:
-            merged.append([start, end])
-    return merged
-"#;
-        let err_mut = run_python_merge_ranges_unit_tests(mutating_code)
-            .await
-            .expect_err("mutating input list MUST fail immutability check");
-        assert!(
-            err_mut.to_string().contains("INPUT_MUTATED"),
-            "expected INPUT_MUTATED, got: {err_mut}"
-        );
-
-        // Correct non-mutating closed-interval implementation PASSES all 8 boundary tests!
-        let good_code = r#"```python
-from typing import List
-
-def merge_ranges(intervals: List[List[int]]) -> List[List[int]]:
-    if not intervals:
-        return []
-    ordered = sorted(([a, b] for a, b in intervals), key=lambda p: (p[0], p[1]))
-    merged: List[List[int]] = [ordered[0]]
-    for start, end in ordered[1:]:
-        if start <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], end)
-        else:
-            merged.append([start, end])
-    return merged
-```"#;
-        let ok_msg = run_python_merge_ranges_unit_tests(good_code)
-            .await
-            .expect("correct closed-interval implementation must pass all boundary tests");
-        assert!(ok_msg.contains("8/8"));
+    #[test]
+    fn text_and_vision_suites_do_not_request_code_execution() {
+        assert!(!SUPPORTED_SCENARIOS.contains(&"coding"));
+        for (suite, count) in [("quick", 3), ("standard", 9)] {
+            for modality in ["llm", "vlm"] {
+                let cases = build_suite_cases(suite, modality, false, false, &[], 1024).unwrap();
+                assert_eq!(cases.len(), count + usize::from(modality == "vlm"));
+                assert!(cases.iter().all(|c| c.name != "coding"));
+            }
+        }
+        assert!(build_case_spec("coding", 1024).is_err());
+        assert!(validate_case_response("coding", "ok", &[]).is_err());
     }
 
     #[test]
@@ -1976,7 +1838,15 @@ def merge_ranges(intervals: List[List[int]]) -> List[List[int]]:
             error: None,
         };
 
-        let r1 = make_run("eval-001", "model-a", "mac_local", false, 350.0);
+        let mut r1 = make_run("eval-001", "model-a", "mac_local", false, 350.0);
+        r1.suite_version = "2026.12.v1".to_string();
+        r1.prompt_hash = "legacy".to_string();
+        r1.cases.push(EvalCaseResult {
+            name: "coding".to_string(),
+            modality: "llm".to_string(),
+            passed: true,
+            ..Default::default()
+        });
         let r2 = make_run("eval-002", "model-b", "wsl_cuda", true, 150.0);
         save_eval_run(&dir, &r1).unwrap();
         save_eval_run(&dir, &r2).unwrap();
@@ -1984,17 +1854,48 @@ def merge_ranges(intervals: List[List[int]]) -> List[List[int]]:
         assert!(load_eval_run(&dir, "../escape").is_err());
         let loaded = load_eval_run(&dir, "eval-001").unwrap().unwrap();
         assert_eq!(loaded.model_id, "model-a");
+        assert_eq!(loaded.suite_version, "2026.12.v1");
+        assert_eq!(loaded.cases[1].name, "coding");
+        assert!(loaded.cases[1].passed);
+
+        // A later collision must not leave a queued prefix or overwrite the existing report.
+        let queued = make_run("eval-003", "model-c", "mac_local", false, 0.0);
+        assert!(save_initial_eval_batch(&dir, &[queued, r1.clone()]).is_err());
+        assert!(load_eval_run(&dir, "eval-003").unwrap().is_none());
+        assert_eq!(
+            load_eval_run(&dir, "eval-001")
+                .unwrap()
+                .unwrap()
+                .suite_version,
+            "2026.12.v1"
+        );
 
         let latest = latest_eval_by_model(&dir);
         assert_eq!(latest.len(), 2);
         assert_eq!(latest["model-a"].median_decode_tok_per_sec, Some(350.0));
 
-        let report = compare_eval_runs(&[r1, r2]);
+        let mut probe = make_run("eval-asr", "asr", "mac_local", false, 0.0);
+        probe.modality = "asr".into();
+        probe.actual_model_returned = None;
+        let checks = compare_eval_runs(&[probe.clone(), probe]);
+        assert!(!checks.comparable);
+        assert!(checks.warnings[0].contains("connectivity"));
+        assert!(checks.runs[0].actual_model_returned.is_none());
+
+        let report = compare_eval_runs(&[loaded, r2]);
         assert!(!report.comparable);
         assert!(report.warnings.iter().any(|w| w.contains("node mismatch")));
         assert!(report.warnings.iter().any(|w| w.contains("contended")));
-        assert_eq!(report.case_matrix.len(), 1);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("prompt_hash mismatch"))
+        );
+        assert_eq!(report.case_matrix.len(), 2);
         assert_eq!(report.case_matrix[0].results.len(), 2);
+        assert_eq!(report.case_matrix[1].case_name, "coding");
+        assert_eq!(report.case_matrix[1].results.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -636,7 +636,7 @@ public struct MenuBarPopoverView: View {
         )
     }
 
-    // MARK: - Active Media Jobs (only visible when running)
+    // MARK: - Active Jobs
 
     private var activeJobsSection: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -689,7 +689,7 @@ public struct MenuBarPopoverView: View {
 
                 MiraProgressBar(ratio: job.normalizedProgress, tint: palette.amber, track: palette.wellBg, height: 5)
 
-                if let step = job.stepInfo, !step.isEmpty {
+                if let step = job.isPaused ? strings.text(.jobPaused) : job.stepInfo, !step.isEmpty {
                     Text(step)
                         .font(.system(size: 10))
                         .foregroundStyle(palette.inkTertiary)

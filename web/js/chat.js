@@ -84,6 +84,7 @@ function handlePreflightFailure(check) {
   if (!check || check.ok || check.reason === "empty_input") return;
   if (check.reason === "no_model") {
     syncChatModelReadiness();
+    return;
   }
   if (check.message) {
     showToast({ message: check.message, type: "error" });
@@ -117,9 +118,7 @@ export function syncChatReasoningOptions() {
           ? t("chat.reasoning_low", "轻度思考")
           : t("chat.reasoning_low_fast", "快速 · 低思考");
       case "medium":
-        return supportsNone
-          ? t("chat.reasoning_medium", "深度思考")
-          : t("chat.reasoning_medium_std", "中度思考");
+        return t("chat.reasoning_medium", "中度思考");
       case "high":
         return t("chat.reasoning_high", "深度思考");
       case "xhigh":
@@ -129,13 +128,14 @@ export function syncChatReasoningOptions() {
     }
   };
 
-  const nextSignature = `${supported.join(",")}|${supportsNone ? "1" : "0"}|${labelFor(supported[0])}`;
+  const choices = supported.map((effort) => [effort, labelFor(effort)]);
+  const nextSignature = JSON.stringify(choices);
   if (select.dataset.effortSig !== nextSignature) {
     select.innerHTML = "";
-    for (const effort of supported) {
+    for (const [effort, label] of choices) {
       const opt = document.createElement("option");
       opt.value = effort;
-      opt.textContent = labelFor(effort);
+      opt.textContent = label;
       select.appendChild(opt);
     }
     select.dataset.effortSig = nextSignature;
@@ -153,8 +153,6 @@ export function syncChatModelReadiness() {
   syncChatReasoningOptions();
   const selA = $("chat-model-a");
   const notice = $("chat-empty-model-notice");
-  const noticeText = $("chat-empty-model-notice-text");
-  const noticeCta = $("btn-chat-configure-models");
   if (!selA) return;
 
   isSyncingModelSelect = true;
@@ -182,18 +180,11 @@ export function syncChatModelReadiness() {
       delete selA.dataset.empty;
     }
 
-    if (notice) {
-      notice.classList.toggle("hidden", hasModels);
-      if (noticeText) {
-        noticeText.textContent = t(
-          "chat.no_model_notice",
-          "当前暂无可用对话模型，暂时无法发送消息。请先前往模型中心加载或添加模型。"
-        );
-      }
-      if (noticeCta) {
-        noticeCta.textContent = t("chat.configure_models", "配置模型");
-      }
-    }
+    const modelSelected = Boolean(selA.value);
+    notice?.classList.toggle("hidden", modelSelected);
+    const reasoning = $("chat-reasoning");
+    if (reasoning) reasoning.disabled = !modelSelected;
+    setStreamingUi(hasActiveStream());
   } finally {
     isSyncingModelSelect = false;
   }
@@ -518,13 +509,13 @@ function renderEmptyFeed() {
   const shortModel = activeModel ? activeModel.split("/").pop() : "";
   const title = activeModel
     ? t("chat.empty_title_ready", { model: shortModel }, `对话已就绪 · ${shortModel}`)
-    : t("chat.empty_title_unconfigured", "尚未加载可用对话模型");
+    : t("chat.empty_title", "本地多模态对话与识图");
   const sub = activeModel
     ? t("chat.empty_sub", "输入问题、粘贴或拖入图片开始对话，也可在右上角选择第二个模型并行测速对比。")
-    : t("chat.empty_sub_unconfigured", "请先前往「模型中心」加载本地模型或配置远端对话节点，返回后即可开始对话。");
+    : "";
   feed.innerHTML = `<div class="empty-canvas">
     <div class="empty-title">${escapeHtml(title)}</div>
-    <div class="empty-sub">${escapeHtml(sub)}</div>
+    ${sub ? `<div class="empty-sub">${escapeHtml(sub)}</div>` : ""}
   </div>`;
 }
 
@@ -1046,7 +1037,8 @@ export async function streamCompletion(
 }
 
 function setStreamingUi(isStreaming) {
-  if ($("btn-chat-send")) $("btn-chat-send").disabled = isStreaming;
+  const send = $("btn-chat-send");
+  if (send) send.disabled = isStreaming || !$("chat-model-a")?.value;
   $("btn-chat-stop")?.classList.toggle("hidden", !isStreaming);
 }
 
@@ -1445,12 +1437,7 @@ export function bindChatEvents() {
 
   const selA = $("chat-model-a");
   if (selA) {
-    selA.addEventListener("change", () => {
-      syncChatReasoningOptions();
-      if ($("chat-feed")?.querySelector(".empty-canvas") && !hasActiveStream()) {
-        renderEmptyFeed();
-      }
-    });
+    selA.addEventListener("change", syncChatModelReadiness);
     if (typeof MutationObserver !== "undefined") {
       const modelObserver = new MutationObserver(() => syncChatModelReadiness());
       modelObserver.observe(selA, { childList: true });
@@ -1507,7 +1494,7 @@ export function bindChatEvents() {
   });
 
   $("chat-input")?.addEventListener("keydown", (e) => {
-    if (e.isComposing) return;
+    if (e.isComposing || $("btn-chat-send")?.disabled) return;
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
       $("chat-form")?.requestSubmit();

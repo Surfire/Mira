@@ -2,6 +2,7 @@ mod cache;
 mod runner;
 mod ssh;
 
+pub(crate) use cache::WSL_MIN_FREE_DISK_GB;
 pub use cache::{WslCacheEntry, WslCacheReport};
 pub(crate) use runner::resolve_wsl_image_defaults;
 pub use runner::{

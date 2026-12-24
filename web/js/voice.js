@@ -1,6 +1,7 @@
-import { state, $, escapeHtml, escapeAttr, hooks } from "./state.js";
+import { state, $, escapeHtml, escapeAttr, hooks, getLoadState, beginLoad } from "./state.js";
 import { t, onLocaleChange } from "./i18n.js";
 import { apiJson, safeUrl, normalizeApiError, formatApiErrorInline } from "./api.js";
+import { renderLoadNotice } from "./errors.js";
 import { showToast, confirmDialog } from "./modal.js";
 
 const EXPRESSIVENESS_PRESETS = {
@@ -554,10 +555,27 @@ function syncInstructChipHighlight() {
   });
 }
 
+function renderVoiceErrorState() {
+  const load = getLoadState("voices");
+  renderLoadNotice($("voice-error"), load.error, {
+    resource: "voices",
+    title: t("error.voices_title", "无法加载音色列表"),
+    cached: load.hasValue,
+  });
+  if (load.error && !load.hasValue && $("tts-voice")) {
+    $("tts-voice").innerHTML = `<option value="" disabled selected>${escapeHtml(
+      t("error.voices_unavailable_option", "音色加载失败")
+    )}</option>`;
+  }
+}
+
 export async function refreshVoices({ selectVoiceId = null, selectProfile = null } = {}) {
+  const finish = beginLoad("voices");
   try {
     const data = await apiJson("/api/voices");
-    state.voices = Array.isArray(data.voices) ? data.voices : [];
+    if (!Array.isArray(data?.voices)) throw new Error("Invalid voice list");
+    if (!finish()) return;
+    state.voices = data.voices;
     if (Array.isArray(data.prompt_cards) && data.prompt_cards.length > 0) {
       voicePromptCards = data.prompt_cards;
     }
@@ -582,11 +600,15 @@ export async function refreshVoices({ selectVoiceId = null, selectProfile = null
     }
     if (selectProfile) selectedProfileId = selectProfile;
 
+    renderVoiceErrorState();
     renderTtsVoiceOptions(selectVoiceId);
     syncTtsVoiceControls({ applyParams: Boolean(selectVoiceId), syncLanguage: Boolean(selectVoiceId) });
     renderProfilesView();
   } catch (e) {
+    if (!finish(e)) return;
     console.error("voices load failed", e);
+    renderVoiceErrorState();
+    renderProfilesView();
   }
 }
 
@@ -761,6 +783,10 @@ function renderRoster() {
   const active = getSelectedProfile();
 
   if (!cloned.length) {
+    if (getLoadState("voices").error && !getLoadState("voices").hasValue) {
+      listEl.innerHTML = "";
+      return;
+    }
     listEl.innerHTML =
       `<div class="voice-roster-empty">` +
       `<div class="empty-title" style="font-size:15px">${escapeHtml(t("voice.empty_roster_title", "创建你的第一个声音角色"))}</div>` +
@@ -1847,6 +1873,7 @@ async function handleSaveStyle(e) {
 
 function renderVoiceLocaleRefresh() {
   renderTtsVoiceOptions();
+  renderVoiceErrorState();
   syncTtsVoiceControls({ applyParams: false, syncLanguage: false });
   renderProfilesView();
   updateRecMeterUi(recDurationSec, isRecording);
