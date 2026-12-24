@@ -2,7 +2,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_util::sync::CancellationToken;
 
 use crate::ledger::OverviewTodayStats;
 
@@ -172,7 +173,10 @@ pub(crate) async fn api_update_check(
     )
 }
 
-pub(crate) async fn api_telemetry_stream(State(state): State<Arc<AppState>>) -> Response {
+pub(crate) async fn api_telemetry_stream(
+    State(state): State<Arc<AppState>>,
+    Extension(stop): Extension<CancellationToken>,
+) -> Response {
     let rx: broadcast::Receiver<_> = state.telemetry.subscribe();
     let initial = state.telemetry.display_snapshot(false).await;
 
@@ -192,7 +196,7 @@ pub(crate) async fn api_telemetry_stream(State(state): State<Arc<AppState>>) -> 
         }
     });
 
-    Sse::new(first.chain(live))
+    Sse::new(first.chain(live).take_until(stop.cancelled_owned()))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
         .into_response()
 }

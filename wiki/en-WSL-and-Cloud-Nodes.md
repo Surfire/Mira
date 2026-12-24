@@ -2,7 +2,7 @@
 
 # Ephemeral WSL CUDA & Elastic Cloud Nodes
 
-If you have a Windows desktop with WSL2 or a Linux workstation carrying an NVIDIA GPU, Mira orchestrates it as an **ephemeral zero-resident CUDA node**: zero VRAM held at idle, instant spin-up for image/video/Python workloads, and guaranteed process-group teardown once `idle_ttl` expires.
+If you have a Windows desktop with WSL2 or a Linux workstation carrying an NVIDIA GPU, Mira orchestrates it as an **ephemeral zero-resident CUDA node**: starts image, video and Python workloads on demand and tears down the temporary process group after `idle_ttl`.
 
 ---
 
@@ -51,16 +51,16 @@ If a completed job reports `fetch_failed`, restore local write access or connect
 
 Mira runs `MiniMax-H3` workflows inside an **isolated on-demand Idle-TTL ComfyUI-GGUF runtime** on 16 GB+ GPUs while strictly preserving **zero permanent VRAM residency**:
 
-| Model ID | Workload | Defaults & Highlights | RTX 4070 Ti SUPER (16 GB) Measured |
-| :--- | :--- | :--- | :--- |
-| **`wsl/minimax-h3-image`** | Text-to-image & multi-ref editing | 6-step `1024×1024`, `Q4_K_M` + SageAttention + Plato's Key, `<Picture 1..9>` reference tags | **~27–30s** warm (**~70–85s** cold) |
-| **`wsl/minimax-h3-video`** | Synced A/V T2V / I2V / continuation | 8-step Turbo, `832×480` 24fps 3s, **native 32 kHz stereo audio**, `--from-last-frame` | **~81–100s** warm |
-| **`wsl/minimax-h3-ref2v`** | Multi-character consistent video | 4-step Turbo, `<Picture 1..9>` + optional `--ref-audio` anchor | **~60–75s** warm |
-| **`Tongyi-MAI/Z-Image-Turbo`** | Rapid text-to-image | 8-step `uv` Diffusers pipeline | **~8–12s** per image |
-| **`Wan-AI/Wan2.2-TI2V-5B-Diffusers`** | 720P high-detail video | 40-step Diffusers with automatic anti-artifact negative prompt | Scales with resolution & frames |
+| Model ID | Workload | Defaults & Highlights |
+| :--- | :--- | :--- |
+| **`wsl/minimax-h3-image`** | Text-to-image & multi-ref editing | 6-step `1024×1024`, `Q4_K_M` + SageAttention + Plato's Key, `<Picture 1..9>` reference tags |
+| **`wsl/minimax-h3-video`** | Synced A/V T2V / I2V / continuation | 8-step Turbo, `832×480` 24fps 3s, **native 32 kHz stereo audio**, `--from-last-frame` |
+| **`wsl/minimax-h3-ref2v`** | Multi-character consistent video | 4-step Turbo, `<Picture 1..9>` + optional `--ref-audio` anchor |
+| **`Tongyi-MAI/Z-Image-Turbo`** | Rapid text-to-image | 8-step `uv` Diffusers pipeline |
+| **`Wan-AI/Wan2.2-TI2V-5B-Diffusers`** | 720P high-detail video | 40-step Diffusers with automatic anti-artifact negative prompt |
 
 ### Automatic VRAM Release & LRU Disk Cache
-- **Process-Group Teardown**: After the last queued job finishes and remains idle for `idle_ttl` (default `3m`)—or immediately when you click **Release** in Overview—Mira tears down the ephemeral process group and re-probes `nvidia-smi`. On an RTX 4070 Ti SUPER, VRAM returns cleanly to **298 MiB** idle baseline.
+- **Process-Group Teardown**: After the last queued job finishes and remains idle for `idle_ttl` (default `3m`)—or immediately when you click **Release** in Overview—Mira tears down the ephemeral process group and re-probes `nvidia-smi`.
 - Inspect cache usage under the configured remote node's `model_cache_dir`. Pruning follows the node's `model_cache_max_gb` and protects weights used by active jobs or shared by other entries.
   ```sh
   mira cache           # Inspect remote disk usage
@@ -86,7 +86,7 @@ idle_timeout_min = 10
 
 ### Explicit Opt-In Policy
 - **Never wakes silently**: Default `mira image`, `mira video`, and `mira chat` commands stay strictly on local Apple Silicon and WSL nodes.
-- Cloud wake happens only when you explicitly pass `--node colab`, `--model colab/...`, or click **Wake** in Web Studio.
+- Explicit cloud requests can wake the gate. Use `--node colab`, a `colab/...` model, `mira colab wake`, or **Wake** in Web Studio.
 - Run `mira colab stop` as soon as you finish to stop billing immediately; idle sessions also auto-stop after `idle_timeout_min`.
 
 ---

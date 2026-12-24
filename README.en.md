@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Personal Multi-Node, Multimodal Local AI Hub — a thin Rust control plane unifying Apple Silicon and ephemeral zero-resident CUDA GPUs.</strong><br>
-  Never reimplement inference engines; orchestrate the best ones with zero hot-path tax. Unify local <code>Splash 1.8.2</code> 250+ tok/s 1M-context chat (<code>nvfp4</code> KV &amp; live Energy Mode), <code>Qwen3-TTS/ASR</code> multi-style voice cloning with auto-verification, <code>MiniMax-Music3</code> lossless FLAC music, ephemeral WSL/Linux <code>MiniMax-H3</code> image/video generation, and PEP 723 CUDA workflows inside one native <code>Mira.app</code>, Web Studio, and multimodal CLI / MCP server.
+  Never reimplement inference engines; orchestrate the best ones with zero hot-path tax. Unify local <code>Splash 1.9</code> streaming chat and vision (<code>nvfp4</code> KV &amp; live Energy Mode), <code>Qwen3-TTS/ASR</code> multi-style voice cloning with auto-verification, <code>MiniMax-Music3</code> lossless FLAC music, ephemeral WSL/Linux <code>MiniMax-H3</code> image/video generation, and PEP 723 CUDA workflows inside one native <code>Mira.app</code>, Web Studio, and multimodal CLI / MCP server.
 </p>
 
 <p align="center">
@@ -44,11 +44,7 @@
   </picture>
 </p>
 
-| **234–285 tok/s** · Native 1M Context | **298 MiB** · Zero-Resident WSL VRAM | **RTF 0.52** · Voice Clone + ASR Diff | **100% Local-First** · MIT Open Source |
-| :---: | :---: | :---: | :---: |
-| Splash 1.8.2 + Inco DFlash2 + `nvfp4` KV, p50 TTFT 31–72 ms | Idle-TTL teardown keeps desktop/gaming GPU free | Multi-style Qwen3-TTS + Qwen3-ASR + MiniMax-Music3 FLAC | Loopback `127.0.0.1` default, zero telemetry |
-
-> **Source preview**  `v0.3.0-rc.1` brings unified model management, confirmed downloads and deletions, node-aware evaluation, and streaming ASR. See the [RC notes](CHANGELOG.md#v030-rc1). The download and Homebrew instructions below are for the stable channel. Benchmark figures reflect the listed engine and hardware. For build reports, include the version, commit, Web digest and local changes indicator from About Mira.
+> **Mira v0.3.1** improves Studio error recovery and explains how to [rotate API keys](wiki/en-Getting-Started.md) and [compare performance after a restart](wiki/en-Mac-Splash-and-Models.md). For build reports, include the version, commit, Web digest, and local changes indicator from About Mira. [Changelog](CHANGELOG.md#v031)
 
 ---
 
@@ -66,30 +62,28 @@
   brew install --cask --no-quarantine surfire/tap/mira
   ```
   > Upgrade with `brew upgrade --cask --no-quarantine mira`; uninstall while keeping configs/data with `brew uninstall --cask mira`.
-- **Standalone CLI & Daemon Tarball**: Download **`mira-cli-macos-arm64.tar.gz`** from [GitHub Releases](https://github.com/Surfire/Mira/releases/latest) (contains the `mira` single binary + `skills/mira/SKILL.md`) and extract it into `~/.local/bin` for headless or terminal-first usage.
+- **Standalone CLI & Daemon Tarball**: Download **`mira-cli-macos-arm64.tar.gz`** from [GitHub Releases](https://github.com/Surfire/Mira/releases/latest) (includes `mira`, Python workers, and the Agent Skill). [Standalone CLI setup](wiki/en-Getting-Started.md).
 
-### 2. Three-Step First Run
+### 2. First Run
+
+After installing from the DMG, open `Mira.app` and start the gateway from the menu-bar workbench. The DMG bundles its CLI at `/Applications/Mira.app/Contents/Helpers/mira`. The terminal commands below use the CLI on your `PATH` from Homebrew or the standalone tarball.
 
 ```sh
-# 1. Install Splash for Apple Silicon LLM/VLM acceleration
 brew install incoai/tap/splash
-
-# 2. Generate default configuration (binds strictly to 127.0.0.1:8003)
-mkdir -p ~/.config/mira
-mira init-config > ~/.config/mira/mira.toml
-
-# 3. Verify readiness and start the daemon (open http://127.0.0.1:8003/ or launch Mira.app)
-mira diagnose && mira serve
+mira diagnose --fix
+mira serve
 ```
+
+Open `http://127.0.0.1:8003/` in a browser. Press `Ctrl+C` to stop a foreground gateway. If a background service is already running, use `mira status`. Before upgrading, follow the [gateway upgrade steps](wiki/en-Getting-Started.md).
 
 ### 3. One-Line Multimodal Tour
 
 | Try this command | What Mira executes |
 | :--- | :--- |
 | `mira status` | Live telemetry across Apple Silicon unified memory, hot Splash models, and remote CUDA VRAM |
-| `mira chat "Explain Apple Silicon unified memory in 3 bullets"` | Streams directly from local Splash (`Qwen4-35B-A3B-Splash`); add `--image` for vision |
-| `mira image "warm ceramic vase in morning light" -o ./vase.png` | Ephemeral WSL `MiniMax-H3-Image` (6-step 1024×1024, supports `--ref` multi-reference edits) |
-| `mira video "rain on neon window with soft thunder" -o ./rain.mp4` | 8-step video with **native 32 kHz stereo audio**; chain shots via `--from-last-frame` |
+| `mira chat "Explain Apple Silicon unified memory in 3 bullets"` | Streams directly from local Splash; add `--image` for vision |
+| `mira image "warm ceramic vase in morning light" --node wsl_cuda --model wsl/minimax-h3-image -o ./vase.png` | Ephemeral WSL `MiniMax-H3-Image` (6-step 1024×1024, supports `--ref` multi-reference edits) |
+| `mira video "rain on neon window with soft thunder" --node wsl_cuda --model wsl/minimax-h3-video -o ./rain.mp4` | 8-step video with **native 32 kHz stereo audio**; chain shots via `--from-last-frame` |
 | `mira music "cozy acoustic guitar lo-fi" --instrumental -o ./lofi.flac` | Native Apple Silicon `MiniMax-Music3` MLX synthesis exported as lossless FLAC |
 | `mira tts "Welcome to Mira" --verify-asr -o ./hello.wav` | Local `Qwen3-TTS` synthesis/cloning with automatic `Qwen3-ASR` transcript verification |
 | `mira skill install --target auto` | Installs Mira's `SKILL.md` into Pi, Agents, Claude Code, and Codex |
@@ -98,16 +92,18 @@ mira diagnose && mira serve
 <summary>Expand Full CLI Cheat Sheet</summary>
 
 ```sh
+mira init-config                                         # Print starter TOML and a fresh key
+mira completions <zsh|bash|fish>                         # Shell completion script
 mira serve [--host 127.0.0.1] [--port 8003]              # Start Rust control plane & embedded Web Studio
 mira diagnose [--fix] [--network] [--json]               # Check toolchain, Splash, config, node health & self-heal
-mira daemon [install | uninstall | status | logs [-f]]   # Manage macOS LaunchAgent background daemon
+mira daemon [install [--bin PATH] | uninstall | status | logs [-f]]   # Manage macOS LaunchAgent background daemon
 mira mcp                                                 # Native stdio MCP JSON-RPC server (20 multimodal tools)
 mira status [--json]                                     # Live multi-node telemetry & model residency
 mira gpu-share [50..100] [--json]                         # Show the observed share or set the Splash target
 mira chat "<prompt>" [--model ...] [--image FILE]        # Local Splash or optional cloud VLM chat/vision
 mira char [list | show | save | anchor | delete]         # Manage character consistency profiles & 1024x1024 anchors
-mira image "<prompt>" [--char ID] [--pose-ref IMG] [-o]  # T2I, character lock & multi-ref editing (<Picture 1..9>)
-mira video "<prompt>" [--ref IMG] [--from-last-frame MP4]# Synced stereo A/V video, I2V continuation & Ref2V
+mira image "<prompt>" [--char ID] [--pose-ref IMG] [-o OUT]  # T2I, character lock & multi-ref editing (<Picture 1..9>)
+mira video "<prompt>" [--ref IMG] [--from-last-frame MP4] # Synced stereo A/V video, I2V continuation & Ref2V
 mira music "<style>" [--lyrics-file ...] [-o OUT.flac]   # Local MiniMax-Music3 MLX music + FLAC/MP3/M4A/WAV export
 mira tts "<text>" [--voice NAME] [--style ID] [--verify-asr] -o OUT # Multi-style voice clone/preset TTS + ASR diff
 mira asr <media_file> [--srt] [-o OUT]                   # Local audio/video transcription & SRT export
@@ -117,11 +113,14 @@ mira nodes [list | probe <id>]                           # Manage and probe loca
 mira models [list|add|import|download-preview|download|test|compare|delete-plan|delete|default] # Unified model catalog and evaluation
 mira run --node wsl [--input FILE] script.py [-- args]   # Execute PEP 723 Python CUDA workflow on WSL
 mira cache [--prune]                                     # Inspect or LRU-prune remote model cache
-mira skill [show | install --target auto|pi|agents|all]  # Print or install Agent SKILL.md
+mira skill [show | install --target auto|pi|agents|claude|codex|all]  # Print or install Agent SKILL.md
+mira colab [status | wake | stop | vlm <action> | prepare] # Manage an explicitly configured Colab gateway
 mira update [--json]                                     # Check GitHub Releases for newer versions
 ```
 
 </details>
+
+To remove model weights, preview with `mira models delete-plan <ID> --delete-files` and confirm with `mira models delete <ID> --delete-files --plan-token <TOKEN> --yes` using that plan’s token. To unregister without deleting weights, use `mira models delete <ID> --yes`.
 
 ---
 
@@ -129,17 +128,17 @@ mira update [--json]                                     # Check GitHub Releases
 
 ### 01 · Thin Rust Control Plane + Adaptive Apple Silicon Arbiter
 - **Zero-Hot-Path-Tax Single Binary**: Built on `Rust 2024 + axum + tokio + rusqlite (bundled)` with the same engineering discipline as [Lumen](https://github.com/Surfire/Lumen). The 95% streaming LLM/VLM proxy hot path never runs per-request disk walks or synchronous subprocesses; telemetry and ledger writes stay strictly asynchronous.
-- **Hardware-Adaptive Splash, Native GGUF & Energy Mode**: Automatically discovers quantized weights in `~/models` and HuggingFace caches (including `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`), prefers official `incoai/Qwen4-35B-A3B-DFlash2` drafts (falling back to `RadixArk`), and probes host hardware plus `splash serve --help` capabilities at cold start to auto-enable Qwen4-exclusive **`nvfp4` KV** (1.71× capacity), Apple **M5+ 8-bit prefill activations**, and **8 concurrent decode lanes on ≥96 GB Macs**—while keeping M1–M4, `<96 GB` Macs, and Splash 1.7.x on safe defaults (all explicitly overridable in `mira.toml`)—alongside **persistent SSD KV caching** and live `100% / 75% / 50%` Energy Mode throttling.
+- **Hardware-Adaptive Splash, Native GGUF & Energy Mode**: Automatically discovers quantized weights in `~/models` and HuggingFace caches (including `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`), prefers official `incoai/Qwen4-35B-A3B-DFlash2` drafts (falling back to `RadixArk`), and probes host hardware plus `splash serve --help` capabilities at cold start to auto-enable Qwen4-exclusive **`nvfp4` KV**, Apple **M5+ 8-bit prefill activations**, and **8 concurrent decode lanes on ≥96 GB Macs**—while keeping M1–M4, `<96 GB` Macs, and Splash 1.7.x on safe defaults (all explicitly overridable in `mira.toml`)—alongside **persistent SSD KV caching** and live `100% / 75% / 50%` Energy Mode throttling.
 - **Splash 1.9.0 / 1.9.1** supports capability-aware native GGUF discovery, including Muse Glimmer 1.5 30B. The gateway uses the model's available reasoning levels, vision projector, and draft model, and checks engine support before passing optional KV settings.
 - **Deterministic `Arbiter` State Machine**: Enforces `max_hot` LRU residency limits, persistent `pinned_models` protection, strict in-flight request safety (never evicting an active stream), instant `POST /v1/memory/release` weight unloading, and configurable idle reclamation.
 
 ### 02 · Ephemeral Zero-Resident Remote WSL / Linux CUDA Node
-- **Zero Permanent VRAM Hold**: For Windows WSL2 or Linux hosts with NVIDIA GPUs, Mira launches isolated `uv` PEP 723 CUDA scripts or an **on-demand Idle-TTL ComfyUI-GGUF runtime** over SSH. Once jobs finish and `idle_ttl` expires, process-group teardown guarantees clean release—dropping an RTX 4070 Ti SUPER straight back to **298 MiB** idle VRAM without disturbing desktop or gaming workloads.
+- **Zero Permanent VRAM Hold**: For Windows WSL2 or Linux hosts with NVIDIA GPUs, Mira launches isolated `uv` PEP 723 CUDA scripts or an **on-demand Idle-TTL ComfyUI-GGUF runtime** over SSH. Once jobs finish and `idle_ttl` expires, Mira tears down the temporary process group to release its GPU allocations.
 - **MiniMax-H3 Image, Video & Ref2V on 16 GB VRAM**: Supports `MiniMax-H3-Image` (`Q4_K_M` + SageAttention + Plato's Key fast encoder, 6-step `1024×1024` & `<Picture 1..9>` multi-reference face preservation), `MiniMax-H3-Video` (8-step Turbo with native 32 kHz stereo audio and `--from-last-frame` shot continuation), `MiniMax-H3-Ref2V` (4-step character-consistent multi-ref video), plus `Z-Image-Turbo` and `Wan2.2-TI2V-5B`.
 - **Programmable Workflows & Optional Elastic Cloud Gate**: Submit any custom PEP 723 Python CUDA pipeline via `mira run --node wsl script.py` with LRU-capped model caching, ModelScope/HF-Mirror resolution, and live `MIRA_PROGRESS` updates. Need temporary high-VRAM capacity? Optionally connect a generic local Colab HTTP Gate (explicit opt-in only, automatic idle shutdown, never triggered implicitly).
 
 ### 03 · Local Apple Silicon Voice Cloning, ASR Verification & Lossless Music
-- **Multi-Style Voice Cloning + Automatic ASR Diff**: Runs isolated single-thread MLX `Qwen3-TTS` (multi-style personal voice cloning, prosody controls, and built-in CustomVoice presets at **RTF ~0.41–0.52**) paired with `Qwen3-ASR`. Enabling `--verify-asr` transcribes generated speech automatically, highlights character-level diffs, applies EBU R128 loudness normalization, and logs diagnostics to rotating `voice-{tts,asr}.log` files.
+- **Multi-Style Voice Cloning + Automatic ASR Diff**: Runs isolated single-thread MLX `Qwen3-TTS` (multi-style personal voice cloning, prosody controls, and built-in CustomVoice presets) paired with `Qwen3-ASR`. Enabling `--verify-asr` transcribes generated speech automatically, highlights character-level diffs, applies EBU R128 loudness normalization, and logs diagnostics to rotating `voice-{tts,asr}.log` files.
 - **Offline Audio/Video Transcription**: Drop in `wav / mp3 / m4a / mp4 / mov` files for fast local transcription and timestamped `.srt` subtitle export.
 - **Native MLX Music Studio**: Runs `MiniMax-Music3` natively on Apple Silicon with an integrated local-LLM AI Songwriter (`[Intro]/[Verse]/[Chorus]/[Bridge]/[Outro]` lyrics + style prompts), instrumental or vocal tracks, and lazy-cached **lossless FLAC**, `MP3 320k`, `M4A 256k`, or original `WAV` export.
 
@@ -169,7 +168,7 @@ mira update [--json]                                     # Check GitHub Releases
 ### Chat & Vision Workbench (Warm-Dark Theme)
 
 <p align="center">
-  <img src="assets/readme/studio-chat-dark.png" width="96%" alt="Mira Studio Chat & Vision showing local Splash 278+ tok/s throughput, TTFT, and KV cache reuse badges">
+  <img src="assets/readme/studio-chat-dark.png" width="96%" alt="Mira Studio Chat & Vision showing local Splash throughput, TTFT, and KV cache reuse badges">
 </p>
 
 ### Unified Model Center & Residency Arbiter (Warm-Paper Light Theme)
@@ -215,14 +214,15 @@ flowchart LR
 
 ## Measured Benchmarks
 
-> **Test Hardware**: All figures below were measured end-to-end on real hardware — **Apple M5 Max (40-core GPU · 128 GB unified memory)** paired with **WSL2 NVIDIA RTX 4070 Ti SUPER (16 GB VRAM)** — with zero mocks or skipped decoding steps.
+These measurements come from 0.3.0 candidate testing on an Apple M5 Max with 128 GB unified memory and a WSL2 RTX 4070 Ti SUPER. The warmed Splash 1.9.1 engine reported a 75% GPU share. ASR used two short public recordings, one in Chinese and one in English.
 
-| Workload | Model & Runtime | Measured Throughput / Latency | Memory & Cache Behavior |
-| :--- | :--- | :--- | :--- |
-| **Local LLM Streaming** | `Qwen4-35B-A3B-4bit` (`Splash 1.8.2` + `Inco DFlash2` + adaptive `nvfp4`/`M5 auto`/8 lanes) | **242–366 tok/s** single-stream · **707.9 tok/s** 8-way code concurrency · **5,830 tok/s** 4.8K cold prefill · **39–61 ms** TTFT | Native **1M context** · **3.17M token** `nvfp4` KV capacity · live `gpu-share` Energy Mode |
-| **WSL Image Gen & Edit** | `MiniMax-H3-Image` (16 GB `Q4_K_M` + SageAttention + Plato's Key) | `1024×1024` 6-step **~27–30s** warm (**~70–85s** cold) | Auto-releases to **298 MiB** idle VRAM after Idle-TTL |
-| **WSL Synced A/V Video** | `MiniMax-H3-Video` (16 GB `Q4_K_M` + 8-step Turbo LoRA) | `832×480` 24fps 3s w/ **32 kHz stereo audio** in **~81–100s** | Process-group teardown guarantees zero orphan GPU memory |
-| **Local Voice Cloning TTS** | `Qwen3-TTS` 1.7B 8-bit (Apple M5 Max MLX) | **RTF ~0.52** (~2× faster than real time) | Auto-unloads when idle; supports live `Qwen3-ASR` verification |
+| Path | Measured result |
+| :--- | :--- |
+| Splash streaming chat | Feature commit `3cf7c8e`, Qwen4-35B-A3B-Splash, 8 concurrent clients, up to 96 generated tokens per request. The roughly 10-minute run completed 2,415 requests at 385.70 aggregate tok/s. Time to first nonempty text was 50.43 ms p50 and 117.64 ms p95. |
+| MLX Qwen3-ASR and SenseVoice | Candidate package `7cfb721` produced the first nonempty Qwen3-ASR streaming results at 266.4 ms for Chinese and 463.9 ms for English. Both Qwen3-ASR transcripts matched the normalized references. SenseVoice differed by one word on the 15-word English sample. |
+| WSL CUDA job | Candidate package `7cfb721` retested execution, cancellation, artifact retention, and retrying a fetch. The fetched artifact digest and SQLite ledger agreed with expectations, and the canceled job's process group had no remaining processes. |
+
+The tests cover short requests, short local audio samples, and two-node script delivery. Long-context workloads, TTS throughput, and WSL image or video generation performance were outside this test scope.
 
 ---
 
@@ -259,7 +259,7 @@ cargo test --locked
 python3 -B scripts/test-asr-worker.py -v  # Requires NumPy
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
-python3 -B scripts/check-release-readiness.py --version 0.3.0-rc.1
+python3 -B scripts/check-release-readiness.py --version 0.3.1
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```
 

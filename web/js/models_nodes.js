@@ -1,7 +1,7 @@
 import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, applyModelSnapshot, getLoadState, beginLoad } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson, safeUrl, watchJobEvents } from "./api.js";
-import { renderLoadNotice } from "./errors.js";
+import { renderLoadNotice, submissionError } from "./errors.js";
 import { openModal, closeModal, showToast, confirmDialog } from "./modal.js";
 
 let pendingSelectRefresh = false;
@@ -1614,7 +1614,13 @@ function renderDeletePlanBody() {
   }
 
   if (activeDeleteTarget.error) {
-    bodyEl.innerHTML = `<div class="detail-alert is-danger">${escapeHtml(activeDeleteTarget.error)}</div>`;
+    const err = activeDeleteTarget.error;
+    const stale = err.status === 409 && Array.isArray(err.data?.block_reasons) && err.data.block_reasons.includes("stale_plan_token");
+    bodyEl.innerHTML = `<div role="alert" tabindex="-1" class="detail-alert is-danger">${escapeHtml(stale ? t("catalog.delete_stale") : err.message)}</div>
+      <button type="button" class="btn-soft">${escapeHtml(t("catalog.delete_preview_again"))}</button>`;
+    const preview = bodyEl.querySelector("button");
+    preview.addEventListener("click", fetchDeletePlan);
+    bodyEl.querySelector("[role=alert]").focus();
     if (confirmBtn) confirmBtn.disabled = true;
     return;
   }
@@ -1679,34 +1685,30 @@ async function fetchDeletePlan() {
   if (!activeDeleteTarget) return;
   const deleteFiles = Boolean($("delete-plan-files")?.checked);
   const permEl = $("delete-plan-permanent");
-  if (permEl) {
-    permEl.disabled = !deleteFiles;
-    if (!deleteFiles) permEl.checked = false;
-  }
-  const permanent = deleteFiles && Boolean(permEl?.checked);
+  permEl.disabled = !deleteFiles;
+  if (!deleteFiles) permEl.checked = false;
+  const permanent = permEl.checked;
 
-  activeDeleteTarget.loading = true;
-  activeDeleteTarget.error = null;
-  activeDeleteTarget.plan = null;
+  const { node, id } = activeDeleteTarget.request;
+  const request = { node, id, delete_files: deleteFiles, permanent };
+  // Changing options or reopening creates a new preview. Late replies cannot replace it.
+  const target = { request, loading: true };
+  activeDeleteTarget = target;
   renderDeletePlanBody();
-
   try {
-    const plan = await apiJson("/api/catalog/delete-plan", {
+    target.plan = await apiJson("/api/catalog/delete-plan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        node: activeDeleteTarget.node,
-        id: activeDeleteTarget.id,
-        delete_files: deleteFiles,
-        permanent,
-      }),
+      body: JSON.stringify(request),
     });
-    activeDeleteTarget.plan = plan;
   } catch (err) {
-    activeDeleteTarget.error = err?.message || String(err);
+    target.error = err;
   } finally {
-    activeDeleteTarget.loading = false;
-    renderDeletePlanBody();
+    target.loading = false;
+    if (activeDeleteTarget === target) {
+      renderDeletePlanBody();
+      if (target.plan && document.activeElement === document.body) $("delete-plan-files").focus();
+    }
   }
 }
 
@@ -1716,51 +1718,34 @@ async function openDeletePlanModal(node, id) {
   const defaultDeleteFiles = Boolean(
     m?.can_delete_files === true || m?.source === "cached" || (Array.isArray(m?.assets) && m.assets.length > 0)
   );
-  activeDeleteTarget = {
-    node,
-    id,
-    name: m?.name || id,
-    plan: null,
-    loading: true,
-    error: null,
-  };
-  if ($("delete-plan-subtitle")) {
-    $("delete-plan-subtitle").textContent = `${activeDeleteTarget.name} (${id}) · ${nMeta.label}`;
-  }
-  if ($("delete-plan-files")) $("delete-plan-files").checked = defaultDeleteFiles;
-  if ($("delete-plan-permanent")) {
-    $("delete-plan-permanent").checked = false;
-    $("delete-plan-permanent").disabled = !defaultDeleteFiles;
-  }
-  openModal("delete-plan-modal");
+  activeDeleteTarget = { request: { node, id } };
+  $("delete-plan-subtitle").textContent = `${m?.name || id} (${id}) · ${nMeta.label}`;
+  $("btn-delete-plan-confirm").textContent = t("catalog.delete_confirm_btn");
+  $("delete-plan-files").disabled = false;
+  $("delete-plan-files").checked = defaultDeleteFiles;
+  $("delete-plan-permanent").checked = false;
+  openModal("delete-plan-modal", { onClose: () => { activeDeleteTarget = null; } });
   await fetchDeletePlan();
 }
 
 async function executeDeletePlan() {
-  if (!activeDeleteTarget?.plan || activeDeleteTarget.plan.blocked || !activeDeleteTarget.plan.plan_token) return;
+  const target = activeDeleteTarget;
+  if (!target?.plan?.plan_token || target.plan.blocked) return;
   const btn = $("btn-delete-plan-confirm");
-  const orig = btn?.textContent || "";
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = t("catalog.delete_executing", "正在执行...");
-  }
-  const deleteFiles = Boolean($("delete-plan-files")?.checked);
-  const permanent = deleteFiles && Boolean($("delete-plan-permanent")?.checked);
+  const plan = target.plan;
+  target.plan = null;
+  btn.disabled = true;
+  btn.textContent = t("catalog.delete_executing", "正在执行...");
+  $("delete-plan-files").disabled = true;
+  $("delete-plan-permanent").disabled = true;
   try {
     const res = await apiJson("/api/catalog/delete-execute", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        plan_token: activeDeleteTarget.plan.plan_token,
-        node: activeDeleteTarget.node,
-        id: activeDeleteTarget.id,
-        delete_files: deleteFiles,
-        permanent,
-        confirm: true,
-      }),
+      body: JSON.stringify({ ...target.request, plan_token: plan.plan_token, confirm: true }),
     });
-    closeModal("delete-plan-modal");
-    if (activeDetailTarget && activeDetailTarget.id === activeDeleteTarget.id && activeDetailTarget.node === activeDeleteTarget.node) {
+    if (activeDeleteTarget === target) closeModal("delete-plan-modal");
+    if (activeDetailTarget?.id === target.request.id && activeDetailTarget.node === target.request.node) {
       closeModal("model-detail-modal");
     }
     const deletedCount = Array.isArray(res?.deleted_files) ? res.deleted_files.length : 0;
@@ -1771,12 +1756,15 @@ async function executeDeletePlan() {
     });
     await rescanModels();
   } catch (err) {
-    showToast({ message: err?.message || String(err), type: "error" });
-    await fetchDeletePlan();
-  } finally {
-    if (btn) {
-      btn.textContent = orig;
+    if (activeDeleteTarget !== target) {
+      showToast({ message: err.message, type: "error" });
+      return;
     }
+    $("delete-plan-files").disabled = false;
+    $("delete-plan-permanent").disabled = !target.request.delete_files;
+    btn.textContent = t("catalog.delete_confirm_btn");
+    target.error = err;
+    renderDeletePlanBody();
   }
 }
 
@@ -2706,11 +2694,12 @@ async function refreshColabWorkbench() {
 }
 
 export async function refreshNodes() {
-  const grid = $("compute-nodes-grid");
-  if (!grid) return;
+  const finish = beginLoad("nodes");
   try {
     const data = await apiJson("/api/nodes");
-    state.nodes = data.nodes || [];
+    if (!Array.isArray(data?.nodes)) throw new Error("Invalid node list");
+    if (!finish()) return;
+    state.nodes = data.nodes;
     const hasColab = state.nodes.some((n) => canonicalNodeKind(n.kind) === "colab_gate" && n.enabled !== false);
     if (hasColab && state.activeView === "models") {
       await refreshColabWorkbench();
@@ -2725,9 +2714,7 @@ export async function refreshNodes() {
       renderCustomStudioChips();
     }
   } catch (e) {
-    grid.innerHTML = `<div class="surface empty-canvas"><div class="empty-title">${escapeHtml(
-      t("nodes.empty", "暂未配置算力节点")
-    )}</div><div class="empty-sub">${escapeHtml(e.message)}</div></div>`;
+    if (finish(e)) renderComputeNodes();
   }
 }
 
@@ -3053,6 +3040,13 @@ function renderWslCacheNodeSection(node) {
 export function renderComputeNodes() {
   const grid = $("compute-nodes-grid");
   if (!grid) return;
+  const load = getLoadState("nodes");
+  renderLoadNotice($("nodes-error-banner"), load.error, {
+    resource: "nodes",
+    title: t("error.nodes_title"),
+    cached: load.hasValue,
+  });
+  if (!load.hasValue) return;
   if (!state.nodes.length) {
     grid.innerHTML = `<div class="surface empty-canvas"><div class="empty-title">${escapeHtml(
       t("nodes.empty", "暂未配置算力节点")
@@ -3361,17 +3355,31 @@ function renderModalProbeBanner(res) {
     ${details ? `<div class="node-foot">${escapeHtml(details)}</div>` : ""}`;
 }
 
+function validatedNodeDraft() {
+  const draft = collectNodeDraft();
+  const ssh = draft.kind === "remote_ssh";
+  if ((ssh && !draft.ssh_host) || (draft.kind === "colab_gate" && !draft.base_url)) {
+    const field = ssh ? t("nodes.wizard.ssh_host") : t("nodes.wizard.base_url");
+    renderModalProbeBanner({ reachable: false, summary: t("nodes.required", { field }) });
+    $(ssh ? "node-ssh-host" : "node-base-url").focus();
+    return null;
+  }
+  return draft;
+}
+
 async function testNodeDraft() {
+  const draft = validatedNodeDraft();
+  if (!draft) return;
   const btn = $("btn-node-test");
   btn.disabled = true;
   btn.textContent = t("nodes.action.testing", "探测中...");
   try {
-    const draft = collectNodeDraft();
     const res = await apiJson("/api/nodes/probe", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(draft),
     });
+    if (res.reachable === false) res.summary = `${res.summary || ""} ${t("nodes.probe_hint")}`;
     renderModalProbeBanner(res);
   } catch (err) {
     renderModalProbeBanner({ reachable: false, summary: err.message });
@@ -3383,18 +3391,8 @@ async function testNodeDraft() {
 
 async function saveNodeDraft(e) {
   e.preventDefault();
-  const draft = collectNodeDraft();
-  if (!draft.id) return;
-  if (draft.kind === "remote_ssh" && !draft.ssh_host) {
-    renderModalProbeBanner({ reachable: false, summary: `${t("nodes.wizard.ssh_host", "SSH 主机别名")} required` });
-    $("node-ssh-host").focus();
-    return;
-  }
-  if (draft.kind === "colab_gate" && !draft.base_url) {
-    renderModalProbeBanner({ reachable: false, summary: `${t("nodes.wizard.base_url", "网关 Base URL")} required` });
-    $("node-base-url").focus();
-    return;
-  }
+  const draft = validatedNodeDraft();
+  if (!draft?.id || $("btn-node-save").disabled) return;
   const btn = $("btn-node-save");
   btn.disabled = true;
   btn.textContent = t("nodes.action.saving", "保存中...");
@@ -3494,8 +3492,8 @@ async function runCustomWorkflow() {
     });
   } catch (err) {
     $("btn-wf-run").disabled = false;
-    $("wf-status").textContent = err.message;
-    showToast({ message: err.message, type: "error" });
+    $("wf-status").textContent = submissionError(err);
+    showToast({ message: $("wf-status").textContent, type: "error" });
   }
 }
 

@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>个人多节点、多模态本地 AI 算力中枢 —— 超轻 Rust 控制面，统一编排本机 Apple Silicon 与按需零常驻 CUDA 显卡。</strong><br>
-  不重造推理引擎，只做零热路径税的薄控制面：把本机 <code>Splash 1.8.2</code> 百 tok/s 对话与 1M 长上下文（支持 <code>nvfp4</code> KV 与实时 Energy Mode）、<code>Qwen3-TTS/ASR</code> 多风格声音克隆核字、<code>MiniMax-Music3</code> 无损音乐、远程 WSL/Linux 按需零常驻 <code>MiniMax-H3</code> 音画生图生视频与 PEP 723 脚本沙箱，收拢进一个原生 <code>Mira.app</code> + Web 工作台 + 多模态 CLI / MCP 里。
+  不重造推理引擎，只做零热路径税的薄控制面：把本机 <code>Splash 1.9</code> 流式对话与多模态识别（支持 <code>nvfp4</code> KV 与实时 Energy Mode）、<code>Qwen3-TTS/ASR</code> 多风格声音克隆核字、<code>MiniMax-Music3</code> 无损音乐、远程 WSL/Linux 按需零常驻 <code>MiniMax-H3</code> 音画生图生视频与 PEP 723 脚本沙箱，收拢进一个原生 <code>Mira.app</code> + Web 工作台 + 多模态 CLI / MCP 里。
 </p>
 
 <p align="center">
@@ -44,11 +44,7 @@
   </picture>
 </p>
 
-| **234–285 tok/s** · 1M 上下文直连 | **298 MiB** · WSL 闲置零常驻显存 | **RTF 0.52** · 声音克隆 + ASR 核字 | **100% 本地优先** · MIT 开源零订阅 |
-| :---: | :---: | :---: | :---: |
-| Splash 1.8.2 + Inco DFlash2 + `nvfp4` KV，p50 TTFT 31–72 ms | Idle-TTL 自动卸载，不抢日常桌面与游戏显存 | Qwen3-TTS 多风格克隆 + Qwen3-ASR + MiniMax-Music3 FLAC | 默认仅绑 `127.0.0.1`，零遥测上报 |
-
-> **源码候选版**　`v0.3.0-rc.1` 包含统一模型管理、预览确认下载与删除、节点级评测和实时 ASR。[查看候选版变更](CHANGELOG.md#v030-rc1)。下方下载与 Homebrew 命令对应稳定通道。实测数字对应表内列出的引擎与硬件。排查构建差异时，请记录「关于 Mira」中的版本、提交、Web 摘要和本地修改标记。
+> **Mira v0.3.1** 改进工作台错误提示，补充[密钥轮换](wiki/zh-Getting-Started.md)与[重启后性能对比](wiki/zh-Mac-Splash-and-Models.md)指南。排查构建差异时，请记录「关于 Mira」中的版本、提交、Web 摘要和本地修改标记。[查看更新日志](CHANGELOG.md#v031)
 
 ---
 
@@ -66,30 +62,28 @@
   brew install --cask --no-quarantine surfire/tap/mira
   ```
   > 升级使用 `brew upgrade --cask --no-quarantine mira`；卸载保留配置使用 `brew uninstall --cask mira`。
-- **独立 CLI / 守护进程压缩包**：从 [GitHub Releases](https://github.com/Surfire/Mira/releases/latest) 下载 **`mira-cli-macos-arm64.tar.gz`**（内含 `mira` 单二进制与 `skills/mira/SKILL.md`），解压放入 `~/.local/bin` 即可无界面纯终端使用。
+- **独立 CLI / 守护进程**：从 [GitHub Releases](https://github.com/Surfire/Mira/releases/latest) 下载 `mira-cli-macos-arm64.tar.gz`，内含 `mira`、Python Worker 与 Agent Skill。[独立 CLI 安装步骤](wiki/zh-Getting-Started.md)。
 
-### 2. 三步完成首次启动
+### 2. 首次启动
+
+通过 DMG 安装后，打开 `Mira.app`，从菜单栏工作台启动本机核心。DMG 内的 CLI 位于 `/Applications/Mira.app/Contents/Helpers/mira`。下方命令使用 Homebrew 或独立压缩包安装到 `PATH` 中的 CLI。
 
 ```sh
-# 1. 安装 Apple Silicon 本地 LLM/VLM 推理引擎 Splash
 brew install incoai/tap/splash
-
-# 2. 生成默认配置文件（默认仅监听 127.0.0.1:8003）
-mkdir -p ~/.config/mira
-mira init-config > ~/.config/mira/mira.toml
-
-# 3. 环境自检并启动服务（浏览器打开 http://127.0.0.1:8003/ 或直接启动 Mira.app）
-mira diagnose && mira serve
+mira diagnose --fix
+mira serve
 ```
+
+终端方式启动后，浏览器打开 `http://127.0.0.1:8003/`，用 `Ctrl+C` 停止前台服务。已有常驻服务时，直接运行 `mira status`。升级前请按[快速入门中的升级步骤](wiki/zh-Getting-Started.md)确认旧核心退出。
 
 ### 3. 一行命令体验全模态能力
 
 | 试着运行 | 立即完成什么 |
 | :--- | :--- |
 | `mira status` | 查看本机 Mac 统一内存、热驻 Splash 模型与远端 CUDA 显存实时遥测 |
-| `mira chat "用三句话解释统一内存架构"` | 直连本机 Splash（`Qwen4-35B-A3B-Splash`）流式问答，支持 `--image` 识图 |
-| `mira image "晨光中的陶艺花瓶" -o ./vase.png` | 按需调度 WSL `MiniMax-H3-Image`（6 步 1024×1024，支持 `--ref` 多图参考编辑） |
-| `mira video "雨夜霓虹窗景与轻雷声" -o ./rain.mp4` | 生成带 **32 kHz 原生立体声**的 8 步视频，支持 `--from-last-frame` 无缝续镜 |
+| `mira chat "用三句话解释统一内存架构"` | 直连本机 Splash 流式问答，支持 `--image` 识图 |
+| `mira image "晨光中的陶艺花瓶" --node wsl_cuda --model wsl/minimax-h3-image -o ./vase.png` | 按需调度 WSL `MiniMax-H3-Image`（6 步 1024×1024，支持 `--ref` 多图参考编辑） |
+| `mira video "雨夜霓虹窗景与轻雷声" --node wsl_cuda --model wsl/minimax-h3-video -o ./rain.mp4` | 生成带 **32 kHz 原生立体声**的 8 步视频，支持 `--from-last-frame` 无缝续镜 |
 | `mira music "雨夜原声吉他 Lo-Fi" --instrumental -o ./lofi.flac` | Apple Silicon 原生 `MiniMax-Music3` MLX 作曲并导出无损 FLAC |
 | `mira tts "欢迎使用 Mira" --verify-asr -o ./hello.wav` | 本地 `Qwen3-TTS` 配音/声音克隆，并自动调用 `Qwen3-ASR` 复听核字 |
 | `mira skill install --target auto` | 一键为 Pi / Agents / Claude Code / Codex 安装 Mira Agent Skill |
@@ -98,16 +92,18 @@ mira diagnose && mira serve
 <summary>展开完整 CLI 命令速查表</summary>
 
 ```sh
+mira init-config                                         # 输出带随机密钥的初始配置
+mira completions <zsh|bash|fish>                         # 输出 shell 补全脚本
 mira serve [--host 127.0.0.1] [--port 8003]              # 启动 Rust 控制面与内置 Web Studio
 mira diagnose [--fix] [--network] [--json]               # 检查工具链、Splash、配置与节点连通性并自愈
-mira daemon [install | uninstall | status | logs [-f]]   # 管理 macOS LaunchAgent 后台守护进程
+mira daemon [install [--bin PATH] | uninstall | status | logs [-f]]   # 管理 macOS LaunchAgent 后台守护进程
 mira mcp                                                 # 原生 stdio MCP JSON-RPC 服务端（20 项多模态工具）
 mira status [--json]                                     # 实时多节点遥测与模型热驻状态
 mira gpu-share [50..100] [--json]                         # 查看 Splash 运行占比，或设置目标占比
 mira chat "<prompt>" [--model ...] [--image FILE]        # 本机 Splash 或可选云端 VLM 对话/识图
 mira char [list | show | save | anchor | delete]         # 管理角色一致性档案与 1024×1024 头部锚点
-mira image "<prompt>" [--char ID] [--pose-ref IMG] [-o]  # 文生图、角色一致与高保真多图参考编辑 (<Picture 1..9>)
-mira video "<prompt>" [--ref IMG] [--from-last-frame MP4]# 音画同步视频生成、I2V 续镜与 Ref2V 角色一致
+mira image "<prompt>" [--char ID] [--pose-ref IMG] [-o OUT]  # 文生图、角色一致与高保真多图参考编辑 (<Picture 1..9>)
+mira video "<prompt>" [--ref IMG] [--from-last-frame MP4] # 音画同步视频生成、I2V 续镜与 Ref2V 角色一致
 mira music "<style>" [--lyrics-file ...] [-o OUT.flac]   # 本机 MiniMax-Music3 MLX 音乐与 FLAC/MP3/M4A/WAV 导出
 mira tts "<text>" [--voice NAME] [--style ID] [--verify-asr] -o OUT # 多风格声音克隆/预设配音 + ASR 逐字校验
 mira asr <media_file> [--srt] [-o OUT]                   # 本地音视频转写与 SRT 字幕导出
@@ -117,11 +113,14 @@ mira nodes [list | probe <id>]                           # 管理并探测本机
 mira models [list|add|import|download-preview|download|test|compare|delete-plan|delete|default] # 统一模型中心：发现、预览下载、实测对比与两阶段安全卸载
 mira run --node wsl [--input FILE] script.py [-- args]   # 在 WSL 按需运行 PEP 723 Python CUDA 工作流
 mira cache [--prune]                                     # 查看或按 LRU 清理远端模型缓存
-mira skill [show | install --target auto|pi|agents|all]  # 查看或一键安装 Agent SKILL.md
+mira skill [show | install --target auto|pi|agents|claude|codex|all]  # 查看或一键安装 Agent SKILL.md
+mira colab [status | wake | stop | vlm <action> | prepare] # 管理显式启用的 Colab 网关
 mira update [--json]                                     # 检查 GitHub Releases 新版本
 ```
 
 </details>
+
+删除权重时，先用 `mira models delete-plan <ID> --delete-files` 预览，再用该计划的令牌运行 `mira models delete <ID> --delete-files --plan-token <TOKEN> --yes`。仅解除登记可用 `mira models delete <ID> --yes`。
 
 ---
 
@@ -129,16 +128,16 @@ mira update [--json]                                     # 检查 GitHub Release
 
 ### 01 · 极薄 Rust 控制面 + Apple Silicon 自适应显存仲裁
 - **零热路径税的单二进制核心**：基于 `Rust 2024 + axum + tokio + rusqlite (bundled)`，与 [Lumen](https://github.com/Surfire/Lumen) 同源的工程纪律——流式 LLM/VLM 代理路径零同步子进程、零逐请求磁盘遍历，遥测与账本全异步落盘。
-- **Splash 1.9.1 硬件自适应加速、原生 GGUF 与 Energy Mode**：自动发现 `~/models` 与 HuggingFace 缓存中的 MLX 与原生 GGUF 权重（覆盖 `Qwen4-35B-A3B`、`Muse-Glimmer-1.5-30B`、`Qwen3.8-Flash-Next`、`Qwen3.8-27B`、`Qwen3.6-35B-A3B`、`Flint`、`Inkling-2-Mini` 等家族）；无需为 GGUF 伪造 `config.json`/`tokenizer.json`，直接复用 Splash 原生 `--model-dir <gguf>`、`--mmproj`、`--draft-model`（自动识别分片、视觉投影、DFlash2 草稿并拦截未完成稀疏下载）；按本机芯片代际、统一内存与 Splash 能力自动适配 Qwen4 原生 **`nvfp4` KV**（1.71× 容量）、Glimmer 可选 **`q4_gs32_zpf16` 4-bit KV**（Splash 1.9.1+，默认保持 INT8）、Apple **M5+ 8-bit 激活预填充加速**及高内存 **8 路并发解码**（旧芯片/小内存机型与旧版 Splash 自动保持安全默认值，所有参数均可在 `mira.toml` 显式覆盖），并支持跨会话 **SSD 持久化 KV 缓存**与实时 `100% / 75% / 50%` 节能降噪档位。
+- **Splash 1.9.1 硬件自适应加速、原生 GGUF 与 Energy Mode**：自动发现 `~/models` 与 HuggingFace 缓存中的 MLX 与原生 GGUF 权重（覆盖 `Qwen4-35B-A3B`、`Muse-Glimmer-1.5-30B`、`Qwen3.8-Flash-Next`、`Qwen3.8-27B`、`Qwen3.6-35B-A3B`、`Flint`、`Inkling-2-Mini` 等家族）；无需为 GGUF 伪造 `config.json`/`tokenizer.json`，直接复用 Splash 原生 `--model-dir <gguf>`、`--mmproj`、`--draft-model`（自动识别分片、视觉投影、DFlash2 草稿并拦截未完成稀疏下载）；按本机芯片代际、统一内存与 Splash 能力自动适配 Qwen4 原生 **`nvfp4` KV**、Glimmer 可选 **`q4_gs32_zpf16` 4-bit KV**（Splash 1.9.1+，默认保持 INT8）、Apple **M5+ 8-bit 激活预填充加速**及高内存 **8 路并发解码**（旧芯片/小内存机型与旧版 Splash 自动保持安全默认值，所有参数均可在 `mira.toml` 显式覆盖），并支持跨会话 **SSD 持久化 KV 缓存**与实时 `100% / 75% / 50%` 节能降噪档位。
 - **确定性 `Arbiter` 状态机**：统一管理 `max_hot` LRU 热驻上限、`pinned_models` 常驻锁保护（重启持久化）、在途请求防驱逐（绝不打断正在生成的流）、`POST /v1/memory/release` 秒级释放权重与空闲自动回收。
 
 ### 02 · 远程 WSL / Linux CUDA 零常驻按需算力节点
-- **不养常驻进程，闲置瞬间归零**：针对拥有独立 N 卡的 Windows WSL2 / Linux 主机，Mira 通过 SSH 按需拉起隔离的 `uv` PEP 723 CUDA 脚本或 **Idle-TTL 临时 ComfyUI-GGUF 运行时**；任务结束超过 `idle_ttl` 后按进程组彻底回收，RTX 4070 Ti SUPER 显存自动回落至 **298 MiB** 空闲态，零常驻显存占用。
+- **不养常驻进程，闲置瞬间归零**：针对拥有独立 N 卡的 Windows WSL2 / Linux 主机，Mira 通过 SSH 按需拉起隔离的 `uv` PEP 723 CUDA 脚本或 **Idle-TTL 临时 ComfyUI-GGUF 运行时**；任务结束超过 `idle_ttl` 后按进程组彻底回收，释放 Mira 临时进程占用的显存。
 - **16 GB 显存跑满 MiniMax-H3 音画与编辑**：支持 `MiniMax-H3-Image`（Q4_K_M + SageAttention + Plato's Key 极速编码器，6 步 1024×1024 与 `<Picture 1..9>` 多图人物一致性编辑）、`MiniMax-H3-Video`（8 步 Turbo 带原生 32 kHz 立体声与 `--from-last-frame` 无缝续镜）、`MiniMax-H3-Ref2V`（4 步多角色一致视频）以及 `Z-Image-Turbo` / `Wan2.2-TI2V-5B`。
 - **可编程工作流与可选云端弹性网关**：除内置预设外，Agent 与开发者可通过 `mira run --node wsl script.py` 直接提交任意 PEP 723 Python CUDA 管线（受控 LRU 缓存、ModelScope/HF-Mirror 镜像优先、实时 `MIRA_PROGRESS` 进度条）；如需临时大显存，还可选配通用的本地 Colab HTTP Gate（按需唤醒、闲置自动停机、显式指定才触发，绝不静默消耗额度）。
 
 ### 03 · Apple Silicon 本地声音克隆、ASR 核字与无损音乐工坊
-- **多风格声音克隆 + ASR 自动复听**：隔离单常驻 MLX 线程运行 `Qwen3-TTS`（支持多风格参考音色克隆、韵律参数调节与内置 CustomVoice 预设，RTF **~0.41–0.52**）与 `Qwen3-ASR`；开启 `--verify-asr` 后自动回听合成音频并输出字符级 Diff 差异，配合 EBU R128 响度归一化与独立滚动日志（`voice-{tts,asr}.log`），保证长旁白稳定零吞字错字。
+- **多风格声音克隆 + ASR 自动复听**：隔离单常驻 MLX 线程运行 `Qwen3-TTS`（支持多风格参考音色克隆、韵律参数调节与内置 CustomVoice 预设）与 `Qwen3-ASR`；开启 `--verify-asr` 后自动回听合成音频并输出字符级 Diff 差异，配合 EBU R128 响度归一化与独立滚动日志（`voice-{tts,asr}.log`），便于审核长旁白。
 - **本地音视频转写**：拖入 `wav / mp3 / m4a / mp4 / mov` 一键生成纯文本与精准时间轴 `.srt` 字幕，100% 离线执行。
 - **Apple Silicon 原生音乐创作**：内置 `MiniMax-Music3` MLX 运行时，支持内置本地 LLM 一键「AI 作曲写词」（生成 `[Intro]/[Verse]/[Chorus]/[Bridge]/[Outro]` 结构化歌词与曲风提示），支持纯音乐与多语种人声，并按需懒缓存导出 **无损 FLAC**、`MP3 320k`、`M4A 256k` 或原始 `WAV`。
 
@@ -168,7 +167,7 @@ mira update [--json]                                     # 检查 GitHub Release
 ### 对话与识图工作台（Warm-Dark 深色主题）
 
 <p align="center">
-  <img src="assets/readme/studio-chat-dark.png" width="96%" alt="Mira Studio 对话与识图：本机 Splash 278+ tok/s 实时速率、TTFT 与 KV Cache 复用率展示">
+  <img src="assets/readme/studio-chat-dark.png" width="96%" alt="Mira Studio 对话与识图：本机 Splash 实时速率、TTFT 与 KV Cache 复用率展示">
 </p>
 
 ### 统一模型中心与热驻仲裁（Warm-Paper 浅色主题）
@@ -214,15 +213,15 @@ flowchart LR
 
 ## 实测性能表现
 
-> **实测平台说明**：以下数据均在 **Apple M5 Max（40 核 GPU · 128 GB 统一内存）** 与 **WSL2 NVIDIA RTX 4070 Ti SUPER（16 GB 显存）** 实机端到端测量获得，未做任何 Mock 或跳过解码阶段。
+以下数据来自 0.3.0 候选阶段的 Apple M5 Max（128 GB 统一内存）和 WSL2 RTX 4070 Ti SUPER 验收。Splash 使用 1.9.1，观测 GPU 占比 75%，模型已预热。ASR 使用两条中英文公开短样本。
 
-| 工作负载 | 模型与引擎配置 | 实测指标 | 显存 / 缓存表现 |
-| :--- | :--- | :--- | :--- |
-| **本地 LLM 流式对话** | `Qwen4-35B-A3B-4bit`（`Splash 1.9.1` + `Inco DFlash2` + 自适应 `nvfp4`/`M5 auto`/8 槽） | 9 项基准中位 **352.5 tok/s**（219–486 tok/s） · 8 路并发 **707.9 tok/s** · TTFT **36 ms** | 原生 **1M 上下文** · `nvfp4` KV 容量 **3.17M tokens** · 支持实时 `gpu-share` 降噪 |
-| **本地原生 GGUF 多模态对话** | `Muse-Glimmer-1.5-30B` QAT `INT4-Q4_K` GGUF（`Splash 1.9.1` + `mmproj` + BF16 DFlash2） | 9 项基准中位 **152.4 tok/s**（57–190 tok/s） · 2 路并发 **147.5 tok/s** · TTFT **134 ms** · 支持 `image_url` / `video_url` | 实占 **19.6 GB** · 原生 **1M 上下文**（INT8 KV 容量 **3.69M tokens**，可选 `q4_gs32_zpf16`） |
-| **WSL 文生图 / 多图编辑** | `MiniMax-H3-Image`（16 GB `Q4_K_M` + SageAttention + Plato's Key） | `1024×1024` 6 步热态 **~27–30s**（冷启动 **~70–85s**） | 超过 Idle-TTL 后自动释放回 **298 MiB** 空闲显存 |
-| **WSL 音画同步视频** | `MiniMax-H3-Video`（16 GB `Q4_K_M` + 8 步 Turbo LoRA） | `832×480` 24fps 3 秒（含 **32 kHz 立体声**）**~81–100s** | 进程组级清理，任务结束归零不留孤儿显存 |
-| **本地语音合成与克隆** | `Qwen3-TTS` 1.7B 8-bit（Apple M5 Max MLX） | **RTF ~0.52**（约 2× 快于实时语速） | 闲置自动卸载，支持 Qwen3-ASR 同步复听核字 |
+| 路径 | 同一轮测试的结果 |
+| :--- | :--- |
+| Splash 流式对话 | 功能提交 `3cf7c8e`，Qwen4-35B-A3B-Splash，8 路并发，每请求最多 96 个生成 token。约 10 分钟内完成 2,415 条，聚合 385.70 tok/s，首段非空文本延迟 p50/p95 为 50.43/117.64 ms。 |
+| MLX Qwen3-ASR 与 SenseVoice | 候选包 `7cfb721` 的 Qwen3-ASR 中文、英文流式首条非空结果分别为 266.4、463.9 ms。两条样本的 Qwen3-ASR 转写与参考文本在统一格式后相符。SenseVoice 英文样本有 1 处词差异（15 词）。 |
+| WSL 实际 CUDA 作业 | 候选包 `7cfb721` 复验执行、取消、保留成品和重新取回。取回后的产物摘要及 SQLite 账本一致，取消后作业进程组清零。 |
+
+测试覆盖短请求、本机短音频与双节点脚本交付。长上下文、TTS 吞吐和 WSL 图像及视频生成性能未纳入这组验收。
 
 ---
 
@@ -259,7 +258,7 @@ cargo test --locked
 python3 -B scripts/test-asr-worker.py -v  # 需要 NumPy
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
-python3 -B scripts/check-release-readiness.py --version 0.3.0-rc.1
+python3 -B scripts/check-release-readiness.py --version 0.3.1
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```
 

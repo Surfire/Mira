@@ -774,7 +774,7 @@
                 </button>
               </div>
               <div class="inline-actions">
-                <span class="node-foot" id="tts-status"></span>
+                <span class="node-foot" id="tts-status" role="status"></span>
                 <button type="button" class="btn-cta" id="btn-tts-run" data-i18n="action.synthesize">合成配音</button>
               </div>
             </div>
@@ -809,7 +809,7 @@
               </div>
             </div>
             <div class="composer-bar">
-              <span class="node-foot" id="asr-status"></span>
+              <span class="node-foot" id="asr-status" role="status"></span>
               <button type="button" class="btn-cta" id="btn-asr-run" data-i18n="action.transcribe">开始转写</button>
             </div>
             <textarea id="asr-output" rows="7" readonly data-i18n-placeholder="voice.asr_placeholder" placeholder="转写文本将显示在此处..."></textarea>
@@ -846,6 +846,7 @@
               <button type="button" class="btn-cta" id="btn-add-node" data-i18n="nodes.add">+ 添加算力节点</button>
             </div>
           </div>
+          <div id="nodes-error-banner" class="hidden" role="alert"></div>
           <div class="compute-nodes-grid" id="compute-nodes-grid"></div>
         </div>
 
@@ -1257,7 +1258,7 @@ print("GPU:", gpu)
                   </div>
 
                   <div class="composer-bar">
-                    <span class="node-foot" id="voice-save-status"></span>
+                    <span class="node-foot" id="voice-save-status" role="status"></span>
                     <button type="submit" class="btn-cta" id="btn-voice-save-style" data-i18n="voice.save_style">保存风格样本</button>
                   </div>
                 </form>
@@ -1502,7 +1503,7 @@ print("GPU:", gpu)
           </div>
         </details>
 
-        <div class="probe-banner hidden" id="node-probe-banner"></div>
+        <div class="probe-banner hidden" id="node-probe-banner" role="status"></div>
 
         <div class="composer-bar" style="margin-top:4px">
           <button type="button" class="btn-soft" id="btn-node-back" data-i18n="nodes.wizard.back">上一步</button>

@@ -36,7 +36,13 @@ pinned_models = ["incoai/Qwen4-35B-A3B-Splash"]
 - **Live Energy Mode (`gpu-share`)**: Switch between **100% Full**, **75% Balanced**, and **50% Quiet** via `mira gpu-share`, macOS `Mira.app` Settings, or Web Studio's Model Center—forwarded live to running Splash 1.8+ servers (`POST /v1/gpu-share`) and persisted atomically to `mira.toml`.
 - Model Center separates registration, in-place import, and confirmed file downloads. Check the source, revision and file selection in the download preview. Use pause or resume when the transfer supports it. File deletion requires a reviewed plan. Use `mira models test` for quick, scenario, or standard evaluation and `mira models compare` for models on the same node.
 - `mira gpu-share` displays the observed Splash share when available. If engines disagree, it reports a mixed state and the target. `mira gpu-share 75` applies and saves a 75% target. Check the result before treating the target as applied to every engine.
-- On Apple M5 Max (128 GB unified memory) with `Splash 1.9.1`: `Qwen4-35B-A3B-Splash` delivers **352.5 tok/s** median decode (`36 ms` TTFT); `Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` (+ `mmproj` + BF16 draft) delivers **152.4 tok/s** median decode (`134 ms` TTFT, `19.6 GB` resident, `24.5%` draft acceptance, `147.5 tok/s` 2-way concurrent, `7.7s` release→reload).
+- The [candidate measurements](https://github.com/Surfire/Mira/blob/main/README.en.md#measured-benchmarks) describe the eight-client run on warmed Splash 1.9.1 and Qwen4-35B-A3B-Splash.
+
+### Comparing throughput across restarts
+
+Check the effective share with `mira gpu-share`. Time model loading through the first response separately. Warm up the same model with a fixed set of requests, then alternate runs with matching prompts, output lengths, concurrency and cache reuse. Report p95 time to first nonempty text and total completion tokens divided by elapsed wall time.
+
+When results vary, compare counter deltas from the local Splash `/status` endpoint within each process. Look at `gpu_share.paused_ms`, `model_timing.decode.total_gpu_ms`, `scheduler.decode_batches`, `metrics.accepted_draft_tokens`, `metrics.drafted_tokens` and `cache.reused_tokens`. Counters reset at restart. Record unrelated requests, memory pressure and thermal state so that shared load and differences in draft acceptance are visible.
 
 ---
 
@@ -77,7 +83,14 @@ idle_unload = "10m"
   ```sh
   mira tts "Welcome to Mira local AI hub" --voice narrator --style natural --verify-asr -o ./hello.wav
   ```
-- On Apple M5 Max, `Qwen3-TTS` 1.7B 8-bit runs at **RTF ~0.41–0.52**. With `--verify-asr`, `Qwen3-ASR` verifies each candidate automatically, highlights character-level diffs, selects the best verified winner, and applies EBU R128 loudness normalization.
+- With `--verify-asr`, `Qwen3-ASR` verifies each candidate automatically, highlights character-level diffs, selects the best verified winner, and applies EBU R128 loudness normalization.
+
+### Batch and Streaming Transcription
+
+`mira asr <FILE> --language English --srt -o ./transcript.srt` runs batch transcription through local Qwen3-ASR. The CLI language hint defaults to `Chinese`. For streaming, use the Voice workbench or connect to `/v1/audio/transcriptions/stream` with Bearer authentication. Set the streaming backend with `[voice.asr].streaming_backend`, which defaults to `auto`. With a configured SenseVoice model, streaming can run on the CPU through Sherpa-ONNX. Batch requests continue to use Qwen3-ASR.
+
+Automatic endpointing splits continuous speech as it approaches 60 seconds and returns a `final` event for each segment. In manual mode, send `eos` before each segment reaches 60 seconds. Exceeding that limit returns `utterance_too_long`. Use batch transcription for long recordings.
+
 
 ---
 

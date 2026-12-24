@@ -308,6 +308,9 @@ async function retryResource(resource) {
     case "charts":
       await refreshOverviewCharts();
       break;
+    case "nodes":
+      await refreshNodes();
+      break;
     case "models":
       await Promise.all([refreshModels(), refreshCatalog(false)]);
       break;
@@ -606,8 +609,8 @@ onLocaleChange(() => {
     renderWorkflowsTable();
   }
   if (state.catalog.length) renderCustomStudioChips();
+  if (getLoadState("nodes").error || getLoadState("nodes").hasValue) renderComputeNodes();
   if (state.nodes.length) {
-    renderComputeNodes();
     syncStudioNodeSelects();
   } else {
     syncStudioCapabilities();

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::{Multipart, Path, Query, State};
+use axum::extract::{Extension, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -12,6 +12,7 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::colab::ColabViewFetchError;
@@ -143,6 +144,7 @@ pub(crate) async fn resolve_route_with_health(
     modality: RouteModality,
     req_node: Option<&str>,
     req_model: Option<&str>,
+    eval: Option<&crate::eval::EvalParams>,
 ) -> anyhow::Result<RouteDecision> {
     let cfg = state.cfg_snapshot();
     let mut reachability: HashMap<String, bool> = HashMap::new();
@@ -161,6 +163,24 @@ pub(crate) async fn resolve_route_with_health(
     for _ in 0..=max_probes {
         let decision =
             CapabilityRouter::resolve(&cfg, modality, req_node, req_model, &reachability)?;
+        // An evaluation measures one node. A fallback would misattribute results and
+        // could spend cloud credits without consent. Never probe or dispatch a substitute.
+        if let Some(params) = eval {
+            let actual = decision.target.node_id();
+            if decision.used_fallback
+                || !req_node.is_some_and(|node| node.eq_ignore_ascii_case(actual))
+            {
+                anyhow::bail!(
+                    "evaluation requires node '{}'; fallback to '{actual}' is disabled",
+                    req_node.unwrap_or_default()
+                );
+            }
+            if matches!(decision.target, RouteTarget::Colab(_)) && !params.allow_cloud_wake {
+                anyhow::bail!("Colab evaluation requires allow_cloud_wake: true");
+            }
+            return Ok(decision);
+        }
+
         if let RouteTarget::RemoteSsh(ref node_id) = decision.target
             && !reachability.contains_key(node_id)
             && node_affects_media_failover(&cfg, modality, req_node, req_model, node_id)
@@ -541,6 +561,7 @@ pub(crate) async fn resolve_ref_artifacts_into_images(
 async fn dispatch_image_job_with_warnings(
     state: &AppState,
     mut req: ImageGenRequest,
+    eval: Option<&crate::eval::EvalParams>,
 ) -> Result<(String, Vec<String>), (StatusCode, String)> {
     if req.prompt.trim().is_empty() {
         return Err((
@@ -560,6 +581,7 @@ async fn dispatch_image_job_with_warnings(
         RouteModality::Image,
         req.node.as_deref(),
         req.model.as_deref(),
+        eval,
     )
     .await
     .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
@@ -599,14 +621,16 @@ async fn dispatch_image_job_with_warnings(
 pub(crate) async fn dispatch_image_job(
     state: &AppState,
     req: ImageGenRequest,
+    eval: Option<&crate::eval::EvalParams>,
 ) -> Result<String, (StatusCode, String)> {
-    let (job_id, _) = dispatch_image_job_with_warnings(state, req).await?;
+    let (job_id, _) = dispatch_image_job_with_warnings(state, req, eval).await?;
     Ok(job_id)
 }
 
 pub(crate) async fn dispatch_video_job(
     state: &AppState,
     mut req: VideoGenRequest,
+    eval: Option<&crate::eval::EvalParams>,
 ) -> Result<String, (StatusCode, String)> {
     resolve_ref_artifacts_into_images(
         &state.outputs_dir,
@@ -620,6 +644,7 @@ pub(crate) async fn dispatch_video_job(
         RouteModality::Video,
         req.node.as_deref(),
         req.model.as_deref(),
+        eval,
     )
     .await
     .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
@@ -660,6 +685,7 @@ pub(crate) async fn dispatch_workflow_job(
         RouteModality::Workflow,
         req.node.as_deref(),
         req.model.as_deref(),
+        None,
     )
     .await?;
     match decision.target {
@@ -853,7 +879,7 @@ pub(crate) async fn v1_images_generations(
     }
     let sync_wait = q.wait.unwrap_or(false) || req.sync.unwrap_or(false);
 
-    let job_id = match dispatch_image_job(&state, req).await {
+    let job_id = match dispatch_image_job(&state, req, None).await {
         Ok(id) => id,
         Err((status, msg)) => return json_error(&headers, status, msg),
     };
@@ -928,7 +954,7 @@ pub(crate) async fn v1_videos_generations(
     headers: HeaderMap,
     Json(req): Json<VideoGenRequest>,
 ) -> Response {
-    match dispatch_video_job(&state, req).await {
+    match dispatch_video_job(&state, req, None).await {
         Ok(job_id) => json_with_cors(
             &headers,
             StatusCode::ACCEPTED,
@@ -1082,7 +1108,12 @@ pub(crate) async fn api_upsert_voice_style(
     let mut filename = "clip.wav".to_string();
     let mut opts = StyleUploadOptions::default();
 
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => return json_error(&headers, err.status(), err.body_text()),
+        };
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "file" => {
@@ -1093,9 +1124,7 @@ pub(crate) async fn api_upsert_voice_style(
                 }
                 match field.bytes().await {
                     Ok(b) => audio_bytes = Some(b.to_vec()),
-                    Err(err) => {
-                        return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
-                    }
+                    Err(err) => return json_error(&headers, err.status(), err.body_text()),
                 }
             }
             "style_id" => {
@@ -1370,7 +1399,12 @@ async fn handle_transcription_multipart(
     let mut language = "Chinese".to_string();
     let mut response_format = "json".to_string();
 
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => return json_error(&headers, err.status(), err.body_text()),
+        };
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "file" => {
@@ -1379,9 +1413,7 @@ async fn handle_transcription_multipart(
                 }
                 match field.bytes().await {
                     Ok(b) => audio_bytes = Some(b.to_vec()),
-                    Err(err) => {
-                        return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
-                    }
+                    Err(err) => return json_error(&headers, err.status(), err.body_text()),
                 }
             }
             "language" => {
@@ -2284,6 +2316,7 @@ enum JobSseState {
 
 pub(crate) async fn api_job_events(
     State(state): State<Arc<AppState>>,
+    Extension(stop): Extension<CancellationToken>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
@@ -2394,7 +2427,7 @@ pub(crate) async fn api_job_events(
                     }
                 },
             );
-            return Sse::new(stream)
+            return Sse::new(stream.take_until(stop.cancelled_owned()))
                 .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
                 .into_response();
         }
@@ -2508,7 +2541,7 @@ pub(crate) async fn api_generate_image(
     headers: HeaderMap,
     Json(req): Json<ImageGenRequest>,
 ) -> Response {
-    match dispatch_image_job_with_warnings(&state, req).await {
+    match dispatch_image_job_with_warnings(&state, req, None).await {
         Ok((job_id, warnings)) => {
             let mut body = serde_json::json!({
                 "job_id": job_id,
@@ -2529,7 +2562,7 @@ pub(crate) async fn api_generate_video(
     headers: HeaderMap,
     Json(req): Json<VideoGenRequest>,
 ) -> Response {
-    match dispatch_video_job(&state, req).await {
+    match dispatch_video_job(&state, req, None).await {
         Ok(job_id) => json_with_cors(
             &headers,
             StatusCode::ACCEPTED,

@@ -412,13 +412,13 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "mira_image",
-            "description": "Generate or edit an image (defaults to local WSL CUDA wsl/minimax-h3-image, 6 steps). Supports character profiles (unique face anchor + hard constraints), explicit pose_reference_path isolation (<Picture 2>), and multi-reference editing.",
+            "description": "Generate or edit an image using the configured compute routing. Supports character profiles (unique face anchor + hard constraints), explicit pose_reference_path isolation (<Picture 2>), and multi-reference editing.",
             "inputSchema": {
                 "type": "object",
                 "required": ["prompt"],
                 "properties": {
                     "prompt": { "type": "string" },
-                    "node": { "type": "string", "description": "Target node (default: wsl_cuda; pass colab only if explicitly requested)" },
+                    "node": { "type": "string", "description": "Target node (omit to use configured routing; explicitly request Colab to wake it)" },
                     "model": { "type": "string" },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
@@ -471,7 +471,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "mira_video",
-            "description": "Generate a video with native stereo audio (defaults to local WSL CUDA wsl/minimax-h3-video). Supports I2V, Ref2V, character profiles, and --from-last-frame continuation.",
+            "description": "Generate a video using the configured compute routing, with native audio on supported models. Supports I2V, Ref2V, character profiles, and --from-last-frame continuation.",
             "inputSchema": {
                 "type": "object",
                 "required": ["prompt"],
