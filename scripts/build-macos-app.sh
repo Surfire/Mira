@@ -133,6 +133,12 @@ fi
 
 ditto "$WIDGET_APPEX" "$APP_DIR/Contents/PlugIns/MiraWidgets.appex"
 
+if [[ -n "${MIRA_BUILD_APP_DIR:-}" ]]; then
+  # Remove Mach-O debug maps only from the staged copies, before signing.
+  xcrun strip -S -no_code_signature_warning "$APP_DIR/Contents/MacOS/Mira" \
+    "$APP_DIR/Contents/PlugIns/MiraWidgets.appex/Contents/MacOS/MiraWidgets"
+fi
+
 if [[ ! -f "$BRAND_DIR/Mira.icns" ]]; then
   echo "error: missing app icon at $BRAND_DIR/Mira.icns" >&2
   exit 1

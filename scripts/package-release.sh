@@ -27,12 +27,56 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/mira-release.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 echo "==> Building Rust release binary (mira)..."
-cargo build --release --locked
-daemon_bin="$(pwd -P)/target/release/mira"
+root=$(pwd -P)
+cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
+# Dependency panic locations also embed source paths. Keep each map a single
+# rustc argument even when the checkout or Cargo cache contains spaces.
+/usr/bin/python3 - "$HOME" "$cargo_home" "$root" <<'PY'
+import json, os, sys
+
+maps = [
+    f"--remap-path-prefix={path}={dest}"
+    for source, dest in zip(sys.argv[1:], ("home", "cargo", "."))
+    for path in sorted({os.path.abspath(source), os.path.realpath(source)})
+]
+args = ["cargo", "build", "--release", "--locked"]
+env = os.environ
+if "CARGO_ENCODED_RUSTFLAGS" in env or "RUSTFLAGS" in env:
+    sep = "\x1f"
+    flags = env.get("CARGO_ENCODED_RUSTFLAGS", sep.join(env.get("RUSTFLAGS", "").split()))
+    env["CARGO_ENCODED_RUSTFLAGS"] = sep.join(([flags] if flags else []) + maps)
+else:
+    args += ["--config", "build.rustflags=" + json.dumps(maps, ensure_ascii=False)]
+os.execvp("cargo", args)
+PY
+daemon_bin="$root/target/release/mira"
 [ -x "$daemon_bin" ] || { echo "error: missing Rust binary at $daemon_bin" >&2; exit 1; }
 
 app="$work/Mira.app"
 MIRA_EMBED_DAEMON=1 MIRA_BUILD_APP_DIR="$app" bash scripts/build-macos-app.sh
+
+cli_stage="$work/mira-cli"
+mkdir -p "$cli_stage/skills/mira" "$cli_stage/workers"
+cp "$daemon_bin" "$cli_stage/mira"
+chmod +x "$cli_stage/mira"
+cp workers/*.py "$cli_stage/workers/"
+chmod +x "$cli_stage"/workers/*.py
+cp skills/mira/SKILL.md "$cli_stage/skills/mira/SKILL.md"
+cp README.md LICENSE "$cli_stage/"
+
+# Check both distribution inputs before anything can be submitted for notarization.
+/usr/bin/python3 - "$work" "$HOME" "$cargo_home" "$root" <<'PY'
+import os, sys
+from pathlib import Path
+
+stage = Path(sys.argv[1])
+prefixes = {os.fsencode(p) for s in sys.argv[1:] for p in (os.path.abspath(s), os.path.realpath(s))}
+for path in stage.rglob("*"):
+    if path.is_file():
+        data = path.read_bytes()
+        if any(prefix in data for prefix in prefixes):
+            raise SystemExit(f"error: private build path in {path.relative_to(stage)}")
+PY
 
 # Notarize public Developer ID app bundle before creating DMG and computing published digests.
 if [ "$ALLOW_UNSIGNED" != "1" ] && [ -n "${MIRA_NOTARY_PROFILE:-}" ]; then
@@ -61,10 +105,6 @@ if [ "$ALLOW_UNSIGNED" != "1" ] && [ -n "${MIRA_SIGN_IDENTITY:-}" ]; then
 fi
 
 # Package standalone CLI/daemon tarball (for headless / SSH / CLI-only users).
-cli_stage="$work/mira-cli"
-mkdir -p "$cli_stage/skills/mira" "$cli_stage/workers"
-cp "$daemon_bin" "$cli_stage/mira"
-chmod +x "$cli_stage/mira"
 if [ "$ALLOW_UNSIGNED" != "1" ] && [ -n "${MIRA_SIGN_IDENTITY:-}" ]; then
     if [ -n "${MIRA_SIGN_KEYCHAIN:-}" ]; then
         /usr/bin/codesign --force --sign "$MIRA_SIGN_IDENTITY" --options runtime --timestamp --keychain "$MIRA_SIGN_KEYCHAIN" "$cli_stage/mira"
@@ -74,11 +114,8 @@ if [ "$ALLOW_UNSIGNED" != "1" ] && [ -n "${MIRA_SIGN_IDENTITY:-}" ]; then
 else
     /usr/bin/codesign --force --sign - "$cli_stage/mira"
 fi
-cp workers/*.py "$cli_stage/workers/"
-chmod +x "$cli_stage"/workers/*.py
-cp skills/mira/SKILL.md "$cli_stage/skills/mira/SKILL.md"
-cp README.md LICENSE "$cli_stage/"
-COPYFILE_DISABLE=1 tar -czf "$work/mira-cli-macos-arm64.tar.gz" -C "$cli_stage" .
+COPYFILE_DISABLE=1 /usr/bin/tar -czf "$work/mira-cli-macos-arm64.tar.gz" \
+    --uid 0 --gid 0 --numeric-owner -C "$cli_stage" .
 
 # Build deterministic ZIP of Mira.app and generate mira-update.json.
 /usr/bin/python3 - "$work" "$notes" <<'PY'
