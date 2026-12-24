@@ -172,7 +172,7 @@ fn normalize_modality(raw: &str) -> &'static str {
 
 fn is_colab_target(state: &AppState, node: Option<&str>, model_id: &str) -> bool {
     if let Some(n) = node.map(str::trim).filter(|s| !s.is_empty()) {
-        if n.eq_ignore_ascii_case("colab") || n.eq_ignore_ascii_case("colab_gate") {
+        if canonical_node_kind(n) == Some(KIND_COLAB_GATE) {
             return true;
         }
         // An explicit node wins over a same-named model advertised by Colab.
@@ -258,6 +258,15 @@ async fn resolve_eval_target(
     let (node, canonical_model_id, mut modality, mut supports_vision, supports_video, endpoint) =
         if colab_target {
             let n = requested_node.unwrap_or_else(|| "colab".to_string());
+            let n = cfg
+                .nodes
+                .keys()
+                .find(|id| id.eq_ignore_ascii_case(&n))
+                .cloned()
+                .or_else(|| crate::nodes::colab_gate_node_by_id(&cfg, &n).map(|(id, _)| id))
+                .ok_or_else(|| {
+                    MiraError::bad_request(format!("Colab node '{n}' is unavailable"))
+                })?;
             let inferred = req
                 .modality
                 .as_deref()
@@ -269,7 +278,13 @@ async fn resolve_eval_target(
             let ep = match inferred {
                 "image" => EvalEndpoint::ImageGen,
                 "video" => EvalEndpoint::VideoGen,
-                _ => EvalEndpoint::ColabVlm,
+                "llm" | "vlm" if state.colab.is_primary_active_node(&n) => EvalEndpoint::ColabVlm,
+                _ => {
+                    return Err(MiraError::bad_request(format!(
+                        "Colab node '{n}' does not support {inferred} evaluation. VLM requires the primary gate."
+                    ))
+                    .with_code("unsupported_eval_modality"));
+                }
             };
             (
                 n,
@@ -358,6 +373,21 @@ async fn resolve_eval_target(
                         MAC_LOCAL_ID.to_string()
                     }
                 });
+            // Resolve aliases once so a later routing change cannot redirect a queued evaluation.
+            let resolved_node = match resolved_node.to_ascii_lowercase().as_str() {
+                "mac" | "mac_mlx" | "local_mac" => MAC_LOCAL_ID.to_string(),
+                "wsl" | "wsl_cuda" | "remote_ssh"
+                    if !cfg
+                        .nodes
+                        .keys()
+                        .any(|id| id.eq_ignore_ascii_case(&resolved_node)) =>
+                {
+                    crate::nodes::active_remote_ssh_node(&cfg)
+                        .map(|(id, _)| id)
+                        .unwrap_or(resolved_node)
+                }
+                _ => resolved_node,
+            };
             let ep = match inferred_mod {
                 "asr" => EvalEndpoint::VoiceAsr,
                 "tts" => EvalEndpoint::VoiceTts,
@@ -456,12 +486,15 @@ async fn resolve_eval_target(
         .map_err(invalid_scenarios)?,
     };
 
-    // VoiceManager transcribes locally, without selecting a requested ASR model.
-    if matches!(endpoint, EvalEndpoint::VoiceAsr) && !node.eq_ignore_ascii_case(MAC_LOCAL_ID) {
-        return Err(
-            MiraError::bad_request("ASR connectivity checks run only on mac_local")
-                .with_code("unsupported_eval_modality"),
-        );
+    if matches!(
+        endpoint,
+        EvalEndpoint::VoiceAsr | EvalEndpoint::VoiceTts | EvalEndpoint::MusicGen
+    ) && !node.eq_ignore_ascii_case(MAC_LOCAL_ID)
+    {
+        return Err(MiraError::bad_request(format!(
+            "{modality} evaluations run only on mac_local"
+        ))
+        .with_code("unsupported_eval_modality"));
     }
     if cases.iter().any(|case| match endpoint {
         EvalEndpoint::SplashLocal(_)
@@ -1322,7 +1355,7 @@ async fn execute_media_case(
                 response_format: None,
                 sync: None,
             };
-            match dispatch_image_job(state, req).await {
+            match dispatch_image_job(state, req, Some(&target.params)).await {
                 Ok(sub_job_id) => {
                     match wait_for_subjob(state, &sub_job_id, cancel_rx, Duration::from_secs(300))
                         .await
@@ -1412,7 +1445,7 @@ async fn execute_media_case(
                 input_audio_base64: None,
                 encoder: None,
             };
-            match dispatch_video_job(state, req).await {
+            match dispatch_video_job(state, req, Some(&target.params)).await {
                 Ok(sub_job_id) => {
                     match wait_for_subjob(state, &sub_job_id, cancel_rx, Duration::from_secs(600))
                         .await
@@ -1685,17 +1718,11 @@ async fn run_eval_target_lifecycle(
             EvalEndpoint::ColabVlm => {
                 run.backend_version = Some("colab-vlm".to_string());
                 let load_start = Instant::now();
-                match state.colab.acquire_vlm_lease().await {
-                    Ok((node_id, lease)) => {
+                match state.colab.acquire_vlm_lease_for(&target.node).await {
+                    Ok((base, lease)) => {
                         run.cold_load_ms = Some(load_start.elapsed().as_millis() as u64);
                         _colab_lease = Some(lease);
-                        let cfg = state.cfg_snapshot();
-                        let base = cfg
-                            .nodes
-                            .get(&node_id)
-                            .and_then(|n| n.base_url.as_deref())
-                            .unwrap_or("http://127.0.0.1:18788");
-                        chat_url = Some(chat_completions_url(base));
+                        chat_url = Some(chat_completions_url(&base));
                     }
                     Err(err) => {
                         fatal_error = Some(format!("failed to acquire Colab VLM lease: {err}"));
@@ -2357,6 +2384,134 @@ mod tests {
         malformed["scenarios"] = serde_json::json!(["reading", 123]);
         assert!(serde_json::from_value::<super::EvalRunRequest>(malformed.clone()).is_err());
         assert!(serde_json::from_value::<super::EvalCompareRequest>(malformed).is_err());
+    }
+
+    #[tokio::test]
+    async fn eval_cannot_change_execution_nodes() {
+        use crate::gateway::api_media::resolve_route_with_health;
+        use crate::router::{RouteModality, RouteTarget};
+
+        let dir = std::env::temp_dir().join(format!("mira-eval-routing-{}", Uuid::new_v4()));
+        let mut cfg = MiraConfig::default();
+        cfg.storage.outputs_dir = dir.join("outputs").display().to_string();
+        cfg.llm.models_root = dir.join("models").display().to_string();
+        cfg.llm.hf_cache = dir.join("hf").display().to_string();
+        for id in ["colab", "secondary"] {
+            cfg.nodes.insert(
+                id.into(),
+                NodeConfig {
+                    enabled: true,
+                    kind: KIND_COLAB_GATE.into(),
+                    base_url: Some("invalid://offline".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        cfg.nodes.insert(
+            "gpu".into(),
+            NodeConfig {
+                enabled: true,
+                kind: crate::nodes::KIND_REMOTE_SSH.into(),
+                ssh_host: Some("offline".into()),
+                fallback_node: Some("colab".into()),
+                ..Default::default()
+            },
+        );
+        let state = make_test_state(&dir, cfg, dir.join("mira.toml"), None);
+        state.telemetry.record_wsl_reachability("gpu", false);
+        for (requested, modality, kind, consent) in [
+            ("gpu", "image", RouteModality::Image, false),
+            ("wsl", "video", RouteModality::Video, true),
+        ] {
+            let req = super::EvalRunRequest {
+                node: Some(requested.into()),
+                model_id: format!("test-{modality}"),
+                modality: Some(modality.into()),
+                allow_cloud_wake: Some(consent),
+                ..Default::default()
+            };
+            let target = super::resolve_eval_target(&state, &req).await.unwrap();
+            assert_eq!(target.node, "gpu");
+            let normal = resolve_route_with_health(&state, kind, Some("gpu"), None, None)
+                .await
+                .unwrap();
+            assert_eq!(normal.target, RouteTarget::Colab("colab".into()));
+            assert!(normal.used_fallback);
+
+            let (_tx, mut rx) = tokio::sync::watch::channel(false);
+            let result =
+                super::execute_media_case(&state, &target, &target.cases[0], &mut rx).await;
+            assert!(!result.passed);
+            assert!(result.error.unwrap().contains("fallback"));
+            assert!(state.jobs.list().is_empty());
+        }
+        for (node, modality) in [("gpu", "tts"), ("gpu", "music"), ("secondary", "vlm")] {
+            let req = super::EvalRunRequest {
+                node: Some(node.into()),
+                model_id: format!("test-{modality}"),
+                modality: Some(modality.into()),
+                allow_cloud_wake: Some(true),
+                ..Default::default()
+            };
+            let err = super::resolve_eval_target(&state, &req).await.unwrap_err();
+            assert_eq!(err.code, "unsupported_eval_modality");
+        }
+        state.telemetry.record_wsl_reachability("gpu", true);
+        let params = crate::eval::EvalParams::default();
+        let selected = resolve_route_with_health(
+            &state,
+            RouteModality::Image,
+            Some("gpu"),
+            None,
+            Some(&params),
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected.target, RouteTarget::RemoteSsh("gpu".into()));
+        assert!(
+            resolve_route_with_health(
+                &state,
+                RouteModality::Image,
+                Some("secondary"),
+                None,
+                Some(&params)
+            )
+            .await
+            .is_err()
+        );
+        let primary = super::resolve_eval_target(
+            &state,
+            &super::EvalRunRequest {
+                node: Some("colab-gate".into()),
+                model_id: "test-vlm".into(),
+                allow_cloud_wake: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(primary.node, "colab");
+        let lease = state.colab.gpu_lease_for(&primary.node).write_owned().await;
+        let pending = state.colab.acquire_vlm_lease_for(&primary.node);
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        state.config.write().unwrap().nodes.remove("colab");
+        drop(lease);
+        assert!(
+            pending
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("primary gate")
+        );
+        let changed = state
+            .colab
+            .wake_inner_for(Some("colab"), Default::default(), false)
+            .await
+            .unwrap_err();
+        assert!(changed.to_string().contains("changed before wake"));
+        assert!(state.jobs.list().is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[derive(Clone)]
