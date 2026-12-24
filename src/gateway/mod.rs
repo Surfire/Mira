@@ -138,13 +138,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/nodes/{id}/probe", post(api_nodes::api_probe_saved_node))
         .route("/models", get(api_models::api_list_models))
+        .route("/models/default", post(api_models::api_set_default_model))
         .route("/models/{*id_action}", post(api_models::api_model_action))
         .route(
             "/llm/gpu-share",
             get(api_models::api_get_gpu_share).post(api_models::api_set_gpu_share),
         )
-        .route("/catalog", get(api_catalog::api_catalog))
+        .route(
+            "/catalog",
+            get(api_catalog::api_catalog).post(api_catalog::api_catalog_add),
+        )
         .route("/catalog/add", post(api_catalog::api_catalog_add))
+        .route("/catalog/import", post(api_catalog::api_catalog_import))
+        .route(
+            "/catalog/delete-plan",
+            post(api_catalog::api_catalog_delete_plan),
+        )
+        .route(
+            "/catalog/delete-execute",
+            post(api_catalog::api_catalog_delete_execute),
+        )
         .route(
             "/catalog/item",
             delete(api_catalog::api_catalog_delete_item),
