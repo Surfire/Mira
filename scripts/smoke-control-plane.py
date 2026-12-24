@@ -3,7 +3,7 @@
 
 Verifies control-plane endpoints without requiring GPUs, real user assets, or touching port 8003:
   - /health
-  - /api/version (Bearer auth + git_commit + web_hash + build_time)
+  - /api/version (Bearer auth + git_commit + git_dirty + web_hash + build_time)
   - /api/overview (windows, telemetry, voice-token separation)
   - /api/overview/charts
   - /api/nodes (media_capabilities)
@@ -349,14 +349,18 @@ def run_checks(base_url: str, token: str, seeded: dict[str, str] | None) -> list
     assert code == 200 and health.get("status") == "ok", f"/health failed: {code} {health}"
     passed.append("health")
 
-    # 2. /api/version (auth + git_commit + web_hash)
+    # 2. /api/version (auth + build fingerprint)
     code, _ = req_json(base_url, "GET", "/api/version", token=None)
     assert code == 401, f"/api/version without token expected 401, got {code}"
     code, ver = req_json(base_url, "GET", "/api/version", token=token)
     assert code == 200, f"/api/version failed: {code} {ver}"
     for key in ("name", "version", "slogan_zh", "slogan_en", "repo", "license", "git_commit", "web_hash", "build_time"):
         assert isinstance(ver.get(key), str) and ver[key], f"/api/version missing/empty '{key}': {ver}"
-    passed.append(f"version({ver['version']}@{ver['git_commit']})")
+    assert "git_dirty" in ver and (ver["git_dirty"] is None or isinstance(ver["git_dirty"], bool)), (
+        f"/api/version expected a boolean or null git_dirty: {ver}"
+    )
+    source_state = {True: "dirty", False: "clean", None: "unknown"}[ver["git_dirty"]]
+    passed.append(f"version({ver['version']}@{ver['git_commit']},{source_state})")
 
     # 3. /api/overview (windows & voice-token separation)
     code, ov = req_json(base_url, "GET", "/api/overview", token=token)
