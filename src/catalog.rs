@@ -219,14 +219,6 @@ pub struct CatalogAddRequest {
     pub model_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct CatalogDeleteRequest {
-    pub node: String,
-    pub id: String,
-    #[serde(default)]
-    pub delete_files: bool,
-}
-
 fn default_mac_local_node() -> String {
     "mac_local".to_string()
 }
@@ -814,10 +806,6 @@ impl CatalogStore {
         }
         Ok(removed)
     }
-
-    pub fn delete_mac_mlx_files(&self, id: &str) -> Result<bool> {
-        delete_mac_mlx_cached_model(&self.mac_mlx_cache_dir, id)
-    }
 }
 
 pub fn infer_modality_from_name(name: &str) -> &'static str {
@@ -1020,68 +1008,6 @@ pub fn scan_mac_mlx_cache(cache_root: &Path) -> Vec<CatalogModel> {
 
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
-}
-
-/// Strictly delete ONLY a validated model directory anchored inside `cache_root` (`~/.cache/mira/mac-mlx`).
-/// Uses canonicalized path checks so symlink or `..` traversal outside the cache root is impossible.
-pub fn delete_mac_mlx_cached_model(cache_root: &Path, id: &str) -> Result<bool> {
-    let clean = validate_catalog_item_id(id)?;
-    if !cache_root.is_dir() {
-        return Ok(false);
-    }
-    let canonical_root = fs::canonicalize(cache_root)
-        .with_context(|| format!("failed to canonicalize {}", cache_root.display()))?;
-    let ms_models = cache_root.join("modelscope").join("models");
-    let hf_hub = cache_root.join("hf").join("hub");
-    let canonical_ms = fs::canonicalize(&ms_models).ok();
-    let canonical_hf = fs::canonicalize(&hf_hub).ok();
-
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if clean.starts_with("models--") {
-        candidates.push(hf_hub.join(&clean));
-    } else if let Some(repo) = normalize_cache_key_to_repo(&clean) {
-        let parts: Vec<&str> = repo.split('/').collect();
-        if parts.len() == 2
-            && !parts[0].is_empty()
-            && !parts[1].is_empty()
-            && !parts[0].contains("..")
-            && !parts[1].contains("..")
-        {
-            candidates.push(ms_models.join(parts[0]).join(parts[1]));
-            candidates.push(ms_models.join(format!("{}--{}", parts[0], parts[1])));
-            candidates.push(hf_hub.join(format!("models--{}--{}", parts[0], parts[1])));
-        }
-    }
-
-    let mut deleted = false;
-    for cand in candidates {
-        if !cand.exists() {
-            continue;
-        }
-        // Reject symlinks pointing outside the cache root by canonicalizing first.
-        let resolved = fs::canonicalize(&cand)
-            .with_context(|| format!("failed to resolve candidate {}", cand.display()))?;
-        if !resolved.starts_with(&canonical_root) || resolved == canonical_root {
-            return Err(anyhow!(
-                "refusing to delete path outside Mac MLX cache root"
-            ));
-        }
-        if canonical_ms.as_deref() == Some(resolved.as_path())
-            || canonical_hf.as_deref() == Some(resolved.as_path())
-        {
-            return Err(anyhow!("refusing to delete top-level cache container"));
-        }
-        // Remove the symlink itself if cand is a symlink, otherwise remove directory recursively.
-        let meta = fs::symlink_metadata(&cand)?;
-        if meta.file_type().is_symlink() {
-            fs::remove_file(&cand)?;
-        } else {
-            fs::remove_dir_all(&resolved)?;
-        }
-        deleted = true;
-    }
-
-    Ok(deleted)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1691,22 +1617,30 @@ pub fn disk_usage_for_path(path: &Path) -> Option<(f64, f64)> {
 }
 
 fn find_mac_mlx_cache_target(cache_root: &Path, id: &str) -> Option<PathBuf> {
-    let clean = validate_catalog_item_id(id).ok()?;
-    let ms_models = cache_root.join("modelscope").join("models");
-    let hf_hub = cache_root.join("hf").join("hub");
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if clean.starts_with("models--") {
-        candidates.push(hf_hub.join(&clean));
-    } else if let Some(repo) = normalize_cache_key_to_repo(&clean) {
-        let parts: Vec<&str> = repo.split('/').collect();
-        if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
-            candidates.push(ms_models.join(parts[0]).join(parts[1]));
-            candidates.push(hf_hub.join(format!("models--{}--{}", parts[0], parts[1])));
-        }
+    let repo = normalize_cache_key_to_repo(id)?;
+    validate_repo_or_url(&repo).ok()?;
+    let ms_models = cache_root.join("modelscope/models");
+    let hf_hub = cache_root.join("hf/hub");
+    let flat = repo.replace('/', "--");
+    if id.starts_with("models--") {
+        let path = hf_hub.join(id);
+        return fs::symlink_metadata(&path).ok().map(|_| path);
     }
-    candidates
-        .into_iter()
-        .find(|c| c.exists() || fs::symlink_metadata(c).is_ok())
+    [
+        ms_models.join(&repo),
+        ms_models.join(&flat),
+        hf_hub.join(format!("models--{flat}")),
+    ]
+    .into_iter()
+    .find(|c| fs::symlink_metadata(c).is_ok())
+}
+
+fn delete_job_matches(job_model: &str, id: &str) -> bool {
+    let repo = |model: &str| {
+        let clean = canonical_custom_id(model);
+        normalize_cache_key_to_repo(&clean).unwrap_or(clean)
+    };
+    job_model == id || repo(job_model) == repo(id)
 }
 
 fn build_mac_delete_context(
@@ -1714,6 +1648,7 @@ fn build_mac_delete_context(
     arbiter: &Arbiter,
     jobs: &JobRegistry,
     cfg: &MiraConfig,
+    id: &str,
     extra_managed_path: Option<&str>,
     loaded_models: HashSet<String>,
 ) -> crate::model_assets::MacDeleteContext {
@@ -1731,8 +1666,10 @@ fn build_mac_delete_context(
     let active_job_models: HashSet<String> = jobs
         .list_summaries()
         .into_iter()
-        .filter(|j| is_active_status(&j.status) && j.node == "mac_local")
-        .map(|j| j.model)
+        .filter(|j| {
+            is_active_status(&j.status) && j.node == "mac_local" && delete_job_matches(&j.model, id)
+        })
+        .map(|_| id.to_string())
         .collect();
     crate::model_assets::MacDeleteContext {
         authorized_roots: arbiter.authorized_roots(&extra_roots),
@@ -2706,10 +2643,7 @@ pub async fn build_catalog_delete_plan(
 
     // Check active jobs referencing this model on this node
     for job in jobs.list_summaries() {
-        if is_active_status(&job.status)
-            && job.node == node
-            && (job.model == id
-                || normalize_cache_key_to_repo(&job.model).as_deref() == Some(id.as_str()))
+        if is_active_status(&job.status) && job.node == node && delete_job_matches(&job.model, &id)
         {
             block_reasons.push(format!(
                 "Active job '{}' is currently using this model",
@@ -2718,7 +2652,9 @@ pub async fn build_catalog_delete_plan(
         }
     }
 
-    let custom_entries = store.list_custom().unwrap_or_default();
+    let custom_entries = store
+        .list_custom()
+        .map_err(|e| CatalogDeleteError::IoOrRemote(format!("failed to read models.json: {e}")))?;
     let custom_match = custom_entries.iter().find(|e| {
         e.node == node
             && (e.id == id
@@ -2812,7 +2748,7 @@ pub async fn build_catalog_delete_plan(
     }
 
     if node == "mac_local" {
-        let splash_snaps = arbiter.model_snapshots_async(false).await;
+        let splash_snaps = arbiter.model_snapshots_async(req.delete_files).await;
         let (specs_map, _) = arbiter.current_specs();
         let loaded_models: HashSet<String> = splash_snaps
             .iter()
@@ -2825,8 +2761,15 @@ pub async fn build_catalog_delete_plan(
             let extra_target: Option<PathBuf> = extra_managed
                 .map(PathBuf::from)
                 .or_else(|| find_mac_mlx_cache_target(store.mac_mlx_cache_dir(), &id));
-            let ctx =
-                build_mac_delete_context(store, arbiter, jobs, cfg, extra_managed, loaded_models);
+            let ctx = build_mac_delete_context(
+                store,
+                arbiter,
+                jobs,
+                cfg,
+                &id,
+                extra_managed,
+                loaded_models,
+            );
             let id_clone = id.clone();
             let permanent = req.permanent;
             let plan = tokio::task::spawn_blocking(move || {
@@ -3006,14 +2949,16 @@ pub async fn execute_catalog_delete_plan(
 
     // Single source of truth for mac_local physical deletion: delegate directly to `model_assets::execute_mac_delete_plan`.
     if norm_node == "mac_local" && req.delete_files {
-        let splash_snaps = arbiter.model_snapshots_async(false).await;
+        let splash_snaps = arbiter.model_snapshots_async(req.delete_files).await;
         let (specs_map, _) = arbiter.current_specs();
         let loaded_models: HashSet<String> = splash_snaps
             .iter()
             .filter(|s| s.state == ResidencyState::Loaded)
             .map(|s| s.model_id.clone())
             .collect();
-        let custom_entries = store.list_custom().unwrap_or_default();
+        let custom_entries = store.list_custom().map_err(|e| {
+            CatalogDeleteError::IoOrRemote(format!("failed to read models.json: {e}"))
+        })?;
         let custom_match = custom_entries.iter().find(|e| {
             e.node == "mac_local"
                 && (e.id == clean_id
@@ -3024,7 +2969,15 @@ pub async fn execute_catalog_delete_plan(
         let extra_target: Option<PathBuf> = extra_managed
             .map(PathBuf::from)
             .or_else(|| find_mac_mlx_cache_target(store.mac_mlx_cache_dir(), &clean_id));
-        let ctx = build_mac_delete_context(store, arbiter, jobs, cfg, extra_managed, loaded_models);
+        let ctx = build_mac_delete_context(
+            store,
+            arbiter,
+            jobs,
+            cfg,
+            &clean_id,
+            extra_managed,
+            loaded_models,
+        );
         let expected_token = req.plan_token.trim().to_string();
         let id_for_exec = clean_id.clone();
         let permanent = req.permanent;
@@ -3280,25 +3233,61 @@ mod tests {
         assert_eq!(scanned[0].id, "mlx-community/Test-Model");
         assert!(scanned[0].deletable);
 
-        // Traversal attempt must fail and preserve outside files
-        assert!(delete_mac_mlx_cached_model(&cache_root, "../../outside-secret").is_err());
-        assert!(outside_dir.join("keep.txt").is_file());
+        let id = "mlx-community/Test-Model";
+        let target = find_mac_mlx_cache_target(&cache_root, id).unwrap();
+        assert_eq!(target, ms_repo);
+        assert!(find_mac_mlx_cache_target(&cache_root, "../../outside-secret").is_none());
+        assert!(find_mac_mlx_cache_target(&cache_root, "mlx-community/.").is_none());
 
-        // Symlink escape inside cache dir must be refused
+        let ctx = crate::model_assets::MacDeleteContext {
+            authorized_roots: vec![cache_root.clone()],
+            data_dir: dir.clone(),
+            ..Default::default()
+        };
+        let specs = Default::default();
+        let plan =
+            crate::model_assets::build_mac_delete_plan(id, &specs, Some(&target), &ctx, false);
+        let outcome = crate::model_assets::execute_mac_delete_plan(
+            &plan.plan_token,
+            id,
+            &specs,
+            Some(&target),
+            &ctx,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(outcome.reclaimed_bytes, 4096);
+        assert!(!ms_repo.exists());
+        // A separate mirror must not be recursively removed without being previewed.
+        assert_eq!(find_mac_mlx_cache_target(&cache_root, id), Some(ms_mirror));
+
         #[cfg(unix)]
         {
             let link_parent = cache_root.join("modelscope/models/evil");
             fs::create_dir_all(&link_parent).unwrap();
-            std::os::unix::fs::symlink(&outside_dir, link_parent.join("escape")).unwrap();
-            assert!(delete_mac_mlx_cached_model(&cache_root, "evil/escape").is_err());
+            let link = link_parent.join("escape");
+            std::os::unix::fs::symlink(&outside_dir, &link).unwrap();
+            let plan = crate::model_assets::build_mac_delete_plan(
+                "evil/escape",
+                &specs,
+                Some(&link),
+                &ctx,
+                true,
+            );
+            crate::model_assets::execute_mac_delete_plan(
+                &plan.plan_token,
+                "evil/escape",
+                &specs,
+                Some(&link),
+                &ctx,
+                true,
+                true,
+            )
+            .unwrap();
+            assert!(!link.is_symlink());
             assert!(outside_dir.join("keep.txt").is_file());
         }
-
-        // Legitimate delete removes both owner/repo and owner--repo cleanly
-        assert!(delete_mac_mlx_cached_model(&cache_root, "mlx-community/Test-Model").unwrap());
-        assert!(!ms_repo.exists());
-        assert!(!ms_mirror.exists());
-        assert!(outside_dir.join("keep.txt").is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

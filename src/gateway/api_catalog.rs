@@ -9,8 +9,8 @@ use serde::Deserialize;
 
 use crate::catalog::{
     self, CatalogAddRequest, CatalogDeleteError, CatalogDeleteExecuteRequest,
-    CatalogDeletePlanRequest, CatalogDeleteRequest, CatalogImportRequest, CatalogModel,
-    DownloadExecuteRequest, DownloadPreviewRequest,
+    CatalogDeletePlanRequest, CatalogImportRequest, CatalogModel, DownloadExecuteRequest,
+    DownloadPreviewRequest,
 };
 use crate::jobs::{PauseOutcome, is_active_status};
 
@@ -541,15 +541,11 @@ pub(crate) async fn api_catalog_delete_item(
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
 
-    let req: CatalogDeleteRequest = if let (Some(node), Some(id)) = (q.node, q.id) {
-        CatalogDeleteRequest {
-            node,
-            id,
-            delete_files: q.delete_files.unwrap_or(false),
-        }
-    } else if !body.is_empty() {
-        match serde_json::from_slice::<CatalogDeleteRequest>(&body) {
-            Ok(v) => v,
+    let body_req = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<CatalogDeleteQuery>(&body) {
+            Ok(v) => Some(v),
             Err(err) => {
                 return json_error(
                     &headers,
@@ -558,7 +554,24 @@ pub(crate) async fn api_catalog_delete_item(
                 );
             }
         }
+    };
+    if q.delete_files == Some(true)
+        || body_req
+            .as_ref()
+            .is_some_and(|r| r.delete_files == Some(true))
+    {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "DELETE /api/catalog/item only unregisters models. To delete files, POST /api/catalog/delete-plan, review the plan, then POST /api/catalog/delete-execute with the matching plan_token and confirm=true.",
+        );
+    }
+    let req = if q.node.is_some() || q.id.is_some() {
+        q
     } else {
+        body_req.unwrap_or(q)
+    };
+    let (Some(node), Some(id)) = (req.node, req.id) else {
         return json_error(
             &headers,
             StatusCode::BAD_REQUEST,
@@ -567,64 +580,14 @@ pub(crate) async fn api_catalog_delete_item(
     };
 
     let cfg_snap = state.cfg_snapshot();
-    let node = match catalog::normalize_catalog_node_for_config(&req.node, &cfg_snap) {
+    let node = match catalog::normalize_catalog_node_for_config(&node, &cfg_snap) {
         Ok(n) => n,
         Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     };
-    let id = match catalog::validate_catalog_item_id(&req.id) {
+    let id = match catalog::validate_catalog_item_id(&id) {
         Ok(v) => v,
         Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     };
-
-    // CRITICAL ORDER: Execute physical file deletion FIRST so I/O or SSH errors
-    // NEVER leave orphan physical files with a missing models.json registration!
-    let mut deleted_files = false;
-    if req.delete_files {
-        let resolved_kind = cfg_snap
-            .nodes
-            .get(&node)
-            .and_then(|n| crate::nodes::canonical_node_kind(&n.kind));
-        match node.as_str() {
-            "mac_local" => match state.catalog.delete_mac_mlx_files(&id) {
-                Ok(d) => deleted_files = d,
-                Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
-            },
-            "wsl_cuda" => match state.wsl.delete_cached_model(&id).await {
-                Ok(d) => deleted_files = d,
-                Err(err) => return json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
-            },
-            "colab" => {
-                deleted_files = false;
-            }
-            "external" => {
-                return json_error(
-                    &headers,
-                    StatusCode::BAD_REQUEST,
-                    "External provider: unregister only (set delete_files=false)",
-                );
-            }
-            _ if resolved_kind == Some(crate::nodes::KIND_OPENAI_PROVIDER) => {
-                return json_error(
-                    &headers,
-                    StatusCode::BAD_REQUEST,
-                    "External provider: unregister only (set delete_files=false)",
-                );
-            }
-            other if resolved_kind == Some(crate::nodes::KIND_REMOTE_SSH) => {
-                match state
-                    .wsl
-                    .delete_cached_model_for_node(Some(other), &id)
-                    .await
-                {
-                    Ok(d) => deleted_files = d,
-                    Err(err) => {
-                        return json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
 
     let removed_custom = match state.catalog.remove_custom(&node, &id) {
         Ok(r) => r,
@@ -645,7 +608,7 @@ pub(crate) async fn api_catalog_delete_item(
             "node": node,
             "id": id,
             "removed_custom": removed_custom,
-            "deleted_files": deleted_files,
+            "deleted_files": false,
         }),
     )
 }
@@ -689,6 +652,7 @@ mod tests {
         let cfg_path = dir.join("mira.toml");
         let mut cfg = MiraConfig::default();
         cfg.server.api_key = "del-test-key".to_string();
+        cfg.llm.splash_bin = dir.join("no-splash").to_string_lossy().into_owned();
         cfg.storage.data_dir = dir.to_string_lossy().into_owned();
         cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
         cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
@@ -713,7 +677,7 @@ mod tests {
             "official/glimmer".to_string(),
             ModelSpec {
                 model_id: "official/glimmer".to_string(),
-                port: 18101,
+                port: 0,
                 model_dir: official_gguf.to_string_lossy().into_owned(),
                 mmproj_path: Some(shared_mmproj.to_string_lossy().into_owned()),
                 draft_dir: Some(draft_dir.to_string_lossy().into_owned()),
@@ -727,7 +691,7 @@ mod tests {
             "community/glimmer".to_string(),
             ModelSpec {
                 model_id: "community/glimmer".to_string(),
-                port: 18102,
+                port: 0,
                 model_dir: community_gguf.to_string_lossy().into_owned(),
                 mmproj_path: Some(shared_mmproj.to_string_lossy().into_owned()),
                 draft_dir: Some(draft_dir.to_string_lossy().into_owned()),
@@ -749,6 +713,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let arbiter_ref = Arc::clone(&state.arbiter);
         let catalog_ref = Arc::clone(&state.catalog);
+        let jobs = Arc::clone(&state.jobs);
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, build_router(state)).await;
         });
@@ -756,6 +721,61 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let base = format!("http://{addr}");
         let key = &cfg.server.api_key;
+
+        // Legacy query, JSON and mixed requests must never delete files or unregister on rejection.
+        let weights = dir.join("mac-mlx/modelscope/models/acme/legacy/weights.safetensors");
+        fs::create_dir_all(weights.parent().unwrap()).unwrap();
+        fs::write(&weights, b"preserve").unwrap();
+        client
+            .post(format!("{base}/api/catalog"))
+            .bearer_auth(key)
+            .json(&serde_json::json!({"node": "mac_local", "modality": "chat",
+                "repo_or_url": "acme/legacy", "download_now": false}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let legacy = format!("{base}/api/catalog/item");
+        let query = format!("{legacy}?node=mac_local&id=acme/legacy");
+        let physical =
+            serde_json::json!({"node": "mac_local", "id": "acme/legacy", "delete_files": true});
+        for request in [
+            client.delete(format!("{query}&delete_files=true")),
+            client.delete(&legacy).json(&physical),
+            client.delete(&query).json(&physical),
+            client
+                .delete(format!("{legacy}?delete_files=true"))
+                .json(&serde_json::json!({"node": "mac_local", "id": "acme/legacy"})),
+        ] {
+            let res = request.bearer_auth(key).send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            let message = res.text().await.unwrap();
+            assert!(
+                message.contains("/api/catalog/delete-plan")
+                    && message.contains("/api/catalog/delete-execute")
+            );
+            assert_eq!(fs::read(&weights).unwrap(), b"preserve");
+            assert!(
+                catalog_ref
+                    .list_custom()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m.id == "acme/legacy")
+            );
+        }
+        let unregister: serde_json::Value = client
+            .delete(&query)
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(unregister["removed_custom"], true);
+        assert_eq!(unregister["deleted_files"], false);
+        assert_eq!(fs::read(&weights).unwrap(), b"preserve");
 
         // 1) Default model is blocked from deletion
         let def_plan: serde_json::Value = client
@@ -847,6 +867,29 @@ mod tests {
             .unwrap();
         assert_eq!(no_confirm.status(), StatusCode::BAD_REQUEST);
 
+        let execute = |permanent: bool| {
+            client
+            .post(format!("{base}/api/catalog/delete-execute")).bearer_auth(key)
+            .json(&serde_json::json!({"plan_token": token, "node": "mac_local",
+                "id": "official/glimmer", "delete_files": true, "permanent": permanent, "confirm": true}))
+        };
+        assert_eq!(
+            execute(true).send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let _cancel = jobs.create_job(
+            "busy".into(),
+            "download".into(),
+            "mac_local".into(),
+            "models--official--glimmer".into(),
+        );
+        assert_eq!(
+            execute(false).send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert!(official_gguf.is_file());
+        jobs.remove("busy");
+
         // 5) Mutate file -> stale plan_token MUST return 409 Conflict without deleting!
         fs::write(&official_gguf, vec![9u8; 9000]).unwrap();
         let stale_res = client
@@ -907,8 +950,7 @@ mod tests {
         assert!(community_gguf.is_file(), "sibling model MUST survive");
         assert!(exec_ok["trash_dir"].as_str().is_some());
 
-        // 7) Legacy DELETE /api/catalog/item physical-delete-before-unregister atomicity:
-        // Add custom entry on offline_ssh; deleting with delete_files=true MUST fail AND keep models.json entry!
+        // 7) Neither offline execution nor a legacy request can remove registration.
         let add_ssh: serde_json::Value = client
             .post(format!("{base}/api/catalog"))
             .bearer_auth(key)
@@ -942,6 +984,18 @@ mod tests {
             .unwrap();
         assert_eq!(offline_plan["blocked"], true);
 
+        let offline_execute = client
+            .post(format!("{base}/api/catalog/delete-execute"))
+            .bearer_auth(key)
+            .json(
+                &serde_json::json!({"plan_token": offline_plan["plan_token"], "node": "offline_ssh",
+                "id": "acme/remote-model", "delete_files": true, "confirm": true}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(offline_execute.status(), StatusCode::CONFLICT);
+
         let legacy_fail = client
             .delete(format!(
                 "{base}/api/catalog/item?node=offline_ssh&id=acme/remote-model&delete_files=true"
@@ -950,7 +1004,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(legacy_fail.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(legacy_fail.status(), StatusCode::BAD_REQUEST);
         assert!(
             catalog_ref
                 .list_custom()

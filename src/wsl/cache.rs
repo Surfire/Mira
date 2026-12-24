@@ -450,22 +450,6 @@ print(json.dumps(dict(
         })
     }
 
-    /// Safely delete a single validated model directory strictly anchored inside remote `model_cache_dir`.
-    pub async fn delete_cached_model(&self, model_id: &str) -> Result<bool> {
-        self.delete_cached_model_for_node(None, model_id).await
-    }
-
-    pub async fn delete_cached_model_for_node(
-        &self,
-        node_id: Option<&str>,
-        model_id: &str,
-    ) -> Result<bool> {
-        let outcome = self
-            .delete_cached_model_for_node_with_mode(node_id, model_id, true)
-            .await?;
-        Ok(!outcome.deleted_files.is_empty())
-    }
-
     /// Safely delete or quarantine-move a single validated model directory strictly anchored
     /// inside remote `model_cache_dir`. When `permanent == false`, moves matched directories
     /// into `<cache_dir>/.mira-trash/<ts>-<shortid>/` so recovery remains possible.
