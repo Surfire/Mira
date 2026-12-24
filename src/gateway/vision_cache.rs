@@ -1011,6 +1011,16 @@ pub(crate) fn rewrite_messages_vision_cache(
 mod tests {
     use super::*;
 
+    fn set_last_accessed(cache: &VisionByteCache, sha256: &str, last_accessed: Instant) {
+        cache
+            .inner
+            .lock()
+            .entries
+            .get_mut(sha256)
+            .expect("entry should still be cached")
+            .last_accessed = last_accessed;
+    }
+
     fn sample_png_bytes(tag: u8, len: usize) -> Vec<u8> {
         let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, tag];
         if v.len() < len {
@@ -1096,7 +1106,7 @@ mod tests {
         let expected_stored = encoded_data_uri_len("image/png", 120);
         assert_eq!(expected_stored, 182);
         // Budget 400B holds 2 entries (364B) and evicts on the 3rd (546B > 400B).
-        let cache = VisionByteCache::with_limits(400, 150, Duration::from_millis(80));
+        let cache = VisionByteCache::with_limits(400, 150, Duration::from_secs(60));
         let img1 = sample_png_bytes(1, 120);
         let img2 = sample_png_bytes(2, 120);
         let img3 = sample_png_bytes(3, 120);
@@ -1129,8 +1139,9 @@ mod tests {
         assert!(cache.get_data_uri(&r2.sha256).is_none());
         assert!(cache.get_data_uri(&r3.sha256).is_some());
 
-        // Wait past TTL -> both entries expire cleanly.
-        std::thread::sleep(Duration::from_millis(95));
+        let expired_at = Instant::now() - cache.ttl();
+        set_last_accessed(&cache, &r1.sha256, expired_at);
+        set_last_accessed(&cache, &r3.sha256, expired_at);
         assert!(cache.get_data_uri(&r1.sha256).is_none());
         assert!(cache.get_data_uri(&r3.sha256).is_none());
         assert_eq!(cache.total_stored_bytes(), 0);
@@ -1192,20 +1203,22 @@ mod tests {
 
     #[test]
     fn sliding_ttl_refreshes_on_get_data_uri_hit_and_expires_after_idle() {
-        let cache = VisionByteCache::with_limits(4096, 1024, Duration::from_millis(300));
+        let ttl = Duration::from_secs(60);
+        let cache = VisionByteCache::with_limits(4096, 1024, ttl);
         let img = sample_png_bytes(77, 120);
         let put = cache.put_validated("image/png", &img).unwrap();
 
-        // t ~ 120ms (< 300ms): get_data_uri hits and refreshes last_accessed.
-        std::thread::sleep(Duration::from_millis(120));
+        let before_hit = Instant::now();
+        set_last_accessed(&cache, &put.sha256, before_hit - ttl / 2);
+        assert!(cache.get_data_uri(&put.sha256).is_some());
+        let refreshed_at = cache.inner.lock().entries[&put.sha256].last_accessed;
+        assert!(refreshed_at >= before_hit);
+
+        // Half a TTL later, the old timestamp would expire but the refreshed one stays live.
+        set_last_accessed(&cache, &put.sha256, refreshed_at - ttl / 2);
         assert!(cache.get_data_uri(&put.sha256).is_some());
 
-        // t ~ 320ms (> 300ms since initial insert, ~200ms since last access): still alive!
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(cache.get_data_uri(&put.sha256).is_some());
-
-        // Idle 350ms (> 300ms without access): now expired and purged on read.
-        std::thread::sleep(Duration::from_millis(350));
+        set_last_accessed(&cache, &put.sha256, Instant::now() - ttl);
         assert!(cache.get_data_uri(&put.sha256).is_none());
         assert_eq!(cache.total_stored_bytes(), 0);
     }
@@ -1213,7 +1226,7 @@ mod tests {
     #[test]
     fn lazy_expiry_purges_stale_entries_before_evicting_live_entries() {
         // Each 120B PNG takes 182 stored bytes; 400B budget fits 2 items (364B), not 3 (546B).
-        let cache = VisionByteCache::with_limits(400, 150, Duration::from_millis(260));
+        let cache = VisionByteCache::with_limits(400, 150, Duration::from_secs(60));
         let img_a = sample_png_bytes(10, 120);
         let img_b = sample_png_bytes(11, 120);
         let img_c = sample_png_bytes(12, 120);
@@ -1221,12 +1234,9 @@ mod tests {
         let ra = cache.put_validated("image/png", &img_a).unwrap();
         let rb = cache.put_validated("image/png", &img_b).unwrap();
 
-        // At t ~ 120ms (< 260ms), refresh B via get_data_uri while leaving A untouched.
-        std::thread::sleep(Duration::from_millis(120));
+        // A passes its expiry boundary while recently accessed B stays live.
         assert!(cache.get_data_uri(&rb.sha256).is_some());
-
-        // At t ~ 280ms: A is expired (280ms >= 260ms), while B is still live (160ms < 260ms).
-        std::thread::sleep(Duration::from_millis(160));
+        set_last_accessed(&cache, &ra.sha256, Instant::now() - cache.ttl());
         let rc = cache.put_validated("image/png", &img_c).unwrap();
 
         // Lazy expiry before LRU eviction purges expired A and preserves live B + C.

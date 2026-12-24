@@ -73,6 +73,8 @@ No. Mira's background ledger writer automatically prunes high-frequency telemetr
 
 ## 5. Security & Privacy Checklist
 
+Studio chat history is stored in the gateway's SQLite ledger. Anyone authorized to access the gateway can read that history. Share the API key carefully and keep ledger backups private.
+
 1. **Keep personal state outside Git**: `~/.config/mira/mira.toml`, `~/.local/share/mira/mira.db`, and `~/.local/share/mira/voices/` stay strictly under your local home directory.
 2. **Run the sanitization gate before every PR**:
    ```sh

@@ -18,7 +18,16 @@ import {
   refreshTaskDrawer,
   syncOverviewOnboarding,
 } from "./js/overview.js";
-import { bindChatEvents, hasActiveStream, setAttachedImage, renderSessionSelect, refreshChatLocale } from "./js/chat.js";
+import {
+  bindChatEvents,
+  hasPendingChatWork,
+  setAttachedImage,
+  renderSessionSelect,
+  refreshChatLocale,
+  retryChatSessionList,
+  syncChatModels,
+  selectChatModel,
+} from "./js/chat.js";
 import {
   refreshGallery,
   renderGalleryLocaleRefresh,
@@ -341,6 +350,9 @@ Object.assign(hooks, {
   renderAddModelExamples,
   applyLedgerCollapseState,
   setAttachedImage,
+  retryChatSessionList,
+  syncChatModels,
+  selectChatModel,
   updateGlobalJobsBadge,
   openTaskDrawer,
   refreshTaskDrawer,
@@ -350,7 +362,7 @@ Object.assign(hooks, {
 });
 
 /* --- Expose Mira.app WKWebView Bridge Globals --- */
-window.__miraHasActiveStream = () => hasActiveStream();
+window.__miraHasActiveStream = hasPendingChatWork;
 window.__miraSwitchView = (tab) => switchView(tab);
 window.__miraOpenJob = (jobId) => openJobById(jobId);
 function normalizeDroppedItems(dataUrlOrList, defaultFilename) {
