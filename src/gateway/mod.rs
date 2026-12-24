@@ -5485,14 +5485,37 @@ mod tests {
             "body={ev_body}"
         );
 
-        // 4. Unknown job returns 404 on /events
-        let missing_resp = client
-            .get(format!("{base}/api/jobs/no-such-job/events"))
-            .bearer_auth(&cfg.server.api_key)
-            .send()
-            .await
+        // 4. Only confirmed absence may end Studio's polling. An unreadable row is retryable.
+        let db = rusqlite::Connection::open(ledger_ref.db_path()).unwrap();
+        db.execute_batch(
+            "INSERT INTO jobs (id,modality,node,model,status,created_at)
+                VALUES ('unreadable','eval','local','test',X'FF','2026-01-01')",
+        )
+        .unwrap();
+        for (id, status, code) in [
+            ("no-such-job", StatusCode::NOT_FOUND, "job_not_found"),
+            (
+                "unreadable",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ledger_unavailable",
+            ),
+        ] {
+            for suffix in ["", "/events"] {
+                let response = client
+                    .get(format!("{base}/api/jobs/{id}{suffix}"))
+                    .bearer_auth(&cfg.server.api_key)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status);
+                let body: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(body["error"]["code"], code);
+            }
+        }
+
+        db.execute_batch("DELETE FROM jobs WHERE id = 'unreadable'")
             .unwrap();
-        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+        drop(db);
 
         // 5. Active job SSE emits initial status snapshot, then live done event, and closes cleanly
         let _rx_live = jobs_ref.create_job(

@@ -1228,17 +1228,17 @@ export function watchCatalogJob(jobId, opts = {}) {
     onFinish(d) {
       state.activeCatalogWatch = null;
       const st = normalizeStatusKey(d.data?.status || d.kind || "done");
-      const failed = st === "failed" || st === "error" || st === "cancelled";
-      if (!failed) {
+      const succeeded = d.kind === "done";
+      if (succeeded || st === "unknown") {
         state.activeCatalogJobId = null;
       }
       for (const el of targets) {
         if (el.step) el.step.textContent = `${t(`status.${st}`, st)} · ${d.message || ""}`;
-        if (el.bar && !failed) el.bar.style.width = "100%";
+        if (el.bar && succeeded) el.bar.style.width = "100%";
       }
       state.lastOverviewActiveJobs = state.lastOverviewActiveJobs.filter((job) => job.id !== jobId);
-      syncDownloadButtons(st, false, true, failed && d.data?.cleanup_state !== "pending_confirm");
-      if (isDownload && !failed) void rescanModels();
+      syncDownloadButtons(st, false, true, !succeeded && st !== "unknown" && d.data?.cleanup_state !== "pending_confirm");
+      if (isDownload && succeeded) void rescanModels();
       else void refreshCatalog(false);
       hooks.markOverviewDirty();
       hooks.updateGlobalJobsBadge?.();

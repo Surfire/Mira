@@ -28,6 +28,7 @@
   "status.succeeded": "已完成",
   "status.failed": "失败",
   "status.cancelled": "已取消",
+  "status.unknown": "状态未知",
   "status.fetch_failed": "回传失败",
   "status.expired": "已过期",
   "status.local": "已就绪",

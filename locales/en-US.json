@@ -28,6 +28,7 @@
   "status.succeeded": "Done",
   "status.failed": "Failed",
   "status.cancelled": "Cancelled",
+  "status.unknown": "Status unknown",
   "status.fetch_failed": "Fetch Failed",
   "status.expired": "Expired",
   "status.local": "Local",
