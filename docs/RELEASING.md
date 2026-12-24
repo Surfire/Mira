@@ -28,12 +28,14 @@ Mira 对齐 [Lumen](https://github.com/Surfire/Lumen) 的双轨标准化发布�
   swift test --package-path macos/MiraApp --scratch-path target/swift-macos
   ```
 - [ ] **本机端到端实机验证（不可用 Mock 替代）**：
-  - 使用 `cargo build --release --locked && MIRA_EMBED_DAEMON=1 bash scripts/build-macos-app.sh --install` 本地部署并重启 `local.mira.daemon` 与 `Mira.app`；
-  - 跑通 `mira diagnose --json`、`mira status --json` 与 `scripts/smoke-control-plane.py`；
+  - 切换前确认工作台无进行中的请求，任务队列无排队或运行中的任务，再退出 Mira.app。若旧核心为独立进程，核对可执行路径和监听 PID，向该核心发送 SIGTERM 并确认端口已释放。
+  - 使用 `cargo build --release --locked && MIRA_EMBED_DAEMON=1 bash scripts/build-macos-app.sh --install` 安装 App 和内嵌核心。
+  - 单独切换常驻服务。CLI 管理的标签为 `local.mira.gateway`，可用 `mira daemon install --bin /Applications/Mira.app/Contents/Helpers/mira` 指向新版核心。已有 `local.mira.daemon` 的环境沿用现有标签，核对其可执行路径后重启。
+  - 启动 Mira.app 前后，确认 LaunchAgent PID 与配置端口的监听 PID 一致（`launchctl print` 和 `lsof -nP -iTCP:<端口> -sTCP:LISTEN`），并核对该进程的可执行路径。跑通 `mira diagnose --json`、`mira status --json` 与 `scripts/smoke-control-plane.py`。
   - 涉及 Splash / 语音 / 媒体引擎或 API 改动时，对真实本地 Splash、TTS/ASR 连续请求及新端点完成实机验证，确认无新增崩溃报告（`~/Library/Logs/DiagnosticReports/`）与测试日志泄漏（`~/.local/share/mira/logs/`）。
 
 ### 阶段 2：Agent Skill、CLI/MCP 契约与双语文档同步（GA 正式版必做）
-- [ ] **[`CHANGELOG.md`](../CHANGELOG.md)**：顶部补齐 `## v<X.Y.Z>` 完整中文更新记录（RC 与 GA 均须更新）。
+- [ ] **[`CHANGELOG.md`](../CHANGELOG.md)**：开发阶段允许顶部保留 `## Unreleased / 未发布`，无参数预检仍核对其下首个版本。RC 与 GA 均须将未发布内容整理到顶部 `## v<X.Y.Z>`，显式 `--version` 和发布后预检要求该版本排在首位。
 - [ ] **[`skills/mira/SKILL.md`](../skills/mira/SKILL.md)**：核对所有 `mira` CLI 子命令、全部 MCP 工具清单与数量（`src/cli/mcp.rs`）、核心路由红线及排障日志路径，保持高信噪比精简；在构建二进制前完成更新以确保 `include_str!` 内嵌最新 Skill。
 - [ ] **[`README.md`](../README.md) & [`README.en.md`](../README.en.md)**：同步版本亮点、Splash / MLX / WSL 实测指标、CLI 速查表与构建验证命令。
 - [ ] **双语 Wiki [`wiki/*.md`](../wiki/Home.md)**：同步更新 `Home.md`、`_Footer.md`、`{zh,en}-Getting-Started.md` 及对应功能指南（确保版本号、默认参数与 CLI 示例全部与当前版本一致，不留旧版本号）。
@@ -66,21 +68,20 @@ Mira 对齐 [Lumen](https://github.com/Surfire/Lumen) 的双轨标准化发布�
   ```
   - 预发布标签含 `-`（如 `v0.2.2-rc.1`）自动标记为 **Prerelease** 并安全跳过 `Surfire/homebrew-tap` 稳定通道同步。
   - GA 正式标签（如 `v0.2.2`）自动发布正式 GitHub Release 并同步 `Surfire/homebrew-tap/Casks/mira.rb`。
-- [ ] 监控 `Release` 工作流直至 `build-macos`、`publish` 与 Homebrew Cask 自动同步全部成功。
+- [ ] 确认 `Release` 工作流的 `build-macos` 和 `publish` 成功。RC 确认跳过 Homebrew Cask 同步，GA 确认同步成功。
 
-### 阶段 5：发版后收尾与线上全链路复核（GA 正式版必做）
+### 阶段 5：发版后收尾与线上复核
+
+- [ ] **RC 与 GA** 均下载 5 项附件到同一目录并运行 `shasum -a 256 -c SHA256SUMS.txt`。
+- [ ] 运行 `python3 -B scripts/check-release-readiness.py --version <版本> --post-release`。RC 校验发布类型、附件及更新清单。GA 先完成以下发布同步，线上复核会同时检查 Homebrew Tap 和 Wiki。
 - [ ] 视需要用完整双语 Release Notes 润色 GitHub Release 正文（确保附件清单与实际产物一致）。
-- [ ] **推送同步线上 GitHub Wiki**：
+- [ ] **仅 GA 推送同步线上 GitHub Wiki**：
   ```sh
   sh scripts/sync-wiki.sh --push -m "docs(wiki): publish bilingual Mira v<X.Y.Z> Wiki"
   ```
-- [ ] **同步本机各 Agent Skill 目录**（使 Pi / Agents / Claude Code / Codex 立刻使用新版 `SKILL.md`）：
+- [ ] **仅 GA 同步本机各 Agent Skill 目录**（使 Pi / Agents / Claude Code / Codex 立刻使用新版 `SKILL.md`）：
   ```sh
   mira skill install --target all
-  ```
-- [ ] **运行发版后全链路线上复核**，确认 **GitHub Release 5 项产物、SHA-256、Homebrew Tap Cask 与线上 GitHub Wiki 全部绿灯**：
-  ```sh
-  python3 -B scripts/check-release-readiness.py --version <X.Y.Z> --post-release
   ```
 
 ---

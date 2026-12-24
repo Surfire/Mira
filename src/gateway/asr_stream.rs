@@ -151,12 +151,12 @@ impl StreamSessionConfig {
     }
 }
 
-/// Bounded PCM16LE mono rolling utterance buffer (hard cap 60s of audio).
+/// PCM16LE mono input for one worker request. Never discard the head of a sentence.
 #[derive(Debug)]
 pub(crate) struct UtteranceBuffer {
     sample_rate: u32,
     max_bytes: usize,
-    buf: VecDeque<u8>,
+    buf: Vec<u8>,
     total_samples: u64,
     active_speech_samples: u64,
 }
@@ -169,7 +169,7 @@ impl UtteranceBuffer {
         Self {
             sample_rate,
             max_bytes,
-            buf: VecDeque::new(),
+            buf: Vec::new(),
             total_samples: 0,
             active_speech_samples: 0,
         }
@@ -209,30 +209,20 @@ impl UtteranceBuffer {
         if even_len == 0 || self.max_bytes == 0 {
             return;
         }
-        let slice = &pcm[..even_len];
         self.total_samples = self.total_samples.saturating_add((even_len / 2) as u64);
         self.active_speech_samples = self.active_speech_samples.saturating_add(active_samples);
-
-        if even_len >= self.max_bytes {
-            self.buf.clear();
-            self.buf.extend(&slice[even_len - self.max_bytes..]);
-            return;
-        }
-
-        let overflow = (self.buf.len() + even_len).saturating_sub(self.max_bytes);
-        if overflow > 0 {
-            let drop_even = ((overflow + 1) & !1).min(self.buf.len());
-            self.buf.drain(..drop_even);
-        }
-        self.buf.extend(slice);
+        let available = self.max_bytes - self.buf.len();
+        self.buf.extend_from_slice(&pcm[..even_len.min(available)]);
     }
 
-    pub(crate) fn snapshot_bytes(&self) -> Vec<u8> {
-        let (front, back) = self.buf.as_slices();
-        let mut out = Vec::with_capacity(self.buf.len());
-        out.extend_from_slice(front);
-        out.extend_from_slice(back);
-        out
+    fn overflowed(&self) -> bool {
+        self.total_samples > (self.max_bytes / 2) as u64
+    }
+
+    fn take_pcm(&mut self) -> Vec<u8> {
+        let pcm = std::mem::take(&mut self.buf);
+        self.clear();
+        pcm
     }
 
     pub(crate) fn clear(&mut self) {
@@ -306,6 +296,7 @@ impl StablePrefixTracker {
 pub(crate) enum VadTransition {
     SpeechStart { ms: u64 },
     SpeechEnd { ms: u64 },
+    SegmentFull,
 }
 
 /// Pure-Rust adaptive energy Voice Activity Detector operating on 20ms PCM16LE subframes
@@ -397,8 +388,8 @@ impl EnergyVad {
             return 0.0;
         }
         let mut sum_sq = 0.0f64;
-        for chunk in frame_pcm.chunks_exact(2) {
-            let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+        for &chunk in frame_pcm.as_chunks::<2>().0 {
+            let sample = i16::from_le_bytes(chunk);
             let norm = f64::from(sample) / 32768.0;
             sum_sq += norm * norm;
         }
@@ -502,6 +493,10 @@ impl EnergyVad {
                     utterance,
                 );
             }
+        }
+        // Split at a whole VAD frame. Keep the detector active across the boundary.
+        if self.in_speech && utterance.max_bytes - utterance.buf.len() < self.frame_bytes {
+            on_transition(VadTransition::SegmentFull, utterance);
         }
     }
 }
@@ -615,11 +610,10 @@ impl SessionRuntime {
         }
     }
 
-    fn reset_utterance_only(&mut self) {
+    fn reset_partials(&mut self) {
         self.inflight_partial = None;
         self.utterance_epoch = self.utterance_epoch.wrapping_add(1);
         self.partial_req_seq = 0;
-        self.utterance.clear();
         self.prefix_tracker.reset();
         self.partial_seq = 0;
         self.last_partial_samples = 0;
@@ -627,7 +621,8 @@ impl SessionRuntime {
     }
 
     fn reset_all(&mut self) {
-        self.reset_utterance_only();
+        self.reset_partials();
+        self.utterance.clear();
         self.vad.reset();
     }
 
@@ -656,7 +651,7 @@ impl SessionRuntime {
             return;
         }
 
-        let pcm_snapshot = self.utterance.snapshot_bytes();
+        let pcm_snapshot = self.utterance.buf.clone();
         let speech_ms = self.utterance.speech_ms();
         let epoch = self.utterance_epoch;
         self.partial_req_seq = self.partial_req_seq.saturating_add(1);
@@ -694,15 +689,20 @@ impl SessionRuntime {
     }
 }
 
+enum FinalizeOutcome {
+    Finished,
+    Reset,
+}
+
 async fn finalize_utterance(
+    pcm: Vec<u8>,
     socket: &mut WebSocket,
     state: &Arc<AppState>,
     cfg: &StreamSessionConfig,
     rt: &mut SessionRuntime,
     queued_msgs: &mut VecDeque<Message>,
-) -> ControlFlow<()> {
-    let pcm = rt.utterance.snapshot_bytes();
-    rt.reset_utterance_only();
+) -> ControlFlow<(), FinalizeOutcome> {
+    rt.reset_partials();
     let final_epoch = rt.utterance_epoch;
     state.voice.cancel_asr_session(&rt.session_id, final_epoch);
 
@@ -721,7 +721,7 @@ async fn finalize_utterance(
         {
             return ControlFlow::Break(());
         }
-        return ControlFlow::Continue(());
+        return ControlFlow::Continue(FinalizeOutcome::Finished);
     }
 
     let voice = Arc::clone(&state.voice);
@@ -746,13 +746,13 @@ async fn finalize_utterance(
             .await
     });
 
-    let outcome = loop {
+    let join_res = loop {
         tokio::select! {
             biased;
             res = &mut final_handle => {
-                break Some(res);
+                break res;
             }
-            incoming = socket.recv() => {
+            incoming = socket.recv(), if queued_msgs.len() < MAX_QUEUED_MSGS_DURING_FINAL => {
                 match incoming {
                     None | Some(Ok(Message::Close(_))) | Some(Err(_)) => {
                         final_handle.abort();
@@ -767,30 +767,23 @@ async fn finalize_utterance(
                                 .voice
                                 .cancel_asr_session(&rt.session_id, rt.utterance_epoch);
                             queued_msgs.clear();
-                            break None;
-                        } else if queued_msgs.len() < MAX_QUEUED_MSGS_DURING_FINAL {
+                            return ControlFlow::Continue(FinalizeOutcome::Reset);
+                        } else {
                             queued_msgs.push_back(Message::Text(txt));
                         }
                     }
-                    Some(Ok(other)) => {
-                        if queued_msgs.len() < MAX_QUEUED_MSGS_DURING_FINAL {
-                            queued_msgs.push_back(other);
-                        }
-                    }
+                    Some(Ok(other)) => queued_msgs.push_back(other),
                 }
             }
         }
     };
 
-    let Some(join_res) = outcome else {
-        return ControlFlow::Continue(());
-    };
     rt.utterance_epoch = rt.utterance_epoch.wrapping_add(1);
 
     match join_res {
         Ok(Ok(res)) => {
             if res.cancelled {
-                return ControlFlow::Continue(());
+                return ControlFlow::Continue(FinalizeOutcome::Finished);
             }
             if send_json_frame(
                 socket,
@@ -826,7 +819,17 @@ async fn finalize_utterance(
         Err(_) => {}
     }
 
-    ControlFlow::Continue(())
+    ControlFlow::Continue(FinalizeOutcome::Finished)
+}
+
+async fn reject_long_utterance(socket: &mut WebSocket) -> ControlFlow<()> {
+    let error = serde_json::json!({
+        "type": "error",
+        "code": "utterance_too_long",
+        "message": format!("Send eos within {MAX_UTTERANCE_SECS}s or enable auto_eos for long speech."),
+    });
+    let _ = send_json_frame(socket, error).await;
+    ControlFlow::Break(())
 }
 
 enum StepAction {
@@ -847,25 +850,37 @@ async fn process_inbound_message(
             let mut actions: Vec<StepAction> = Vec::new();
             let auto_eos = cfg.auto_eos;
             let SessionRuntime { vad, utterance, .. } = rt;
-            vad.process_chunk(&data, utterance, |transition, utt| match transition {
-                VadTransition::SpeechStart { ms } => {
-                    actions.push(StepAction::EmitVad {
-                        state: "speech_start",
-                        ms,
-                    });
+            vad.process_chunk(&data, utterance, |transition, utt| {
+                match transition {
+                    VadTransition::SpeechStart { ms } => {
+                        actions.push(StepAction::EmitVad {
+                            state: "speech_start",
+                            ms,
+                        });
+                        return;
+                    }
+                    VadTransition::SpeechEnd { ms } => {
+                        actions.push(StepAction::EmitVad {
+                            state: "speech_end",
+                            ms,
+                        });
+                    }
+                    VadTransition::SegmentFull => {}
                 }
-                VadTransition::SpeechEnd { ms } => {
-                    actions.push(StepAction::EmitVad {
-                        state: "speech_end",
-                        ms,
-                    });
-                    if auto_eos {
-                        let pcm = utt.snapshot_bytes();
+                if auto_eos {
+                    // A pause spanning the limit can leave a tail containing only silence.
+                    if utt.active_speech_samples == 0 {
                         utt.clear();
-                        actions.push(StepAction::FinalizeAutoEos { pcm });
+                    } else {
+                        actions.push(StepAction::FinalizeAutoEos {
+                            pcm: utt.take_pcm(),
+                        });
                     }
                 }
             });
+            if utterance.overflowed() {
+                return reject_long_utterance(socket).await;
+            }
 
             for action in actions {
                 match action {
@@ -888,19 +903,11 @@ async fn process_inbound_message(
                         }
                     }
                     StepAction::FinalizeAutoEos { pcm } => {
-                        // Restore snapshot briefly into a clean utterance reset + finalize flow
-                        // while preserving any trailing subframes that arrived after speech_end!
-                        let trailing_after_end = rt.utterance.snapshot_bytes();
-                        let trailing_active_ms = rt.utterance.active_speech_ms();
-                        rt.utterance.clear();
-                        rt.utterance.push_pcm(&pcm, 0);
-                        finalize_utterance(socket, state, cfg, rt, queued_msgs).await?;
-                        if !trailing_after_end.is_empty() {
-                            let trailing_active_samples = trailing_active_ms
-                                .saturating_mul(u64::from(cfg.sample_rate))
-                                / 1000;
-                            rt.utterance
-                                .push_pcm(&trailing_after_end, trailing_active_samples);
+                        if let FinalizeOutcome::Reset =
+                            finalize_utterance(pcm, socket, state, cfg, rt, queued_msgs).await?
+                        {
+                            // Other actions parsed from this message predate the reset.
+                            return ControlFlow::Continue(());
                         }
                     }
                 }
@@ -912,7 +919,12 @@ async fn process_inbound_message(
         Message::Text(txt) => match parse_control_frame(txt.as_str()) {
             Ok(ControlCommand::Eos) => {
                 rt.vad.flush_for_eos(&mut rt.utterance);
-                finalize_utterance(socket, state, cfg, rt, queued_msgs).await
+                if rt.utterance.overflowed() {
+                    return reject_long_utterance(socket).await;
+                }
+                finalize_utterance(rt.utterance.take_pcm(), socket, state, cfg, rt, queued_msgs)
+                    .await?;
+                ControlFlow::Continue(())
             }
             Ok(ControlCommand::Reset) => {
                 rt.reset_all();
@@ -1213,7 +1225,7 @@ mod tests {
 
         // Utterance buffer must contain 200ms pre-roll (`gap_200ms`) + 300ms speech = 500ms = 16,000 bytes!
         assert_eq!(utt.len_bytes(), (sr as usize) * 2 * 500 / 1000);
-        let snap = utt.snapshot_bytes();
+        let snap = &utt.buf;
         assert_eq!(
             &snap[..gap_200ms.len()],
             &gap_200ms[..],
@@ -1232,22 +1244,14 @@ mod tests {
     }
 
     #[test]
-    fn utterance_buffer_enforces_60s_rolling_window_cap() {
-        let sr = 16_000u32;
-        let mut utt = UtteranceBuffer::new(sr);
-        let cap_bytes = (sr as usize) * 2 * 60; // 1,920,000 bytes
-
-        // Push 40s marked with 0x11, then 35s marked with 0x22 (total 75s > 60s cap)
-        let chunk_40s = vec![0x11u8; (sr as usize) * 2 * 40];
-        let chunk_35s = vec![0x22u8; (sr as usize) * 2 * 35];
-        utt.push_pcm(&chunk_40s, (sr as u64) * 40);
-        utt.push_pcm(&chunk_35s, (sr as u64) * 35);
-
-        assert_eq!(utt.len_bytes(), cap_bytes);
-        let snap = utt.snapshot_bytes();
-        let expected_old_bytes = (sr as usize) * 2 * 25; // last 25s of chunk_40s + 35s of chunk_35s
-        assert!(snap[..expected_old_bytes].iter().all(|&b| b == 0x11));
-        assert!(snap[expected_old_bytes..].iter().all(|&b| b == 0x22));
+    fn manual_utterance_rejects_even_one_sample_past_the_limit() {
+        let mut utt = UtteranceBuffer::new(16_000);
+        utt.push_pcm(&vec![0x11; 16_000 * 2 * 60], 16_000 * 60);
+        assert!(!utt.overflowed());
+        utt.push_pcm(&[0x22, 0x22], 1);
+        assert!(utt.overflowed());
+        assert_eq!(utt.len_bytes(), 16_000 * 2 * 60);
+        assert!(utt.buf.iter().all(|&b| b == 0x11));
     }
 
     /// Minimal RFC 6455 client over loopback `TcpStream` so integration tests verify real HTTP
@@ -1462,14 +1466,20 @@ mod tests {
         (gw_port, state, gw_srv, asr_srv)
     }
 
-    #[derive(Deserialize)]
+    #[derive(Debug, Clone, Deserialize)]
     struct MockPcmQuery {
+        #[serde(default)]
+        partial: String,
         #[serde(default)]
         language: String,
         #[serde(default)]
         sample_rate: u32,
         #[serde(default)]
-        partial: String,
+        session_id: String,
+        #[serde(rename = "gen", default)]
+        generation: Option<u64>,
+        #[serde(default)]
+        req_seq: Option<u64>,
     }
 
     #[tokio::test]
@@ -1477,14 +1487,29 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mira-asr-ws-10s-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let inflight_now = Arc::new(AtomicUsize::new(0));
-        let max_inflight = Arc::new(AtomicUsize::new(0));
-        let partial_calls = Arc::new(AtomicUsize::new(0));
+        #[derive(Default)]
+        struct MockState {
+            pcm_calls: parking_lot::Mutex<Vec<MockPcmQuery>>,
+            partial_inflight: AtomicUsize,
+            max_partial_inflight: AtomicUsize,
+            held_partial_aborted: Notify,
+        }
 
-        let inflight_c = Arc::clone(&inflight_now);
-        let max_c = Arc::clone(&max_inflight);
-        let pcalls_c = Arc::clone(&partial_calls);
+        struct PartialGuard<'a> {
+            state: &'a MockState,
+            held: bool,
+        }
 
+        impl Drop for PartialGuard<'_> {
+            fn drop(&mut self) {
+                self.state.partial_inflight.fetch_sub(1, Ordering::SeqCst);
+                if self.held {
+                    self.state.held_partial_aborted.notify_one();
+                }
+            }
+        }
+
+        let mock_state = Arc::new(MockState::default());
         let mock_asr = Router::new()
             .route(
                 "/health",
@@ -1492,46 +1517,52 @@ mod tests {
             )
             .route(
                 "/transcribe_pcm",
-                post(move |AxumQuery(q): AxumQuery<MockPcmQuery>, body: Bytes| {
-                    let inflight_c = Arc::clone(&inflight_c);
-                    let max_c = Arc::clone(&max_c);
-                    let pcalls_c = Arc::clone(&pcalls_c);
-                    async move {
+                post(
+                    |axum::extract::State(state): axum::extract::State<Arc<MockState>>,
+                     AxumQuery(q): AxumQuery<MockPcmQuery>,
+                     body: Bytes| async move {
                         assert_eq!(q.language, "zh");
                         assert_eq!(q.sample_rate, 16_000);
-                        let cur = inflight_c.fetch_add(1, Ordering::SeqCst) + 1;
-                        max_c.fetch_max(cur, Ordering::SeqCst);
-
-                        let samples = body.len() / 2;
-                        let audio_ms = (samples as u64) * 1000 / 16_000;
                         let is_partial = q.partial == "true";
+                        let req_seq = q.req_seq;
+                        state.pcm_calls.lock().push(q);
 
                         let text = if is_partial {
-                            let n = pcalls_c.fetch_add(1, Ordering::SeqCst) + 1;
-                            // Delay 45ms so single-flight coalescing is exercised realistically
+                            let cur = state.partial_inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                            state.max_partial_inflight.fetch_max(cur, Ordering::SeqCst);
+                            // Keep the fourth partial in flight until EOS drops the HTTP request.
+                            let held = req_seq == Some(4);
+                            let _guard = PartialGuard {
+                                state: &state,
+                                held,
+                            };
+                            if held {
+                                std::future::pending::<()>().await;
+                            }
+                            // Delay 45ms so single-flight coalescing is exercised realistically.
                             tokio::time::sleep(Duration::from_millis(45)).await;
-                            match n {
-                                1 => "今天天气".to_string(),
-                                2 => "今天天气真不错".to_string(),
-                                // Inject noisy mid-prefix homophone revision on partial #3!
-                                3 => "今天天汽真好啊".to_string(),
-                                4 => "今天天气真好啊朋友".to_string(),
-                                _ => "今天天气真好啊朋友们一起来测试流式语音识别".to_string(),
+                            match req_seq {
+                                Some(1) => "今天天气",
+                                Some(2) => "今天天气真不错",
+                                // Inject a noisy mid-prefix homophone revision.
+                                Some(3) => "今天天汽真好啊",
+                                _ => "unexpected partial",
                             }
                         } else {
-                            "今天天气真好啊朋友们一起来测试流式语音识别。".to_string()
+                            "今天天气真好啊朋友们一起来测试流式语音识别。"
                         };
 
-                        inflight_c.fetch_sub(1, Ordering::SeqCst);
+                        let audio_ms = ((body.len() / 2) as u64) * 1000 / 16_000;
                         axum::Json(serde_json::json!({
                             "ok": true,
                             "text": text,
                             "asr_ms": 18,
                             "audio_ms": audio_ms,
                         }))
-                    }
-                }),
-            );
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&mock_state));
 
         let (gw_port, _state, gw_srv, asr_srv) = spawn_gateway_with_mock_asr(&dir, mock_asr).await;
 
@@ -1650,8 +1681,33 @@ mod tests {
             "first partial must arrive in < 500ms, got {first_lat:?}"
         );
 
-        // Single-flight guarantee: mock worker concurrency never exceeded 1!
-        assert_eq!(max_inflight.load(Ordering::SeqCst), 1);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            mock_state.held_partial_aborted.notified(),
+        )
+        .await
+        .expect("EOS must abort the held partial");
+        assert_eq!(mock_state.max_partial_inflight.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_state.partial_inflight.load(Ordering::SeqCst), 0);
+
+        {
+            let calls = mock_state.pcm_calls.lock();
+            let (final_call, partial_calls) = calls.split_last().expect("PCM calls");
+            let first = partial_calls.first().expect("partial PCM call");
+            let partial_gen = first.generation.expect("partial lacks gen");
+            assert!(!first.session_id.is_empty());
+            assert_eq!(partial_calls.len(), 4);
+            for (idx, call) in partial_calls.iter().enumerate() {
+                assert_eq!(call.partial, "true");
+                assert_eq!(call.session_id, first.session_id);
+                assert_eq!(call.generation, Some(partial_gen));
+                assert_eq!(call.req_seq, Some((idx + 1) as u64));
+            }
+            assert_eq!(final_call.partial, "false");
+            assert_eq!(final_call.session_id, first.session_id);
+            assert_eq!(final_call.generation, Some(partial_gen + 1));
+            assert_eq!(final_call.req_seq, None);
+        }
 
         // Check exact event ordering & monotonic stable_prefix invariant
         assert_eq!(events[0]["type"], "vad");
@@ -1659,11 +1715,7 @@ mod tests {
 
         let partials: Vec<&serde_json::Value> =
             events.iter().filter(|e| e["type"] == "partial").collect();
-        assert!(
-            partials.len() >= 3,
-            "expected >= 3 partial events across 10s stream, got {}",
-            partials.len()
-        );
+        assert_eq!(partials.len(), 3, "the held partial must not emit a result");
         for (idx, p) in partials.iter().enumerate() {
             assert_eq!(p["seq"].as_u64(), Some((idx + 1) as u64));
         }
@@ -1723,6 +1775,10 @@ mod tests {
             .route(
                 "/transcribe_pcm",
                 post(|AxumQuery(q): AxumQuery<MockPcmQuery>, body: Bytes| async move {
+                    if q.partial != "true" && body.first() == Some(&0x51) {
+                        // Hold the first segment until the client resets this message.
+                        std::future::pending::<()>().await;
+                    }
                     let audio_ms = ((body.len() / 2) as u64) * 1000 / 16_000;
                     let label = if q.partial == "true" {
                         "Hello world"
@@ -1834,6 +1890,66 @@ mod tests {
         assert_eq!(empty_final["text"], "");
         assert_eq!(empty_final["audio_ms"], 0);
         assert_eq!(empty_final["asr_ms"], 0);
+
+        // One binary message straddles the worker limit. Do not silently return only its tail.
+        let speech = vec![0x21; 16_000 * 2 * 61];
+        let (_, _, auto) = TestWsClient::connect_raw(
+            gw_port,
+            "/v1/audio/transcriptions/stream?language=en&auto_eos=true",
+            Some("test-m3-secret"),
+        )
+        .await;
+        let mut auto = auto.unwrap();
+        auto.send_binary(&speech).await.unwrap();
+        auto.send_text(r#"{"type":"eos"}"#).await.unwrap();
+        async fn final_ms(ws: &mut TestWsClient) -> u64 {
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(2), ws.recv_json())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(ev["type"], "error", "{ev}");
+                if ev["type"] == "final" {
+                    return ev["audio_ms"].as_u64().unwrap();
+                }
+            }
+        }
+        assert_eq!(final_ms(&mut auto).await, 60_000);
+        assert_eq!(final_ms(&mut auto).await, 1_000);
+
+        // Reset must discard other completed utterances from the same binary message.
+        let mut two = vec![0x51; 32000];
+        two.extend(vec![0; 32000]);
+        two.extend(vec![0x21; 32000]);
+        two.extend(vec![0; 32000]);
+        auto.send_binary(&two).await.unwrap();
+        auto.send_text(r#"{"type":"reset"}"#).await.unwrap();
+        auto.send_text(r#"{"type":"eos"}"#).await.unwrap();
+        assert_eq!(final_ms(&mut auto).await, 0);
+
+        // A pause spanning the segment boundary must not become a transcript of silence.
+        let mut at_limit = speech[..59_900 * 32].to_vec();
+        at_limit.extend(vec![0; 32000]);
+        auto.send_binary(&at_limit).await.unwrap();
+        auto.send_text(r#"{"type":"eos"}"#).await.unwrap();
+        assert_eq!(final_ms(&mut auto).await, 60_000);
+        assert_eq!(final_ms(&mut auto).await, 0);
+
+        ws.send_binary(&speech).await.unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(2), ws.recv_json())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(
+                ev["type"], "final",
+                "manual EOS must not report a truncated success"
+            );
+            if ev["type"] == "error" {
+                assert_eq!(ev["code"], "utterance_too_long");
+                break;
+            }
+        }
 
         // 4. Verify existing POST /v1/audio/transcriptions remains 100% untouched & passing!
         let boundary = "----MiraTestBoundaryM3";
@@ -2082,18 +2198,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mira-asr-ws-cancel-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        #[derive(Debug, Clone, Deserialize)]
-        struct CancelMetaQuery {
-            partial: String,
-            #[serde(default)]
-            session_id: String,
-            #[serde(rename = "gen", default)]
-            generation: Option<u64>,
-            #[serde(default)]
-            req_seq: Option<u64>,
-        }
-
-        let seen_pcm: Arc<parking_lot::Mutex<Vec<(CancelMetaQuery, usize)>>> =
+        let seen_pcm: Arc<parking_lot::Mutex<Vec<(MockPcmQuery, usize)>>> =
             Arc::new(parking_lot::Mutex::new(Vec::new()));
         let seen_cancels: Arc<parking_lot::Mutex<Vec<(String, u64)>>> =
             Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -2133,27 +2238,25 @@ mod tests {
             )
             .route(
                 "/transcribe_pcm",
-                post(
-                    move |AxumQuery(q): AxumQuery<CancelMetaQuery>, body: Bytes| {
-                        let seen_pcm_c = Arc::clone(&seen_pcm_c);
-                        async move {
-                            seen_pcm_c.lock().push((q.clone(), body.len()));
-                            let audio_ms = ((body.len() / 2) as u64) * 1000 / 16_000;
-                            let text = if q.partial == "true" {
-                                "实时片段"
-                            } else {
-                                "实时片段完整结果"
-                            };
-                            axum::Json(serde_json::json!({
-                                "ok": true,
-                                "text": text,
-                                "asr_ms": 14,
-                                "audio_ms": audio_ms,
-                                "backend": "sherpa-onnx",
-                            }))
-                        }
-                    },
-                ),
+                post(move |AxumQuery(q): AxumQuery<MockPcmQuery>, body: Bytes| {
+                    let seen_pcm_c = Arc::clone(&seen_pcm_c);
+                    async move {
+                        seen_pcm_c.lock().push((q.clone(), body.len()));
+                        let audio_ms = ((body.len() / 2) as u64) * 1000 / 16_000;
+                        let text = if q.partial == "true" {
+                            "实时片段"
+                        } else {
+                            "实时片段完整结果"
+                        };
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "text": text,
+                            "asr_ms": 14,
+                            "audio_ms": audio_ms,
+                            "backend": "sherpa-onnx",
+                        }))
+                    }
+                }),
             );
 
         let (gw_port, _state, gw_srv, asr_srv) = spawn_gateway_with_mock_asr(&dir, mock_asr).await;

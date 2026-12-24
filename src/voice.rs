@@ -285,6 +285,22 @@ struct StoredVoiceProfile {
     styles: Vec<StoredVoiceStyle>,
 }
 
+fn builtin_profile(speaker: &str) -> VoiceProfile {
+    VoiceProfile {
+        id: speaker.to_string(),
+        name: format!("{speaker} (CustomVoice)"),
+        mode: "custom".to_string(),
+        language: "chinese".to_string(),
+        ref_audio: None,
+        ref_text: None,
+        description: None,
+        default_style: None,
+        default_temperature: None,
+        ready: Some(true),
+        styles: Vec::new(),
+    }
+}
+
 pub fn is_builtin_custom_voice(id: &str) -> bool {
     let trimmed = id.trim();
     CUSTOM_VOICES
@@ -698,51 +714,37 @@ impl VoiceManager {
         expand_tilde(&self.cfg_snapshot().storage.voices_dir)
     }
 
-    /// Discover cloned voice profiles under `~/.local/share/mira/voices/<id>/` plus built-in CustomVoice presets.
-    /// Strictly read-only: NEVER modifies legacy `ref.wav` directories on disk.
-    pub fn list_voices(&self) -> Vec<VoiceProfile> {
-        let voices_dir = self.voices_dir();
-        let mut out = Vec::new();
-        if voices_dir.is_dir()
-            && let Ok(entries) = fs::read_dir(&voices_dir)
-        {
-            let mut dirs: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.is_dir())
-                .collect();
-            dirs.sort();
-            for dir in dirs {
-                let Some(id) = dir.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if id.starts_with('.')
-                    || validate_voice_slug(id).is_err()
-                    || is_builtin_custom_voice(id)
-                {
-                    continue;
-                }
-                if let Some(profile) = load_voice_profile_readonly(id, &dir) {
+    /// Profile discovery reads directories, JSON and style files. Keep it off the API executor.
+    pub async fn list_voices(&self) -> Result<Vec<VoiceProfile>> {
+        let root = self.voices_dir();
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for (id, dir) in voice_directories(&root)? {
+                if let Some(profile) = load_voice_profile_readonly(&id, &dir) {
                     out.push(profile);
                 }
             }
-        }
+            out.sort_by(|a, b| a.id.cmp(&b.id));
+            out.extend(CUSTOM_VOICES.iter().map(|speaker| builtin_profile(speaker)));
+            Ok(out)
+        })
+        .await?
+    }
 
-        for speaker in CUSTOM_VOICES {
-            out.push(VoiceProfile {
-                id: (*speaker).to_string(),
-                name: format!("{speaker} (CustomVoice)"),
-                mode: "custom".to_string(),
-                language: "chinese".to_string(),
-                ref_audio: None,
-                ref_text: None,
-                description: None,
-                default_style: None,
-                default_temperature: None,
-                ready: Some(true),
-                styles: Vec::new(),
-            });
-        }
-        out
+    pub(crate) async fn voice_count(&self) -> Result<usize> {
+        let root = self.voices_dir();
+        tokio::task::spawn_blocking(move || {
+            let mut count = CUSTOM_VOICES.len();
+            for (_, dir) in voice_directories(&root)? {
+                // A legacy ref.wav is always visible. Otherwise parse exactly as for
+                // listing, without resolving each style's readiness.
+                if dir.join("ref.wav").is_file() || read_voice_profile(&dir).is_some() {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        })
+        .await?
     }
 
     pub fn create_voice(
@@ -1537,24 +1539,30 @@ impl VoiceManager {
         if text.is_empty() {
             return Err(anyhow!("input text cannot be empty"));
         }
-        let voices = self.list_voices();
-        let profile = voices
+        let profile = if let Some(speaker) = CUSTOM_VOICES
             .iter()
-            .find(|v| v.id.eq_ignore_ascii_case(&req.voice))
-            .cloned()
-            .unwrap_or_else(|| VoiceProfile {
-                id: req.voice.clone(),
-                name: req.voice.clone(),
-                mode: "custom".to_string(),
-                language: req.language.clone(),
-                ref_audio: None,
-                ref_text: None,
-                description: None,
-                default_style: None,
-                default_temperature: None,
-                ready: Some(true),
-                styles: Vec::new(),
-            });
+            .find(|v| v.eq_ignore_ascii_case(req.voice.trim()))
+        {
+            builtin_profile(speaker)
+        } else {
+            self.list_voices()
+                .await?
+                .into_iter()
+                .find(|v| v.id.eq_ignore_ascii_case(&req.voice))
+                .unwrap_or_else(|| VoiceProfile {
+                    id: req.voice.clone(),
+                    name: req.voice.clone(),
+                    mode: "custom".to_string(),
+                    language: req.language.clone(),
+                    ref_audio: None,
+                    ref_text: None,
+                    description: None,
+                    default_style: None,
+                    default_temperature: None,
+                    ready: Some(true),
+                    styles: Vec::new(),
+                })
+        };
 
         let cfg = self.cfg_snapshot();
         let (effective_model, use_moss) =
@@ -2327,18 +2335,67 @@ fn canonicalize_contained_audio(
     Ok(canon)
 }
 
-fn load_voice_profile_readonly(id: &str, dir: &Path) -> Option<VoiceProfile> {
-    let profile_path = dir.join("profile.json");
-    let default_wav = dir.join("ref.wav");
-
-    if profile_path.is_file()
-        && let Ok(raw) = fs::read_to_string(&profile_path)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-    {
-        // Multi-style schema (including newly created 0-style characters with `"styles": []`)
-        if val.get("styles").and_then(|v| v.as_array()).is_some()
-            && let Ok(stored) = serde_json::from_value::<StoredVoiceProfile>(val.clone())
+fn voice_directories(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Ok(id) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !id.starts_with('.')
+            && validate_voice_slug(&id).is_ok()
+            && !is_builtin_custom_voice(&id)
+            && entry.path().is_dir()
         {
+            dirs.push((id, entry.path()));
+        }
+    }
+    Ok(dirs)
+}
+
+enum VoiceProfileSource {
+    MultiStyle(StoredVoiceProfile),
+    Legacy(serde_json::Value, PathBuf),
+}
+
+fn read_voice_profile(dir: &Path) -> Option<VoiceProfileSource> {
+    let profile = dir.join("profile.json");
+    let val = if profile.is_file() {
+        fs::read_to_string(profile)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .unwrap_or_default()
+    } else {
+        serde_json::Value::Null
+    };
+
+    // An empty style list is a valid profile. Invalid metadata may still
+    // describe legacy audio, including a bare ref.wav directory.
+    if val.get("styles").is_some_and(|v| v.is_array())
+        && let Ok(stored) = StoredVoiceProfile::deserialize(&val)
+    {
+        return Some(VoiceProfileSource::MultiStyle(stored));
+    }
+    let audio = val
+        .get("ref_audio")
+        .and_then(|v| v.as_str())
+        .map(|name| dir.join(name))
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            let wav = dir.join("ref.wav");
+            wav.is_file().then_some(wav)
+        })?;
+    Some(VoiceProfileSource::Legacy(val, audio))
+}
+
+fn load_voice_profile_readonly(id: &str, dir: &Path) -> Option<VoiceProfile> {
+    match read_voice_profile(dir)? {
+        VoiceProfileSource::MultiStyle(stored) => {
             let mut styles: Vec<VoiceStyleProfile> = Vec::new();
             for st in &stored.styles {
                 if is_safe_relative_audio_path(&st.ref_audio) && dir.join(&st.ref_audio).is_file() {
@@ -2362,7 +2419,7 @@ fn load_voice_profile_readonly(id: &str, dir: &Path) -> Option<VoiceProfile> {
                 .map(|s| s.ref_text.clone())
                 .filter(|t| !t.is_empty());
 
-            return Some(VoiceProfile {
+            Some(VoiceProfile {
                 id: id.to_string(),
                 name: stored.name,
                 mode: "clone".to_string(),
@@ -2374,45 +2431,31 @@ fn load_voice_profile_readonly(id: &str, dir: &Path) -> Option<VoiceProfile> {
                 default_temperature: stored.default_temperature,
                 ready: Some(ready),
                 styles,
-            });
+            })
         }
-
-        // Legacy profile.json without `styles[]`
-        let name = val
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or(id)
-            .to_string();
-        let language = val
-            .get("language")
-            .and_then(|v| v.as_str())
-            .unwrap_or("chinese")
-            .to_string();
-        let ref_text = val
-            .get("ref_text")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-        let description = val
-            .get("description")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-        let default_temperature = val
-            .get("default_temperature")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32);
-        let mut ref_audio = if default_wav.is_file() {
-            Some(default_wav.to_string_lossy().into_owned())
-        } else {
-            None
-        };
-        if let Some(a) = val.get("ref_audio").and_then(|v| v.as_str()) {
-            let p = PathBuf::from(a);
-            let resolved = if p.is_absolute() { p } else { dir.join(p) };
-            if resolved.is_file() {
-                ref_audio = Some(resolved.to_string_lossy().into_owned());
-            }
-        }
-        if ref_audio.is_some() {
+        VoiceProfileSource::Legacy(val, audio) => {
+            let name = val
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(id)
+                .to_string();
+            let language = val
+                .get("language")
+                .and_then(|v| v.as_str())
+                .unwrap_or("chinese")
+                .to_string();
+            let ref_text = val
+                .get("ref_text")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let description = val
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let default_temperature = val
+                .get("default_temperature")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32);
             let legacy_style = VoiceStyleProfile {
                 id: "default".to_string(),
                 label: "Default".to_string(),
@@ -2431,59 +2474,21 @@ fn load_voice_profile_readonly(id: &str, dir: &Path) -> Option<VoiceProfile> {
                 warnings: Vec::new(),
                 created_at: None,
             };
-            return Some(VoiceProfile {
+            Some(VoiceProfile {
                 id: id.to_string(),
                 name,
                 mode: "clone".to_string(),
                 language,
-                ref_audio,
+                ref_audio: Some(audio.to_string_lossy().into_owned()),
                 ref_text,
                 description,
                 default_style: Some("default".to_string()),
                 default_temperature,
                 ready: Some(true),
                 styles: vec![legacy_style],
-            });
+            })
         }
-        return None;
     }
-
-    // Legacy ref.wav-only directory (no profile.json)
-    if default_wav.is_file() {
-        let legacy_style = VoiceStyleProfile {
-            id: "default".to_string(),
-            label: "Default".to_string(),
-            mood: "natural".to_string(),
-            ref_text: String::new(),
-            audio_url: format!("/api/voices/{id}/styles/default/audio"),
-            temperature: None,
-            top_p: None,
-            top_k: None,
-            repetition_penalty: None,
-            duration_sec: None,
-            dynamic_range_db: None,
-            voiced_ratio: None,
-            peak_db: None,
-            quality_grade: None,
-            warnings: Vec::new(),
-            created_at: None,
-        };
-        return Some(VoiceProfile {
-            id: id.to_string(),
-            name: id.to_string(),
-            mode: "clone".to_string(),
-            language: "chinese".to_string(),
-            ref_audio: Some(default_wav.to_string_lossy().into_owned()),
-            ref_text: None,
-            description: None,
-            default_style: Some("default".to_string()),
-            default_temperature: None,
-            ready: Some(true),
-            styles: vec![legacy_style],
-        });
-    }
-
-    None
 }
 
 fn load_or_upgrade_stored_profile(
@@ -4246,7 +4251,10 @@ mod tests {
             .unwrap();
         assert_eq!(res1.style.as_deref(), Some("enthusiastic"));
 
-        // 4) Synthesize CustomVoice with instruct + explicit overrides
+        // 4) Built-ins remain available if the clone library is unavailable.
+        fs::rename(dir.join("voices"), dir.join("moved-voices")).unwrap();
+        fs::write(dir.join("voices"), "not a directory").unwrap();
+        assert!(vm.list_voices().await.is_err());
         let res2 = vm
             .synthesize(SpeechRequest {
                 input: "晚上好各位听众".into(),
@@ -4297,6 +4305,54 @@ mod tests {
         tts_srv.abort();
         asr_srv.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn voice_count_matches_visible_profiles_after_disk_changes() {
+        let root = std::env::temp_dir().join(format!("mira-voices-{}", Uuid::new_v4()));
+        let mut cfg = MiraConfig::default();
+        cfg.storage.voices_dir = root.join("voices").to_string_lossy().into_owned();
+        let ledger = Ledger::open(root.join("mira.db")).unwrap();
+        let vm = VoiceManager::new(Arc::new(RwLock::new(cfg)), ledger);
+        let voices = vm.voices_dir();
+        for (id, metadata) in [
+            ("empty", r#"{"name":"empty","styles":[]}"#),
+            (
+                "missing",
+                r#"{"name":"missing","styles":[{"id":"m","label":"M","mood":"neutral","ref_audio":"missing.wav"}]}"#,
+            ),
+            (
+                "invalid",
+                r#"{"name":"bad","styles":[{"id":"b","label":"B","mood":"neutral","ref_audio":"b.wav","temperature":"bad"}]}"#,
+            ),
+            ("legacy", r#"{"name":"old","ref_audio":"old.wav"}"#),
+            ("broken", "{"),
+        ] {
+            let dir = voices.join(id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("profile.json"), metadata).unwrap();
+        }
+        fs::write(voices.join("legacy/old.wav"), []).unwrap();
+        fs::write(voices.join("broken/ref.wav"), []).unwrap();
+        let listed = vm.list_voices().await.unwrap();
+        let clones: Vec<_> = listed
+            .iter()
+            .filter(|v| v.mode == "clone")
+            .map(|v| (v.id.as_str(), v.ready))
+            .collect();
+        assert_eq!(
+            clones,
+            [
+                ("broken", Some(true)),
+                ("empty", Some(false)),
+                ("legacy", Some(true)),
+                ("missing", Some(false))
+            ]
+        );
+        assert_eq!(vm.voice_count().await.unwrap(), listed.len());
+        fs::remove_file(voices.join("legacy/old.wav")).unwrap();
+        assert_eq!(vm.voice_count().await.unwrap(), listed.len() - 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

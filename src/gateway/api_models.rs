@@ -1,3 +1,4 @@
+use std::path::Path as StdPath;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
@@ -8,6 +9,7 @@ use chrono::Utc;
 use serde::Deserialize;
 
 use super::AppState;
+use super::api_system::RefreshQuery;
 use super::auth::{check_access, json_error, json_with_cors};
 use super::error::MiraError;
 
@@ -21,26 +23,20 @@ struct GpuShareBody {
     gpu_share: i64,
 }
 
-#[derive(Deserialize, Default)]
-pub(crate) struct ModelsQuery {
-    #[serde(default)]
-    refresh: Option<String>,
-}
-
-fn is_truthy_query(raw: Option<&str>) -> bool {
-    raw.map(str::trim)
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+#[derive(Deserialize)]
+struct DefaultModelBody {
+    model_id: String,
 }
 
 pub(crate) async fn v1_models(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<ModelsQuery>,
+    Query(q): Query<RefreshQuery>,
     headers: HeaderMap,
 ) -> Response {
     if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "invalid API key");
     }
-    let force = is_truthy_query(q.refresh.as_deref());
+    let force = q.force();
     let (_, ordered_ids) = state.arbiter.refresh_models_async(force).await;
     let created = Utc::now().timestamp();
     let mut data: Vec<serde_json::Value> = ordered_ids
@@ -82,7 +78,7 @@ pub(crate) async fn v1_models(
 pub(crate) async fn v1_get_model(
     State(state): State<Arc<AppState>>,
     Path(raw_id): Path<String>,
-    Query(q): Query<ModelsQuery>,
+    Query(q): Query<RefreshQuery>,
     headers: HeaderMap,
 ) -> Response {
     if !check_access(&state, &headers) {
@@ -95,7 +91,7 @@ pub(crate) async fn v1_get_model(
             .into_response_with_cors(&headers);
     }
     let created = Utc::now().timestamp();
-    let force = is_truthy_query(q.refresh.as_deref());
+    let force = q.force();
 
     // Check local Splash discovered models (TTL-cached coalesced async scan; ?refresh=true forces rescan)
     let _ = state.arbiter.refresh_models_async(force).await;
@@ -157,23 +153,123 @@ pub(crate) async fn v1_get_model(
 
 pub(crate) async fn api_list_models(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<ModelsQuery>,
+    Query(q): Query<RefreshQuery>,
     headers: HeaderMap,
 ) -> Response {
     if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let force = is_truthy_query(q.refresh.as_deref());
-    let models = state.arbiter.model_snapshots_async(force).await;
+    let force = q.force();
+    let snapshot = state.telemetry.display_snapshot(force).await;
+    let (effective_gpu_share, gpu_share_mixed) = snapshot.gpu_share_observation();
     let max_hot = state.cfg_snapshot().llm.max_hot;
+    let default_model = state.arbiter.lookup_default_cached();
     json_with_cors(
         &headers,
         StatusCode::OK,
         serde_json::json!({
-            "default_model": state.arbiter.default_model_cached(),
+            "default_model": default_model,
             "max_hot": max_hot,
             "gpu_share": state.arbiter.gpu_share(),
-            "models": models,
+            "effective_gpu_share": effective_gpu_share,
+            "gpu_share_mixed": gpu_share_mixed,
+            "models": snapshot.models,
+            "sampled_at": snapshot.ts,
+        }),
+    )
+}
+
+/// Validate that `model_id` exists and is runnable on local Splash, atomically persist
+/// `[llm].default_model` into `mira.toml`, and update live `Arbiter` + `AppState.config`
+/// ONLY after disk persistence succeeds (rolling back on error; never silently falling back).
+pub(crate) async fn api_set_default_model(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let parsed: DefaultModelBody = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return MiraError::bad_request(
+                "invalid request body: expected JSON {\"model_id\": \"<id>\"}",
+            )
+            .with_code("invalid_default_model")
+            .into_response_with_cors(&headers);
+        }
+    };
+    let requested = parsed.model_id.trim();
+    if requested.is_empty() {
+        return MiraError::bad_request("model_id must not be empty")
+            .with_code("invalid_default_model")
+            .into_response_with_cors(&headers);
+    }
+
+    let Some(spec) = state.arbiter.resolve_spec_async(requested).await else {
+        return MiraError::not_found(format!(
+            "model '{requested}' not found among runnable local Splash models"
+        ))
+        .with_code("model_not_found")
+        .with_hint("Call GET /api/models to list runnable local models before setting default")
+        .into_response_with_cors(&headers);
+    };
+
+    if !StdPath::new(&spec.model_dir).exists() {
+        return MiraError::bad_request(format!(
+            "model '{}' weight path '{}' is missing on disk; refusing to set non-runnable default",
+            spec.model_id, spec.model_dir
+        ))
+        .with_code("model_not_runnable")
+        .into_response_with_cors(&headers);
+    }
+
+    let canonical_id = spec.model_id.clone();
+    let _persist_guard = state.config_write_lock.lock().await;
+    let prev_default = state.arbiter.default_model_cached();
+    let cfg_snap = state.cfg_snapshot();
+    let cfg_path = state.config_path.clone();
+    let arbiter_ref = Arc::clone(&state.arbiter);
+    let canonical_for_io = canonical_id.clone();
+
+    let persist_res = tokio::task::spawn_blocking(move || {
+        arbiter_ref.set_default_model_persisted(&canonical_for_io, &cfg_snap, &cfg_path)
+    })
+    .await;
+
+    match persist_res {
+        Ok(Ok(_)) => {
+            state.config.write().unwrap().llm.default_model = Some(canonical_id.clone());
+        }
+        Ok(Err(err)) => {
+            // Rollback invariant: neither Arbiter nor state.config was mutated on disk failure!
+            return json_error(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to persist default_model to mira.toml (rolled back): {err}"),
+            );
+        }
+        Err(err) => {
+            return json_error(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("default_model persistence task failed (rolled back): {err}"),
+            );
+        }
+    }
+    drop(_persist_guard);
+
+    state.telemetry.refresh_widget_snapshot_now().await;
+
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "default_model": canonical_id,
+            "previous_default_model": prev_default,
+            "persisted": true,
         }),
     )
 }
@@ -256,17 +352,22 @@ pub(crate) async fn api_model_action(
 
 pub(crate) async fn api_get_gpu_share(
     State(state): State<Arc<AppState>>,
+    Query(q): Query<RefreshQuery>,
     headers: HeaderMap,
 ) -> Response {
     if !check_access(&state, &headers) {
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    let snapshot = state.telemetry.display_snapshot(q.force()).await;
+    let (effective_gpu_share, gpu_share_mixed) = snapshot.gpu_share_observation();
     json_with_cors(
         &headers,
         StatusCode::OK,
         serde_json::json!({
             "ok": true,
             "gpu_share": state.arbiter.gpu_share(),
+            "effective_gpu_share": effective_gpu_share,
+            "gpu_share_mixed": gpu_share_mixed,
         }),
     )
 }
@@ -313,6 +414,8 @@ pub(crate) async fn api_set_gpu_share(
             false
         }
     };
+    // Serialize with any older in-flight sample before acknowledging the mutation.
+    state.telemetry.collect_once().await;
     json_with_cors(
         &headers,
         StatusCode::OK,
@@ -325,4 +428,170 @@ pub(crate) async fn api_set_gpu_share(
             "persisted": persisted,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use axum::http::StatusCode;
+    use uuid::Uuid;
+
+    use crate::config::MiraConfig;
+    use crate::discovery::ModelSpec;
+    use crate::gateway::{build_router, tests::make_test_state};
+
+    #[tokio::test]
+    async fn set_default_model_validates_runnability_persists_atomically_and_rolls_back_on_error() {
+        let dir = std::env::temp_dir().join(format!("mira-default-model-{}", Uuid::new_v4()));
+        let model_a_dir = dir.join("models").join("acme").join("Model-A");
+        let model_b_dir = dir.join("models").join("acme").join("Model-B");
+        fs::create_dir_all(&model_a_dir).unwrap();
+        fs::create_dir_all(&model_b_dir).unwrap();
+        fs::write(model_a_dir.join("config.json"), "{}").unwrap();
+        fs::write(model_b_dir.join("config.json"), "{}").unwrap();
+
+        let cfg_path = dir.join("mira.toml");
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "def-model-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+        cfg.llm.default_model = Some("acme/Model-A".to_string());
+        fs::write(&cfg_path, toml::to_string_pretty(&cfg).unwrap()).unwrap();
+
+        let state = make_test_state(&dir, cfg.clone(), cfg_path.clone(), None);
+        let mut specs = std::collections::BTreeMap::new();
+        specs.insert(
+            "acme/Model-A".to_string(),
+            ModelSpec {
+                model_id: "acme/Model-A".to_string(),
+                port: 18201,
+                model_dir: model_a_dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        );
+        specs.insert(
+            "acme/Model-B".to_string(),
+            ModelSpec {
+                model_id: "acme/Model-B".to_string(),
+                port: 18202,
+                model_dir: model_b_dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        );
+        state.arbiter.set_test_catalog(
+            specs,
+            vec!["acme/Model-A".to_string(), "acme/Model-B".to_string()],
+        );
+
+        let arbiter_ref = Arc::clone(&state.arbiter);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+        let key = &cfg.server.api_key;
+
+        // 1) Unknown model rejected with 404 (never silently falls back!)
+        let not_found = client
+            .post(format!("{base}/api/models/default"))
+            .bearer_auth(key)
+            .json(&serde_json::json!({ "model_id": "acme/Does-Not-Exist" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+        // 2) Valid runnable model persists atomically to mira.toml and reflects in GET /api/models
+        let set_ok: serde_json::Value = client
+            .post(format!("{base}/api/models/default"))
+            .bearer_auth(key)
+            .json(&serde_json::json!({ "model_id": "acme/Model-B" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(set_ok["ok"], true);
+        assert_eq!(set_ok["default_model"], "acme/Model-B");
+        assert_eq!(set_ok["previous_default_model"], "acme/Model-A");
+        assert_eq!(set_ok["persisted"], true);
+
+        let reloaded = MiraConfig::load_or_default(&cfg_path).unwrap();
+        assert_eq!(reloaded.llm.default_model.as_deref(), Some("acme/Model-B"));
+        assert_eq!(reloaded.server.api_key, "def-model-key");
+
+        let list_after: serde_json::Value = client
+            .get(format!("{base}/api/models"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list_after["default_model"], "acme/Model-B");
+        assert_eq!(
+            arbiter_ref.default_model_cached().as_deref(),
+            Some("acme/Model-B"),
+            "Arbiter live default_model must update immediately (no split-brain)"
+        );
+        let models_arr = list_after["models"].as_array().unwrap();
+        assert_eq!(
+            models_arr
+                .iter()
+                .find(|m| m["model_id"] == "acme/Model-B")
+                .unwrap()["is_default"],
+            true
+        );
+        assert_eq!(
+            models_arr
+                .iter()
+                .find(|m| m["model_id"] == "acme/Model-A")
+                .unwrap()["is_default"],
+            false
+        );
+
+        // 3) Broken config path (directory instead of file) fails and rolls back BOTH Arbiter & state.config!
+        fs::remove_file(&cfg_path).unwrap();
+        fs::create_dir_all(&cfg_path).unwrap();
+        let err_res = client
+            .post(format!("{base}/api/models/default"))
+            .bearer_auth(key)
+            .json(&serde_json::json!({ "model_id": "acme/Model-A" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(err_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        assert_eq!(
+            arbiter_ref.default_model_cached().as_deref(),
+            Some("acme/Model-B"),
+            "Arbiter default_model must roll back on persistence failure"
+        );
+        let list_rolled_back: serde_json::Value = client
+            .get(format!("{base}/api/models"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            list_rolled_back["default_model"], "acme/Model-B",
+            "in-memory default_model must roll back on persistence failure"
+        );
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

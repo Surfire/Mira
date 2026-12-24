@@ -149,7 +149,15 @@ def run_cmd(cmd: list[str], *, cwd: pathlib.Path = ROOT) -> tuple[int, str]:
     return proc.returncode, out.strip()
 
 
-def check_preflight(version: str) -> list[str]:
+def changelog_version_heading(text: str, *, development: bool) -> str:
+    headings = iter(re.findall(r"(?m)^##[ \t]+(.+)$", text))
+    first = next(headings, "").strip()
+    if development and first == "Unreleased / 未发布":
+        return next(headings, "").strip()
+    return first
+
+
+def check_preflight(version: str, *, development: bool = False) -> list[str]:
     errors: list[str] = []
     is_prerelease = "-" in version
 
@@ -167,13 +175,11 @@ def check_preflight(version: str) -> list[str]:
     for label, actual in checks:
         expect(actual == version, f"Version mismatch in {label}: expected {version}, found {actual}")
 
-    # 2. CHANGELOG.md top section heading matches version
-    changelog = read_text("CHANGELOG.md")
-    m_first_h2 = re.search(r"(?m)^##\s+(.+)$", changelog)
-    first_h2 = m_first_h2.group(1).strip() if m_first_h2 else ""
+    # The release workflow passes an explicit version and requires a versioned first section.
+    first_h2 = changelog_version_heading(read_text("CHANGELOG.md"), development=development)
     expect(
-        first_h2.startswith(f"v{version}") or first_h2.startswith(version),
-        f"CHANGELOG.md top section must start with '## v{version}', found '## {first_h2}'",
+        re.match(rf"^v?{re.escape(version)}(?:\s|$)", first_h2) is not None,
+        f"CHANGELOG.md expected '## v{version}', found '## {first_h2}'",
     )
 
     # 3. Agent SKILL.md <-> CLI & MCP parity
@@ -325,6 +331,11 @@ def check_post_release(version: str) -> list[str]:
 
 
 def run_self_test() -> int:
+    notes = "## Unreleased / 未发布\n### Changes\n## v0.2.3\n"
+    assert changelog_version_heading(notes, development=True) == "v0.2.3"
+    assert changelog_version_heading(notes, development=False) == "Unreleased / 未发布"
+    assert changelog_version_heading("## Unreleased / 未发布", development=True) == ""
+    assert changelog_version_heading("## v0.2.4-rc.1", development=False) == "v0.2.4-rc.1"
     sample_mcp = '''
 pub fn tool_definitions() -> Vec<Value> {
     vec![
@@ -376,7 +387,10 @@ def main() -> int:
         return 2
 
     mode = "prerelease" if "-" in version else "GA"
-    errors = check_preflight(version)
+    development = not args.version and not args.post_release
+    if development:
+        mode = "development"
+    errors = check_preflight(version, development=development)
     if args.post_release:
         errors.extend(check_post_release(version))
 

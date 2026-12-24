@@ -45,7 +45,7 @@ pub enum ModelsAction {
         #[arg(long)]
         refresh_wsl: bool,
     },
-    /// Register a custom model (and optionally download weights in background)
+    /// Register a custom model without downloading weights
     Add {
         /// Target node (mac_local, wsl_cuda, colab)
         #[arg(long)]
@@ -64,20 +64,139 @@ pub enum ModelsAction {
         /// Optional default guidance scale
         #[arg(long)]
         guidance: Option<f32>,
-        /// Immediately start a background download (ModelScope-first)
-        #[arg(long)]
+        /// Legacy option. Use models download instead.
+        #[arg(long, hide = true)]
         download: bool,
     },
-    /// Delete a custom model entry and optionally remove cached weights
-    Delete {
-        /// Target node (mac_local, wsl_cuda, colab)
-        #[arg(long)]
+    /// Import existing local model weights in-place without copying
+    Import {
+        /// Existing local path to a GGUF file or MLX/Splash model directory
+        path: String,
+        /// Target node (default: mac_local)
+        #[arg(long, default_value = "mac_local")]
         node: String,
+        /// Optional display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional modality override (chat, image, video, music, voice)
+        #[arg(long)]
+        modality: Option<String>,
+    },
+    /// Preview a safe two-phase model deletion plan without modifying files
+    DeletePlan {
         /// Model ID or repo identifier
         id: String,
-        /// Also delete cached weight files inside the node's cache root
+        /// Target node (default: mac_local)
+        #[arg(long, default_value = "mac_local")]
+        node: String,
+        /// Include physical weight files in the deletion plan
         #[arg(long)]
         delete_files: bool,
+        /// Plan permanent deletion instead of recoverable quarantine/trash
+        #[arg(long)]
+        permanent: bool,
+    },
+    /// Delete a model registration and optionally remove exclusive weight files
+    Delete {
+        /// Model ID or repo identifier
+        id: String,
+        /// Target node (default: mac_local)
+        #[arg(long, default_value = "mac_local")]
+        node: String,
+        /// Preview exclusive file deletion, or execute with --plan-token and --yes
+        #[arg(long)]
+        delete_files: bool,
+        /// Permanently delete files instead of moving to recoverable quarantine/trash
+        #[arg(long)]
+        permanent: bool,
+        /// Token from the reviewed delete-plan with the same node, model and flags
+        #[arg(long, value_name = "TOKEN", requires_all = ["delete_files", "yes"])]
+        plan_token: Option<String>,
+        /// Confirm execution of the planned deletion (required with --delete-files)
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Set the default local LLM model
+    Default {
+        /// Model ID to set as default
+        model_id: String,
+    },
+    /// Preview repository files, target directory, disk space, license, and custom-code flags before downloading
+    DownloadPreview {
+        /// HuggingFace/ModelScope owner/repo or direct URL
+        repo_or_url: String,
+        /// Target node (default: mac_local)
+        #[arg(long, default_value = "mac_local")]
+        node: String,
+        /// Optional branch/commit revision
+        #[arg(long)]
+        revision: Option<String>,
+        /// Optional download source override (huggingface or modelscope)
+        #[arg(long)]
+        source: Option<String>,
+        /// Optional modality hint (chat, image, video, music, voice)
+        #[arg(long)]
+        modality: Option<String>,
+    },
+    /// Download selected model weights (prints preview first unless --yes is passed)
+    Download {
+        /// HuggingFace/ModelScope owner/repo or direct URL
+        repo_or_url: String,
+        /// Target node (default: mac_local)
+        #[arg(long, default_value = "mac_local")]
+        node: String,
+        /// Optional branch/commit revision
+        #[arg(long)]
+        revision: Option<String>,
+        /// Optional download source override (huggingface or modelscope)
+        #[arg(long)]
+        source: Option<String>,
+        /// Optional modality hint (chat, image, video, music, voice)
+        #[arg(long)]
+        modality: Option<String>,
+        /// Optional display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Specific relative filenames to download (repeatable; defaults to recommended files)
+        #[arg(long = "file")]
+        files: Vec<String>,
+        /// Confirm execution of the download (required to start downloading)
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Run a real end-to-end evaluation suite against a specific model on its target node
+    Test {
+        /// Model ID to evaluate
+        model_id: String,
+        /// Target node (default: mac_local)
+        #[arg(long, default_value = "mac_local")]
+        node: String,
+        /// Evaluation suite: quick, scenario, or standard
+        #[arg(long, default_value = "quick")]
+        suite: String,
+        /// Scenario for --suite scenario (repeatable): reading, chinese, translation, json,
+        /// arithmetic, logic, long_context, throughput, tool_calls, image_url, video_url,
+        /// asr, tts, image_gen, video_gen, music_gen
+        #[arg(long = "scenario")]
+        scenarios: Vec<String>,
+        /// Optional reasoning effort override (none, low, medium, high, xhigh)
+        #[arg(long)]
+        reasoning_effort: Option<String>,
+        /// Explicitly allow waking a sleeping cloud node (default: false)
+        #[arg(long)]
+        allow_cloud_wake: bool,
+    },
+    /// Compare 2 or more models side-by-side on the same node
+    Compare {
+        /// Two or more model IDs to compare
+        #[arg(required = true, num_args = 2..)]
+        model_ids: Vec<String>,
+        /// Target node (default: mac_local)
+        #[arg(long, default_value = "mac_local")]
+        node: String,
+        /// Evaluation suite: quick or standard
+        #[arg(long, default_value = "quick")]
+        suite: String,
     },
 }
 
@@ -342,6 +461,418 @@ pub async fn run_nodes(ctx: &CliContext, action: Option<NodesAction>) -> Result<
     Ok(())
 }
 
+pub(crate) fn format_bytes_human(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub(crate) async fn import_catalog_model(
+    client: &DaemonClient,
+    node: &str,
+    path: &str,
+    name: Option<&str>,
+    modality: Option<&str>,
+) -> Result<serde_json::Value> {
+    let body = serde_json::json!({
+        "node": node,
+        "path": path,
+        "name": name,
+        "modality": modality,
+    });
+    client
+        .post_json("/api/catalog/import", Some(&body), Duration::from_secs(30))
+        .await
+}
+
+pub(crate) async fn plan_catalog_delete(
+    client: &DaemonClient,
+    node: &str,
+    id: &str,
+    delete_files: bool,
+    permanent: bool,
+) -> Result<serde_json::Value> {
+    let body = serde_json::json!({
+        "node": node,
+        "id": id,
+        "delete_files": delete_files,
+        "permanent": permanent,
+    });
+    client
+        .post_json(
+            "/api/catalog/delete-plan",
+            Some(&body),
+            Duration::from_secs(30),
+        )
+        .await
+}
+
+pub(crate) async fn execute_catalog_delete(
+    client: &DaemonClient,
+    plan_token: &str,
+    node: &str,
+    id: &str,
+    delete_files: bool,
+    permanent: bool,
+) -> Result<serde_json::Value> {
+    let body = serde_json::json!({
+        "plan_token": plan_token,
+        "node": node,
+        "id": id,
+        "delete_files": delete_files,
+        "permanent": permanent,
+        "confirm": true,
+    });
+    client
+        .post_json(
+            "/api/catalog/delete-execute",
+            Some(&body),
+            Duration::from_secs(60),
+        )
+        .await
+}
+
+pub(crate) async fn set_default_model(
+    client: &DaemonClient,
+    model_id: &str,
+) -> Result<serde_json::Value> {
+    let body = serde_json::json!({
+        "model_id": model_id,
+    });
+    client
+        .post_json("/api/models/default", Some(&body), Duration::from_secs(15))
+        .await
+}
+
+pub(crate) async fn preview_catalog_download(
+    client: &DaemonClient,
+    repo_or_url: &str,
+    node: &str,
+    revision: Option<&str>,
+    source: Option<&str>,
+    modality: Option<&str>,
+) -> Result<serde_json::Value> {
+    let body = serde_json::json!({
+        "repo_or_url": repo_or_url,
+        "node": node,
+        "revision": revision,
+        "source": source,
+        "modality": modality,
+    });
+    client
+        .post_json(
+            "/api/catalog/download-preview",
+            Some(&body),
+            Duration::from_secs(45),
+        )
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_catalog_download(
+    client: &DaemonClient,
+    repo_or_url: &str,
+    node: &str,
+    revision: Option<&str>,
+    source: Option<&str>,
+    modality: Option<&str>,
+    name: Option<&str>,
+    files: &[String],
+) -> Result<serde_json::Value> {
+    let files_val = if files.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!(files)
+    };
+    let body = serde_json::json!({
+        "node": node,
+        "repo_or_url": repo_or_url,
+        "source": source,
+        "revision": revision,
+        "files": files_val,
+        "modality": modality,
+        "name": name,
+        "confirm": true,
+    });
+    client
+        .post_json(
+            "/api/catalog/download",
+            Some(&body),
+            Duration::from_secs(45),
+        )
+        .await
+}
+
+pub(crate) async fn run_model_eval(
+    client: &DaemonClient,
+    node: &str,
+    model_id: &str,
+    suite: &str,
+    scenarios: &[String],
+    reasoning_effort: Option<&str>,
+    allow_cloud_wake: bool,
+) -> Result<serde_json::Value> {
+    let body = serde_json::to_value(gateway::EvalRunRequest {
+        node: Some(node.to_string()),
+        model_id: model_id.to_string(),
+        suite: Some(suite.to_string()),
+        scenarios: scenarios.to_vec(),
+        reasoning_effort: reasoning_effort.map(str::to_string),
+        allow_cloud_wake: Some(allow_cloud_wake),
+        ..Default::default()
+    })?;
+    client
+        .post_json("/api/eval/run", Some(&body), Duration::from_secs(60))
+        .await
+}
+
+pub(crate) async fn compare_model_evals(
+    client: &DaemonClient,
+    node: &str,
+    model_ids: &[String],
+    suite: &str,
+) -> Result<serde_json::Value> {
+    let body = serde_json::json!({
+        "node": node,
+        "model_ids": model_ids,
+        "suite": suite,
+    });
+    client
+        .post_json("/api/eval/compare", Some(&body), Duration::from_secs(60))
+        .await
+}
+
+fn print_download_preview(preview: &serde_json::Value) {
+    let repo = preview
+        .get("repo_or_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("?");
+    let node = preview.get("node").and_then(|v| v.as_str()).unwrap_or("?");
+    let source = preview
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+    let revision = preview
+        .get("revision")
+        .and_then(|v| v.as_str())
+        .unwrap_or("main");
+    let target_dir = preview
+        .get("target_dir")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+    let disk_free = preview
+        .get("disk_free_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let est_total = preview
+        .get("estimated_total_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let license = preview
+        .get("license")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+    let gated = preview
+        .get("gated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let custom_code = preview
+        .get("requires_custom_code")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    println!("Download Preview for '{repo}' -> {node}:");
+    println!("  Source / Rev:  {source} @ {revision}");
+    println!("  Target Dir:    {target_dir}");
+    println!(
+        "  Est. / Free:   {} / {}",
+        format_bytes_human(est_total),
+        format_bytes_human(disk_free)
+    );
+    println!(
+        "  License:       {} ({})",
+        license,
+        if gated { "GATED" } else { "public" }
+    );
+    if custom_code {
+        let cc_files: Vec<&str> = preview
+            .get("custom_code_files")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        println!(
+            "  WARNING:       requires custom code (disabled by default): {}",
+            cc_files.join(", ")
+        );
+    }
+    if let Some(files) = preview.get("files").and_then(|v| v.as_array()) {
+        println!("  Files ({}):", files.len());
+        for f in files {
+            let sel = f
+                .get("selected_default")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let present = f
+                .get("already_present")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let name = f.get("rfilename").and_then(|v| v.as_str()).unwrap_or("?");
+            let bytes = f.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+            let role = f.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            let quant = f.get("quant_tag").and_then(|v| v.as_str()).unwrap_or("");
+            let mark = if sel { "[x]" } else { "[ ]" };
+            let extra: Vec<&str> = [
+                (!role.is_empty()).then_some(role),
+                (!quant.is_empty()).then_some(quant),
+                present.then_some("present"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let extra_str = if extra.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", extra.join(", "))
+            };
+            println!(
+                "    {mark} {:48} {:>9}{extra_str}",
+                name,
+                format_bytes_human(bytes)
+            );
+        }
+    }
+}
+
+pub(crate) fn format_delete_file_entry(entry: &serde_json::Value) -> Option<String> {
+    if let Some(s) = entry.as_str() {
+        return (!s.trim().is_empty()).then(|| s.to_string());
+    }
+    let obj = entry.as_object()?;
+    let path = obj
+        .get("path")
+        .or_else(|| obj.get("canonical_path"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let mut meta = Vec::new();
+    if let Some(role) = obj
+        .get("role")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        meta.push(format!("[{role}]"));
+    }
+    if let Some(bytes) = obj.get("size_bytes").and_then(|v| v.as_u64())
+        && bytes > 0
+    {
+        meta.push(format!("({})", format_bytes_human(bytes)));
+    }
+    if let Some(reason) = obj
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        meta.push(reason.to_string());
+    }
+    if let Some(shared) = obj.get("shared_by").and_then(|v| v.as_array()) {
+        let names: Vec<&str> = shared.iter().filter_map(|v| v.as_str()).collect();
+        if !names.is_empty() {
+            meta.push(format!("shared: {}", names.join(", ")));
+        }
+    }
+    if meta.is_empty() {
+        Some(path.to_string())
+    } else {
+        Some(format!("{path}  {}", meta.join(" · ")))
+    }
+}
+
+fn print_delete_plan(plan: &serde_json::Value) {
+    let node = plan.get("node").and_then(|v| v.as_str()).unwrap_or("?");
+    let id = plan.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+    let blocked = plan
+        .get("blocked")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let recoverable = plan
+        .get("recoverable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let logical_bytes = plan
+        .get("logical_size_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let reclaimable_bytes = plan
+        .get("reclaimable_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let token = plan
+        .get("plan_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+
+    println!("Delete Plan for '{id}' on {node}:");
+    println!(
+        "  Status:       {}",
+        if blocked { "BLOCKED" } else { "READY" }
+    );
+    println!(
+        "  Mode:         {}",
+        if recoverable {
+            "recoverable (quarantine/trash)"
+        } else {
+            "PERMANENT (irreversible)"
+        }
+    );
+    println!("  Logical Size: {}", format_bytes_human(logical_bytes));
+    println!("  Reclaimable:  {}", format_bytes_human(reclaimable_bytes));
+    println!("  Plan Token:   {token}");
+
+    if let Some(warning) = plan.get("warning").and_then(|v| v.as_str())
+        && !warning.is_empty()
+    {
+        println!("  Warning:      {warning}");
+    }
+    if let Some(reasons) = plan.get("block_reasons").and_then(|v| v.as_array())
+        && !reasons.is_empty()
+    {
+        println!("  Block Reasons ({}):", reasons.len());
+        for r in reasons {
+            if let Some(s) = r.as_str() {
+                println!("    - {s}");
+            }
+        }
+    }
+    if let Some(files) = plan.get("files_to_delete").and_then(|v| v.as_array()) {
+        println!("  Files to Delete ({}):", files.len());
+        for f in files {
+            if let Some(line) = format_delete_file_entry(f) {
+                println!("    - {line}");
+            }
+        }
+    }
+    if let Some(kept) = plan.get("shared_kept_files").and_then(|v| v.as_array())
+        && !kept.is_empty()
+    {
+        println!("  Shared Files Kept Intact ({}):", kept.len());
+        for f in kept {
+            if let Some(line) = format_delete_file_entry(f) {
+                println!("    - {line}");
+            }
+        }
+    }
+}
+
 pub async fn run_models(ctx: &CliContext, action: Option<ModelsAction>) -> Result<()> {
     let client = DaemonClient::from_context(ctx)?;
     match action.unwrap_or(ModelsAction::List {
@@ -377,17 +908,27 @@ pub async fn run_models(ctx: &CliContext, action: Option<ModelsAction>) -> Resul
                 println!("Unified Model Catalog ({}):", filtered.len());
                 for m in filtered {
                     let size = m
-                        .get("size_gb")
+                        .get("logical_size_gb")
+                        .or_else(|| m.get("size_gb"))
                         .and_then(|v| v.as_f64())
                         .map(|g| format!("{g:.2}GB"))
                         .unwrap_or_else(|| "-".to_string());
+                    let shared_tag = if m.get("mmproj_shared").and_then(|v| v.as_bool())
+                        == Some(true)
+                        || m.get("vision_status").and_then(|v| v.as_str()) == Some("shared_mmproj")
+                    {
+                        " [shared-mmproj]"
+                    } else {
+                        ""
+                    };
                     println!(
-                        "  - {:10} {:6} {:14} {:8} {}",
+                        "  - {:10} {:6} {:14} {:8} {}{}",
                         m.get("node").and_then(|v| v.as_str()).unwrap_or("?"),
                         m.get("modality").and_then(|v| v.as_str()).unwrap_or("?"),
                         m.get("status").and_then(|v| v.as_str()).unwrap_or("?"),
                         size,
                         m.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
+                        shared_tag,
                     );
                 }
             }
@@ -401,6 +942,11 @@ pub async fn run_models(ctx: &CliContext, action: Option<ModelsAction>) -> Resul
             guidance,
             download,
         } => {
+            if download {
+                return Err(CliError::Usage(
+                    "Use 'mira models download <repo> --node <node>' to preview, then repeat with --yes to confirm.".into(),
+                ).into());
+            }
             let body = serde_json::json!({
                 "node": node,
                 "modality": modality,
@@ -408,7 +954,6 @@ pub async fn run_models(ctx: &CliContext, action: Option<ModelsAction>) -> Resul
                 "name": name,
                 "default_steps": steps,
                 "default_guidance": guidance,
-                "download_now": download,
             });
             let data = client
                 .post_json("/api/catalog/add", Some(&body), Duration::from_secs(30))
@@ -430,40 +975,356 @@ pub async fn run_models(ctx: &CliContext, action: Option<ModelsAction>) -> Resul
                 );
             }
         }
-        ModelsAction::Delete {
+        ModelsAction::Import {
+            path,
             node,
-            id,
-            delete_files,
+            name,
+            modality,
         } => {
-            let data = client
-                .delete_json(
-                    "/api/catalog/item",
-                    &[
-                        ("node", node.as_str()),
-                        ("id", id.as_str()),
-                        ("delete_files", if delete_files { "true" } else { "false" }),
-                    ],
-                    Duration::from_secs(30),
-                )
+            let data =
+                import_catalog_model(&client, &node, &path, name.as_deref(), modality.as_deref())
+                    .await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                let id = data
+                    .pointer("/model/id")
+                    .or_else(|| data.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&path);
+                let target_node = data
+                    .pointer("/model/node")
+                    .or_else(|| data.get("node"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&node);
+                println!("Imported model '{id}' in-place on {target_node} (no weights copied)");
+            }
+        }
+        ModelsAction::DeletePlan {
+            id,
+            node,
+            delete_files,
+            permanent,
+        } => {
+            let plan = plan_catalog_delete(&client, &node, &id, delete_files, permanent).await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                print_delete_plan(&plan);
+            }
+        }
+        ModelsAction::Delete {
+            id,
+            node,
+            delete_files,
+            permanent,
+            plan_token,
+            yes,
+        } => {
+            let token = if delete_files && yes {
+                plan_token.filter(|t| !t.trim().is_empty()).ok_or_else(|| {
+                    CliError::Usage("Run 'mira models delete-plan' with the same model, node and file flags, then pass --plan-token <TOKEN> --yes.".into())
+                })?
+            } else {
+                let plan = match plan_catalog_delete(&client, &node, &id, delete_files, permanent)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(err) if !delete_files && !permanent && err.to_string().contains("404") => {
+                        let data = client
+                            .delete_json(
+                                "/api/catalog/item",
+                                &[
+                                    ("node", node.as_str()),
+                                    ("id", id.as_str()),
+                                    ("delete_files", "false"),
+                                ],
+                                Duration::from_secs(30),
+                            )
+                            .await?;
+                        if ctx.json {
+                            println!("{}", serde_json::to_string_pretty(&data)?);
+                        } else {
+                            println!(
+                                "Deleted '{}' on {} (removed_custom={}, deleted_files=false)",
+                                id,
+                                node,
+                                data.get("removed_custom")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false),
+                            );
+                        }
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err),
+                };
+                if delete_files {
+                    if ctx.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "executed": false,
+                                "requires_yes": true,
+                                "requires_plan_token": true,
+                                "plan": plan,
+                            }))?
+                        );
+                    } else {
+                        print_delete_plan(&plan);
+                        println!(
+                            "\nPreview only — pass --plan-token <TOKEN> --yes to execute this deletion."
+                        );
+                    }
+                    return Ok(());
+                }
+                if plan.get("blocked").and_then(|v| v.as_bool()) == Some(true) {
+                    if ctx.json {
+                        println!("{}", serde_json::to_string_pretty(&plan)?);
+                    } else {
+                        print_delete_plan(&plan);
+                    }
+                    let reasons: Vec<&str> = plan
+                        .get("block_reasons")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                        .unwrap_or_default();
+                    let detail = if reasons.is_empty() {
+                        "model deletion is blocked".to_string()
+                    } else {
+                        format!("model deletion is blocked: {}", reasons.join("; "))
+                    };
+                    return Err(CliError::General(detail).into());
+                }
+                plan.get("plan_token")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CliError::General("delete plan did not return a plan_token".to_string())
+                    })?
+                    .to_owned()
+            };
+            let data = execute_catalog_delete(&client, &token, &node, &id, delete_files, permanent)
                 .await?;
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
+                let deleted_count = data
+                    .get("deleted_files")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let reclaimed = data
+                    .get("reclaimed_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let removed_custom = data
+                    .get("removed_custom")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 println!(
-                    "Deleted '{}' on {} (removed_custom={}, deleted_files={})",
+                    "Deleted '{}' on {} (deleted_files={}, reclaimed={}, removed_custom={})",
                     id,
                     node,
-                    data.get("removed_custom")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                    data.get("deleted_files")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
+                    deleted_count,
+                    format_bytes_human(reclaimed),
+                    removed_custom,
                 );
+            }
+        }
+        ModelsAction::Default { model_id } => {
+            let data = set_default_model(&client, &model_id).await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                let active = data
+                    .get("default_model")
+                    .or_else(|| data.get("model_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&model_id);
+                println!("Default LLM model set to '{active}'");
+            }
+        }
+        ModelsAction::DownloadPreview {
+            repo_or_url,
+            node,
+            revision,
+            source,
+            modality,
+        } => {
+            let preview = preview_catalog_download(
+                &client,
+                &repo_or_url,
+                &node,
+                revision.as_deref(),
+                source.as_deref(),
+                modality.as_deref(),
+            )
+            .await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&preview)?);
+            } else {
+                print_download_preview(&preview);
+            }
+        }
+        ModelsAction::Download {
+            repo_or_url,
+            node,
+            revision,
+            source,
+            modality,
+            name,
+            files,
+            yes,
+        } => {
+            if !yes {
+                let preview = preview_catalog_download(
+                    &client,
+                    &repo_or_url,
+                    &node,
+                    revision.as_deref(),
+                    source.as_deref(),
+                    modality.as_deref(),
+                )
+                .await?;
+                if ctx.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "executed": false,
+                            "requires_yes": true,
+                            "preview": preview,
+                        }))?
+                    );
+                } else {
+                    print_download_preview(&preview);
+                    println!("\nPreview only — pass --yes to confirm and start downloading.");
+                }
+                return Ok(());
+            }
+            let data = start_catalog_download(
+                &client,
+                &repo_or_url,
+                &node,
+                revision.as_deref(),
+                source.as_deref(),
+                modality.as_deref(),
+                name.as_deref(),
+                &files,
+            )
+            .await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else if data.get("already_installed").and_then(|v| v.as_bool()) == Some(true) {
+                println!(
+                    "Already installed at {}",
+                    data.get("target_dir")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("-")
+                );
+            } else {
+                println!(
+                    "Started download job {} for '{}' on {} (target={})",
+                    data.get("job_id").and_then(|v| v.as_str()).unwrap_or("-"),
+                    repo_or_url,
+                    node,
+                    data.get("target_dir")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("-"),
+                );
+            }
+        }
+        ModelsAction::Test {
+            model_id,
+            node,
+            suite,
+            scenarios,
+            reasoning_effort,
+            allow_cloud_wake,
+        } => {
+            let data = run_model_eval(
+                &client,
+                &node,
+                &model_id,
+                &suite,
+                &scenarios,
+                reasoning_effort.as_deref(),
+                allow_cloud_wake,
+            )
+            .await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                println!(
+                    "Started eval run '{}' (job_id={}) for '{}' on {} [suite={}]",
+                    data.get("run_id").and_then(|v| v.as_str()).unwrap_or("-"),
+                    data.get("job_id").and_then(|v| v.as_str()).unwrap_or("-"),
+                    model_id,
+                    node,
+                    suite,
+                );
+            }
+        }
+        ModelsAction::Compare {
+            model_ids,
+            node,
+            suite,
+        } => {
+            let data = compare_model_evals(&client, &node, &model_ids, &suite).await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else if let Some(runs) = data
+                .get("runs")
+                .or_else(|| data.get("entries"))
+                .and_then(|v| v.as_array())
+            {
+                println!(
+                    "Model Comparison on {node} [suite={suite}] ({}):",
+                    runs.len()
+                );
+                for r in runs {
+                    let mid = r
+                        .get("model_id")
+                        .or_else(|| r.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?");
+                    let passed = r.get("passed_cases").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let total = r.get("total_cases").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let ttft = r
+                        .get("median_ttft_ms")
+                        .and_then(|v| v.as_f64())
+                        .map(|ms| format!("{ms:.0}ms"))
+                        .unwrap_or_else(|| "-".to_string());
+                    let tps = r
+                        .get("median_decode_tok_per_sec")
+                        .and_then(|v| v.as_f64())
+                        .map(|s| format!("{s:.1} tok/s"))
+                        .unwrap_or_else(|| "-".to_string());
+                    println!("  - {:40} {passed}/{total}  TTFT={ttft}  decode={tps}", mid);
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&data)?);
             }
         }
     }
     Ok(())
+}
+
+fn gpu_share_summary(data: &serde_json::Value) -> Result<String> {
+    let target = data["gpu_share"]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("missing GPU share target"))?;
+    if data["gpu_share_mixed"] == true {
+        return Ok(format!(
+            "Splash GPU share varies by engine (target {target}%)"
+        ));
+    }
+    Ok(match data["effective_gpu_share"].as_u64() {
+        Some(actual) if actual != target => {
+            format!("Splash GPU share: {actual}% (target {target}%)")
+        }
+        Some(actual) => format!("Splash GPU share: {actual}%"),
+        None => format!("Splash GPU share target: {target}%"),
+    })
 }
 
 pub async fn run_gpu_share(ctx: &CliContext, percent: Option<u8>) -> Result<()> {
@@ -482,43 +1343,28 @@ pub async fn run_gpu_share(ctx: &CliContext, percent: Option<u8>) -> Result<()> 
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
-                let share = data
-                    .get("gpu_share")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(100);
-                println!("Splash GPU share: {share}%");
+                println!("{}", gpu_share_summary(&data)?);
             }
         }
         Some(p) => {
             let data = client.set_gpu_share(p).await?;
+            let count = |field: &str| data[field].as_array().map_or(0, Vec::len);
+            let failed = count("failed");
+            let persisted = data["persisted"].as_bool();
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
-                let share = data
-                    .get("gpu_share")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(u64::from(p));
-                let applied = data
-                    .get("applied")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                let skipped = data
-                    .get("skipped")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                let failed = data
-                    .get("failed")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                let persisted = data
-                    .get("persisted")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let share = data["gpu_share"].as_u64().unwrap_or(u64::from(p));
                 println!(
-                    "Splash GPU share: {share}% (applied={applied}, skipped={skipped}, failed={failed}, persisted={persisted})"
+                    "Splash GPU share target: {share}% (applied={}, skipped={}, failed={failed}, persisted={})",
+                    count("applied"),
+                    count("skipped"),
+                    data["persisted"]
+                );
+            }
+            if failed > 0 || persisted == Some(false) {
+                anyhow::bail!(
+                    "GPU share update incomplete. Check running engines and configuration, then retry."
                 );
             }
         }
@@ -855,6 +1701,27 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn gpu_share_distinguishes_live_mixed_and_target_only() {
+        use serde_json::json;
+        let mut data = json!({"gpu_share": 100});
+        assert_eq!(
+            gpu_share_summary(&data).unwrap(),
+            "Splash GPU share target: 100%"
+        );
+        data["effective_gpu_share"] = json!(75);
+        assert_eq!(
+            gpu_share_summary(&data).unwrap(),
+            "Splash GPU share: 75% (target 100%)"
+        );
+        data["effective_gpu_share"] = json!(null);
+        data["gpu_share_mixed"] = json!(true);
+        assert_eq!(
+            gpu_share_summary(&data).unwrap(),
+            "Splash GPU share varies by engine (target 100%)"
+        );
+    }
+
     #[tokio::test]
     async fn gpu_share_client_gets_sets_and_validates_bounds() {
         use axum::{Json, Router, http::StatusCode, routing::get};
@@ -930,6 +1797,546 @@ mod tests {
         assert_eq!(updated["gpu_share"], 75);
         assert_eq!(updated["persisted"], true);
         assert_eq!(client.get_gpu_share().await.unwrap()["gpu_share"], 75);
+
+        server.abort();
+    }
+
+    #[test]
+    fn parses_models_import_delete_plan_delete_and_default_subcommands() {
+        use clap::Parser;
+
+        #[derive(Parser, Debug)]
+        struct ModelsCli {
+            #[command(subcommand)]
+            action: ModelsAction,
+        }
+
+        let imp = ModelsCli::try_parse_from([
+            "models",
+            "import",
+            "/tmp/my-model",
+            "--node",
+            "mac_local",
+            "--name",
+            "My Model",
+            "--modality",
+            "chat",
+        ])
+        .unwrap();
+        match imp.action {
+            ModelsAction::Import {
+                path,
+                node,
+                name,
+                modality,
+            } => {
+                assert_eq!(path, "/tmp/my-model");
+                assert_eq!(node, "mac_local");
+                assert_eq!(name.as_deref(), Some("My Model"));
+                assert_eq!(modality.as_deref(), Some("chat"));
+            }
+            other => panic!("expected Import, got {other:?}"),
+        }
+
+        let plan = ModelsCli::try_parse_from([
+            "models",
+            "delete-plan",
+            "demo/model",
+            "--delete-files",
+            "--permanent",
+        ])
+        .unwrap();
+        match plan.action {
+            ModelsAction::DeletePlan {
+                id,
+                node,
+                delete_files,
+                permanent,
+            } => {
+                assert_eq!(id, "demo/model");
+                assert_eq!(node, "mac_local");
+                assert!(delete_files);
+                assert!(permanent);
+            }
+            other => panic!("expected DeletePlan, got {other:?}"),
+        }
+
+        let del = ModelsCli::try_parse_from([
+            "models",
+            "delete",
+            "demo/model",
+            "--node",
+            "wsl_cuda",
+            "--delete-files",
+            "--plan-token",
+            "reviewed-token",
+            "--yes",
+        ])
+        .unwrap();
+        match del.action {
+            ModelsAction::Delete {
+                id,
+                node,
+                delete_files,
+                permanent,
+                plan_token,
+                yes,
+            } => {
+                assert_eq!(plan_token.as_deref(), Some("reviewed-token"));
+                assert_eq!(id, "demo/model");
+                assert_eq!(node, "wsl_cuda");
+                assert!(delete_files);
+                assert!(!permanent);
+                assert!(yes);
+            }
+            other => panic!("expected Delete, got {other:?}"),
+        }
+
+        let def = ModelsCli::try_parse_from(["models", "default", "Qwen4-35B"]).unwrap();
+        match def.action {
+            ModelsAction::Default { model_id } => assert_eq!(model_id, "Qwen4-35B"),
+            other => panic!("expected Default, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn models_import_delete_plan_execute_and_default_endpoints() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let plan_calls = Arc::new(AtomicUsize::new(0));
+        let plan_calls_srv = Arc::clone(&plan_calls);
+        let execute_calls = Arc::new(AtomicUsize::new(0));
+        let execute_calls_srv = Arc::clone(&execute_calls);
+
+        let app = Router::new()
+            .route(
+                "/api/catalog/import",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "model": {
+                            "id": body["name"].as_str().unwrap_or("imported/demo"),
+                            "node": body["node"],
+                            "path": body["path"],
+                            "modality": body["modality"],
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/catalog/delete-plan",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    plan_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "plan_token": "tok-abc123",
+                            "node": body["node"],
+                            "id": body["id"],
+                            "blocked": false,
+                            "block_reasons": [],
+                            "files_to_delete": ["/models/a.gguf"],
+                            "shared_kept_files": ["/models/mmproj.gguf"],
+                            "logical_size_bytes": 1073741824u64,
+                            "reclaimable_bytes": 536870912u64,
+                            "recoverable": !body["permanent"].as_bool().unwrap_or(false),
+                            "warning": ""
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/catalog/delete-execute",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let calls = Arc::clone(&execute_calls_srv);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(body["plan_token"], "tok-abc123");
+                        assert_eq!(body["id"], "demo-gguf");
+                        assert_eq!(body["node"], "mac_local");
+                        assert_eq!(body["confirm"], true);
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "deleted_files": ["/models/a.gguf"],
+                            "reclaimed_bytes": 536870912u64,
+                            "removed_custom": true,
+                            "remaining_refs": []
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/models/default",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "default_model": body["model_id"],
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = DaemonClient::new(
+            format!("http://{addr}"),
+            "test-key".into(),
+            MiraConfig::default(),
+        )
+        .unwrap();
+
+        let imported = import_catalog_model(
+            &client,
+            "mac_local",
+            "/tmp/weights.gguf",
+            Some("demo-gguf"),
+            Some("chat"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported["model"]["id"], "demo-gguf");
+
+        let plan = plan_catalog_delete(&client, "mac_local", "demo-gguf", true, false)
+            .await
+            .unwrap();
+        assert_eq!(plan["plan_token"], "tok-abc123");
+        assert_eq!(plan["recoverable"], true);
+
+        let ctx = CliContext {
+            config_path: std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
+            host_override: Some("127.0.0.1".into()),
+            port_override: Some(addr.port()),
+            json: false,
+        };
+        let delete = |delete_files, plan_token, yes| {
+            Some(ModelsAction::Delete {
+                node: "mac_local".into(),
+                id: "demo-gguf".into(),
+                delete_files,
+                permanent: false,
+                plan_token,
+                yes,
+            })
+        };
+        for token in [None, Some("  ".to_owned())] {
+            let err = run_models(&ctx, delete(true, token, true))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("--plan-token"));
+        }
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 0);
+        run_models(&ctx, delete(true, Some("tok-abc123".into()), true))
+            .await
+            .unwrap();
+        assert_eq!(
+            plan_calls.load(Ordering::SeqCst),
+            1,
+            "execution must not re-plan"
+        );
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 1);
+        run_models(&ctx, delete(true, None, false)).await.unwrap();
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 1, "preview only");
+        run_models(&ctx, delete(false, None, false)).await.unwrap();
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 2, "unregister only");
+
+        let def = set_default_model(&client, "Qwen4-35B").await.unwrap();
+        assert_eq!(def["default_model"], "Qwen4-35B");
+
+        server.abort();
+    }
+
+    #[test]
+    fn format_delete_file_entry_handles_both_structured_objects_and_plain_strings() {
+        let plain = serde_json::json!("/tmp/models/a.gguf");
+        assert_eq!(
+            format_delete_file_entry(&plain).as_deref(),
+            Some("/tmp/models/a.gguf")
+        );
+
+        let structured = serde_json::json!({
+            "path": "/tmp/models/official/model.gguf",
+            "canonical_path": "/tmp/models/official/model.gguf",
+            "role": "target",
+            "size_bytes": 1_073_741_824u64,
+            "is_symlink": false,
+            "shared_by": []
+        });
+        let rendered = format_delete_file_entry(&structured).unwrap();
+        assert!(rendered.contains("/tmp/models/official/model.gguf"));
+        assert!(rendered.contains("[target]"));
+        assert!(rendered.contains("1.00 GB"));
+
+        let shared = serde_json::json!({
+            "path": "/tmp/models/official/mmproj.gguf",
+            "role": "mmproj",
+            "size_bytes": 536_870_912u64,
+            "reason": "shared across models",
+            "shared_by": ["community/glimmer"]
+        });
+        let rendered_shared = format_delete_file_entry(&shared).unwrap();
+        assert!(rendered_shared.contains("/tmp/models/official/mmproj.gguf"));
+        assert!(rendered_shared.contains("[mmproj]"));
+        assert!(rendered_shared.contains("shared across models"));
+        assert!(rendered_shared.contains("community/glimmer"));
+    }
+
+    #[test]
+    fn parses_models_download_preview_download_test_and_compare_subcommands() {
+        use clap::Parser;
+
+        #[derive(Parser, Debug)]
+        struct ModelsCli {
+            #[command(subcommand)]
+            action: ModelsAction,
+        }
+
+        let prev = ModelsCli::try_parse_from([
+            "models",
+            "download-preview",
+            "Qwen/Qwen3-8B-MLX-4bit",
+            "--node",
+            "mac_local",
+            "--revision",
+            "main",
+        ])
+        .unwrap();
+        match prev.action {
+            ModelsAction::DownloadPreview {
+                repo_or_url,
+                node,
+                revision,
+                ..
+            } => {
+                assert_eq!(repo_or_url, "Qwen/Qwen3-8B-MLX-4bit");
+                assert_eq!(node, "mac_local");
+                assert_eq!(revision.as_deref(), Some("main"));
+            }
+            other => panic!("expected DownloadPreview, got {other:?}"),
+        }
+
+        let dl = ModelsCli::try_parse_from([
+            "models",
+            "download",
+            "owner/repo",
+            "--node",
+            "wsl_cuda",
+            "--file",
+            "model-Q4_K.gguf",
+            "--file",
+            "mmproj.gguf",
+            "--yes",
+        ])
+        .unwrap();
+        match dl.action {
+            ModelsAction::Download {
+                repo_or_url,
+                node,
+                files,
+                yes,
+                ..
+            } => {
+                assert_eq!(repo_or_url, "owner/repo");
+                assert_eq!(node, "wsl_cuda");
+                assert_eq!(files, vec!["model-Q4_K.gguf", "mmproj.gguf"]);
+                assert!(yes);
+            }
+            other => panic!("expected Download, got {other:?}"),
+        }
+
+        let tst = ModelsCli::try_parse_from([
+            "models",
+            "test",
+            "incoai/Qwen4-35B-A3B-Splash",
+            "--suite",
+            "scenario",
+            "--scenario",
+            "reading",
+            "--scenario",
+            "tool_calls",
+            "--reasoning-effort",
+            "low",
+        ])
+        .unwrap();
+        match tst.action {
+            ModelsAction::Test {
+                model_id,
+                node,
+                suite,
+                scenarios,
+                reasoning_effort,
+                allow_cloud_wake,
+            } => {
+                assert_eq!(model_id, "incoai/Qwen4-35B-A3B-Splash");
+                assert_eq!(node, "mac_local");
+                assert_eq!(suite, "scenario");
+                assert_eq!(scenarios, vec!["reading", "tool_calls"]);
+                assert_eq!(reasoning_effort.as_deref(), Some("low"));
+                assert!(!allow_cloud_wake);
+            }
+            other => panic!("expected Test, got {other:?}"),
+        }
+
+        let cmp = ModelsCli::try_parse_from([
+            "models",
+            "compare",
+            "model-a",
+            "model-b",
+            "--node",
+            "mac_local",
+            "--suite",
+            "standard",
+        ])
+        .unwrap();
+        match cmp.action {
+            ModelsAction::Compare {
+                model_ids,
+                node,
+                suite,
+            } => {
+                assert_eq!(model_ids, vec!["model-a", "model-b"]);
+                assert_eq!(node, "mac_local");
+                assert_eq!(suite, "standard");
+            }
+            other => panic!("expected Compare, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn models_download_preview_start_eval_and_compare_endpoints() {
+        use axum::{Json, Router, routing::post};
+
+        let app = Router::new()
+            .route(
+                "/api/catalog/download-preview",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "source": "huggingface",
+                        "repo_or_url": body["repo_or_url"],
+                        "revision": "main",
+                        "node": body["node"],
+                        "target_dir": "/tmp/models/owner/repo",
+                        "disk_free_bytes": 100_000_000_000u64,
+                        "estimated_total_bytes": 4_000_000_000u64,
+                        "license": "apache-2.0",
+                        "gated": false,
+                        "requires_custom_code": false,
+                        "custom_code_files": [],
+                        "recommended_files": ["model-Q4_K.gguf"],
+                        "files": [{
+                            "rfilename": "model-Q4_K.gguf",
+                            "size_bytes": 4_000_000_000u64,
+                            "role": "weights",
+                            "quant_tag": "Q4_K",
+                            "selected_default": true,
+                            "already_present": false
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/api/catalog/download",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    assert_eq!(body["confirm"], true);
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "already_installed": false,
+                        "target_dir": "/tmp/models/owner/repo",
+                        "job_id": "dl-job-1"
+                    }))
+                }),
+            )
+            .route(
+                "/api/eval/run",
+                post(|Json(json): Json<serde_json::Value>| async move {
+                    assert!(json.get("scenarios").is_none());
+                    let body: gateway::EvalRunRequest = serde_json::from_value(json).unwrap();
+                    assert_eq!(body.allow_cloud_wake, Some(false));
+                    assert!(body.scenarios.is_empty());
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "run_id": "eval-run-1",
+                        "job_id": "eval-job-1",
+                        "model_id": body.model_id,
+                        "suite": body.suite
+                    }))
+                }),
+            )
+            .route(
+                "/api/eval/compare",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "runs": [
+                            { "model_id": body["model_ids"][0], "passed_cases": 9, "total_cases": 9, "median_ttft_ms": 42.0, "median_decode_tok_per_sec": 350.0 },
+                            { "model_id": body["model_ids"][1], "passed_cases": 9, "total_cases": 9, "median_ttft_ms": 130.0, "median_decode_tok_per_sec": 152.0 }
+                        ]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = DaemonClient::new(
+            format!("http://{addr}"),
+            "test-key".into(),
+            MiraConfig::default(),
+        )
+        .unwrap();
+
+        let prev = preview_catalog_download(&client, "owner/repo", "mac_local", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(prev["ok"], true);
+        assert_eq!(prev["files"][0]["rfilename"], "model-Q4_K.gguf");
+
+        let dl = start_catalog_download(
+            &client,
+            "owner/repo",
+            "mac_local",
+            Some("main"),
+            None,
+            Some("chat"),
+            None,
+            &["model-Q4_K.gguf".to_string()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl["job_id"], "dl-job-1");
+
+        let ev = run_model_eval(
+            &client,
+            "mac_local",
+            "incoai/Qwen4-35B-A3B-Splash",
+            "quick",
+            &[],
+            Some("none"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ev["run_id"], "eval-run-1");
+
+        let cmp = compare_model_evals(
+            &client,
+            "mac_local",
+            &["m1".to_string(), "m2".to_string()],
+            "quick",
+        )
+        .await
+        .unwrap();
+        assert_eq!(cmp["runs"].as_array().unwrap().len(), 2);
 
         server.abort();
     }

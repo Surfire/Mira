@@ -303,6 +303,7 @@ pub struct Ledger {
     db_path: PathBuf,
     read_conn: Mutex<Connection>,
     tx: mpsc::Sender<LedgerCmd>,
+    _gateway_lock: std::fs::File,
 }
 
 impl Ledger {
@@ -314,6 +315,23 @@ impl Ledger {
 
         let write_conn = Connection::open(&db_path)
             .with_context(|| format!("failed to open SQLite ledger at {}", db_path.display()))?;
+        // Two gateways on different ports can share a DB. Only its owner may reconcile
+        // interrupted jobs. Use a sidecar so SQLite keeps its own DB and WAL locks.
+        let lock_path = db_path.canonicalize()?.with_added_extension("lock");
+        let gateway_lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open ledger lock {}", lock_path.display()))?;
+        match gateway_lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                anyhow::bail!("another Mira gateway is using ledger {}", db_path.display())
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
         configure_sqlite_pragmas(&write_conn, true)?;
         init_schema(&write_conn)?;
         let reconciled = reconcile_interrupted_jobs(&write_conn)?;
@@ -383,6 +401,7 @@ impl Ledger {
         Ok(Arc::new(Self {
             db_path,
             read_conn: Mutex::new(read_conn),
+            _gateway_lock: gateway_lock,
             tx,
         }))
     }
@@ -465,9 +484,13 @@ impl Ledger {
     pub fn list_workflows(&self, limit: usize) -> Result<Vec<WorkflowRecord>> {
         let conn = self.read_conn.lock();
         let limit = limit.clamp(1, 200) as i64;
+        // A fetch retry or restart can change the job after the script stopped.
+        // Preserve standalone workflow records from older ledgers.
         let mut stmt = conn.prepare_cached(
-            "SELECT id, job_id, name, node, script_source, args_json, status, created_at, duration_ms, artifact_dir \
-             FROM workflows ORDER BY created_at DESC LIMIT ?1",
+            "SELECT w.id, w.job_id, w.name, w.node, w.script_source, w.args_json, \
+                    COALESCE(j.status, w.status), w.created_at, w.duration_ms, w.artifact_dir \
+             FROM workflows w LEFT JOIN jobs j ON j.id = w.job_id \
+             ORDER BY w.created_at DESC LIMIT ?1",
         )?;
         let mut rows = stmt.query(params![limit])?;
         let mut out = Vec::new();
@@ -490,7 +513,7 @@ impl Ledger {
 
     pub fn summary(&self) -> Result<LedgerSummary> {
         let conn = self.read_conn.lock();
-        query_summary(&conn)
+        Ok(query_summary(&conn)?.0)
     }
 
     pub fn overview_charts(&self) -> Result<OverviewCharts> {
@@ -632,7 +655,7 @@ impl Ledger {
 
     pub fn widget_stats(&self) -> Result<WidgetLedgerStats> {
         let conn = self.read_conn.lock();
-        let today = query_today_stats(&conn)?;
+        let today = query_today_stats_since(&conn, &local_midnight_utc_rfc3339())?;
 
         let mut recent_stmt = conn.prepare_cached(
             "SELECT id, modality, node, model, status, created_at, duration_ms
@@ -665,9 +688,7 @@ impl Ledger {
     /// today's widget-aligned stats in one SQLite reader lock acquisition (2 SQL queries total).
     pub fn overview_bundle(&self, recent_limit: usize) -> Result<OverviewLedgerBundle> {
         let conn = self.read_conn.lock();
-        let cutoff_24h = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
-        let today_start_utc = local_midnight_utc_rfc3339();
-        let (summary, today) = query_overview_aggregates(&conn, &cutoff_24h, &today_start_utc)?;
+        let (summary, today) = query_summary(&conn)?;
         let recent_jobs = query_list_jobs_filtered(&conn, recent_limit, None, None)?;
         Ok(OverviewLedgerBundle {
             summary,
@@ -877,13 +898,15 @@ fn local_midnight_utc_rfc3339() -> String {
         .unwrap_or_else(|| (Utc::now() - chrono::Duration::hours(24)).to_rfc3339())
 }
 
-fn accumulate_media_count(counts: &mut WidgetMediaCounts, modality: &str, count: i64) {
-    match modality {
-        "image" => counts.image += count,
-        "video" => counts.video += count,
-        "music" => counts.music += count,
-        "tts" | "asr" | "voice" => counts.voice += count,
-        _ => {}
+impl WidgetMediaCounts {
+    fn add(&mut self, modality: &str, succeeded: i64) {
+        match modality {
+            "image" => self.image += succeeded,
+            "video" => self.video += succeeded,
+            "music" => self.music += succeeded,
+            "tts" | "asr" | "voice" => self.voice += succeeded,
+            _ => {}
+        }
     }
 }
 
@@ -973,13 +996,9 @@ fn query_overview_aggregates(
         today_tokens += mod_today_tokens;
         today_voice_chars += mod_today_voice_chars;
 
-        accumulate_media_count(&mut all_time_media_counts, &modality, mod_succeeded_jobs);
-        accumulate_media_count(
-            &mut last_24h_media_counts,
-            &modality,
-            mod_last_24h_succeeded_jobs,
-        );
-        accumulate_media_count(&mut today_media_counts, &modality, mod_today_succeeded_jobs);
+        all_time_media_counts.add(&modality, mod_succeeded_jobs);
+        last_24h_media_counts.add(&modality, mod_last_24h_succeeded_jobs);
+        today_media_counts.add(&modality, mod_today_succeeded_jobs);
 
         by_modality.push(ModalitySummary {
             modality,
@@ -1029,7 +1048,7 @@ fn query_overview_aggregates(
     Ok((summary, today))
 }
 
-fn query_summary(conn: &Connection) -> Result<LedgerSummary> {
+fn query_summary(conn: &Connection) -> Result<(LedgerSummary, OverviewTodayStats)> {
     let cutoff_24h = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
     let today_start_utc = local_midnight_utc_rfc3339();
     query_summary_with_cutoffs(conn, &cutoff_24h, &today_start_utc)
@@ -1039,14 +1058,8 @@ fn query_summary_with_cutoffs(
     conn: &Connection,
     cutoff_24h: &str,
     today_start_utc: &str,
-) -> Result<LedgerSummary> {
-    let (summary, _today) = query_overview_aggregates(conn, cutoff_24h, today_start_utc)?;
-    Ok(summary)
-}
-
-fn query_today_stats(conn: &Connection) -> Result<OverviewTodayStats> {
-    let today_start_utc = local_midnight_utc_rfc3339();
-    query_today_stats_since(conn, &today_start_utc)
+) -> Result<(LedgerSummary, OverviewTodayStats)> {
+    query_overview_aggregates(conn, cutoff_24h, today_start_utc)
 }
 
 fn query_today_stats_since(conn: &Connection, today_start_utc: &str) -> Result<OverviewTodayStats> {
@@ -1341,8 +1354,7 @@ mod tests {
             })
             .await;
 
-        // Wait briefly for writer thread to commit
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        ledger.shutdown().await;
         let jobs = ledger.list_jobs(10, None).unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].id, "job-1");
@@ -1475,7 +1487,7 @@ mod tests {
             })
             .await;
 
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        ledger.shutdown().await;
         let charts = ledger.overview_charts().unwrap();
         let mac_points: Vec<_> = charts
             .memory_series
@@ -1634,7 +1646,7 @@ mod tests {
                     output_chars: None,
                 })
                 .await;
-            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            ledger.shutdown().await;
         }
 
         // Reopen ledger (simulates daemon restart)
@@ -1679,17 +1691,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_job_is_linearizable_and_removes_associated_workflows() {
+    async fn workflow_history_reflects_fetch_recovery_and_job_deletion() {
         let tmp = std::env::temp_dir().join(format!("mira-del-lin-{}.db", uuid::Uuid::new_v4()));
         let ledger = Ledger::open(&tmp).unwrap();
         let now = Utc::now().to_rfc3339();
         ledger
-            .record_job(JobRecord {
+            .record_job_commit(JobRecord {
                 id: "wf-del-1".into(),
                 modality: "workflow".into(),
                 node: "wsl_cuda".into(),
                 model: "test.py".into(),
-                status: "succeeded".into(),
+                status: "failed".into(),
                 created_at: now.clone(),
                 finished_at: Some(now.clone()),
                 duration_ms: Some(250),
@@ -1705,14 +1717,15 @@ mod tests {
                 artifact_path: None,
                 summary: None,
                 error: None,
-                delivery_state: None,
+                delivery_state: Some("fetch_failed".into()),
                 remote_handle: None,
                 request_mode: None,
                 queue_load_ms: None,
                 first_visible_ms: None,
                 output_chars: None,
             })
-            .await;
+            .await
+            .unwrap();
         ledger
             .record_workflow(WorkflowRecord {
                 id: "wfr-del-1".into(),
@@ -1721,17 +1734,36 @@ mod tests {
                 node: "wsl_cuda".into(),
                 script_source: "print(1)".into(),
                 args_json: "[]".into(),
-                status: "succeeded".into(),
+                status: "failed".into(),
                 created_at: now,
                 duration_ms: Some(250),
                 artifact_dir: None,
             })
             .await;
 
-        // Synchronous delete_job waits for writer ack -> ZERO sleep needed for linearizable read!
+        // Fetch recovery updates the job without rerunning the original script.
+        let mut recovered = ledger.get_job("wf-del-1").unwrap().unwrap();
+        recovered.status = "succeeded".into();
+        recovered.delivery_state = Some("local".into());
+        ledger.record_job_commit(recovered).await.unwrap();
+        let history = ledger.list_workflows(10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, "succeeded");
+        assert_eq!(history[0].script_source, "print(1)");
+
+        let mut standalone = history[0].clone();
+        standalone.id = "wfr-legacy".into();
+        standalone.job_id = "wf-legacy".into();
+        standalone.status = "cancelled".into();
+        ledger.record_workflow(standalone).await;
+
+        // The acknowledged delete removes only the associated workflow.
         ledger.delete_job("wf-del-1").await;
         assert!(ledger.list_jobs(10, None).unwrap().is_empty());
-        assert!(ledger.list_workflows(10).unwrap().is_empty());
+        let remaining = ledger.list_workflows(10).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].job_id, "wf-legacy");
+        assert_eq!(remaining[0].status, "cancelled");
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
@@ -2191,6 +2223,14 @@ mod tests {
                     .await
                     .unwrap();
             }
+            let contender = Ledger::open(&tmp);
+            let live = ledger.get_job("j-run").unwrap().unwrap();
+            assert_eq!(live.status, "running");
+            assert!(live.finished_at.is_none() && live.error.is_none());
+            let err = contender
+                .err()
+                .expect("only one gateway may own the ledger");
+            assert!(err.to_string().contains("another Mira gateway"));
             ledger.shutdown().await;
         }
 
@@ -2537,6 +2577,49 @@ mod tests {
         let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
     }
 
+    #[test]
+    fn overview_keeps_local_and_rolling_windows_independent_after_retry() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        // At 23:30 in New York on the autumn clock change, local midnight
+        // precedes the start of the rolling 24-hour window by 30 minutes.
+        let midnight = "2026-11-01T04:00:00+00:00";
+        let rolling = "2026-11-01T04:30:00+00:00";
+        let (empty, today) = query_summary_with_cutoffs(&conn, rolling, midnight).unwrap();
+        assert_eq!(empty.avg_tok_per_sec, None);
+        assert_eq!(empty.avg_ttft_ms, None);
+        assert_eq!(today.jobs, 0);
+        conn.execute_batch(
+            "INSERT INTO jobs (id, node, model, modality, status, created_at,
+                               completion_tokens, output_chars, tok_per_sec, ttft_ms)
+             VALUES ('a', 'n', 'm', 'chat', 'cancelled', '2026-11-01T04:00:00+00:00', 5, NULL, 0, 0),
+                    ('b', 'n', 'm', 'chat', 'succeeded', '2026-11-01T04:30:00+00:00', 7, NULL, 8, 12),
+                    ('c', 'n', 'm', 'voice', 'cancelled', '2026-11-01T04:31:00+00:00', 99, 0, NULL, NULL),
+                    ('d', 'n', 'm', 'image', 'failed', '2026-11-01T04:10:00+00:00', NULL, NULL, NULL, NULL)",
+        ).unwrap();
+        let mut retry = query_get_job(&conn, "d").unwrap().unwrap();
+        retry.status = "succeeded".into();
+        retry.created_at = "2026-11-01T04:40:00+00:00".into();
+        upsert_job(&conn, &retry).unwrap();
+
+        let (summary, today) = query_summary_with_cutoffs(&conn, rolling, midnight).unwrap();
+        assert_eq!(summary.total_jobs, 4);
+        assert_eq!(summary.last_24h_jobs, 2);
+        assert_eq!(summary.last_24h_tokens, Some(7));
+        assert_eq!(
+            summary.last_24h_media_counts,
+            Some(WidgetMediaCounts::default())
+        );
+        assert_eq!(summary.today_voice_chars, Some(0));
+        assert_eq!(summary.avg_tok_per_sec, Some(8.0));
+        assert_eq!(summary.avg_ttft_ms, Some(12.0));
+        assert_eq!(summary.by_modality[0].avg_tok_per_sec, Some(4.0));
+        assert_eq!((today.jobs, today.tokens), (4, 12));
+        assert_eq!(today.media_counts.image, 1);
+        assert_eq!(today.media_counts.voice, 0);
+        assert_eq!(today, query_today_stats_since(&conn, midnight).unwrap());
+    }
+
     #[tokio::test]
     async fn cross_midnight_windows_and_voice_token_separation_are_exact() {
         let tmp = std::env::temp_dir().join(format!("mira-windows-{}.db", uuid::Uuid::new_v4()));
@@ -2714,12 +2797,13 @@ mod tests {
             })
         );
 
-        let summary = query_summary_with_cutoffs(
+        let (summary, bundle_today) = query_summary_with_cutoffs(
             &conn,
             "2026-06-14T12:00:00+00:00",
             "2026-06-15T00:00:00+00:00",
         )
         .unwrap();
+        assert_eq!(bundle_today, today);
         assert_eq!(summary.total_jobs, 12);
         assert_eq!(summary.last_24h_jobs, 9);
         assert_eq!(summary.total_completion_tokens, 1350); // 1000 + 250 + 100 (voice excluded!)

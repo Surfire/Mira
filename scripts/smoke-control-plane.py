@@ -3,7 +3,7 @@
 
 Verifies control-plane endpoints without requiring GPUs, real user assets, or touching port 8003:
   - /health
-  - /api/version (Bearer auth + git_commit + web_hash + build_time)
+  - /api/version (Bearer auth + git_commit + git_dirty + web_hash + build_time)
   - /api/overview (windows, telemetry, voice-token separation)
   - /api/overview/charts
   - /api/nodes (media_capabilities)
@@ -11,8 +11,9 @@ Verifies control-plane endpoints without requiring GPUs, real user assets, or to
   - /api/jobs/{id} (SQLite ledger fallback)
   - /api/jobs/{id}/events (late-SSE immediate close < 2s)
   - /api/jobs/{id}/fetch (auth 401, invalid id 400, missing id 404)
-  - /api/telemetry/stream (first live SSE frame)
+  - /api/telemetry/stream (first live SSE frame, graceful SIGTERM with subscribers in isolated mode)
   - /api/gallery + ?thumb=1 (HTTP 200 JPEG) + Range 206 on original
+  - /api/eval/{run,compare} (request compatibility and validation without inference)
 """
 
 from __future__ import annotations
@@ -32,8 +33,10 @@ import time
 import urllib.error
 import urllib.request
 import zlib
+from contextlib import contextmanager
+from http.client import HTTPResponse
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 ACTIVE_STATUSES = {"running", "queued", "cancelling"}
 REQUIRED_ACTIVE_JOB_FIELDS = ("id", "modality", "node", "model", "status", "created_at")
@@ -71,13 +74,14 @@ def req_raw(
     token: str | None = None,
     extra_headers: dict[str, str] | None = None,
     timeout: float = 10.0,
+    data: bytes | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     headers: dict[str, str] = {}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if extra_headers:
         headers.update(extra_headers)
-    req = urllib.request.Request(f"{base_url}{path}", headers=headers, method=method)
+    req = urllib.request.Request(f"{base_url}{path}", headers=headers, method=method, data=data)
     try:
         with OPENER.open(req, timeout=timeout) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
@@ -93,8 +97,17 @@ def req_json(
     path: str,
     token: str | None = None,
     timeout: float = 10.0,
+    payload: dict[str, Any] | None = None,
 ) -> tuple[int, Any]:
-    code, _, body = req_raw(base_url, method, path, token=token, timeout=timeout)
+    code, _, body = req_raw(
+        base_url,
+        method,
+        path,
+        token=token,
+        timeout=timeout,
+        extra_headers={"Content-Type": "application/json"} if payload is not None else None,
+        data=json.dumps(payload).encode("utf-8") if payload is not None else None,
+    )
     text = body.decode("utf-8", errors="replace")
     try:
         return code, json.loads(text)
@@ -285,7 +298,8 @@ def wait_for_health(base_url: str, proc: subprocess.Popen[bytes], timeout_s: flo
     raise RuntimeError(f"timed out waiting for {base_url}/health ({last_err})")
 
 
-def check_telemetry_sse(base_url: str, token: str, timeout_s: float = 6.0) -> dict[str, Any]:
+@contextmanager
+def telemetry_subscription(base_url: str, token: str, timeout_s: float = 6.0) -> Iterator[HTTPResponse]:
     req = urllib.request.Request(
         f"{base_url}/api/telemetry/stream",
         headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"},
@@ -302,7 +316,8 @@ def check_telemetry_sse(base_url: str, token: str, timeout_s: float = 6.0) -> di
                 payload = json.loads(line[5:].strip())
                 for k in ("ts", "mac", "wsl", "colab", "models"):
                     assert k in payload, f"telemetry SSE frame missing '{k}'"
-                return payload
+                yield resp
+                return
     raise AssertionError("did not receive initial SSE frame from /api/telemetry/stream")
 
 
@@ -338,14 +353,18 @@ def run_checks(base_url: str, token: str, seeded: dict[str, str] | None) -> list
     assert code == 200 and health.get("status") == "ok", f"/health failed: {code} {health}"
     passed.append("health")
 
-    # 2. /api/version (auth + git_commit + web_hash)
+    # 2. /api/version (auth + build fingerprint)
     code, _ = req_json(base_url, "GET", "/api/version", token=None)
     assert code == 401, f"/api/version without token expected 401, got {code}"
     code, ver = req_json(base_url, "GET", "/api/version", token=token)
     assert code == 200, f"/api/version failed: {code} {ver}"
     for key in ("name", "version", "slogan_zh", "slogan_en", "repo", "license", "git_commit", "web_hash", "build_time"):
         assert isinstance(ver.get(key), str) and ver[key], f"/api/version missing/empty '{key}': {ver}"
-    passed.append(f"version({ver['version']}@{ver['git_commit']})")
+    assert "git_dirty" in ver and (ver["git_dirty"] is None or isinstance(ver["git_dirty"], bool)), (
+        f"/api/version expected a boolean or null git_dirty: {ver}"
+    )
+    source_state = {True: "dirty", False: "clean", None: "unknown"}[ver["git_dirty"]]
+    passed.append(f"version({ver['version']}@{ver['git_commit']},{source_state})")
 
     # 3. /api/overview (windows & voice-token separation)
     code, ov = req_json(base_url, "GET", "/api/overview", token=token)
@@ -419,8 +438,8 @@ def run_checks(base_url: str, token: str, seeded: dict[str, str] | None) -> list
     passed.append("jobs/{id}/fetch(401/400/404)")
 
     # 10. /api/telemetry/stream (first live SSE frame)
-    check_telemetry_sse(base_url, token)
-    passed.append("telemetry/stream")
+    with telemetry_subscription(base_url, token):
+        passed.append("telemetry/stream")
 
     # 11. /api/gallery + ?thumb=1 (HTTP 200 JPEG) + Range 206 on original
     code, gal = req_json(base_url, "GET", "/api/gallery", token=token)
@@ -454,6 +473,25 @@ def run_checks(base_url: str, token: str, seeded: dict[str, str] | None) -> list
         passed.append("gallery(thumb=200-jpeg,range=206)")
     else:
         passed.append("gallery(empty)")
+
+    # 12. Eval requests reach model resolution without starting inference or waking cloud nodes.
+    missing_model = "mira-smoke-missing-llm"
+    eval_checks = (
+        ("run", {"model_id": missing_model, "suite": "quick"}, 404, "model_not_found"),
+        ("run", {"model_id": missing_model, "suite": "standard", "scenarios": None}, 404, "model_not_found"),
+        ("run", {"model_id": missing_model, "suite": "quick", "scenarios": []}, 404, "model_not_found"),
+        ("run", {"model_id": missing_model, "suite": "scenario", "scenarios": ["reading", "arithmetic", "logic"]}, 404, "model_not_found"),
+        ("run", {"model_id": missing_model, "suite": "scenario", "scenarios": []}, 400, "invalid_eval_scenarios"),
+        ("run", {"model_id": missing_model, "suite": "scenario", "scenarios": ["unknown"]}, 400, "invalid_eval_scenarios"),
+        ("compare", {"model_ids": [missing_model, f"{missing_model}-2"], "scenarios": None}, 404, "model_not_found"),
+        ("run", {"node": "colab", "model_id": f"colab/{missing_model}"}, 403, "cloud_wake_blocked"),
+    )
+    for endpoint, payload, expected_status, expected_code in eval_checks:
+        code, response = req_json(base_url, "POST", f"/api/eval/{endpoint}", token=token, payload=payload)
+        assert code == expected_status and response.get("error", {}).get("code") == expected_code, (
+            f"/api/eval/{endpoint} {payload} expected {expected_status}/{expected_code}, got {code}: {response}"
+        )
+    passed.append("eval(request-contract)")
 
     return passed
 
@@ -513,6 +551,16 @@ def main() -> int:
         )
         wait_for_health(base_url, proc)
         passed = run_checks(base_url, token, seeded=seeded)
+        if os.name == "posix":
+            # The app and Studio both keep a telemetry subscription open across daemon restarts.
+            with telemetry_subscription(base_url, token) as app, telemetry_subscription(base_url, token) as studio:
+                proc.terminate()
+                code = proc.wait(timeout=5.0)
+                assert code == 0, f"daemon exited with code {code} after SIGTERM"
+                # Reading through the final HTTP chunk detects a reset or truncated SSE response.
+                app.read()
+                studio.read()
+            passed.append("SIGTERM(telemetry EOF)")
         print(f"CONTROL-PLANE SMOKE PASSED [isolated:{port}] ({len(passed)} checks): " + ", ".join(passed))
         return 0
     finally:

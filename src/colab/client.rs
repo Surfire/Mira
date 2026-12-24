@@ -164,6 +164,103 @@ impl ColabClient {
         self.runtime_cache.read().unwrap().clone()
     }
 
+    /// Build a strictly read-only 4-state Colab inventory snapshot (`drive_verified` / `vm_cached` /
+    /// `gpu_loaded` / `sleeping` | `unavailable`) from cached runtime state and optional `/_gate/status`
+    /// overview payload. NEVER wakes Colab or triggers CU consumption.
+    pub fn read_only_state_snapshot(
+        &self,
+        overview: Option<&serde_json::Value>,
+    ) -> crate::catalog::ColabReadOnlyState {
+        let rt = self.runtime_snapshot();
+        let reachable = overview
+            .and_then(|o| o.get("reachable"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(rt.reachable);
+        let gate_state = overview
+            .and_then(|o| o.get("state"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                if !rt.state.is_empty() {
+                    rt.state.clone()
+                } else if reachable {
+                    "sleeping".to_string()
+                } else {
+                    "offline".to_string()
+                }
+            });
+        let vlm_state = overview
+            .and_then(|o| o.pointer("/vlm/state"))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .or_else(|| rt.vlm_state.clone());
+        let vlm_model = overview
+            .and_then(|o| o.pointer("/vlm/model"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| rt.vlm_models.first().cloned());
+
+        let is_vm_up = reachable && gate_state == "ready";
+        let vlm_loaded = is_vm_up && vlm_state.as_deref() == Some("ready");
+        let vlm_vm_cached = is_vm_up
+            && (overview
+                .and_then(|o| o.pointer("/vlm/vm_cached"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || matches!(
+                    vlm_state.as_deref(),
+                    Some("cached" | "unloaded" | "sleeping" | "standby" | "ready")
+                ));
+
+        let mut vm_cached_files = std::collections::HashSet::new();
+        let mut gpu_loaded_files = std::collections::HashSet::new();
+        if let Some(ov) = overview {
+            for ptr in [
+                "/vm_cached_files",
+                "/cached_files",
+                "/vm/cached_files",
+                "/comfy/cached_models",
+            ] {
+                if let Some(arr) = ov.pointer(ptr).and_then(|v| v.as_array()) {
+                    for item in arr.iter().filter_map(|v| v.as_str()) {
+                        if !item.trim().is_empty() {
+                            vm_cached_files.insert(item.trim().to_string());
+                        }
+                    }
+                }
+            }
+            if is_vm_up {
+                for ptr in [
+                    "/gpu_loaded_files",
+                    "/loaded_models",
+                    "/comfy/loaded_models",
+                ] {
+                    if let Some(arr) = ov.pointer(ptr).and_then(|v| v.as_array()) {
+                        for item in arr.iter().filter_map(|v| v.as_str()) {
+                            if !item.trim().is_empty() {
+                                gpu_loaded_files.insert(item.trim().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        crate::catalog::ColabReadOnlyState {
+            reachable,
+            gate_state,
+            vlm_loaded,
+            vlm_vm_cached,
+            vlm_model,
+            vm_cached_files,
+            gpu_loaded_files,
+        }
+    }
+
     pub(crate) fn active_node(&self) -> Option<NodeConfig> {
         let guard = self.config.read().unwrap();
         active_colab_gate_node(&guard).map(|(_, cfg)| cfg)
@@ -628,6 +725,25 @@ impl ColabClient {
             .and_then(|s| s.get("vlm"))
             .cloned()
             .unwrap_or(serde_json::Value::Null);
+        let vm_cached_files = status_json
+            .as_ref()
+            .and_then(|s| {
+                s.get("vm_cached_files")
+                    .or_else(|| s.get("cached_files"))
+                    .or_else(|| s.pointer("/vm/cached_files"))
+                    .or_else(|| s.pointer("/comfy/cached_models"))
+            })
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]));
+        let gpu_loaded_files = status_json
+            .as_ref()
+            .and_then(|s| {
+                s.get("gpu_loaded_files")
+                    .or_else(|| s.get("loaded_models"))
+                    .or_else(|| s.pointer("/comfy/loaded_models"))
+            })
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]));
 
         let discovered_models = if reachable && state == "ready" {
             self.fetch_v1_models(&base).await
@@ -676,6 +792,8 @@ impl ColabClient {
             "accelerator_candidates": accelerator_candidates,
             "workflows": workflows,
             "vlm": vlm,
+            "vm_cached_files": vm_cached_files,
+            "gpu_loaded_files": gpu_loaded_files,
         })
     }
 
@@ -718,6 +836,14 @@ impl ColabClient {
         refresh_probe: bool,
     ) -> Result<serde_json::Value> {
         let (resolved_id, node) = self.resolve_node(node_id)?;
+        // A previously resolved ID such as "colab" can become an alias after node edits.
+        if let Some(expected) = node_id
+            && !expected.eq_ignore_ascii_case(&resolved_id)
+        {
+            return Err(anyhow!(
+                "Colab gate '{expected}' changed before wake; refusing to wake '{resolved_id}'"
+            ));
+        }
         let base = Self::base_url_from_node(&node);
         let norm_order = normalize_accelerator_order(opts.accelerator_order)?;
         let accelerator_order =

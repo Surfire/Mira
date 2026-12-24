@@ -1,3 +1,4 @@
+import { submissionError } from "./errors.js";
 import { state, $, escapeHtml, escapeAttr, hooks } from "./state.js";
 import { t, normalizeStatusKey } from "./i18n.js";
 import { apiJson, safeUrl, buildAudioDownloadUrl, watchJobEvents } from "./api.js";
@@ -543,7 +544,7 @@ async function generateMusicWithAi() {
     metaEl.textContent = [shortChat, sec].filter(Boolean).join(" · ");
     metaEl.classList.toggle("hidden", !metaEl.textContent);
   } catch (err) {
-    metaEl.textContent = err.message;
+    metaEl.textContent = submissionError(err);
     metaEl.classList.remove("hidden");
     metaEl.classList.add("is-error");
   } finally {
@@ -629,7 +630,7 @@ async function runMusicGen() {
     });
   } catch (err) {
     $("btn-music-gen").disabled = false;
-    showToast({ message: err.message, type: "error" });
+    showToast({ message: submissionError(err), type: "error" });
   }
 }
 
