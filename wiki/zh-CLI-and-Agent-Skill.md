@@ -70,7 +70,8 @@ mira enhance "雨夜东京街头" --modality video --target-model wsl/minimax-h3
 mira image "minimalist architectural study" --no-wait --json
 mira jobs list --modality image                          # 查看/等待/取消/补拉异步任务
 mira models list
-mira models add --node mac_local --modality music mlx-community/MiniMax-Music3-4bit --download
+mira models download --node mac_local --modality music mlx-community/MiniMax-Music3-4bit
+mira models download --node mac_local --modality music mlx-community/MiniMax-Music3-4bit --yes
 ```
 
 ---

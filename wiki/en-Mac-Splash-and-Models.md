@@ -6,7 +6,7 @@ On Apple Silicon, Mira acts as a zero-hot-path-tax control plane orchestrating i
 
 ---
 
-## 1. Adaptive Model Discovery & Splash 1.8.2
+## 1. Adaptive Model Discovery & Splash 1.9.0 / 1.9.1
 
 Instead of maintaining fragile manual model registries, Mira treats your local disk plus each engine's live `/status` endpoint as the single source of truth:
 
@@ -20,18 +20,22 @@ default_model = "incoai/Qwen4-35B-A3B-Splash"
 max_hot = 2
 idle_release = "10m"
 pinned_models = ["incoai/Qwen4-35B-A3B-Splash"]
-# Optional Splash 1.8+ explicit overrides (leave commented for hardware- & Splash-adaptive defaults across M1–M5+ and Splash 1.7.x–1.8.x):
-# kv_format = "auto"             # Adaptive default: nvfp4 on Qwen4 with Splash 1.8.2+; explicit "int8"|"bf16"|"nvfp4"
+# Optional Splash 1.8+ / 1.9.1 explicit overrides (leave commented for hardware- & Splash-adaptive defaults across M1–M5+ and Splash 1.7.x–1.9.1):
+# kv_format = "auto"             # Adaptive default: nvfp4 on Qwen4, int8 on Muse Glimmer; explicit "int8"|"bf16"|"nvfp4"|"q4_gs32_zpf16" (Glimmer + Splash 1.9.1+ only)
 # activations = "adaptive"       # Adaptive default: auto (8-bit prefill) on Apple M5+ only; M1–M4 keep Splash default; explicit "auto"|"bf16"
 # gpu_share = 100                # Live Energy Mode throttling (50..=100)
-# max_concurrent_requests = 4    # Adaptive default: 8 lanes on >=96 GB Macs, 4 otherwise; explicit 1..=8
+# max_concurrent_requests = 4    # Adaptive default: 8 lanes on >=96 GB Macs, 4 otherwise; explicit 1..=64 on Splash 1.9+
+# max_memory = "44G"             # Optional override; adaptive by host unified memory when omitted
+# max_context = "auto"           # Optional override; defaults to model native context window
 ```
 
-### Discovery & Splash 1.8.2 Acceleration
-- Mira automatically scans `models_root`, `~/.cache/huggingface/hub`, and Splash's native `~/Library/Application Support/Splash/models` directory for valid `config.json`, `tokenizer.json`, `tokenizer_config.json`, and non-empty `.safetensors` / `.gguf` weights (covering `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, `Flint`, and `Inkling-2-Mini`).
-- **Official Inco DFlash2 Draft Priority**: For `Qwen4-35B-A3B`, Mira prefers `incoai/Qwen4-35B-A3B-DFlash2` across all HF caches before falling back to `RadixArk/Qwen4-35B-A3B-Dflash2`, alongside **persistent SSD KV caching**; models without a local draft still launch cleanly.
+### Discovery, Native GGUF & Splash 1.9.1 Acceleration
+- Mira automatically scans `models_root`, `~/.cache/huggingface/hub`, and Splash's native `~/Library/Application Support/Splash/models` directory for both **MLX checkpoints** and **native GGUF v3 weights** (by real architecture metadata, never filename alone), covering **`Qwen4-35B-A3B`**, **`Muse-Glimmer-1.5-30B`** (official QAT `INT4-Q4_K`, community abliterated/quantized GGUF, and MLX), **`Qwen3.8-Flash-Next`**, **`Qwen3.8-27B`**, **`Qwen3.6-35B-A3B`**, **`Qwen3.5-122B-A10B`**, **`Flint`**, and **`Inkling-2-Mini`**.
+- **Zero-Copy GGUF Assembly & Completeness Guards**: GGUF targets pass directly to Splash via `--model-dir <target.gguf>`, `--mmproj <projector.gguf>`, and `--draft-model <assistant-dir>` without fabricating `config.json`/`tokenizer.json` or duplicating weights. Companion `mmproj-*`, `dflash-*`, `mtp-*`, `imatrix*`, and `DFlash2DraftModel` directories are never listed as standalone chat models; incomplete split shards, sidecar temp files (`.aria2`/`.part`), and preallocated sparse downloads (`SEEK_HOLE`) are skipped until complete. When a vision-capable GGUF lacks a compatible `mmproj` (e.g., text-only community weights), it remains usable for text and the Model Center honestly labels it `Text only · no mmproj`.
+- **Per-Family `reasoning_effort` & Official DFlash2 Drafts**: `Qwen4-35B-A3B` prefers `incoai/Qwen4-35B-A3B-DFlash2` (falling back to `RadixArk`) and defaults omitted `reasoning_effort` to `"none"`; **`Muse-Glimmer-1.5-30B`** pairs local or cached BF16 `meta-models/Muse-Glimmer-1.5-30B-assistant` drafts, exposes official tiers `low`/`medium`/`high`/`xhigh` (defaulting omitted requests to `"low"`, never mislabeling `low` as "thinking off"), and supports native `image_url`, `video_url`, `tool_calls`, and `json_schema` structured outputs via Splash.
 - **Live Energy Mode (`gpu-share`)**: Switch between **100% Full**, **75% Balanced**, and **50% Quiet** via `mira gpu-share`, macOS `Mira.app` Settings, or Web Studio's Model Center—forwarded live to running Splash 1.8+ servers (`POST /v1/gpu-share`) and persisted atomically to `mira.toml`.
-- On Apple M5 Max (128 GB unified memory), zero-config adaptive tuning automatically activates `Splash 1.8.2` + `Inco DFlash2` + `nvfp4` KV + `activations=auto` + 8 concurrent lanes—measured at **242–366 tok/s** single-stream, **5,830 tok/s** 4.8K cold prefill, and **707.9 tok/s** aggregate across 8 concurrent code streams (`162 ms` TTFT).
+- **Unified Download Preview, Controls & Model Test Center**: Preview repository files, free disk space, license/gated status, and custom-code warnings before downloading (`mira models download-preview` / `mira models download --yes` or Web Studio Add Model), with real-time SSE bytes/speed/ETA and Pause/Resume/Cancel/Retry controls. Verify any model end-to-end on its real target node via `mira models test` / `mira models compare` (or Model Center **Test** / **Compare Selected**) with per-case pass/fail, TTFT, decode tok/s, peak memory, and GPU contention warnings.
+- On Apple M5 Max (128 GB unified memory) with `Splash 1.9.1`: `Qwen4-35B-A3B-Splash` delivers **352.5 tok/s** median decode (`36 ms` TTFT); `Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` (+ `mmproj` + BF16 draft) delivers **152.4 tok/s** median decode (`134 ms` TTFT, `19.6 GB` resident, `24.5%` draft acceptance, `147.5 tok/s` 2-way concurrent, `7.7s` release→reload).
 
 ---
 
