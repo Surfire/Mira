@@ -206,6 +206,8 @@ pub struct EvalCompareRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_model_returned: Option<String>,
     pub node: String,
+    #[serde(default)]
+    pub modality: String,
     pub suite: String,
     pub status: String,
     pub passed_cases: usize,
@@ -1344,6 +1346,9 @@ pub fn compare_eval_runs(runs: &[EvalRun]) -> EvalCompareReport {
             r.params.max_tokens,
             r.params.reasoning_effort.as_deref().unwrap_or("default")
         ));
+        if r.modality == "asr" {
+            warnings.push(format!("run '{}' is an ASR connectivity check only. Recognition accuracy was not measured.", r.id));
+        }
         if r.contended {
             any_contended = true;
             warnings.push(format!(
@@ -1401,6 +1406,7 @@ pub fn compare_eval_runs(runs: &[EvalRun]) -> EvalCompareReport {
                 model_id: r.model_id.clone(),
                 actual_model_returned: r.actual_model_returned.clone(),
                 node: r.node.clone(),
+                modality: r.modality.clone(),
                 suite: r.suite.clone(),
                 status: r.status.clone(),
                 passed_cases: r.passed_cases,
@@ -1500,29 +1506,53 @@ pub fn validate_safe_run_id(id: &str) -> Result<()> {
 /// Atomically persist an `EvalRun` under `<data_dir>/evals/<run_id>.json`
 /// and cap history to the latest `MAX_PERSISTED_EVAL_RUNS` (200) runs.
 pub fn save_eval_run(data_dir: &Path, run: &EvalRun) -> Result<PathBuf> {
-    validate_safe_run_id(&run.id)?;
     let dir = evals_dir(data_dir);
-    fs::create_dir_all(&dir)
-        .with_context(|| format!("failed to create evals dir {}", dir.display()))?;
+    fs::create_dir_all(&dir)?;
+    let path = write_eval_run(&dir, run, false)?;
+    prune_old_eval_runs(&dir, MAX_PERSISTED_EVAL_RUNS);
+    Ok(path)
+}
 
+/// Persist the complete batch before exposing any jobs. Delay pruning until all
+/// writes succeed so a failed submission cannot evict existing history.
+pub(crate) fn save_initial_eval_batch(data_dir: &Path, runs: &[EvalRun]) -> Result<()> {
+    let dir = evals_dir(data_dir);
+    fs::create_dir_all(&dir)?;
+    let mut saved = Vec::with_capacity(runs.len());
+    for run in runs {
+        match write_eval_run(&dir, run, true) {
+            Ok(path) => saved.push(path),
+            Err(err) => {
+                for path in saved {
+                    if let Err(cleanup) = fs::remove_file(path) {
+                        tracing::warn!(%cleanup, "failed to roll back queued eval run");
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    prune_old_eval_runs(&dir, MAX_PERSISTED_EVAL_RUNS);
+    Ok(())
+}
+
+fn write_eval_run(dir: &Path, run: &EvalRun, new_only: bool) -> Result<PathBuf> {
+    validate_safe_run_id(&run.id)?;
     let final_path = dir.join(format!("{}.json", run.id));
+    if new_only && final_path.try_exists()? {
+        return Err(anyhow!("eval run already exists"));
+    }
     let tmp_path = dir.join(format!(".tmp-{}-{}.json", run.id, Uuid::new_v4().simple()));
     let json = serde_json::to_vec_pretty(run).context("failed to serialize EvalRun")?;
-    {
-        let mut f = fs::File::create(&tmp_path)
-            .with_context(|| format!("failed to create temp eval file {}", tmp_path.display()))?;
-        f.write_all(&json)?;
-        f.sync_all()?;
+    let mut f = fs::File::create_new(&tmp_path)?;
+    let result = f
+        .write_all(&json)
+        .and_then(|()| f.sync_all())
+        .and_then(|()| fs::rename(&tmp_path, &final_path));
+    if let Err(err) = result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
-    fs::rename(&tmp_path, &final_path).with_context(|| {
-        format!(
-            "failed to atomically move {} -> {}",
-            tmp_path.display(),
-            final_path.display()
-        )
-    })?;
-
-    prune_old_eval_runs(&dir, MAX_PERSISTED_EVAL_RUNS);
     Ok(final_path)
 }
 
@@ -1628,9 +1658,13 @@ pub fn latest_eval_by_model_filtered(
     node: Option<&str>,
 ) -> BTreeMap<String, EvalSummary> {
     let runs = list_eval_runs(data_dir, None, node, MAX_PERSISTED_EVAL_RUNS);
+    latest_eval_summaries(&runs)
+}
+
+/// Input is sorted newest first, including currently queued or running tests.
+pub(crate) fn latest_eval_summaries(runs: &[EvalRun]) -> BTreeMap<String, EvalSummary> {
     let mut out = BTreeMap::new();
-    for run in &runs {
-        // `runs` is already sorted newest-first; keep the newest completed (or newest overall) per model_id
+    for run in runs {
         out.entry(run.model_id.clone())
             .or_insert_with(|| EvalSummary::from(run));
     }
@@ -1824,9 +1858,29 @@ mod tests {
         assert_eq!(loaded.cases[1].name, "coding");
         assert!(loaded.cases[1].passed);
 
+        // A later collision must not leave a queued prefix or overwrite the existing report.
+        let queued = make_run("eval-003", "model-c", "mac_local", false, 0.0);
+        assert!(save_initial_eval_batch(&dir, &[queued, r1.clone()]).is_err());
+        assert!(load_eval_run(&dir, "eval-003").unwrap().is_none());
+        assert_eq!(
+            load_eval_run(&dir, "eval-001")
+                .unwrap()
+                .unwrap()
+                .suite_version,
+            "2026.12.v1"
+        );
+
         let latest = latest_eval_by_model(&dir);
         assert_eq!(latest.len(), 2);
         assert_eq!(latest["model-a"].median_decode_tok_per_sec, Some(350.0));
+
+        let mut probe = make_run("eval-asr", "asr", "mac_local", false, 0.0);
+        probe.modality = "asr".into();
+        probe.actual_model_returned = None;
+        let checks = compare_eval_runs(&[probe.clone(), probe]);
+        assert!(!checks.comparable);
+        assert!(checks.warnings[0].contains("connectivity"));
+        assert!(checks.runs[0].actual_model_returned.is_none());
 
         let report = compare_eval_runs(&[loaded, r2]);
         assert!(!report.comparable);

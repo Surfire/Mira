@@ -13,7 +13,7 @@ let catalogSearchQuery = "";
 let addModelMode = "repo";
 let activeDetailTarget = null;
 let activeDeleteTarget = null;
-let latestEvalByModel = {};
+let latestEvalByTarget = new Map();
 const selectedCompareModels = new Map();
 let activeDownloadPreview = null;
 let previewRequest = null;
@@ -54,6 +54,22 @@ function formatEtaSecs(secs) {
   return `${h}h ${m % 60}m`;
 }
 
+function evalKey(node, modelId) {
+  return JSON.stringify([String(node || "mac_local").toLowerCase(), modelId]);
+}
+
+function selectEvalTarget(cb) {
+  const id = cb.dataset.selectModelId;
+  const node = cb.dataset.selectModelNode || "mac_local";
+  const key = evalKey(node, id);
+  if (cb.checked) selectedCompareModels.set(key, { id, node });
+  else selectedCompareModels.delete(key);
+}
+
+function evalSuiteLabel(run) {
+  return run.modality === "asr" ? t("eval.asr_check", "ASR 连通性检查") : run.suite || "--";
+}
+
 function syncCompareSelectedButton() {
   const btn = $("btn-compare-selected");
   if (!btn) return;
@@ -67,13 +83,14 @@ function syncCompareSelectedButton() {
 }
 
 function renderEvalBadgeHtml(modelId, node) {
-  const ev = latestEvalByModel[modelId];
+  const ev = latestEvalByTarget.get(evalKey(node, modelId));
   if (!ev) return "";
   const passed = Number(ev.passed_cases ?? 0);
   const total = Number(ev.total_cases ?? 0);
   const tps = Number(ev.median_decode_tok_per_sec);
   const ttft = Number(ev.median_ttft_ms);
   const parts = [];
+  if (ev.modality === "asr") parts.push(evalSuiteLabel(ev));
   if (total > 0) parts.push(`${passed}/${total}`);
   if (Number.isFinite(tps) && tps > 0) parts.push(`${Math.round(tps)} tok/s`);
   else if (Number.isFinite(ttft) && ttft > 0) parts.push(`${Math.round(ttft)} ms`);
@@ -724,7 +741,7 @@ function buildModelRowCells(m, splashById) {
     <div class="row-more-popover">${moreItems.join("")}</div>
   </details>`;
 
-  const isSelected = selectedCompareModels.has(mid);
+  const isSelected = selectedCompareModels.has(evalKey(m.node, mid));
   const evalBadgeHtml = renderEvalBadgeHtml(mid, m.node);
 
   return `<td class="catalog-select-col">
@@ -825,11 +842,11 @@ export function renderModelsTable({ patchOnly = false } = {}) {
 
   if (patchOnly) {
     const existingRows = new Map(
-      Array.from(tbody.querySelectorAll("tr[data-mid]")).map((tr) => [tr.dataset.mid, tr])
+      Array.from(tbody.querySelectorAll("tr[data-mid]")).map((tr) => [evalKey(tr.dataset.node, tr.dataset.mid), tr])
     );
-    if (existingRows.size === visible.length && visible.every((m) => existingRows.has(String(m.id)))) {
+    if (existingRows.size === visible.length && visible.every((m) => existingRows.has(evalKey(m.node, m.id)))) {
       for (const m of visible) {
-        const tr = existingRows.get(String(m.id));
+        const tr = existingRows.get(evalKey(m.node, m.id));
         if (!tr) continue;
         const nextHtml = buildModelRowCells(m, splashById);
         if (tr.dataset.rowHash !== nextHtml) {
@@ -844,7 +861,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
   tbody.innerHTML = visible
     .map((m) => {
       const cells = buildModelRowCells(m, splashById);
-      return `<tr data-mid="${escapeAttr(m.id)}">${cells}</tr>`;
+      return `<tr data-mid="${escapeAttr(m.id)}" data-node="${escapeAttr(m.node || "mac_local")}">${cells}</tr>`;
     })
     .join("");
 }
@@ -955,15 +972,16 @@ export async function refreshModels({ force = false } = {}) {
 export async function refreshEvalSummary() {
   try {
     const data = await apiJson("/api/eval/runs?limit=50");
-    if (data?.latest_by_model && typeof data.latest_by_model === "object") {
-      latestEvalByModel = data.latest_by_model;
-    } else if (Array.isArray(data?.runs)) {
-      const map = {};
-      for (const r of data.runs) {
-        if (r?.model_id && !map[r.model_id]) map[r.model_id] = r;
-      }
-      latestEvalByModel = map;
+    const summaries = data?.latest_by_node
+      ? Object.values(data.latest_by_node).flatMap((models) => Object.values(models))
+      : [...Object.values(data?.latest_by_model || {}), ...(data?.runs || [])];
+    const latest = new Map();
+    for (const run of summaries) {
+      if (!run?.node || !run.model_id) continue;
+      const key = evalKey(run.node, run.model_id);
+      if (!latest.has(key)) latest.set(key, run);
     }
+    latestEvalByTarget = latest;
     if (state.activeView === "models") {
       renderModelsTable({ patchOnly: true });
     }
@@ -1284,7 +1302,7 @@ function useModelInStudio(id, modality, node) {
 
 function openModelDetailDrawer(node, id) {
   const m = findCatalogModel(node, id);
-  if (!m) return;
+  if (!m || (node && evalKey(node, id) !== evalKey(m.node, m.id))) return;
   activeDetailTarget = { node: m.node, id: m.id };
   const splashById = new Map(state.models.map((x) => [x.model_id, x]));
   const nMeta = catalogNodeMeta(m.node);
@@ -1394,8 +1412,9 @@ async function loadModelDetailEvalHistory(modelId, node) {
   const box = $("model-detail-eval-history");
   if (!box) return;
   try {
-    const data = await apiJson(`/api/eval/runs?model_id=${encodeURIComponent(modelId)}&limit=10`);
-    const runs = Array.isArray(data?.runs) ? data.runs : [];
+    const params = new URLSearchParams({ node: node || "mac_local", model_id: modelId, limit: "10" });
+    const data = await apiJson(`/api/eval/runs?${params}`);
+    const runs = (data?.runs || []).filter((r) => evalKey(r.node, r.model_id) === evalKey(node, modelId));
     if (!runs.length) {
       box.innerHTML = `<div class="node-foot">${escapeHtml(t("catalog.detail_eval_empty", "暂无该模型的实测记录，可点击下方「测试」立即验证。"))}</div>`;
       return;
@@ -1419,7 +1438,7 @@ async function loadModelDetailEvalHistory(modelId, node) {
           modelId
         )}" data-detail-eval-node="${escapeAttr(node || "mac_local")}">
           <div>
-            <strong>${escapeHtml(r.suite || "quick")}</strong>
+            <strong>${escapeHtml(evalSuiteLabel(r))}</strong>
             ${when ? `<div class="node-foot">${escapeHtml(String(when).slice(0, 19).replace("T", " "))}</div>` : ""}
           </div>
           <div class="inline-actions">
@@ -1429,9 +1448,22 @@ async function loadModelDetailEvalHistory(modelId, node) {
         </div>`;
       })
       .join("");
-  } catch {
-    box.innerHTML = `<div class="node-foot">${escapeHtml(t("catalog.detail_eval_empty", "暂无该模型的实测记录，可点击下方「测试」立即验证。"))}</div>`;
+  } catch (err) {
+    showEvalRetry(box, err, () => loadModelDetailEvalHistory(modelId, node));
   }
+}
+
+function showEvalRetry(container, err, retry) {
+  if (!container) return;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn-soft";
+  btn.textContent = t("eval.retry", "重试");
+  btn.onclick = () => {
+    btn.disabled = true;
+    retry();
+  };
+  container.replaceChildren(`${err?.message || err} `, btn);
 }
 
 function formatDeleteFileEntryHtml(entry) {
@@ -2026,16 +2058,16 @@ function setEvalMode(mode) {
 function renderEvalCompareChips() {
   const wrap = $("eval-compare-chips");
   if (!wrap) return;
-  const entries = Array.from(selectedCompareModels.entries());
+  const entries = Array.from(selectedCompareModels.values());
   if (!entries.length) {
     wrap.innerHTML = `<span class="node-foot">${escapeHtml(t("catalog.compare_need_two", "请先勾选至少 2 个模型进行对比"))}</span>`;
     return;
   }
   wrap.innerHTML = entries
     .map(
-      ([id, node]) =>
+      ({ id, node }) =>
         `<span class="pill pill-amber">${escapeHtml(id.split("/").pop())} <span style="opacity:0.7">(${escapeHtml(
-          catalogNodeMeta(node).short
+          node
         )})</span></span>`
     )
     .join("");
@@ -2066,7 +2098,7 @@ function renderEvalRunResults(run) {
     const mem = run.peak_memory_mb != null ? `${(Number(run.peak_memory_mb) / 1024).toFixed(2)} GB` : "--";
     summaryEl.classList.remove("hidden");
     summaryEl.innerHTML = `
-      <div class="eval-kpi-card"><span class="eval-kpi-label">${escapeHtml(t("eval.kpi_pass", "通过率"))}</span><span class="eval-kpi-value">${passed}/${total}</span></div>
+      <div class="eval-kpi-card"><span class="eval-kpi-label">${escapeHtml(run.modality === "asr" ? evalSuiteLabel(run) : t("eval.kpi_pass", "通过率"))}</span><span class="eval-kpi-value">${passed}/${total}</span></div>
       <div class="eval-kpi-card"><span class="eval-kpi-label">${escapeHtml(t("eval.kpi_ttft", "中位 TTFT"))}</span><span class="eval-kpi-value">${escapeHtml(ttft)}</span></div>
       <div class="eval-kpi-card"><span class="eval-kpi-label">${escapeHtml(t("eval.kpi_decode", "中位解码速率"))}</span><span class="eval-kpi-value">${escapeHtml(decode)}</span></div>
       <div class="eval-kpi-card"><span class="eval-kpi-label">${escapeHtml(t("eval.kpi_memory", "峰值内存"))}</span><span class="eval-kpi-value">${escapeHtml(mem)}</span></div>
@@ -2092,24 +2124,29 @@ function renderEvalRunResults(run) {
       const tokStr = rTok || cTok ? `${rTok} / ${cTok}` : "--";
       const dur = c.duration_ms != null ? `${(Number(c.duration_ms) / 1000).toFixed(2)}s` : "--";
       const detail = c.error || c.preview || "";
+      const caseLabel = c.name === "asr" ? t("eval.asr_check", "ASR 连通性检查") : c.name;
+      const unknown = c.name === "asr" && !c.actual_model_returned ? t("eval.unknown_model", "实际模型未知") : "";
       return `<tr>
-        <td><strong>${escapeHtml(c.name || "--")}</strong></td>
+        <td><strong>${escapeHtml(caseLabel || "--")}</strong></td>
         <td>${stPill}</td>
         <td>${escapeHtml(ttft)}</td>
         <td>${escapeHtml(tps)}</td>
         <td>${escapeHtml(tokStr)}</td>
         <td>${escapeHtml(dur)}</td>
-        <td class="eval-case-detail">${escapeHtml(detail)}</td>
+        <td class="eval-case-detail">${escapeHtml([unknown, detail].filter(Boolean).join(" · "))}</td>
       </tr>`;
     })
     .join("");
 }
 
-async function loadEvalRunById(runId) {
-  if (!runId) return;
+async function loadEvalRunById(runId, target = activeEvalTarget) {
+  if (!runId || target !== activeEvalTarget) return;
+  target.runId = runId;
   try {
     const data = await apiJson(`/api/eval/runs/${encodeURIComponent(runId)}`);
     const run = data?.run || data;
+    if (target !== activeEvalTarget || target.runId !== runId) return;
+    if (evalKey(run.node, run.model_id) !== evalKey(target.node, target.modelId)) return;
     renderEvalRunResults(run);
   } catch (err) {
     showToast({ message: err?.message || String(err), type: "error" });
@@ -2122,28 +2159,25 @@ async function openEvalCenterModal({ mode = "single", node = "mac_local", modelI
   if ($("eval-center-subtitle")) {
     $("eval-center-subtitle").textContent =
       mode === "compare"
-        ? `${selectedCompareModels.size} models`
+        ? t("catalog.compare_selected_count", { count: selectedCompareModels.size }, `对比已选 (${selectedCompareModels.size})`)
         : `${activeEvalTarget.modelId} · ${nMeta.label}`;
   }
   $("eval-job-monitor")?.classList.add("hidden");
   $("eval-compare-feedback")?.classList.add("hidden");
+  renderEvalComparison(null);
+  renderEvalRunResults(null);
   setEvalMode(mode);
   openModal("eval-center-modal");
 
   if (mode === "single") {
-    const targetRunId = runId || latestEvalByModel[modelId]?.id || null;
-    if (targetRunId) {
-      await loadEvalRunById(targetRunId);
-    } else {
-      renderEvalRunResults(null);
-    }
-  } else {
-    renderEvalCompareChips();
+    const targetRunId = runId || latestEvalByTarget.get(evalKey(node, modelId))?.id;
+    if (targetRunId) await loadEvalRunById(targetRunId);
   }
 }
 
 async function runModelEval() {
-  const modelId = activeEvalTarget.modelId;
+  const target = activeEvalTarget;
+  const modelId = target.modelId;
   if (!modelId) return;
   const suite = $("eval-suite-select")?.value || "quick";
   const reasoningEffort = $("eval-reasoning-select")?.value || null;
@@ -2219,12 +2253,12 @@ async function runModelEval() {
           }
           if (barEl && d.kind === "done") barEl.style.width = "100%";
           if (stepEl) stepEl.textContent = d.message || t("status.succeeded", "已完成");
-          if (runId) await loadEvalRunById(runId);
+          if (runId) await loadEvalRunById(runId, target);
           await refreshEvalSummary();
         },
       });
     } else if (runId) {
-      await loadEvalRunById(runId);
+      await loadEvalRunById(runId, target);
       await refreshEvalSummary();
       if (runBtn) {
         runBtn.disabled = false;
@@ -2294,14 +2328,16 @@ function renderEvalComparison(data) {
           const effort = r.params?.reasoning_effort ?? r.reasoning_effort ?? "";
           const params = [
             effort ? `effort=${effort}` : "",
-            r.backend_version || "",
+            r.modality === "asr" && !r.actual_model_returned ? t("eval.unknown_model", "实际模型未知") : r.backend_version || "",
             r.contended ? "⚠ contended" : "",
           ]
             .filter(Boolean)
             .join(" · ") || r.status || "--";
           return `<tr>
-            <td><strong>${escapeHtml(r.model_id || r.run_id || r.id || "--")}</strong></td>
-            <td>${escapeHtml(r.suite || "--")}</td>
+            <td><strong>${escapeHtml(r.model_id || "--")}</strong>
+              <div class="node-foot">${escapeHtml([r.node, r.run_id || r.id].filter(Boolean).join(" · "))}</div>
+            </td>
+            <td>${escapeHtml(evalSuiteLabel(r))}</td>
             <td>${escapeHtml(passStr)}</td>
             <td>${escapeHtml(ttft)}</td>
             <td>${escapeHtml(tps)}</td>
@@ -2316,13 +2352,24 @@ function renderEvalComparison(data) {
 }
 
 async function runEvalComparison() {
-  const entries = Array.from(selectedCompareModels.entries());
+  const entries = Array.from(selectedCompareModels.values());
   if (entries.length < 2) {
     showToast({ message: t("catalog.compare_need_two", "请先勾选至少 2 个模型进行对比"), type: "error" });
     return;
   }
-  const btn = $("btn-eval-compare-run");
+  const nodes = [...new Set(entries.map(({ node }) => node))];
   const fb = $("eval-compare-feedback");
+  if (nodes.length !== 1) {
+    const listed = nodes.join(", ");
+    const message = t("eval.mixed_nodes", { nodes: listed }, `请选择同一节点的模型。当前选择包含 ${listed}。`);
+    if (fb) {
+      fb.className = "probe-banner fail";
+      fb.textContent = message;
+    }
+    return;
+  }
+  const target = activeEvalTarget;
+  const btn = $("btn-eval-compare-run");
   const orig = btn?.textContent || "";
   if (btn) {
     btn.disabled = true;
@@ -2330,50 +2377,49 @@ async function runEvalComparison() {
   }
   fb?.classList.add("hidden");
   try {
-    const modelIds = entries.map(([id]) => id);
-    const node = entries[0]?.[1] || "mac_local";
+    const modelIds = entries.map(({ id }) => id);
+    const [node] = nodes;
     const suite = $("eval-compare-suite")?.value || "quick";
     const data = await apiJson("/api/eval/compare", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ node, model_ids: modelIds, suite }),
     });
-    renderEvalComparison(data);
-    const queuedIds = Array.isArray(data?.job_ids)
-      ? data.job_ids
-      : Array.isArray(data?.queued_job_ids)
-      ? data.queued_job_ids
-      : data?.job_id
-      ? [data.job_id]
-      : [];
-    if (queuedIds.length) {
-      if (fb) {
-        fb.className = "probe-banner ok";
-        fb.textContent =
-          data.message ||
-          `Queued comparison batch${data.batch_id ? ` ${data.batch_id}` : ""} (${queuedIds.join(", ")})`;
-      }
-      if (Array.isArray(data?.run_ids) && data.run_ids.length) {
-        const lastJobId = queuedIds[queuedIds.length - 1];
-        watchJobEvents(lastJobId, {
-          async onFinish() {
-            try {
-              const cmp = await apiJson("/api/eval/compare", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ run_ids: data.run_ids }),
-              });
-              renderEvalComparison(cmp);
-              await refreshEvalSummary();
-            } catch {
-              // noop
-            }
-          },
-        });
-      }
+    if (target !== activeEvalTarget) return;
+    const jobIds = data.job_ids || data.queued_job_ids || (data.job_id ? [data.job_id] : []);
+    if (!jobIds.length || !data.run_ids?.length) {
+      renderEvalComparison(data);
+      return;
     }
-  } catch (err) {
     if (fb) {
+      fb.className = "probe-banner ok";
+      fb.textContent = `${t("eval.compare_running", "正在生成对比...")} ${node} · ${data.batch_id || ""}`;
+    }
+    target.batch = data.run_ids;
+    const loadReport = async () => {
+      try {
+        const report = await apiJson("/api/eval/compare", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ run_ids: data.run_ids }),
+        });
+        if (target !== activeEvalTarget || target.batch !== data.run_ids) return;
+        fb?.classList.add("hidden");
+        renderEvalComparison(report);
+      } catch (err) {
+        if (target !== activeEvalTarget || target.batch !== data.run_ids || !fb) return;
+        fb.className = "probe-banner fail";
+        showEvalRetry(fb, err, loadReport);
+      }
+    };
+    watchJobEvents(jobIds[jobIds.length - 1], {
+      onFinish() {
+        refreshEvalSummary();
+        if (target === activeEvalTarget && target.batch === data.run_ids) loadReport();
+      },
+    });
+  } catch (err) {
+    if (target === activeEvalTarget && fb) {
       fb.className = "probe-banner fail";
       fb.textContent = err?.message || String(err);
     }
@@ -3511,10 +3557,7 @@ export function bindModelsNodesEvents() {
     const checked = Boolean(e.target.checked);
     document.querySelectorAll("#models-tbody input.catalog-row-check[data-select-model-id]").forEach((cb) => {
       cb.checked = checked;
-      const id = cb.dataset.selectModelId;
-      const node = cb.dataset.selectModelNode || "mac_local";
-      if (checked) selectedCompareModels.set(id, node);
-      else selectedCompareModels.delete(id);
+      selectEvalTarget(cb);
     });
     syncCompareSelectedButton();
   });
@@ -3613,10 +3656,7 @@ export function bindModelsNodesEvents() {
   $("models-tbody")?.addEventListener("change", (e) => {
     const cb = e.target.closest("input.catalog-row-check[data-select-model-id]");
     if (!cb) return;
-    const id = cb.dataset.selectModelId;
-    const node = cb.dataset.selectModelNode || "mac_local";
-    if (cb.checked) selectedCompareModels.set(id, node);
-    else selectedCompareModels.delete(id);
+    selectEvalTarget(cb);
     syncCompareSelectedButton();
   });
 
