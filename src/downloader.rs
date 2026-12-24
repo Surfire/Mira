@@ -200,16 +200,54 @@ impl PreviewConfig {
         }
     }
 
+    fn download_get(
+        &self,
+        client: &reqwest::Client,
+        source: &str,
+        url: &str,
+    ) -> reqwest::RequestBuilder {
+        let request = client.get(url);
+        if source == "hf"
+            && let Some(token) = &self.hf_token
+            && reqwest::Url::parse(url).is_ok_and(|u| {
+                u.origin().ascii_serialization() == DEFAULT_HF_PRIMARY
+                    && u.username().is_empty()
+                    && u.password().is_none()
+            })
+        {
+            return request.bearer_auth(token.expose());
+        }
+        request
+    }
+
     fn build_http_client(&self) -> Result<reqwest::Client> {
         let mut b = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(10))
+            .redirect(download_redirects())
             .timeout(self.timeout);
         if self.no_proxy {
             b = b.no_proxy();
         }
         b.build().context("failed to build HTTP client")
     }
+}
+
+// reqwest strips Authorization across hosts/ports. Also reject a protocol
+// downgrade on the same host and port, including through intermediate redirects.
+fn download_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt
+            .previous()
+            .last()
+            .is_some_and(|url| url.scheme() == "https")
+            && attempt.url().scheme() != "https"
+        {
+            attempt.stop()
+        } else {
+            reqwest::redirect::Policy::limited(10).redirect(attempt)
+        }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -930,11 +968,7 @@ async fn fetch_hf_metadata(
             Some(rev) => format!("{base}/api/models/{repo}/revision/{rev}?blobs=true"),
             None => format!("{base}/api/models/{repo}?blobs=true"),
         };
-        let mut req = client.get(&url);
-        if let Some(ref tok) = cfg.hf_token {
-            req = req.bearer_auth(tok.expose());
-        }
-        match req.send().await {
+        match cfg.download_get(client, "hf", &url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 let val: serde_json::Value = resp
                     .json()
@@ -1580,6 +1614,7 @@ impl RayburstClient {
 
 #[derive(Debug, Clone)]
 struct PlannedDownloadFile {
+    source: String,
     rfilename: String,
     dest_path: PathBuf,
     urls: Vec<String>,
@@ -1774,6 +1809,7 @@ async fn start_mac_local_download(
             &runtime.preview,
         );
         planned.push(PlannedDownloadFile {
+            source: req.source.clone().expect("resolved source"),
             dest_path: target_dir.join(&meta.rfilename),
             rfilename: meta.rfilename,
             urls,
@@ -2274,6 +2310,7 @@ async fn download_file_via_http(
 ) -> Result<FileTransferOutcome> {
     let mut b = reqwest::Client::builder()
         .user_agent(USER_AGENT)
+        .redirect(download_redirects())
         .connect_timeout(Duration::from_secs(15));
     if runtime.no_proxy_downloads || runtime.preview.no_proxy {
         b = b.no_proxy();
@@ -2309,10 +2346,9 @@ async fn download_file_via_http(
             return Ok(FileTransferOutcome::Finished(existing_len));
         }
 
-        let mut req = client.get(current_url);
-        if let Some(ref tok) = runtime.preview.hf_token {
-            req = req.bearer_auth(tok.expose());
-        }
+        let mut req = runtime
+            .preview
+            .download_get(&client, &file.source, current_url);
         if existing_len > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
         }
@@ -2741,6 +2777,8 @@ if explicit_ms:
 else:
     from huggingface_hub import snapshot_download
     kw = {"cache_dir": str(hf_cache / "hub")}
+    if os.environ["HF_ENDPOINT"].rstrip("/") != "https://huggingface.co":
+        kw["token"] = False
     if rev:
         kw["revision"] = rev
     if patterns:
@@ -2941,6 +2979,76 @@ mod tests {
         cfg.llm.models_root = dir.join("models").to_string_lossy().into_owned();
         cfg.llm.hf_cache = dir.join("hf").to_string_lossy().into_owned();
         cfg
+    }
+
+    #[tokio::test]
+    async fn only_official_hf_requests_get_credentials_and_redirects_strip_them() {
+        let cfg = PreviewConfig {
+            hf_endpoints: vec![],
+            modelscope_base: String::new(),
+            hf_token: Some(RedactedSecret::new("test-only")),
+            timeout: Duration::from_secs(5),
+            allow_http_urls: true,
+            no_proxy: true,
+        };
+        let client = cfg.build_http_client().unwrap();
+        for (source, url, authorized) in [
+            ("hf", "https://huggingface.co/api/models/a/b", true),
+            (
+                "hf",
+                "https://huggingface.co:443/a/b/resolve/main/file",
+                true,
+            ),
+            ("hf", DEFAULT_HF_MIRROR, false),
+            ("hf", "https://huggingface.co.example.org", false),
+            ("hf", "https://huggingface.co:9443", false),
+            ("hf", "http://huggingface.co", false),
+            ("modelscope", DEFAULT_MODELSCOPE_BASE, false),
+            ("url", DEFAULT_HF_PRIMARY, false),
+        ] {
+            let request = cfg.download_get(&client, source, url).build().unwrap();
+            assert_eq!(
+                request.headers().contains_key("authorization"),
+                authorized,
+                "{source} {url}"
+            );
+        }
+
+        // Exercise the actual redirect client with a synthetic bearer, entirely on loopback.
+        let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://{}/file", sink.local_addr().unwrap());
+        let start = format!("http://{}/file", origin.local_addr().unwrap());
+        let sink_app = Router::new().route(
+            "/file",
+            get(|headers: HeaderMap| async move {
+                if headers.contains_key("authorization") {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::OK
+                }
+            }),
+        );
+        let origin_app = Router::new().route(
+            "/file",
+            get(move |headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer test-only");
+                axum::response::Redirect::temporary(&target)
+            }),
+        );
+        let sink_task = tokio::spawn(async move { axum::serve(sink, sink_app).await.unwrap() });
+        let origin_task =
+            tokio::spawn(async move { axum::serve(origin, origin_app).await.unwrap() });
+        let response = client
+            .get(start)
+            .bearer_auth("test-only")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.url().path(), "/file");
+        origin_task.abort();
+        sink_task.abort();
     }
 
     #[tokio::test]
@@ -3635,6 +3743,7 @@ mod tests {
             no_proxy_downloads: true,
         };
         let file = PlannedDownloadFile {
+            source: "url".into(),
             rfilename: "file".into(),
             dest_path: dir.join("file"),
             urls: vec![format!("http://{addr}/file")],

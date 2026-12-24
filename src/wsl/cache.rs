@@ -589,7 +589,8 @@ if not used_ms:
     from huggingface_hub import snapshot_download
     progress(25, f"downloading {repo_id} via {os.environ['HF_ENDPOINT']}")
     print(f"[mira-dl] downloading {repo_id} via {os.environ['HF_ENDPOINT']}...", flush=True)
-    p = snapshot_download(repo_id, cache_dir=str(hf_cache / "hub"))
+    token = None if os.environ["HF_ENDPOINT"].rstrip("/") == "https://huggingface.co" else False
+    p = snapshot_download(repo_id, cache_dir=str(hf_cache / "hub"), token=token)
     progress(100, "completed")
     print(f"[mira-dl] HF ready -> {p}", flush=True)
 "#;
