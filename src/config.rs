@@ -605,10 +605,18 @@ impl MiraConfig {
         );
         let tmp_path = path.with_file_name(tmp_name);
 
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temp config file {}", tmp_path.display()))?;
+
         let write_result = (|| -> Result<()> {
-            let mut file = fs::File::create(&tmp_path).with_context(|| {
-                format!("failed to create temp config file {}", tmp_path.display())
-            })?;
             file.write_all(serialized.as_bytes())
                 .context("failed to write temp config file")?;
             file.sync_all().context("failed to sync temp config file")?;
@@ -877,6 +885,9 @@ idle_unload_secs = 600
 
     #[test]
     fn parses_optional_splash_182_llm_fields_and_persists_gpu_share_preserving_other_sections() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = std::env::temp_dir().join(format!("mira-cfg-gpu-share-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("mira.toml");
@@ -899,6 +910,8 @@ kind = "ssh-ephemeral-cuda"
 ssh_host = "my-gpu"
 "#;
         fs::write(&cfg_path, initial).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
 
         let cfg = MiraConfig::load_or_default(&cfg_path).unwrap();
         assert_eq!(cfg.llm.kv_format.as_deref(), Some("nvfp4"));
@@ -911,6 +924,11 @@ ssh_host = "my-gpu"
 
         // Valid gpu_share persists atomically and preserves every other key & section.
         cfg.persist_llm_gpu_share(&cfg_path, 75).unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o077,
+            0
+        );
         let reloaded = MiraConfig::load_or_default(&cfg_path).unwrap();
         assert_eq!(reloaded.llm.gpu_share, Some(75));
         assert_eq!(reloaded.llm.kv_format.as_deref(), Some("nvfp4"));

@@ -20,10 +20,8 @@ xattr -dr com.apple.quarantine /Applications/Mira.app
 - 在 Web Studio 左下角齿轮图标（设置）中也可随时更新浏览器端缓存的 Bearer Token。
 
 ### Q3：端口 `8003` 被占用怎么办？
-修改 `~/.config/mira/mira.toml` 中的 `[server].port`，或启动时临时覆盖：
-```sh
-mira serve --port 8083
-```
+先确认监听进程。若已有 Mira 网关，使用该服务或先停止原服务。同一配置即使换端口仍会使用同一份任务账本。需要并行运行时，使用不同的配置文件和端口，并在第二份配置的 `[storage].ledger_db` 指定独立账本。若端口被其他应用占用，修改 `[server].port` 后启动 Mira。
+
 
 ---
 
@@ -51,8 +49,8 @@ Mira 的自动模型发现（`src/discovery.rs`）要求模型目录具备完整
 2. 若提示需要密码，请重新配置 SSH 公钥免密登录（`ssh-copy-id`）。
 3. 若提示 `uv: command not found`，确认远端非交互式 Shell 的 `PATH` 包含 `~/.local/bin`，或在 `[nodes.wsl_cuda]` 中显式填写 `uv_bin`。
 
-### Q7：任务完成后 WSL 显存没有马上回到 ~298 MiB？
-- 为了让连续多张生图/生视频享受热态提速（~27–30s 对比冷启动 ~70–85s），临时 ComfyUI-GGUF 运行时会按 `idle_ttl`（默认 `3m`）短暂停留；超时后会自动退出并归零显存。
+### Q7：任务完成后 WSL 显存为什么还在使用？
+- 临时 ComfyUI-GGUF 运行时会保温至 `idle_ttl`（默认 `3m`）。到期后释放该运行时占用的显存，其他进程的占用由节点自身管理。
 - 如果你想立刻释放去打游戏或跑其他程序，直接点击总览页 WSL 卡片上的 **释放** 按钮即可立即终止进程组并刷新显存读数。
 
 ---

@@ -8,9 +8,15 @@ description: >-
 
 # Mira Agent Skill
 
+CLI and MCP reference for Mira `v0.3.1`.
+
 Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Music inference (`Splash 1.9.0 / 1.9.1` + `MLX`), ephemeral remote SSH/WSL CUDA image/video/Python workflows, and explicit-only Colab GPU & VLM routing.
 
 **Always prefer the `mira` CLI or native `mira mcp` stdio server first** (progress and structured errors print to `stderr`; final artifact path or global `--json` prints to `stdout`). Global flags `--json`, `--host`, `--port`, and `--config` work before or after any subcommand, with semantic exit codes (`1` general/API, `2` usage/validation, `3` daemon unreachable, `4` auth failed). Fall back to direct HTTP calls on `http://127.0.0.1:8003` only for custom raw endpoints.
+
+Existing installations can use `mira diagnose --fix` to initialize missing files while preserving the existing configuration and key. Use a single gateway on the configured port. After key rotation, reload long-running clients and test the new Bearer token without a session cookie. Refresh the installed skill with the upgraded CLI.
+
+已有安装可用 `mira diagnose --fix` 补齐缺失文件，保留原配置与密钥。同一配置端口只运行一个核心。升级 CLI 后，可执行 `mira skill install --target all` 刷新已安装的技能。模型下载和权重删除先预览再确认，云端任务须显式授权。
 
 ## Native MCP Server (`mira mcp`), Daemon & Diagnostics
 
@@ -30,18 +36,19 @@ Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Musi
   mira diagnose --fix               # Auto-init 0600 mira.toml, storage dirs & embedded Python workers
   mira daemon install               # Install & start ~/Library/LaunchAgents/local.mira.gateway.plist
   mira daemon status --json         # Inspect LaunchAgent PID, plist state, and live /health
-  mira daemon logs -f               # Follow daemon logs (~/.local/share/mira/logs/)
+  mira daemon logs -f               # Follow the CLI LaunchAgent log
   mira completions zsh              # Emit zsh/bash/fish shell completions
   ```
-  Troubleshooting logs live under `~/.local/share/mira/logs/`: `mira.err.log`, `splash-<service>.log`, `voice-tts.log`, and `voice-asr.log` (5 MiB rotating).
+  The CLI LaunchAgent writes `mira.log` in the configured data directory (default `~/.local/share/mira`). The `logs/` subdirectory contains `splash-<service>.log` and the rotating `voice-tts.log` and `voice-asr.log` files.
 
 ## Default Node & Routing Policy (Important!)
 
-- **Image generation, reference portrait editing, and video generation default to local WSL CUDA (`wsl_cuda`)**:
-  - Default image/edit model: **`wsl/minimax-h3-image`** (6 steps, 1024×1024, single/multi-reference `<Picture 1..9>` high-fidelity face preservation, ~27–30s warm on a 16 GB+ RTX GPU; auto-releases VRAM after idle TTL).
-  - Default video model: **`wsl/minimax-h3-video`** (8-step Turbo, 832×480 @ 24fps, 73 frames ~3.0s, **native 32 kHz stereo audio**, T2V & I2V `--ref` / `--from-last-frame`, ~81s warm). Also supports `wsl/sulphur-3` Q4 and `Wan-AI/Wan2.2-TI2V-5B-Diffusers`.
-  - Character-consistent multi-ref video: **`wsl/minimax-h3-ref2v`** (4-step Turbo, `<Picture 1..9>` + optional `--ref-audio <wav>`, **native 32 kHz stereo audio**, ~60–75s).
+- **Image generation, reference portrait editing, and video generation use local WSL CUDA (`wsl_cuda`)**:
+  - MiniMax-H3 image/edit preset: **`wsl/minimax-h3-image`** (6 steps, 1024×1024, single/multi-reference `<Picture 1..9>` high-fidelity face preservation; auto-releases VRAM after idle TTL).
+  - MiniMax-H3 video preset: **`wsl/minimax-h3-video`** (8-step Turbo, 832×480 @ 24fps, 73 frames ~3.0s, **native 32 kHz stereo audio**, T2V & I2V `--ref` / `--from-last-frame`). Also supports `wsl/sulphur-3` Q4 and `Wan-AI/Wan2.2-TI2V-5B-Diffusers`.
+  - Character-consistent multi-ref video: **`wsl/minimax-h3-ref2v`** (4-step Turbo, `<Picture 1..9>` + optional `--ref-audio <wav>`, **native 32 kHz stereo audio**).
   - Custom community HuggingFace / ModelScope checkpoints and acceleration LoRAs are supported via `--model` and `--lora`.
+- The selected SSH node supplies the default image/video models. The starter configuration uses Z-Image-Turbo and Wan2.2-TI2V-5B. Pass `--node` and `--model` when a recipe requires a specific model.
 - **NEVER wake or route to Colab (`--node colab`, `--model colab/...`, or `mira colab wake`) unless the user explicitly asks for Colab.** Colab GPU capacity is often contended; always use WSL by default.
 - **LLM/VLM chat, Music (`MiniMax-Music3`), Voice Cloning TTS (`Qwen3-TTS`), and ASR (`Qwen3-ASR` + optional `Sherpa-ONNX SenseVoice` CPU streaming) default to local Apple Silicon Mac** (`Splash 1.9.0 / 1.9.1` + `MLX`):
   - Supports both **MLX** and **native GGUF v3** models (including **`Muse-Glimmer-1.5-30B`** official QAT `INT4-Q4_K` + `mmproj` + BF16 DFlash2 draft, community abliterated/quantized GGUF, and all Qwen/Flint/Inkling families). Splash 1.9.1 adapts `--kv-format nvfp4` (Qwen4-only), opt-in `--kv-format q4_gs32_zpf16` (Muse Glimmer + Splash 1.9.1+ only; default stays `int8`), M5+ `--activations auto`, adaptive `--max-memory`, up to **64 concurrent requests**, inline `image_url`/`video_url`, and live Energy Mode (`mira gpu-share 100|75|50`). Omitted `reasoning_effort` defaults to `"none"` on Qwen and `"low"` on Muse Glimmer 1.5 (`low`/`medium`/`high`/`xhigh`).
@@ -54,8 +61,8 @@ Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Musi
 mira status --json
 mira nodes list
 mira models list
-mira gpu-share                                           # Show current Splash GPU share (50-100%)
-mira gpu-share 75                                        # Live Energy Mode: 100=Full, 75=Balanced, 50=Quiet
+mira gpu-share                                           # Show observed Splash GPU share when available
+mira gpu-share 75                                        # Set the 75% target (100=Full, 50=Quiet)
 mira tts --list-voices
 
 # 2. Text / Vision Chat & Stdin Piping (Local Apple Silicon Splash by default; Colab only if explicitly requested)
@@ -63,28 +70,28 @@ mira chat "用三句话总结量子纠缠"
 echo "用一句话总结这段日志" | mira chat -
 mira chat --image ./screenshot.png "描述这张截图里的布局问题"
 
-# 3. Image Generation & High-Fidelity Multi-Reference Editing (Defaults to WSL wsl/minimax-h3-image, 6 steps)
-mira image "warm editorial ceramic vase in morning sunlight" --out ./vase.png
-mira image "change outfit to black leather jacket on a rainy Tokyo neon street, keep face identical" --ref ./portrait.jpg --out ./edited.png
+# 3. Image Generation & High-Fidelity Multi-Reference Editing (WSL wsl/minimax-h3-image, 6 steps)
+mira image --node wsl_cuda --model wsl/minimax-h3-image "warm editorial ceramic vase in morning sunlight" --out ./vase.png
+mira image --node wsl_cuda --model wsl/minimax-h3-image "change outfit to black leather jacket on a rainy Tokyo neon street, keep face identical" --ref ./portrait.jpg --out ./edited.png
 # Multi-reference scene/two-person composite (<Picture 1>, <Picture 2>, ...):
-mira image "<Picture 1> man and <Picture 2> woman talking in a warm sunlit cafe, natural 35mm film" --ref ./man.jpg --ref ./woman.jpg --out ./scene.png
+mira image --node wsl_cuda --model wsl/minimax-h3-image "<Picture 1> man and <Picture 2> woman talking in a warm sunlit cafe, natural 35mm film" --ref ./man.jpg --ref ./woman.jpg --out ./scene.png
 # Character consistency workflow (single 1024x1024 face anchor + hard constraints + pose-only transfer):
 mira char anchor alice --from ./raw_photo.jpg --crop upper --out ./alice_anchor_preview.png
 mira char save alice --face ./alice_anchor_preview.png --constraint "approx 168 cm tall, slim athletic build, shoulder-length straight dark hair, NOT bulky"
-mira image "full-body editorial street portrait in morning sunlight, wearing a beige trench coat" --char alice --width 960 --height 1280 --out ./alice_street.png
-mira image "walking across a stone bridge, natural 35mm film" --char alice --pose-ref ./pose_ref.png --width 960 --height 1280 --out ./alice_pose.png
+mira image --node wsl_cuda --model wsl/minimax-h3-image "full-body editorial street portrait in morning sunlight, wearing a beige trench coat" --char alice --width 960 --height 1280 --out ./alice_street.png
+mira image --node wsl_cuda --model wsl/minimax-h3-image "walking across a stone bridge, natural 35mm film" --char alice --pose-ref ./pose_ref.png --width 960 --height 1280 --out ./alice_pose.png
 # Fast non-editing alternative on WSL:
-mira image "minimalist poster" --model Tongyi-MAI/Z-Image-Turbo --out ./poster.png
+mira image --node wsl_cuda "minimalist poster" --model Tongyi-MAI/Z-Image-Turbo --out ./poster.png
 
-# 4. Video Generation with Native 32 kHz Stereo Audio (Defaults to WSL wsl/minimax-h3-video, 8-step Turbo)
-mira video "rain on neon window with soft thunder and distant traffic" --out ./rain.mp4
-mira video "gentle smile and hair swaying in evening breeze, soft harbour ambience" --ref ./portrait.jpg --out ./portrait_vid.mp4
+# 4. Video Generation with Native 32 kHz Stereo Audio (WSL wsl/minimax-h3-video, 8-step Turbo)
+mira video --node wsl_cuda --model wsl/minimax-h3-video "rain on neon window with soft thunder and distant traffic" --out ./rain.mp4
+mira video --node wsl_cuda --model wsl/minimax-h3-video "gentle smile and hair swaying in evening breeze, soft harbour ambience" --ref ./portrait.jpg --out ./portrait_vid.mp4
 # Seamless shot continuation (auto-extracts last frame of shot1.mp4 via ffmpeg as opening frame):
-mira video "camera pulls back slowly as character walks down the neon alley, footsteps and rain" --from-last-frame ./shot1.mp4 --out ./shot2.mp4
+mira video --node wsl_cuda --model wsl/minimax-h3-video "camera pulls back slowly as character walks down the neon alley, footsteps and rain" --from-last-frame ./shot1.mp4 --out ./shot2.mp4
 # Multi-character reference-to-video (4-step Turbo, <Picture 1..9> + optional --ref-audio voice anchor):
-mira video "<Picture 1> woman and <Picture 2> man walking along sunlit riverside, warm laughter and breeze" --model wsl/minimax-h3-ref2v --ref ./woman.png --ref ./man.png --out ./ref2v.mp4
+mira video --node wsl_cuda "<Picture 1> woman and <Picture 2> man walking along sunlit riverside, warm laughter and breeze" --model wsl/minimax-h3-ref2v --ref ./woman.png --ref ./man.png --out ./ref2v.mp4
 # 720P Diffusers alternative on WSL:
-mira video "misty mountain valley at sunrise, slow aerial dolly" --model Wan-AI/Wan2.2-TI2V-5B-Diffusers --out ./wan22.mp4
+mira video --node wsl_cuda "misty mountain valley at sunrise, slow aerial dolly" --model Wan-AI/Wan2.2-TI2V-5B-Diffusers --out ./wan22.mp4
 
 # 5. Local Apple Silicon Music Generation (MiniMax-Music3 MLX + lossless FLAC/MP3/M4A export)
 mira music "warm lo-fi acoustic guitar, gentle rain, cozy evening" --instrumental --duration 30 --out ./lofi.flac
@@ -135,28 +142,33 @@ When asked to produce an AI short drama / multi-shot story video with consistent
 
 All `/v1/*` routes require `Authorization: Bearer <api_key>` (in `~/.config/mira/mira.toml`). `/api/*` accepts Bearer token or strict same-origin loopback session cookie.
 
-- **OpenAI-Compatible Inference**: `GET /v1/models`, `GET /v1/models/{*id}`, `POST /v1/chat/completions` (local Splash defaults `reasoning_effort: "none"`, passes explicit `"low"`/`"medium"`/`"none"` verbatim, and emits `X-Mira-*` / SSE `mira_telemetry` KV/TTFT metrics), `POST /v1/vision/cache` (`cache://<sha256>` loopback image deduplication, 128 MiB LRU + `409 VISION_CACHE_MISS`), `POST /v1/chat/prefill` (foreground-preemptible background Prefix KV-Cache warmup with `X-Mira-Session-Id` superseding), `WS /v1/audio/transcriptions/stream` (streaming local PCM16 ASR with VAD, monotonic `stable_prefix`, and `auto_eos`/`eos`/`reset`), `POST /v1/images/generations`, `POST /v1/videos/generations`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `POST /v1/audio/music`, `POST /v1/workflows/run`.
-- **Splash Control & Energy Mode**: `GET /api/models`, `POST /api/models/{id}/{pin|release|load}`, `GET /api/llm/gpu-share`, `POST /api/llm/gpu-share` (`{ "gpu_share": 50..=100 }` — live Splash 1.8+ `POST /v1/gpu-share` + atomic `mira.toml` persistence).
+- **OpenAI-Compatible Inference**: `GET /v1/models`, `GET /v1/models/{*id}`, `POST /v1/chat/completions` (default reasoning effort is model-specific, and emits `X-Mira-*` / SSE `mira_telemetry` KV/TTFT metrics), `POST /v1/vision/cache` (`cache://<sha256>` loopback image deduplication, 128 MiB LRU + `409 VISION_CACHE_MISS`), `POST /v1/chat/prefill` (foreground-preemptible background Prefix KV-Cache warmup with `X-Mira-Session-Id` superseding), `WS /v1/audio/transcriptions/stream` (streaming local PCM16 ASR with VAD, monotonic `stable_prefix`, and `auto_eos`/`eos`/`reset`), `POST /v1/images/generations`, `POST /v1/videos/generations`, `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `POST /v1/audio/music`, `POST /v1/workflows/run`.
+- **Splash Control & Energy Mode**: `GET /api/models`, `POST /api/models/{id}/{pin|release|load}`, `GET /api/llm/gpu-share` reports the target `gpu_share`, the observed `effective_gpu_share` (null for mixed or unavailable observations), and `gpu_share_mixed`. Send `gpu_share` as an integer from `50` to `100` to `POST /api/llm/gpu-share` to apply and persist a target. Check `failed` and `persisted` before reporting success.
 - **Jobs & Artifacts**: `GET /api/jobs`, `GET /api/jobs/{id}`, `GET /api/jobs/{id}/events` (SSE), `POST /api/jobs/{id}/cancel`, `POST /api/jobs/{id}/fetch` (retry remote artifact pull), `GET /api/artifacts/{job_id}/{filename}?format=flac|mp3|m4a|wav` (lazy cached `ffmpeg` export).
-- **Nodes, Catalog, Download & Eval**: `GET/POST /api/nodes`, `PUT/DELETE /api/nodes/{id}`, `POST /api/nodes/{id}/probe`, `GET/POST/DELETE /api/catalog`, `POST /api/catalog/download-preview`, `POST /api/catalog/download`, `POST /api/catalog/download/{job_id}/{pause|resume|retry}`, `POST /api/eval/run`, `GET /api/eval/runs`, `GET /api/eval/runs/{id}`, `POST /api/eval/compare`, `GET /api/colab/status`, `POST /api/colab/{wake|stop}`, `POST /api/colab/vlm/{load|unload|sleep|wake|status}`, `POST /api/colab/prepare`.
+- **Catalog**: `GET/POST /api/catalog` lists or registers models. `POST /api/catalog/import` imports local weights in place. `DELETE /api/catalog/item` only unregisters. For file deletion, review `POST /api/catalog/delete-plan` and send the matching `plan_token` and `confirm=true` to `POST /api/catalog/delete-execute`. MCP uses `mira_model_delete_plan` and `mira_model_delete` for the same flow. For CLI file deletion, get a plan with `mira models delete-plan <ID> --delete-files` and use its token in `mira models delete <ID> --delete-files --plan-token <TOKEN> --yes`. Without `--yes`, the command only previews. To unregister, use `mira models delete <ID> --yes` without a token.
+- **Downloads**: `mira models download` previews unless `--yes` is set. After reviewing the source, revision and files, specify those choices with `--source`, `--revision` and repeated `--file` when confirming. The MCP download tool is preview-only. API clients should send the preview's `manifest_digest` and selected files with `confirm=true` to `POST /api/catalog/download`. Controls live at `POST /api/catalog/download/{job_id}/{pause|resume|retry}`. Respect the transfer's reported capabilities and preview again if the file identity changes.
+- **Evaluations**: `POST /api/eval/run`, `GET /api/eval/runs[/{id}]`, and `POST /api/eval/compare`. Runs identify a node and model. A comparison batch runs on one node. `quick` and `standard` use suite defaults. `scenario` requires a nonempty list, such as `reading`, `arithmetic`, or `logic`. Coding is unavailable and ASR checks connectivity only. Cloud wake is opt-in.
+- **Diagnostics and nodes**: `GET /api/version` includes `git_commit`, `web_hash`, and `git_dirty` (boolean or null). `GET /api/gallery?compact=true` returns the Studio's lightweight list. Use `GET/POST /api/nodes`, `PUT/DELETE /api/nodes/{id}` and `POST /api/nodes/{id}/probe` for node configuration. Colab controls are under `/api/colab`.
 - **Voice Profiles & Prompts**: `GET/POST /api/voices`, `POST /api/voice/synthesize` (supports `style`, `temperature`, `top_p`, `top_k`, `repetition_penalty`, `verify_asr`, `loudnorm`), `POST /api/prompts/enhance`, `POST /api/prompts/music`.
 - **PEP 723 Sandbox Env**: Injected `MIRA_OUT_DIR`, `MIRA_MODEL_CACHE`, `HF_HOME`, `MODELSCOPE_CACHE`, `HF_ENDPOINT`, `UV_CACHE_DIR`; emit `MIRA_PROGRESS {"step":i,"total":n,"pct":p,"phase":"..."}` for live UI progress; process-group teardown releases 100% of GPU VRAM on exit/cancel/timeout.
 
 ## CLI Quick Reference
 
 ```sh
+mira init-config                                         # Print starter configuration with a new key
+mira serve                                              # Start the configured gateway and Web Studio
 mira --json status                                       # Live multi-node telemetry + model residency
 mira diagnose [--fix] [--network] [--json]               # Toolchain, API key, daemon, node readiness & self-healing
-mira daemon [install|uninstall|status|logs [-f]]         # Manage macOS LaunchAgent (local.mira.gateway)
+mira daemon [install [--bin PATH]|uninstall|status|logs [-f]]         # Manage macOS LaunchAgent (local.mira.gateway)
 mira mcp                                                 # Native stdio MCP JSON-RPC 2.0 server (20 multimodal tools)
 mira completions <zsh|bash|fish>                         # Lightweight shell completions
 mira chat ["<prompt>"|-] [--model ...] [--image FILE] [--reasoning-effort low|medium|high|xhigh|none] # Local Splash or Colab LLM/VLM chat (supports piped stdin)
-mira gpu-share [50..100] [--json]                        # Show or set live Splash Energy Mode GPU share percent
+mira gpu-share [50..100] [--json]                        # Show observed Splash share or set the target
 mira char [list|show|save|anchor|delete]                 # Manage local character profiles & 1024x1024 head anchors
-mira image "<prompt>" [--char ID] [--pose-ref FILE] [-o] # Generate or edit an image (SSE progress stream)
+mira image "<prompt>" [--char ID] [--pose-ref FILE] [-o OUT] # Generate or edit an image (SSE progress stream)
 mira video "<prompt>" [--char ID] [--ref FILE] [-o OUT]  # Generate T2V or I2V video (SSE progress stream)
 mira music "<style>" [--lyrics ...] [-o OUT.flac]        # Local MiniMax-Music3 MLX + FLAC/MP3/M4A/WAV export
-mira tts ["<text>"|-] [--voice ...] [--style ...] [-o]   # Local Qwen3-TTS voice cloning + ASR verification
+mira tts ["<text>"|-] [--voice ...] [--style ...] [-o OUT]   # Local Qwen3-TTS voice cloning + ASR verification
 mira asr <file> [--srt] [-o OUT]                         # Local Qwen3-ASR audio/video transcription
 mira jobs [list|get|wait|cancel|fetch]                   # Manage async media/workflow jobs & recover artifacts
 mira nodes [list|probe <id>]                             # List or probe compute nodes
@@ -165,6 +177,6 @@ mira colab [status|wake|stop|vlm <action>|prepare]       # Elastic Colab GPU, VL
 mira enhance ["<prompt>"|-] [--modality image|video]     # Enrich image/video prompts via warm local LLM
 mira run --node wsl [--input FILE] my_pipeline.py        # Run PEP 723 CUDA workflow with live SSE logs
 mira cache [--prune] [--json]                            # Inspect or prune remote SSH/WSL LRU cache
-mira skill [show|install --target auto|pi|agents|all]    # Print or install Mira SKILL.md for agents
+mira skill [show|install --target auto|pi|agents|claude|codex|all]    # Print or install Mira SKILL.md for agents
 mira update [--json]                                     # Check GitHub Releases for a newer Mira version
 ```

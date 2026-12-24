@@ -303,6 +303,7 @@ pub struct Ledger {
     db_path: PathBuf,
     read_conn: Mutex<Connection>,
     tx: mpsc::Sender<LedgerCmd>,
+    _gateway_lock: std::fs::File,
 }
 
 impl Ledger {
@@ -314,6 +315,23 @@ impl Ledger {
 
         let write_conn = Connection::open(&db_path)
             .with_context(|| format!("failed to open SQLite ledger at {}", db_path.display()))?;
+        // Two gateways on different ports can share a DB. Only its owner may reconcile
+        // interrupted jobs. Use a sidecar so SQLite keeps its own DB and WAL locks.
+        let lock_path = db_path.canonicalize()?.with_added_extension("lock");
+        let gateway_lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open ledger lock {}", lock_path.display()))?;
+        match gateway_lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                anyhow::bail!("another Mira gateway is using ledger {}", db_path.display())
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
         configure_sqlite_pragmas(&write_conn, true)?;
         init_schema(&write_conn)?;
         let reconciled = reconcile_interrupted_jobs(&write_conn)?;
@@ -383,6 +401,7 @@ impl Ledger {
         Ok(Arc::new(Self {
             db_path,
             read_conn: Mutex::new(read_conn),
+            _gateway_lock: gateway_lock,
             tx,
         }))
     }
@@ -465,9 +484,13 @@ impl Ledger {
     pub fn list_workflows(&self, limit: usize) -> Result<Vec<WorkflowRecord>> {
         let conn = self.read_conn.lock();
         let limit = limit.clamp(1, 200) as i64;
+        // A fetch retry or restart can change the job after the script stopped.
+        // Preserve standalone workflow records from older ledgers.
         let mut stmt = conn.prepare_cached(
-            "SELECT id, job_id, name, node, script_source, args_json, status, created_at, duration_ms, artifact_dir \
-             FROM workflows ORDER BY created_at DESC LIMIT ?1",
+            "SELECT w.id, w.job_id, w.name, w.node, w.script_source, w.args_json, \
+                    COALESCE(j.status, w.status), w.created_at, w.duration_ms, w.artifact_dir \
+             FROM workflows w LEFT JOIN jobs j ON j.id = w.job_id \
+             ORDER BY w.created_at DESC LIMIT ?1",
         )?;
         let mut rows = stmt.query(params![limit])?;
         let mut out = Vec::new();
@@ -490,7 +513,7 @@ impl Ledger {
 
     pub fn summary(&self) -> Result<LedgerSummary> {
         let conn = self.read_conn.lock();
-        query_summary(&conn)
+        Ok(query_summary(&conn)?.0)
     }
 
     pub fn overview_charts(&self) -> Result<OverviewCharts> {
@@ -632,7 +655,7 @@ impl Ledger {
 
     pub fn widget_stats(&self) -> Result<WidgetLedgerStats> {
         let conn = self.read_conn.lock();
-        let today = query_today_stats(&conn)?;
+        let today = query_today_stats_since(&conn, &local_midnight_utc_rfc3339())?;
 
         let mut recent_stmt = conn.prepare_cached(
             "SELECT id, modality, node, model, status, created_at, duration_ms
@@ -665,9 +688,8 @@ impl Ledger {
     /// today's widget-aligned stats in one SQLite reader lock acquisition.
     pub fn overview_bundle(&self, recent_limit: usize) -> Result<OverviewLedgerBundle> {
         let conn = self.read_conn.lock();
-        let summary = query_summary(&conn)?;
+        let (summary, today) = query_summary(&conn)?;
         let recent_jobs = query_list_jobs_filtered(&conn, recent_limit, None, None)?;
-        let today = query_today_stats(&conn)?;
         Ok(OverviewLedgerBundle {
             summary,
             recent_jobs,
@@ -876,43 +898,63 @@ fn local_midnight_utc_rfc3339() -> String {
         .unwrap_or_else(|| (Utc::now() - chrono::Duration::hours(24)).to_rfc3339())
 }
 
-fn query_media_counts(conn: &Connection, since_utc: Option<&str>) -> Result<WidgetMediaCounts> {
-    let mut media_counts = WidgetMediaCounts::default();
-    let mut accumulate = |modality: String, count: i64| match modality.as_str() {
-        "image" => media_counts.image += count,
-        "video" => media_counts.video += count,
-        "music" => media_counts.music += count,
-        "tts" | "asr" | "voice" => media_counts.voice += count,
-        _ => {}
-    };
-    if let Some(cutoff) = since_utc {
-        let mut stmt = conn.prepare_cached(
-            "SELECT modality, COUNT(*) FROM jobs
-             WHERE status = 'succeeded'
-               AND created_at >= ?1
-               AND modality IN ('image', 'video', 'music', 'tts', 'asr', 'voice')
-             GROUP BY modality",
-        )?;
-        let mut rows = stmt.query(params![cutoff])?;
-        while let Some(row) = rows.next()? {
-            accumulate(row.get(0)?, row.get(1)?);
-        }
-    } else {
-        let mut stmt = conn.prepare_cached(
-            "SELECT modality, COUNT(*) FROM jobs
-             WHERE status = 'succeeded'
-               AND modality IN ('image', 'video', 'music', 'tts', 'asr', 'voice')
-             GROUP BY modality",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            accumulate(row.get(0)?, row.get(1)?);
+impl WidgetMediaCounts {
+    fn add(&mut self, modality: &str, succeeded: i64) {
+        match modality {
+            "image" => self.image += succeeded,
+            "video" => self.video += succeeded,
+            "music" => self.music += succeeded,
+            "tts" | "asr" | "voice" => self.voice += succeeded,
+            _ => {}
         }
     }
-    Ok(media_counts)
 }
 
-fn query_summary(conn: &Connection) -> Result<LedgerSummary> {
+#[derive(Default)]
+struct WindowStats {
+    jobs: i64,
+    tokens: i64,
+    voice_chars: i64,
+    media: WidgetMediaCounts,
+}
+
+impl WindowStats {
+    fn into_today(self, all_time_media: WidgetMediaCounts) -> OverviewTodayStats {
+        OverviewTodayStats {
+            jobs: self.jobs,
+            tokens: self.tokens,
+            media_counts: self.media,
+            all_time_media_counts: Some(all_time_media),
+            window: Some("local_today".to_string()),
+        }
+    }
+}
+
+// The widget and both summary windows count the same units. Legacy voice
+// rows use completion_tokens as characters only when output_chars is absent.
+const MODALITY_TOTALS: &str = "modality, COUNT(*), COUNT(*) FILTER (WHERE status = 'succeeded'),
+    COALESCE(SUM(completion_tokens) FILTER (WHERE modality IN ('chat', 'vision')), 0),
+    COALESCE(SUM(COALESCE(output_chars, completion_tokens))
+        FILTER (WHERE modality = 'tts' OR modality = 'asr' OR modality = 'voice'), 0)";
+
+fn query_window(conn: &Connection, since: &str) -> Result<WindowStats> {
+    // Limit the scan to the time window before grouping, even with a long job history.
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {MODALITY_TOTALS} FROM jobs INDEXED BY idx_jobs_created
+         WHERE created_at >= ?1 GROUP BY modality"
+    ))?;
+    let mut rows = stmt.query([since])?;
+    let mut stats = WindowStats::default();
+    while let Some(row) = rows.next()? {
+        stats.jobs += row.get::<_, i64>(1)?;
+        stats.media.add(&row.get::<_, String>(0)?, row.get(2)?);
+        stats.tokens += row.get::<_, i64>(3)?;
+        stats.voice_chars += row.get::<_, i64>(4)?;
+    }
+    Ok(stats)
+}
+
+fn query_summary(conn: &Connection) -> Result<(LedgerSummary, OverviewTodayStats)> {
     let cutoff_24h = (Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
     let today_start_utc = local_midnight_utc_rfc3339();
     query_summary_with_cutoffs(conn, &cutoff_24h, &today_start_utc)
@@ -922,115 +964,75 @@ fn query_summary_with_cutoffs(
     conn: &Connection,
     cutoff_24h: &str,
     today_start_utc: &str,
-) -> Result<LedgerSummary> {
+) -> Result<(LedgerSummary, OverviewTodayStats)> {
+    // SQLite's global floating-point aggregates preserve rounding across modalities.
     let mut agg_stmt = conn.prepare_cached(
-        "SELECT COUNT(*),
-         COALESCE(SUM(gpu_seconds), 0.0),
-         COALESCE(SUM(CASE WHEN modality IN ('chat', 'vision') THEN completion_tokens ELSE 0 END), 0),
-         AVG(CASE WHEN tok_per_sec > 0 THEN tok_per_sec END),
-         AVG(CASE WHEN ttft_ms > 0 THEN ttft_ms END),
-         COALESCE(SUM(CASE WHEN modality IN ('tts', 'asr', 'voice') THEN COALESCE(output_chars, completion_tokens, 0) ELSE 0 END), 0)
+        "SELECT COALESCE(SUM(gpu_seconds), 0.0),
+                AVG(tok_per_sec) FILTER (WHERE tok_per_sec > 0),
+                AVG(ttft_ms) FILTER (WHERE ttft_ms > 0)
          FROM jobs",
     )?;
-    let (
-        total_jobs,
-        total_gpu_seconds,
-        total_completion_tokens,
-        avg_tok_per_sec,
-        avg_ttft_ms,
-        total_voice_chars,
-    ): (i64, f64, i64, Option<f64>, Option<f64>, i64) = agg_stmt.query_row([], |r| {
-        Ok((
-            r.get(0)?,
-            r.get(1)?,
-            r.get(2)?,
-            r.get(3)?,
-            r.get(4)?,
-            r.get(5)?,
-        ))
-    })?;
+    let (total_gpu_seconds, avg_tok_per_sec, avg_ttft_ms) =
+        agg_stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
 
-    let mut recent_stmt = conn.prepare_cached(
-        "SELECT COUNT(*),
-         COALESCE(SUM(CASE WHEN modality IN ('chat', 'vision') THEN completion_tokens ELSE 0 END), 0)
-         FROM jobs WHERE created_at >= ?1",
-    )?;
-    let (last_24h_jobs, last_24h_tokens): (i64, i64) =
-        recent_stmt.query_row(params![cutoff_24h], |r| Ok((r.get(0)?, r.get(1)?)))?;
-
-    let mut today_voice_stmt = conn.prepare_cached(
-        "SELECT COALESCE(SUM(CASE WHEN modality IN ('tts', 'asr', 'voice') THEN COALESCE(output_chars, completion_tokens, 0) ELSE 0 END), 0)
-         FROM jobs WHERE created_at >= ?1",
-    )?;
-    let today_voice_chars: i64 =
-        today_voice_stmt.query_row(params![today_start_utc], |r| r.get(0))?;
-
-    let last_24h_media_counts = query_media_counts(conn, Some(cutoff_24h))?;
-    let all_time_media_counts = query_media_counts(conn, None)?;
-
-    let mut stmt = conn.prepare_cached(
-        "SELECT modality, COUNT(*), \
-         SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), \
-         COALESCE(SUM(duration_ms), 0), \
-         COALESCE(SUM(CASE WHEN modality IN ('chat', 'vision') THEN completion_tokens ELSE 0 END), 0), \
-         AVG(tok_per_sec), \
-         COALESCE(SUM(gpu_seconds), 0.0) \
-         FROM jobs GROUP BY modality ORDER BY COUNT(*) DESC",
-    )?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {MODALITY_TOTALS}, COALESCE(SUM(duration_ms), 0),
+                AVG(tok_per_sec), COALESCE(SUM(gpu_seconds), 0.0)
+         FROM jobs GROUP BY modality ORDER BY COUNT(*) DESC"
+    ))?;
     let mut rows = stmt.query([])?;
     let mut by_modality = Vec::new();
+    let mut totals = WindowStats::default();
     while let Some(row) = rows.next()? {
-        by_modality.push(ModalitySummary {
+        let item = ModalitySummary {
             modality: row.get(0)?,
             total_jobs: row.get(1)?,
             succeeded_jobs: row.get(2)?,
-            total_duration_ms: row.get(3)?,
-            total_completion_tokens: row.get(4)?,
-            avg_tok_per_sec: row.get(5)?,
-            total_gpu_seconds: row.get(6)?,
-        });
+            total_duration_ms: row.get(5)?,
+            total_completion_tokens: row.get(3)?,
+            avg_tok_per_sec: row.get(6)?,
+            total_gpu_seconds: row.get(7)?,
+        };
+        totals.jobs += item.total_jobs;
+        totals.tokens += item.total_completion_tokens;
+        totals.voice_chars += row.get::<_, i64>(4)?;
+        totals.media.add(&item.modality, item.succeeded_jobs);
+        by_modality.push(item);
     }
 
-    Ok(LedgerSummary {
-        total_jobs,
-        last_24h_jobs,
+    let recent = query_window(conn, cutoff_24h)?;
+    let today = query_window(conn, today_start_utc)?;
+    let summary = LedgerSummary {
+        total_jobs: totals.jobs,
+        last_24h_jobs: recent.jobs,
         total_gpu_seconds,
-        total_completion_tokens,
+        total_completion_tokens: totals.tokens,
         avg_tok_per_sec,
         avg_ttft_ms,
         by_modality,
-        last_24h_tokens: Some(last_24h_tokens),
-        last_24h_media_counts: Some(last_24h_media_counts),
-        all_time_media_counts: Some(all_time_media_counts),
-        total_voice_chars: Some(total_voice_chars),
-        today_voice_chars: Some(today_voice_chars),
-    })
-}
-
-fn query_today_stats(conn: &Connection) -> Result<OverviewTodayStats> {
-    let today_start_utc = local_midnight_utc_rfc3339();
-    query_today_stats_since(conn, &today_start_utc)
+        last_24h_tokens: Some(recent.tokens),
+        last_24h_media_counts: Some(recent.media),
+        all_time_media_counts: Some(totals.media.clone()),
+        total_voice_chars: Some(totals.voice_chars),
+        today_voice_chars: Some(today.voice_chars),
+    };
+    Ok((summary, today.into_today(totals.media)))
 }
 
 fn query_today_stats_since(conn: &Connection, today_start_utc: &str) -> Result<OverviewTodayStats> {
-    let mut today_stmt = conn.prepare_cached(
-        "SELECT COUNT(*),
-         COALESCE(SUM(CASE WHEN modality IN ('chat', 'vision') THEN completion_tokens ELSE 0 END), 0)
-         FROM jobs WHERE created_at >= ?1",
+    // Use the covering index for the widget without computing the full summary.
+    let mut stmt = conn.prepare_cached(
+        "SELECT modality, COUNT(*) FROM jobs
+         WHERE status = 'succeeded'
+           AND modality IN ('image', 'video', 'music', 'tts', 'asr', 'voice')
+         GROUP BY modality",
     )?;
-    let (jobs, tokens): (i64, i64) =
-        today_stmt.query_row(params![today_start_utc], |r| Ok((r.get(0)?, r.get(1)?)))?;
-
-    let media_counts = query_media_counts(conn, Some(today_start_utc))?;
-    let all_time_media_counts = query_media_counts(conn, None)?;
-
-    Ok(OverviewTodayStats {
-        jobs,
-        tokens,
-        media_counts,
-        all_time_media_counts: Some(all_time_media_counts),
-        window: Some("local_today".to_string()),
-    })
+    let mut rows = stmt.query([])?;
+    let mut all_time = WidgetMediaCounts::default();
+    while let Some(row) = rows.next()? {
+        all_time.add(&row.get::<_, String>(0)?, row.get(1)?);
+    }
+    Ok(query_window(conn, today_start_utc)?.into_today(all_time))
 }
 
 fn configure_sqlite_pragmas(conn: &Connection, is_writer: bool) -> Result<()> {
@@ -1320,8 +1322,7 @@ mod tests {
             })
             .await;
 
-        // Wait briefly for writer thread to commit
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        ledger.shutdown().await;
         let jobs = ledger.list_jobs(10, None).unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].id, "job-1");
@@ -1454,7 +1455,7 @@ mod tests {
             })
             .await;
 
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        ledger.shutdown().await;
         let charts = ledger.overview_charts().unwrap();
         let mac_points: Vec<_> = charts
             .memory_series
@@ -1613,7 +1614,7 @@ mod tests {
                     output_chars: None,
                 })
                 .await;
-            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            ledger.shutdown().await;
         }
 
         // Reopen ledger (simulates daemon restart)
@@ -1658,17 +1659,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_job_is_linearizable_and_removes_associated_workflows() {
+    async fn workflow_history_reflects_fetch_recovery_and_job_deletion() {
         let tmp = std::env::temp_dir().join(format!("mira-del-lin-{}.db", uuid::Uuid::new_v4()));
         let ledger = Ledger::open(&tmp).unwrap();
         let now = Utc::now().to_rfc3339();
         ledger
-            .record_job(JobRecord {
+            .record_job_commit(JobRecord {
                 id: "wf-del-1".into(),
                 modality: "workflow".into(),
                 node: "wsl_cuda".into(),
                 model: "test.py".into(),
-                status: "succeeded".into(),
+                status: "failed".into(),
                 created_at: now.clone(),
                 finished_at: Some(now.clone()),
                 duration_ms: Some(250),
@@ -1684,14 +1685,15 @@ mod tests {
                 artifact_path: None,
                 summary: None,
                 error: None,
-                delivery_state: None,
+                delivery_state: Some("fetch_failed".into()),
                 remote_handle: None,
                 request_mode: None,
                 queue_load_ms: None,
                 first_visible_ms: None,
                 output_chars: None,
             })
-            .await;
+            .await
+            .unwrap();
         ledger
             .record_workflow(WorkflowRecord {
                 id: "wfr-del-1".into(),
@@ -1700,17 +1702,36 @@ mod tests {
                 node: "wsl_cuda".into(),
                 script_source: "print(1)".into(),
                 args_json: "[]".into(),
-                status: "succeeded".into(),
+                status: "failed".into(),
                 created_at: now,
                 duration_ms: Some(250),
                 artifact_dir: None,
             })
             .await;
 
-        // Synchronous delete_job waits for writer ack -> ZERO sleep needed for linearizable read!
+        // Fetch recovery updates the job without rerunning the original script.
+        let mut recovered = ledger.get_job("wf-del-1").unwrap().unwrap();
+        recovered.status = "succeeded".into();
+        recovered.delivery_state = Some("local".into());
+        ledger.record_job_commit(recovered).await.unwrap();
+        let history = ledger.list_workflows(10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, "succeeded");
+        assert_eq!(history[0].script_source, "print(1)");
+
+        let mut standalone = history[0].clone();
+        standalone.id = "wfr-legacy".into();
+        standalone.job_id = "wf-legacy".into();
+        standalone.status = "cancelled".into();
+        ledger.record_workflow(standalone).await;
+
+        // The acknowledged delete removes only the associated workflow.
         ledger.delete_job("wf-del-1").await;
         assert!(ledger.list_jobs(10, None).unwrap().is_empty());
-        assert!(ledger.list_workflows(10).unwrap().is_empty());
+        let remaining = ledger.list_workflows(10).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].job_id, "wf-legacy");
+        assert_eq!(remaining[0].status, "cancelled");
 
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
@@ -2170,6 +2191,14 @@ mod tests {
                     .await
                     .unwrap();
             }
+            let contender = Ledger::open(&tmp);
+            let live = ledger.get_job("j-run").unwrap().unwrap();
+            assert_eq!(live.status, "running");
+            assert!(live.finished_at.is_none() && live.error.is_none());
+            let err = contender
+                .err()
+                .expect("only one gateway may own the ledger");
+            assert!(err.to_string().contains("another Mira gateway"));
             ledger.shutdown().await;
         }
 
@@ -2516,6 +2545,49 @@ mod tests {
         let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
     }
 
+    #[test]
+    fn overview_keeps_local_and_rolling_windows_independent_after_retry() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        // At 23:30 in New York on the autumn clock change, local midnight
+        // precedes the start of the rolling 24-hour window by 30 minutes.
+        let midnight = "2026-11-01T04:00:00+00:00";
+        let rolling = "2026-11-01T04:30:00+00:00";
+        let (empty, today) = query_summary_with_cutoffs(&conn, rolling, midnight).unwrap();
+        assert_eq!(empty.avg_tok_per_sec, None);
+        assert_eq!(empty.avg_ttft_ms, None);
+        assert_eq!(today.jobs, 0);
+        conn.execute_batch(
+            "INSERT INTO jobs (id, node, model, modality, status, created_at,
+                               completion_tokens, output_chars, tok_per_sec, ttft_ms)
+             VALUES ('a', 'n', 'm', 'chat', 'cancelled', '2026-11-01T04:00:00+00:00', 5, NULL, 0, 0),
+                    ('b', 'n', 'm', 'chat', 'succeeded', '2026-11-01T04:30:00+00:00', 7, NULL, 8, 12),
+                    ('c', 'n', 'm', 'voice', 'cancelled', '2026-11-01T04:31:00+00:00', 99, 0, NULL, NULL),
+                    ('d', 'n', 'm', 'image', 'failed', '2026-11-01T04:10:00+00:00', NULL, NULL, NULL, NULL)",
+        ).unwrap();
+        let mut retry = query_get_job(&conn, "d").unwrap().unwrap();
+        retry.status = "succeeded".into();
+        retry.created_at = "2026-11-01T04:40:00+00:00".into();
+        upsert_job(&conn, &retry).unwrap();
+
+        let (summary, today) = query_summary_with_cutoffs(&conn, rolling, midnight).unwrap();
+        assert_eq!(summary.total_jobs, 4);
+        assert_eq!(summary.last_24h_jobs, 2);
+        assert_eq!(summary.last_24h_tokens, Some(7));
+        assert_eq!(
+            summary.last_24h_media_counts,
+            Some(WidgetMediaCounts::default())
+        );
+        assert_eq!(summary.today_voice_chars, Some(0));
+        assert_eq!(summary.avg_tok_per_sec, Some(8.0));
+        assert_eq!(summary.avg_ttft_ms, Some(12.0));
+        assert_eq!(summary.by_modality[0].avg_tok_per_sec, Some(4.0));
+        assert_eq!((today.jobs, today.tokens), (4, 12));
+        assert_eq!(today.media_counts.image, 1);
+        assert_eq!(today.media_counts.voice, 0);
+        assert_eq!(today, query_today_stats_since(&conn, midnight).unwrap());
+    }
+
     #[tokio::test]
     async fn cross_midnight_windows_and_voice_token_separation_are_exact() {
         let tmp = std::env::temp_dir().join(format!("mira-windows-{}.db", uuid::Uuid::new_v4()));
@@ -2693,12 +2765,13 @@ mod tests {
             })
         );
 
-        let summary = query_summary_with_cutoffs(
+        let (summary, bundle_today) = query_summary_with_cutoffs(
             &conn,
             "2026-06-14T12:00:00+00:00",
             "2026-06-15T00:00:00+00:00",
         )
         .unwrap();
+        assert_eq!(bundle_today, today);
         assert_eq!(summary.total_jobs, 12);
         assert_eq!(summary.last_24h_jobs, 9);
         assert_eq!(summary.total_completion_tokens, 1350); // 1000 + 250 + 100 (voice excluded!)

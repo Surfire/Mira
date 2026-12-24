@@ -364,6 +364,8 @@ pub struct ModelStatusSnapshot {
     pub thermal_state: Option<String>,
     pub memory_pressure: Option<String>,
     pub active_requests: Option<u64>,
+    /// Measured by the corresponding ready Splash process, independent of Mira's target.
+    pub effective_gpu_share: Option<u8>,
     pub format: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quantization: Option<String>,
@@ -415,6 +417,23 @@ pub struct SplashProbe {
     pub memory_pressure: Option<String>,
     pub active_requests: Option<u64>,
     pub raw_status: Option<serde_json::Value>,
+}
+
+impl SplashProbe {
+    fn effective_gpu_share(&self) -> Option<u8> {
+        // Failed and not-ready probes are Stopped, even when the local state
+        // machine preserves Loaded for an in-flight request.
+        if self.state == ResidencyState::Stopped {
+            return None;
+        }
+        let value = self
+            .raw_status
+            .as_ref()?
+            .get("gpu_share")?
+            .get("percent")?
+            .as_u64()?;
+        u8::try_from(value).ok().filter(|v| (50..=100).contains(v))
+    }
 }
 
 struct ArbiterInner {
@@ -1714,6 +1733,7 @@ impl Arbiter {
                 is_default,
                 pinned,
                 inflight,
+                effective_gpu_share: probe.effective_gpu_share(),
                 thermal_state: probe.thermal_state,
                 memory_pressure: probe.memory_pressure,
                 active_requests: probe.active_requests,
