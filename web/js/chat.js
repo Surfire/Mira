@@ -431,7 +431,7 @@ function toggleMorePopover() {
   const expBtn = $("btn-chat-menu-export");
   if (expBtn) expBtn.disabled = !session || !(session.turns?.length > 0);
   const clrBtn = $("btn-chat-clear");
-  if (clrBtn) clrBtn.disabled = !session || !(session.turns?.length > 0);
+  if (clrBtn) clrBtn.disabled = !session?.turns?.length || sessionBusy(session);
 
   pop.classList.remove("hidden");
   btn.classList.add("is-open");
@@ -569,14 +569,14 @@ function activateSession(session) {
   syncChatModelReadiness();
 }
 
-async function saveSession(session, patch = null) {
+async function saveSession(session, patch = null, replacement = null) {
   if (session._saving || session._deleting || (!patch && !session._loaded)) return;
   const payload = patch ? { ...patch } : {
     title: session.title,
     model_id: session.model_id,
     compare_model_id: session.compare_model_id,
     pinned: session.pinned,
-    turns: session.turns.filter((turn) => !turn.failedDraft).map(compactTurnForApi),
+    turns: (replacement ?? session.turns).filter((turn) => !turn.failedDraft).map(compactTurnForApi),
     created_at_ms: session.created_at_ms,
   };
   if (!session._draft) payload.expected_updated_at_ms = session.updated_at_ms;
@@ -590,6 +590,7 @@ async function saveSession(session, patch = null) {
     });
     if (!Number.isSafeInteger(saved?.updated_at_ms)) throw new Error(t("chat.save_failed"));
     Object.assign(session, patch || {}, saved);
+    if (replacement) session.turns = replacement;
     if (!patch) {
       rememberSession(session);
       session._draft = false;
@@ -600,6 +601,10 @@ async function saveSession(session, patch = null) {
     sortSessionsInMemory();
     return true;
   } catch (err) {
+    if (replacement) {
+      showToast({ message: err.message || t("status.failed"), type: "error" });
+      return false;
+    }
     if (!patch) {
       rememberSession(session);
       session._saveError = err.status === 409 ? "chat.save_copy" : "chat.save_failed";
@@ -1436,6 +1441,7 @@ export async function streamCompletion(
   let usageTokens = null;
   let reportedTps = null;
   let finishReason = null;
+  let sawDone = false;
   let aborted = false;
   let failed = false;
   let rafId = null;
@@ -1543,7 +1549,11 @@ export async function streamCompletion(
       const line = raw.trim();
       if (!line.startsWith("data:")) return;
       const payload = line.slice(5).trim();
-      if (!payload || payload === "[DONE]") return;
+      if (!payload) return;
+      if (payload === "[DONE]") {
+        sawDone = true;
+        return;
+      }
       let chunk;
       try {
         chunk = JSON.parse(payload);
@@ -1650,7 +1660,15 @@ export async function streamCompletion(
     renderCardErrorBanner(card, failure, { retryAction, compareSide });
     return { content, reasoning, metrics: card.metricsEl.textContent, ...failure, partial: false };
   }
-  return { content, reasoning, metrics: card.metricsEl.textContent, error: false, errorMessage: "", partial: false };
+  const complete = !aborted && (sawDone || Boolean(finishReason));
+  return { content, reasoning, metrics: card.metricsEl.textContent, error: false, errorMessage: "", partial: false, complete };
+}
+
+function replacementFailure(result, signal) {
+  if (signal.aborted) return { error: true, errorMessage: t("chat.stopped") };
+  if (result.error) return result;
+  if (!result.complete || !result.content?.trim()) return { error: true, errorMessage: t("chat.stream_interrupted") };
+  return null;
 }
 
 function setStreamingUi(isStreaming) {
@@ -1679,7 +1697,8 @@ export function stopActiveStreams() {
   setStreamingUi(false);
 }
 
-async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) {
+async function runChatTurn(text, imageDataUrl, retryUserIndex = null) {
+  const skipAppendUser = retryUserIndex !== null;
   const preflight = validateChatPreflight();
   if (!preflight.ok) {
     handlePreflightFailure(preflight);
@@ -1732,14 +1751,16 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
   const messages = [];
   const sys = $("chat-system")?.value.trim();
   if (sys) messages.push({ role: "system", content: sys });
-  for (const h of buildHistoryMessagesFromTurns(session.turns.slice(0, -1))) messages.push(h);
+  const turnIdx = skipAppendUser ? retryUserIndex + 1 : session.turns.length;
+  const replacing = turnIdx < session.turns.length;
+  for (const h of buildHistoryMessagesFromTurns(session.turns.slice(0, turnIdx - 1))) messages.push(h);
   messages.push({ role: "user", content: userContent });
 
   scrollFeedToBottom(true);
 
+  let answer;
   try {
     if (isCompare) {
-      const turnIdx = session.turns.length;
       const wrap = document.createElement("div");
       wrap.className = "compare-grid";
       const cardA = createAssistantMessageCard(modelA, { turnIndex: turnIdx, showRegenerate: true, streaming: true });
@@ -1775,6 +1796,17 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
           ? resB.value
           : { content: "", reasoning: "", metrics: t("status.failed", "失败"), error: true, errorMessage: "Stream error" };
 
+      if (replacing) {
+        const failureA = replacementFailure(valA, ctrlA.signal);
+        const failure = failureA || replacementFailure(valB, ctrlB.signal);
+        if (failure) {
+          wrap.remove();
+          const failed = createAssistantMessageCard(failureA ? modelA : modelB, { showRegenerate: false });
+          populateAssistantCard(failed, failure);
+          feed.appendChild(failed.box);
+          return false;
+        }
+      }
       const bothEmptyFailed = Boolean(valA.error && !valA.content && valB.error && !valB.content);
       if (bothEmptyFailed) {
         session.turns.at(-1).failedDraft = [[modelA, valA], [modelB, valB]];
@@ -1803,7 +1835,7 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
         };
         const primaryVal = !valA.error && valA.content ? valA : !valB.error && valB.content ? valB : valA;
         const primaryModel = primaryVal === valB ? modelB : modelA;
-        const assistantTurn = {
+        answer = {
           role: "assistant",
           text: primaryVal.content || valA.content || valB.content || "",
           reasoning: primaryVal.reasoning || "",
@@ -1812,33 +1844,46 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
           ...(valA.error && valB.error ? { error: true, errorMessage: valA.errorMessage || valB.errorMessage || "" } : {}),
           compare,
         };
-        session.turns.push(assistantTurn);
-        attachComparePickButtons(session, assistantTurn, cardA, cardB);
+        if (!replacing) attachComparePickButtons(session, answer, cardA, cardB);
       }
     } else {
-      const turnIdx = session.turns.length;
       const card = createAssistantMessageCard(modelA, { turnIndex: turnIdx, streaming: true });
       feed.appendChild(card.box);
       scrollFeedToBottom(true);
 
       const res = await streamCompletion(modelA, messages, card, ctrlA.signal, { retryAction: "regen" });
       if (activeControllers[0] !== ctrlA) return false;
+      if (replacing) {
+        const failure = replacementFailure(res, ctrlA.signal);
+        if (failure) {
+          renderCardErrorBanner(card, failure);
+          return false;
+        }
+      }
       if (res.error && !res.content) {
         session.turns.at(-1).failedDraft = [[modelA, res]];
         // Failed before any tokens arrived: do not store broken empty assistant turn
         card.box.dataset.turnIndex = "-1";
       } else {
-        session.turns.push({
+        answer = {
           role: "assistant",
           text: res.content || "",
           reasoning: res.reasoning || "",
           model: modelA,
           metrics: res.metrics || "",
           ...chatErrorFields(res),
-        });
+        };
       }
     }
 
+    // Keep the original answer and its prompt intact until the replacement is committed.
+    if (replacing) {
+      const saved = await saveSession(session, null, [...session.turns.slice(0, turnIdx), answer]);
+      if (activeControllers[0] === ctrlA) renderActiveSessionFeed();
+      hooks.markOverviewDirty();
+      return saved;
+    }
+    if (answer) session.turns.push(answer);
     // Keep newer edits intact if the user started another draft during the request.
     const input = $("chat-input");
     if (session.turns.at(-1)?.failedDraft) {
@@ -1865,7 +1910,8 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
 async function retryCompareSide(turnIndex, side, cardBox) {
   const session = getActiveSession();
   if (sessionBusy(session)) return;
-  const turn = session.turns[turnIndex];
+  const original = session.turns[turnIndex];
+  const turn = original?.compare && { ...original, compare: { ...original.compare } };
   if (!turn?.compare) {
     await regenerateLastTurn();
     return;
@@ -1923,6 +1969,12 @@ async function retryCompareSide(turnIndex, side, cardBox) {
       compareSide: side,
     });
     if (activeControllers[0] !== ctrl) return;
+    const failure = replacementFailure(res, ctrl.signal);
+    if (failure) {
+      populateAssistantCard(card, side === "B" ? original.compare.valB : original.compare.valA);
+      renderCardErrorBanner(card, failure, { retryAction: "compare", compareSide: side });
+      return;
+    }
     const nextVal = {
       content: res.content || "",
       reasoning: res.reasoning || "",
@@ -1952,11 +2004,10 @@ async function retryCompareSide(turnIndex, side, cardBox) {
     }
     turn.error = Boolean(valA.error && valB.error);
 
-    const pickBtn = cardBox.querySelector(`button[data-pick-side="${side}"]`);
-    if (pickBtn) pickBtn.disabled = !nextVal.content;
-
-    rebuildChatHistoryFromSession(session);
-    await saveSession(session);
+    const replacement = session.turns.slice();
+    replacement[turnIndex] = turn;
+    await saveSession(session, null, replacement);
+    if (activeControllers[0] === ctrl) renderActiveSessionFeed();
     hooks.markOverviewDirty();
   } finally {
     if (activeControllers[0] === ctrl) {
@@ -2019,10 +2070,8 @@ async function regenerateLastTurn() {
       clearAttachedImage();
     }
   }
-  // Drop trailing assistant turn(s) only after preflight and user-turn lookup succeed
-  session.turns.length = lastUserIdx + 1;
   renderActiveSessionFeed();
-  await runChatTurn(lastUser.text, lastUser.fullImage || lastUser.thumb || null, { skipAppendUser: true });
+  await runChatTurn(lastUser.text, lastUser.fullImage || lastUser.thumb || null, lastUserIdx);
 }
 
 export function startNewChatSession() {
@@ -2184,17 +2233,20 @@ export function bindChatEvents() {
   });
   $("btn-chat-clear")?.addEventListener("click", async () => {
     closeAllChatPopovers();
-    if (hasActiveStream()) stopActiveStreams();
     const session = getActiveSession();
-    if (!session?.turns?.length || sessionBusy(session)) return;
-    session.turns = [];
-    session.preview = "";
-    state.chatHistory = [];
-    clearAttachedImage();
-    renderActiveSessionFeed();
-    if (!session._draft) {
-      await saveSession(session);
+    if (!session.turns.length || sessionBusy(session)) return;
+    const confirmed = await confirmDialog(t("chat.clear_confirm"), {
+      title: t("action.clear"), confirmLabel: t("action.clear"),
+    });
+    if (!confirmed || getActiveSession() !== session || sessionBusy(session)) return;
+    if (session._draft) {
+      session.turns = [];
+      session.preview = "";
+      session._saveError = null;
+    } else if (!await saveSession(session, null, [])) {
+      return;
     }
+    if (getActiveSession() === session) renderActiveSessionFeed();
   });
 
   // Session sidebar list delegation
