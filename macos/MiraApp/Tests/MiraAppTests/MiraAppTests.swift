@@ -663,9 +663,7 @@ struct StudioWindowControllerTests {
         let store = MiraStore(config: MiraConfig(host: "localhost", port: 1, defaultLocale: locale))
         store.gatewayOnline = online
         store.gpuShareSupported = online
-        if online {
-            store.fetchGpuShareOverride = { GpuShareStatus(ok: true, gpuShare: 100) }
-        }
+        store.fetchGpuShareOverride = { GpuShareStatus(ok: true, gpuShare: 100) }
         let window = AppWindowManager.makeSettingsWindow(store: store)
         defer { window.close() }
 
@@ -673,6 +671,7 @@ struct StudioWindowControllerTests {
         view.layoutSubtreeIfNeeded()
         let contentSize = window.contentLayoutRect.size
         let fittedSize = view.fittingSize
+        let top = window.frame.maxY
         #expect(fittedSize.width > 0 && fittedSize.height > 0)
         #expect(abs(contentSize.width - fittedSize.width) <= 1)
         #expect(abs(contentSize.height - fittedSize.height) <= 1)
@@ -683,7 +682,8 @@ struct StudioWindowControllerTests {
         view.layoutSubtreeIfNeeded()
         let updatedHeight = view.fittingSize.height
         #expect(online ? updatedHeight > fittedSize.height : updatedHeight < fittedSize.height)
-        #expect(window.contentLayoutRect.height >= updatedHeight - 1)
+        #expect(abs(window.contentLayoutRect.height - updatedHeight) <= 1)
+        #expect(abs(window.frame.maxY - top) <= 1)
     }
 
     @Test("Normalizes view tabs and parses mira:// deep links including mira://jobs/<id>")
