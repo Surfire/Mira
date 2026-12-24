@@ -39,6 +39,7 @@ html[data-theme="light"] {
 }
 
 html[data-theme="dark"] {
+  color-scheme: dark;
   --sidebar-bg: #161618;
   --canvas-bg: #1C1C1F;
   --surface-bg: #232327;
@@ -2527,10 +2528,25 @@ html.mira-macos-app .page-head .kicker {
   opacity: 1;
 }
 
-.catalog-model-cell { display: flex; flex-direction: column; gap: 3px; min-width: 190px; }
+.catalog-model-cell { display: flex; flex-direction: column; gap: 3px; min-width: 0; max-width: 340px; }
 .catalog-model-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-weight: 600; color: var(--text-primary); }
-.catalog-model-repo { font-family: var(--font-mono); font-size: 11px; color: var(--text-tertiary); word-break: break-all; }
-.catalog-model-detail { font-size: 11px; color: var(--text-secondary); }
+.catalog-model-repo {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.catalog-model-detail {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
 
 /* Neutral warm-stone/slate node badges — reserve green strictly for running/loaded health */
 .catalog-node-badge {
@@ -3097,13 +3113,25 @@ html.mira-macos-app .page-head .kicker {
   }
 }
 
-#mtab-local table { font-variant-numeric: tabular-nums; }
-#mtab-local table th:nth-child(n+2),
-#mtab-local table td:nth-child(n+2) { white-space: nowrap; }
-#mtab-local tbody .inline-actions { flex-wrap: nowrap; gap: 6px; }
+#mtab-local table {
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+#mtab-local table th,
+#mtab-local table td {
+  padding: 10px 8px;
+}
+#mtab-local table th:nth-child(2),
+#mtab-local table td:nth-child(2) {
+  white-space: normal;
+  max-width: 340px;
+}
+#mtab-local table th:nth-child(n+3),
+#mtab-local table td:nth-child(n+3) { white-space: nowrap; }
+#mtab-local tbody .inline-actions { flex-wrap: nowrap; gap: 5px; }
 #mtab-local tbody .inline-actions .btn-soft,
 #mtab-local tbody .inline-actions .btn-ghost-danger {
-  padding: 5px 10px;
+  padding: 4px 8px;
   font-size: 12px;
   white-space: nowrap;
 }

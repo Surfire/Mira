@@ -741,8 +741,8 @@ function buildModelRowCells(m, splashById) {
           ${capPills.join("")}
           ${evalBadgeHtml}
         </div>
-        ${repoLine ? `<div class="catalog-model-repo">${escapeHtml(repoLine)}</div>` : ""}
-        ${detailLine ? `<div class="catalog-model-detail">${escapeHtml(detailLine)}</div>` : ""}
+        ${repoLine ? `<div class="catalog-model-repo" title="${escapeAttr(repoLine)}">${escapeHtml(repoLine)}</div>` : ""}
+        ${detailLine ? `<div class="catalog-model-detail" title="${escapeAttr(detailLine)}">${escapeHtml(detailLine)}</div>` : ""}
       </div>
     </td>
     <td><span class="catalog-node-badge ${nMeta.cls}">${escapeHtml(nMeta.label)}</span></td>
@@ -2185,7 +2185,11 @@ function renderEvalComparison(data) {
     )}</div>`;
     return;
   }
-  wrap.innerHTML = `<table>
+  const warnHtml =
+    Array.isArray(data?.warnings) && data.warnings.length
+      ? `<div class="detail-alert" style="margin-bottom:8px">${data.warnings.map((w) => escapeHtml(w)).join("<br>")}</div>`
+      : "";
+  wrap.innerHTML = `${warnHtml}<table>
     <thead>
       <tr>
         <th>${escapeHtml(t("eval.compare_col_model", "模型 / 运行"))}</th>
@@ -2206,22 +2210,26 @@ function renderEvalComparison(data) {
           const passStr = total > 0 ? `${passed}/${total}` : r.status || "--";
           const ttft = r.median_ttft_ms != null ? `${Math.round(Number(r.median_ttft_ms))} ms` : "--";
           const tps = r.median_decode_tok_per_sec != null ? `${Number(r.median_decode_tok_per_sec).toFixed(1)} tok/s` : "--";
-          const tokens =
-            r.total_tokens != null
-              ? String(r.total_tokens)
-              : r.content_tokens != null || r.reasoning_tokens != null
-              ? String(Number(r.reasoning_tokens || 0) + Number(r.content_tokens || 0))
-              : "--";
+          const hasSplitTotal = r.total_reasoning_tokens != null || r.total_content_tokens != null;
+          const hasLegacySplit = r.reasoning_tokens != null || r.content_tokens != null;
+          const tokens = hasSplitTotal
+            ? String(Number(r.total_reasoning_tokens || 0) + Number(r.total_content_tokens || 0))
+            : r.total_tokens != null
+            ? String(r.total_tokens)
+            : hasLegacySplit
+            ? String(Number(r.reasoning_tokens || 0) + Number(r.content_tokens || 0))
+            : "--";
           const mem = r.peak_memory_mb != null ? `${(Number(r.peak_memory_mb) / 1024).toFixed(2)} GB` : "--";
+          const effort = r.params?.reasoning_effort ?? r.reasoning_effort ?? "";
           const params = [
-            r.reasoning_effort ? `effort=${r.reasoning_effort}` : "",
+            effort ? `effort=${effort}` : "",
             r.backend_version || "",
             r.contended ? "⚠ contended" : "",
           ]
             .filter(Boolean)
             .join(" · ") || r.status || "--";
           return `<tr>
-            <td><strong>${escapeHtml(r.model_id || r.id || "--")}</strong></td>
+            <td><strong>${escapeHtml(r.model_id || r.run_id || r.id || "--")}</strong></td>
             <td>${escapeHtml(r.suite || "--")}</td>
             <td>${escapeHtml(passStr)}</td>
             <td>${escapeHtml(ttft)}</td>
