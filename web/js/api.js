@@ -25,7 +25,7 @@ export function normalizeApiError(
   input,
   { status = null, statusText = "", fallbackMessage = "" } = {}
 ) {
-  let resolvedStatus = Number.isFinite(Number(status)) ? Number(status) : null;
+  let resolvedStatus = status != null && Number.isFinite(Number(status)) ? Number(status) : null;
   let inner = null;
   let plainText = "";
   let explicitRetryable = null;
@@ -120,24 +120,31 @@ export async function apiJson(url, opts = {}) {
     ...opts,
     headers: authHeaders(opts.headers || {}),
   });
-  if (!resp.ok) {
-    const rawText = await resp.text().catch(() => "");
-    const data = safeParseJson(rawText) ?? {};
-    const normalized = normalizeApiError(rawText || data, {
-      status: resp.status,
-      statusText: resp.statusText,
-    });
-    const err = new Error(normalized.message);
-    err.status = resp.status;
-    err.data = data;
-    err.type = normalized.type;
-    err.code = normalized.code;
-    err.retryable = normalized.retryable;
-    err.hint = normalized.hint;
-    err.apiError = normalized;
-    throw err;
-  }
-  return await resp.json().catch(() => ({}));
+  if (!resp.ok) throw await responseError(resp);
+  return resp.json().catch(() => ({}));
+}
+
+export function apiError(data, status, statusText = "") {
+  const normalized = normalizeApiError(data, {
+    status,
+    statusText,
+    fallbackMessage: status ? `HTTP ${status}` : t("status.failed", "失败"),
+  });
+  const error = new Error(normalized.message);
+  error.status = status ?? normalized.status;
+  error.data = data && typeof data === "object" ? data : {};
+  error.type = normalized.type;
+  error.code = normalized.code;
+  error.retryable = normalized.retryable;
+  error.hint = normalized.hint;
+  error.apiError = normalized;
+  return error;
+}
+
+export async function responseError(resp) {
+  const rawText = await resp.text().catch(() => "");
+  const parsed = safeParseJson(rawText);
+  return apiError(parsed ?? rawText, resp.status, resp.statusText);
 }
 
 export function safeUrl(raw, { allowExternal = false } = {}) {

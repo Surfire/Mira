@@ -44,7 +44,7 @@
   </picture>
 </p>
 
-> **Mira v0.3.0** 统一管理本机、SSH 与可选 Colab 模型，下载和删除权重前可预览确认，评测按节点和模型记录。新版还支持 Splash 1.9 原生 GGUF 与实时 ASR。排查构建差异时，请记录「关于 Mira」中的版本、提交、Web 摘要和本地修改标记。[查看更新日志](CHANGELOG.md#v030)
+> **Mira v0.3.1** 改进工作台错误提示，补充[密钥轮换](wiki/zh-Getting-Started.md)与[重启后性能对比](wiki/zh-Mac-Splash-and-Models.md)指南。排查构建差异时，请记录「关于 Mira」中的版本、提交、Web 摘要和本地修改标记。[查看更新日志](CHANGELOG.md#v031)
 
 ---
 
@@ -258,7 +258,7 @@ cargo test --locked
 python3 -B scripts/test-asr-worker.py -v  # 需要 NumPy
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
-python3 -B scripts/check-release-readiness.py --version 0.3.0
+python3 -B scripts/check-release-readiness.py --version 0.3.1
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```
 

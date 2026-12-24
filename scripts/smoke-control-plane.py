@@ -11,7 +11,7 @@ Verifies control-plane endpoints without requiring GPUs, real user assets, or to
   - /api/jobs/{id} (SQLite ledger fallback)
   - /api/jobs/{id}/events (late-SSE immediate close < 2s)
   - /api/jobs/{id}/fetch (auth 401, invalid id 400, missing id 404)
-  - /api/telemetry/stream (first live SSE frame)
+  - /api/telemetry/stream (first live SSE frame, graceful SIGTERM with subscribers in isolated mode)
   - /api/gallery + ?thumb=1 (HTTP 200 JPEG) + Range 206 on original
   - /api/eval/{run,compare} (request compatibility and validation without inference)
 """
@@ -33,8 +33,10 @@ import time
 import urllib.error
 import urllib.request
 import zlib
+from contextlib import contextmanager
+from http.client import HTTPResponse
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 ACTIVE_STATUSES = {"running", "queued", "cancelling"}
 REQUIRED_ACTIVE_JOB_FIELDS = ("id", "modality", "node", "model", "status", "created_at")
@@ -296,7 +298,8 @@ def wait_for_health(base_url: str, proc: subprocess.Popen[bytes], timeout_s: flo
     raise RuntimeError(f"timed out waiting for {base_url}/health ({last_err})")
 
 
-def check_telemetry_sse(base_url: str, token: str, timeout_s: float = 6.0) -> dict[str, Any]:
+@contextmanager
+def telemetry_subscription(base_url: str, token: str, timeout_s: float = 6.0) -> Iterator[HTTPResponse]:
     req = urllib.request.Request(
         f"{base_url}/api/telemetry/stream",
         headers={"Authorization": f"Bearer {token}", "Accept": "text/event-stream"},
@@ -313,7 +316,8 @@ def check_telemetry_sse(base_url: str, token: str, timeout_s: float = 6.0) -> di
                 payload = json.loads(line[5:].strip())
                 for k in ("ts", "mac", "wsl", "colab", "models"):
                     assert k in payload, f"telemetry SSE frame missing '{k}'"
-                return payload
+                yield resp
+                return
     raise AssertionError("did not receive initial SSE frame from /api/telemetry/stream")
 
 
@@ -434,8 +438,8 @@ def run_checks(base_url: str, token: str, seeded: dict[str, str] | None) -> list
     passed.append("jobs/{id}/fetch(401/400/404)")
 
     # 10. /api/telemetry/stream (first live SSE frame)
-    check_telemetry_sse(base_url, token)
-    passed.append("telemetry/stream")
+    with telemetry_subscription(base_url, token):
+        passed.append("telemetry/stream")
 
     # 11. /api/gallery + ?thumb=1 (HTTP 200 JPEG) + Range 206 on original
     code, gal = req_json(base_url, "GET", "/api/gallery", token=token)
@@ -547,6 +551,16 @@ def main() -> int:
         )
         wait_for_health(base_url, proc)
         passed = run_checks(base_url, token, seeded=seeded)
+        if os.name == "posix":
+            # The app and Studio both keep a telemetry subscription open across daemon restarts.
+            with telemetry_subscription(base_url, token) as app, telemetry_subscription(base_url, token) as studio:
+                proc.terminate()
+                code = proc.wait(timeout=5.0)
+                assert code == 0, f"daemon exited with code {code} after SIGTERM"
+                # Reading through the final HTTP chunk detects a reset or truncated SSE response.
+                app.read()
+                studio.read()
+            passed.append("SIGTERM(telemetry EOF)")
         print(f"CONTROL-PLANE SMOKE PASSED [isolated:{port}] ({len(passed)} checks): " + ", ".join(passed))
         return 0
     finally:

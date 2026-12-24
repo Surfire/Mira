@@ -38,6 +38,12 @@ pinned_models = ["incoai/Qwen4-35B-A3B-Splash"]
 - `mira gpu-share` 优先显示可观测的 Splash 运行占比。引擎运行值不一致时会显示混合状态和目标。`mira gpu-share 75` 应用并保存 75% 的目标，请通过返回结果确认实际应用情况。
 - 候选包在预热 Splash 1.9.1 和 Qwen4-35B-A3B-Splash 上的 8 路并发结果见[项目首页的实测范围](https://github.com/Surfire/Mira#实测性能表现)。
 
+### 如何比较重启前后的吞吐
+
+先通过 `mira gpu-share` 确认实际占比。单独记录加载模型到首次响应的时间。用同一模型和固定请求集预热，保持提示词、输出长度、并发数和缓存命中量一致，再交错测量。每轮分别报告首段非空文本的 p95 和总输出 token 数除以实际耗时。
+
+若数值波动，比较 Splash 本地 `/status` 在同一进程内的计数增量。重点查看 `gpu_share.paused_ms`、`model_timing.decode.total_gpu_ms`、`scheduler.decode_batches`、`metrics.accepted_draft_tokens`、`metrics.drafted_tokens` 和 `cache.reused_tokens`。重启后计数会重置。标记测试期间的其他请求、内存压力和温度状态，避免把共享负载或不同的推测解码接受率算成版本差异。
+
 ---
 
 ## 二、`Arbiter` 显存仲裁状态机

@@ -1,7 +1,7 @@
 import { state, $, escapeHtml, escapeAttr, hooks, getLoadState, beginLoad } from "./state.js";
 import { t, onLocaleChange } from "./i18n.js";
 import { apiJson, safeUrl, normalizeApiError, formatApiErrorInline } from "./api.js";
-import { renderLoadNotice } from "./errors.js";
+import { renderLoadNotice, recoveryHint } from "./errors.js";
 import { showToast, confirmDialog } from "./modal.js";
 
 const EXPRESSIVENESS_PRESETS = {
@@ -612,6 +612,20 @@ export async function refreshVoices({ selectVoiceId = null, selectProfile = null
   }
 }
 
+function showVoiceError(status, err, upload = false, onRetry = null) {
+  const apiErr = normalizeApiError(err);
+  const isUploadLimit = upload && apiErr.status === 413;
+  const message = isUploadLimit ? t("error.audio_limit") : apiErr.message;
+  const hint = isUploadLimit ? null : apiErr.hint || recoveryHint(apiErr.status, err?.data?.error) || null;
+  status.textContent = formatApiErrorInline({ ...apiErr, message, hint });
+  showToast({
+    message,
+    hint,
+    type: "error",
+    onRetry: !isUploadLimit && apiErr.retryable && typeof onRetry === "function" ? onRetry : null,
+  });
+}
+
 async function runTts() {
   const input = $("tts-text").value.trim();
   if (!input) return;
@@ -666,14 +680,7 @@ async function runTts() {
     $("tts-status").textContent = "";
     hooks.markOverviewDirty();
   } catch (err) {
-    const apiErr = normalizeApiError(err);
-    $("tts-status").textContent = formatApiErrorInline(apiErr);
-    showToast({
-      message: apiErr.message,
-      hint: apiErr.hint,
-      type: "error",
-      onRetry: apiErr.retryable ? () => runTts() : null,
-    });
+    showVoiceError($("tts-status"), err, false, () => runTts());
   } finally {
     $("btn-tts-run").disabled = false;
   }
@@ -720,8 +727,7 @@ async function runAsr() {
     $("asr-status").textContent = `${res.duration_sec}s · RTF ${res.rtf}`;
     hooks.markOverviewDirty();
   } catch (err) {
-    $("asr-status").textContent = err.message;
-    showToast({ message: err.message, type: "error" });
+    showVoiceError($("asr-status"), err, true);
   } finally {
     $("btn-asr-run").disabled = false;
   }
@@ -1789,6 +1795,7 @@ function renderQualityReport(res) {
 
 async function handleSaveStyle(e) {
   e.preventDefault();
+  if ($("btn-voice-save-style").disabled) return;
   const profile = getSelectedProfile();
   if (!profile) return;
 
@@ -1864,8 +1871,7 @@ async function handleSaveStyle(e) {
 
     await refreshVoices({ selectProfile: profile.id });
   } catch (err) {
-    if (statusEl) statusEl.textContent = err.message;
-    showToast({ message: err.message, type: "error" });
+    showVoiceError(statusEl, err, true);
   } finally {
     if (btn) btn.disabled = false;
   }

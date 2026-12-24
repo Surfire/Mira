@@ -18,10 +18,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware;
 use axum::routing::{delete, get, post, put};
+use axum::{Extension, Router};
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 use uuid::Uuid;
 
@@ -124,6 +125,13 @@ impl AppState {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    build_router_with_shutdown(state, CancellationToken::new())
+}
+
+fn build_router_with_shutdown(
+    state: Arc<AppState>,
+    stop_subscriptions: CancellationToken,
+) -> Router {
     let api_router = Router::new()
         .route("/overview", get(api_system::api_overview))
         .route("/overview/charts", get(api_system::api_overview_charts))
@@ -218,7 +226,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/jobs/{id}",
             get(api_media::api_get_job).delete(api_media::api_delete_job),
         )
-        .route("/jobs/{id}/events", get(api_media::api_job_events))
+        .route(
+            "/jobs/{id}/events",
+            get(api_media::api_job_events).layer(Extension(stop_subscriptions.clone())),
+        )
         .route("/jobs/{id}/cancel", post(api_media::api_cancel_job))
         .route("/jobs/{id}/fetch", post(api_media::api_fetch_job))
         .route("/gallery", get(api_media::api_gallery))
@@ -256,7 +267,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/wsl/cache",
             get(api_nodes::api_wsl_cache).post(api_nodes::api_wsl_cache_prune),
         )
-        .route("/telemetry/stream", get(api_system::api_telemetry_stream))
+        .route(
+            "/telemetry/stream",
+            get(api_system::api_telemetry_stream).layer(Extension(stop_subscriptions)),
+        )
         .route("/ledger/summary", get(api_system::api_ledger_summary))
         .route(
             "/artifacts/{job_id}/{filename}",
@@ -461,7 +475,8 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         priority_gate: Arc::new(priority_gate::InteractivePriorityGate::new()),
     });
 
-    let app = build_router(state);
+    let stop_subscriptions = CancellationToken::new();
+    let app = build_router_with_shutdown(state, stop_subscriptions.clone());
     let (specs, _) = arbiter.current_specs();
     info!(
         bind = %addr,
@@ -471,20 +486,20 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         "Mira server ready"
     );
 
-    let shutdown_arbiter = Arc::clone(&arbiter);
-    let shutdown_voice = Arc::clone(&voice);
-    let shutdown_mac_mlx = Arc::clone(&mac_mlx);
-    let shutdown_ledger = Arc::clone(&ledger);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             wait_for_shutdown_signal().await;
             info!("shutting down Mira daemon cleanly");
-            shutdown_mac_mlx.shutdown().await;
-            shutdown_voice.shutdown().await;
-            shutdown_arbiter.shutdown_managed_children().await;
-            shutdown_ledger.shutdown().await;
+            // Passive SSE subscriptions have no natural EOF for Axum to drain.
+            stop_subscriptions.cancel();
         })
         .await?;
+
+    // Keep engines and the ledger available until in-flight HTTP requests finish.
+    mac_mlx.shutdown().await;
+    voice.shutdown().await;
+    arbiter.shutdown_managed_children().await;
+    ledger.shutdown().await;
     Ok(())
 }
 
@@ -2448,7 +2463,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, build_router(state)).await;
+            // Exercise the real multipart handlers without allocating a 160 MiB upload.
+            let limited = Router::new()
+                .route("/asr", post(api_media::api_voice_transcribe))
+                .route("/style/{id}", post(api_media::api_upsert_voice_style))
+                .layer(DefaultBodyLimit::max(128))
+                .with_state(state.clone());
+            let _ = axum::serve(listener, build_router(state).merge(limited)).await;
         });
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -2480,6 +2501,24 @@ mod tests {
             StatusCode::PAYLOAD_TOO_LARGE,
             "media route must allow >16MB up to 160MB"
         );
+
+        for path in ["asr", "style/sample"] {
+            let body = format!(
+                "--clip\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\n\r\n{}\r\n--clip--\r\n",
+                "a".repeat(256)
+            );
+            let resp = client
+                .post(format!("{base}/{path}"))
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=clip")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            let err = resp.json::<serde_json::Value>().await.unwrap();
+            assert_eq!(err["error"]["code"], "payload_too_large");
+            assert_eq!(err["error"]["retryable"], false);
+        }
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -5275,8 +5314,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
+        let stop_subscriptions = CancellationToken::new();
+        let app = build_router_with_shutdown(state, stop_subscriptions.clone());
         let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, build_router(state)).await;
+            let _ = axum::serve(listener, app).await;
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
@@ -5613,6 +5654,23 @@ mod tests {
             );
             assert_eq!(items[0]["job_id"].as_str(), Some("job-evicted-ok"));
         }
+
+        // Shutting down the subscription must neither wait for nor cancel the live job.
+        let mut events = client
+            .get(format!("{base}/api/jobs/vid-act-1/events"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(events.chunk().await.unwrap().is_some());
+        stop_subscriptions.cancel();
+        tokio::time::timeout(Duration::from_secs(2), events.bytes())
+            .await
+            .expect("job subscription must reach EOF on shutdown")
+            .unwrap();
+        assert_eq!(jobs_ref.get("vid-act-1").unwrap().status, "running");
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);

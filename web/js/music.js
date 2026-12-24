@@ -1,3 +1,4 @@
+import { recoveryHint } from "./errors.js";
 import { state, $, escapeHtml, escapeAttr, hooks } from "./state.js";
 import { t, normalizeStatusKey } from "./i18n.js";
 import { apiJson, safeUrl, buildAudioDownloadUrl, watchJobEvents, normalizeApiError, formatApiErrorInline } from "./api.js";
@@ -544,12 +545,13 @@ async function generateMusicWithAi() {
     metaEl.classList.toggle("hidden", !metaEl.textContent);
   } catch (err) {
     const apiErr = normalizeApiError(err);
-    metaEl.textContent = formatApiErrorInline(apiErr);
+    const hint = apiErr.hint || recoveryHint(apiErr.status, err?.data?.error) || null;
+    metaEl.textContent = formatApiErrorInline({ ...apiErr, hint });
     metaEl.classList.remove("hidden");
     metaEl.classList.add("is-error");
     showToast({
       message: apiErr.message,
-      hint: apiErr.hint,
+      hint,
       type: "error",
       onRetry: apiErr.retryable ? () => generateMusicWithAi() : null,
     });
@@ -637,9 +639,10 @@ async function runMusicGen() {
   } catch (err) {
     $("btn-music-gen").disabled = false;
     const apiErr = normalizeApiError(err);
+    const hint = apiErr.hint || recoveryHint(apiErr.status, err?.data?.error) || null;
     showToast({
       message: apiErr.message,
-      hint: apiErr.hint,
+      hint,
       type: "error",
       onRetry: apiErr.retryable ? () => runMusicGen() : null,
     });

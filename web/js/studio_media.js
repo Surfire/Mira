@@ -1,7 +1,7 @@
 import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, getLoadState, beginLoad } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson, isActiveJobStatus, authHeaders, safeUrl, buildAudioDownloadUrl, watchJobEvents, normalizeApiError } from "./api.js";
-import { renderLoadNotice } from "./errors.js";
+import { renderLoadNotice, recoveryHint, submissionError } from "./errors.js";
 import { openModal, closeModal, isModalOpen, showToast } from "./modal.js";
 import { renderMusicStage } from "./music.js";
 import { findNodeRecord, getNodeReadiness, watchCatalogJob } from "./models_nodes.js";
@@ -1203,7 +1203,7 @@ async function enhancePrompt(modality) {
     metaEl.textContent = [shortChat, sec].filter(Boolean).join(" · ");
     metaEl.classList.toggle("hidden", !metaEl.textContent);
   } catch (err) {
-    metaEl.textContent = err.message;
+    metaEl.textContent = submissionError(err);
     metaEl.classList.remove("hidden");
     metaEl.classList.add("is-error");
   } finally {
@@ -1376,9 +1376,10 @@ async function runImageGen() {
   } catch (err) {
     $("btn-img-gen").disabled = false;
     const apiErr = normalizeApiError(err);
+    const hint = apiErr.hint || recoveryHint(apiErr.status, err?.data?.error) || null;
     showToast({
       message: apiErr.message,
-      hint: apiErr.hint,
+      hint,
       type: "error",
       onRetry: apiErr.retryable ? () => runImageGen() : null,
     });
@@ -1473,9 +1474,10 @@ async function runVideoGen() {
   } catch (err) {
     $("btn-vid-gen").disabled = false;
     const apiErr = normalizeApiError(err);
+    const hint = apiErr.hint || recoveryHint(apiErr.status, err?.data?.error) || null;
     showToast({
       message: apiErr.message,
-      hint: apiErr.hint,
+      hint,
       type: "error",
       onRetry: apiErr.retryable ? () => runVideoGen() : null,
     });

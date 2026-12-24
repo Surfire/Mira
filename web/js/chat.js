@@ -1,6 +1,7 @@
 import { state, $, escapeHtml, escapeAttr, hooks } from "./state.js";
 import { t } from "./i18n.js";
-import { authHeaders, normalizeApiError } from "./api.js";
+import { authHeaders, apiError, responseError, normalizeApiError } from "./api.js";
+import { recoveryHint } from "./errors.js";
 import { renderMarkdown, createMarkdownStreamRenderer } from "./markdown.js";
 import { showToast } from "./modal.js";
 
@@ -236,21 +237,36 @@ async function createLightThumbnail(dataUrl, maxDim = 640, quality = 0.78) {
   });
 }
 
+function chatErrorFields(val) {
+  if (!val?.error) return {};
+  const hint = val.errorDetail?.hint ?? val.errorHint ?? "";
+  const retryable =
+    typeof val.errorDetail?.retryable === "boolean"
+      ? val.errorDetail.retryable
+      : typeof val.errorRetryable === "boolean"
+        ? val.errorRetryable
+        : undefined;
+  return {
+    error: true,
+    errorMessage: String(val.errorMessage || "").slice(0, 500),
+    errorStatus: Number(val.errorStatus) || undefined,
+    errorDetail: {
+      code: String(val.errorDetail?.code || "").slice(0, 64),
+      retryable,
+      hint: String(hint || "").slice(0, 500),
+    },
+  };
+}
+
 function compactComparePayload(compare, maxText, maxReasoning) {
   if (!compare || typeof compare !== "object") return null;
   const compactSide = (val) => {
-    const side = {
+    return {
       content: String(val?.content || "").slice(0, maxText),
       reasoning: val?.reasoning ? String(val.reasoning).slice(0, maxReasoning) : "",
       metrics: val?.metrics ? String(val.metrics) : "",
+      ...chatErrorFields(val),
     };
-    if (val?.error) {
-      side.error = true;
-      side.errorMessage = val.errorMessage ? String(val.errorMessage).slice(0, 500) : "";
-      if (val.errorHint) side.errorHint = String(val.errorHint).slice(0, 500);
-      if (typeof val.errorRetryable === "boolean") side.errorRetryable = val.errorRetryable;
-    }
-    return side;
   };
   return {
     modelA: compare.modelA || null,
@@ -266,18 +282,13 @@ function compactTurnForStorage(turn, { maxText, maxReasoning, keepThumb }) {
   const safeThumb = rawThumb && rawThumb.length <= MAX_THUMB_CHARS ? rawThumb : null;
   const out = {
     role: turn.role,
+    ...chatErrorFields(turn),
     text: String(turn.text || "").slice(0, maxText),
     thumb: safeThumb,
     model: turn.model || null,
     metrics: turn.metrics || null,
     reasoning: turn.reasoning ? String(turn.reasoning).slice(0, maxReasoning) : null,
   };
-  if (turn.error) {
-    out.error = true;
-    out.errorMessage = turn.errorMessage ? String(turn.errorMessage).slice(0, 500) : "";
-    if (turn.errorHint) out.errorHint = String(turn.errorHint).slice(0, 500);
-    if (typeof turn.errorRetryable === "boolean") out.errorRetryable = turn.errorRetryable;
-  }
   if (turn.compare) {
     out.compare = compactComparePayload(turn.compare, maxText, maxReasoning);
   }
@@ -530,36 +541,45 @@ export function refreshChatLocale() {
 
 function clearCardErrorBanner(card) {
   card.box.classList.remove("is-error");
+  card.actionsEl?.classList.remove("hidden");
   card.box.querySelector(".msg-error-banner")?.remove();
 }
 
-function renderCardErrorBanner(card, errorInfo, { retryAction = "regen", compareSide = null } = {}) {
-  card.box.classList.add("is-streaming");
+function renderCardErrorBanner(card, failure, { retryAction = "regen", compareSide = null } = {}) {
   clearCardErrorBanner(card);
   card.box.classList.add("is-error");
-  const normalized =
-    errorInfo && typeof errorInfo === "object"
-      ? {
-          message: String(errorInfo.message || "").trim(),
-          hint: String(errorInfo.hint || "").trim(),
-          retryable: Boolean(errorInfo.retryable),
-        }
-      : {
-          message: String(errorInfo || "").trim(),
-          hint: "",
-          retryable: false,
-        };
+  card.actionsEl?.classList.toggle("hidden", !card.box.dataset.rawText);
+  const info = failure && typeof failure === "object" ? failure : { errorMessage: String(failure || "") };
+  const errorMessage = String(info.errorMessage ?? info.message ?? "").trim();
+  const errorStatus = Number(info.errorStatus ?? info.status) || undefined;
+  const errorDetail = info.errorDetail || {};
+  const missingModel = errorStatus === 404 || errorDetail?.code === "model_not_found";
+  const explicitHint = String(errorDetail?.hint ?? info.errorHint ?? info.hint ?? "").trim();
+  const hint = explicitHint || (missingModel ? t("error.model_hint") : recoveryHint(errorStatus, errorDetail));
+  const explicitRetryable =
+    typeof errorDetail?.retryable === "boolean"
+      ? errorDetail.retryable
+      : typeof info.errorRetryable === "boolean"
+        ? info.errorRetryable
+        : typeof info.retryable === "boolean"
+          ? info.retryable
+          : undefined;
+  const isRetryable =
+    explicitRetryable ?? (!errorStatus || errorStatus >= 500 || errorStatus === 429 || errorStatus === 408);
   const banner = document.createElement("div");
   banner.className = "msg-error-banner";
   banner.setAttribute("role", "alert");
   const sideAttr = compareSide ? ` data-compare-side="${escapeAttr(compareSide)}"` : "";
-  const hintHtml = normalized.hint
-    ? `<span class="msg-error-hint">${escapeHtml(normalized.hint)}</span>`
-    : "";
-  const retryHtml = normalized.retryable
-    ? `<button type="button" class="msg-action-btn is-retry" data-chat-retry="${escapeAttr(retryAction)}"${sideAttr}>${escapeHtml(t("chat.retry", "重试"))}</button>`
-    : "";
-  banner.innerHTML = `<div class="msg-error-copy"><span class="msg-error-text">${escapeHtml(normalized.message || t("status.failed", "失败"))}</span>${hintHtml}</div>${retryHtml}`;
+  const hintHtml = hint ? `<span class="msg-error-hint">${escapeHtml(hint)}</span>` : "";
+  let action = "";
+  if (errorStatus === 401) {
+    action = `<button type="button" class="btn-soft" data-open-settings>${escapeHtml(t("action.update_token", "配置 Token"))}</button>`;
+  } else if (missingModel) {
+    action = `<button type="button" class="btn-soft" data-chat-configure>${escapeHtml(t("chat.configure_models", "配置模型"))}</button>`;
+  } else if (isRetryable) {
+    action = `<button type="button" class="msg-action-btn is-retry" data-chat-retry="${escapeAttr(retryAction)}"${sideAttr}>${escapeHtml(t("chat.retry", "重试"))}</button>`;
+  }
+  banner.innerHTML = `<div class="msg-error-copy"><span class="msg-error-text">${escapeHtml(errorMessage || t("status.failed", "失败"))}</span>${hintHtml}</div>${action}`;
   if (card.actionsEl && card.actionsEl.parentNode === card.box) {
     card.box.insertBefore(banner, card.actionsEl);
   } else {
@@ -580,20 +600,11 @@ function populateAssistantCard(card, val, { retryAction = "regen", compareSide =
   card.bodyEl.innerHTML = text ? renderMarkdown(text) : "";
   card.box.dataset.rawText = text;
   if (val?.error) {
-    renderCardErrorBanner(
-      card,
-      {
-        message: val.errorMessage || t("status.failed", "失败"),
-        hint: val.errorHint || "",
-        retryable: typeof val.errorRetryable === "boolean" ? val.errorRetryable : false,
-      },
-      {
-        retryAction,
-        compareSide,
-      }
-    );
+    renderCardErrorBanner(card, val, {
+      retryAction,
+      compareSide,
+    });
   } else {
-    card.box.classList.add("is-streaming");
     clearCardErrorBanner(card);
   }
 }
@@ -725,6 +736,11 @@ function renderActiveSessionFeed() {
       div.innerHTML = `${thumbHtml}<div class="msg-body"></div>`;
       div.querySelector(".msg-body").textContent = turn.text || t("chat.attached_image_tag", "[已附图片]");
       feed.appendChild(div);
+      for (const [model, failure] of turn.failedDraft || []) {
+        const card = createAssistantMessageCard(model);
+        populateAssistantCard(card, failure);
+        feed.appendChild(card.box);
+      }
     } else if (turn.compare && turn.compare.modelA && turn.compare.modelB) {
       const wrap = document.createElement("div");
       wrap.className = "compare-grid";
@@ -891,27 +907,7 @@ export async function streamCompletion(
       headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(reqPayload),
     });
-    if (!resp.ok) {
-      failed = true;
-      const errTxt = await resp.text().catch(() => "");
-      const parsed = normalizeApiError(errTxt, {
-        status: resp.status,
-        statusText: resp.statusText,
-        fallbackMessage: "Request failed",
-      });
-      card.metricsEl.textContent = `HTTP ${resp.status}`;
-      renderCardErrorBanner(card, parsed, { retryAction, compareSide });
-      return {
-        content: "",
-        reasoning: "",
-        metrics: `HTTP ${resp.status}`,
-        error: true,
-        errorMessage: parsed.message,
-        errorHint: parsed.hint || "",
-        errorRetryable: Boolean(parsed.retryable),
-        partial: false,
-      };
-    }
+    if (!resp.ok) throw await responseError(resp);
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
@@ -929,17 +925,7 @@ export async function streamCompletion(
         // ignore partial/malformed JSON line
         return;
       }
-      if (chunk?.error) {
-        const parsed = normalizeApiError(chunk, { fallbackMessage: "Stream error" });
-        const streamErr = new Error(parsed.message);
-        streamErr.hint = parsed.hint;
-        streamErr.retryable =
-          typeof chunk.error === "object" && typeof chunk.error.retryable === "boolean"
-            ? chunk.error.retryable
-            : true;
-        streamErr.apiError = { ...parsed, retryable: streamErr.retryable };
-        throw streamErr;
-      }
+      if (chunk?.error) throw apiError(chunk);
       if (chunk.usage?.completion_tokens) {
         usageTokens = chunk.usage.completion_tokens;
         dirty = true;
@@ -988,9 +974,26 @@ export async function streamCompletion(
       aborted = true;
     } else {
       failed = true;
-      const parsed = normalizeApiError(err, { fallbackMessage: "Stream error" });
-      const retryable = typeof err?.retryable === "boolean" ? err.retryable : true;
-      const normalizedErr = { ...parsed, retryable };
+      const parsed = normalizeApiError(err, {
+        status: err?.status,
+        fallbackMessage: t("status.failed", "失败"),
+      });
+      const explicitRetryable =
+        typeof err?.data?.error?.retryable === "boolean"
+          ? err.data.error.retryable
+          : typeof err?.retryable === "boolean"
+            ? err.retryable
+            : undefined;
+      const failure = chatErrorFields({
+        error: true,
+        errorMessage: parsed.message || t("status.failed", "失败"),
+        errorStatus: parsed.status ?? err?.status,
+        errorDetail: {
+          code: parsed.code || err?.data?.error?.code || "",
+          retryable: explicitRetryable,
+          hint: parsed.hint || err?.data?.error?.hint || "",
+        },
+      });
       const hasPartial = content.length > 0;
       if (hasPartial || reasoning.length > 0) {
         if (reasoning) {
@@ -1003,17 +1006,14 @@ export async function streamCompletion(
           ? `${formatMetrics()} · ${t("chat.stream_interrupted", "输出中断")}`
           : t("status.failed", "失败");
       } else {
-        card.metricsEl.textContent = t("status.failed", "失败");
+        card.metricsEl.textContent = err.status ? `HTTP ${err.status}` : t("status.failed");
       }
-      renderCardErrorBanner(card, normalizedErr, { retryAction, compareSide });
+      renderCardErrorBanner(card, failure, { retryAction, compareSide });
       return {
         content,
         reasoning,
         metrics: card.metricsEl.textContent,
-        error: true,
-        errorMessage: normalizedErr.message,
-        errorHint: normalizedErr.hint || "",
-        errorRetryable: normalizedErr.retryable,
+        ...failure,
         partial: hasPartial,
       };
     }
@@ -1073,7 +1073,11 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
       ]
     : text;
 
-  const thumb = imageDataUrl ? await createLightThumbnail(imageDataUrl) : null;
+  const ctrlA = new AbortController();
+  activeControllers = [ctrlA];
+  setStreamingUi(true);
+  const thumb = !skipAppendUser && imageDataUrl ? await createLightThumbnail(imageDataUrl) : null;
+  if (ctrlA.signal.aborted) return false;
 
   if (!skipAppendUser) {
     const userDiv = document.createElement("div");
@@ -1105,7 +1109,6 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
   for (const h of state.chatHistory.slice(-MAX_CONTEXT_MESSAGES)) messages.push(h);
   messages.push({ role: "user", content: userContent });
 
-  setStreamingUi(true);
   scrollFeedToBottom(true);
 
   try {
@@ -1123,7 +1126,6 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
       feed.appendChild(wrap);
       scrollFeedToBottom(true);
 
-      const ctrlA = new AbortController();
       const ctrlB = new AbortController();
       activeControllers = [ctrlA, ctrlB];
 
@@ -1149,19 +1151,12 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
 
       const bothEmptyFailed = Boolean(valA.error && !valA.content && valB.error && !valB.content);
       if (bothEmptyFailed) {
+        session.turns.at(-1).failedDraft = [[modelA, valA], [modelB, valB]];
         // Do not store broken empty assistant turn; switch both error banners to full-turn retry
         cardA.box.dataset.turnIndex = "-1";
         cardB.box.dataset.turnIndex = "-1";
-        renderCardErrorBanner(
-          cardA,
-          { message: valA.errorMessage || t("status.failed", "失败"), hint: valA.errorHint || "", retryable: Boolean(valA.errorRetryable) },
-          { retryAction: "regen" }
-        );
-        renderCardErrorBanner(
-          cardB,
-          { message: valB.errorMessage || t("status.failed", "失败"), hint: valB.errorHint || "", retryable: Boolean(valB.errorRetryable) },
-          { retryAction: "regen" }
-        );
+        renderCardErrorBanner(cardA, valA, { retryAction: "regen" });
+        renderCardErrorBanner(cardB, valB, { retryAction: "regen" });
       } else {
         const compare = {
           modelA,
@@ -1169,28 +1164,14 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
             content: valA.content || "",
             reasoning: valA.reasoning || "",
             metrics: valA.metrics || "",
-            ...(valA.error
-              ? {
-                  error: true,
-                  errorMessage: valA.errorMessage || "",
-                  ...(valA.errorHint ? { errorHint: valA.errorHint } : {}),
-                  errorRetryable: Boolean(valA.errorRetryable),
-                }
-              : {}),
+            ...chatErrorFields(valA),
           },
           modelB,
           valB: {
             content: valB.content || "",
             reasoning: valB.reasoning || "",
             metrics: valB.metrics || "",
-            ...(valB.error
-              ? {
-                  error: true,
-                  errorMessage: valB.errorMessage || "",
-                  ...(valB.errorHint ? { errorHint: valB.errorHint } : {}),
-                  errorRetryable: Boolean(valB.errorRetryable),
-                }
-              : {}),
+            ...chatErrorFields(valB),
           },
           picked: null,
         };
@@ -1221,10 +1202,9 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
       feed.appendChild(card.box);
       scrollFeedToBottom(true);
 
-      const ctrl = new AbortController();
-      activeControllers = [ctrl];
-      const res = await streamCompletion(modelA, messages, card, ctrl.signal, { retryAction: "regen" });
+      const res = await streamCompletion(modelA, messages, card, ctrlA.signal, { retryAction: "regen" });
       if (res.error && !res.content) {
+        session.turns.at(-1).failedDraft = [[modelA, res]];
         // Failed before any tokens arrived: do not store broken empty assistant turn
         card.box.dataset.turnIndex = "-1";
       } else {
@@ -1234,18 +1214,17 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
           reasoning: res.reasoning || "",
           model: modelA,
           metrics: res.metrics || "",
-          ...(res.error
-            ? {
-                error: true,
-                errorMessage: res.errorMessage || "",
-                ...(res.errorHint ? { errorHint: res.errorHint } : {}),
-                errorRetryable: Boolean(res.errorRetryable),
-              }
-            : {}),
+          ...chatErrorFields(res),
         });
       }
     }
 
+    // Keep newer edits intact if the user started another draft during the request.
+    const input = $("chat-input");
+    if (session.turns.at(-1)?.failedDraft && session.id === state.activeChatSessionId && !input.value && !state.attachedImageDataUrl) {
+      input.value = text;
+      if (imageDataUrl) setAttachedImage(imageDataUrl);
+    }
     session.updatedAt = Date.now();
     rebuildChatHistoryFromSession(session);
     saveSessionsToStorage();
@@ -1322,14 +1301,7 @@ async function retryCompareSide(turnIndex, side, cardBox) {
       content: res.content || "",
       reasoning: res.reasoning || "",
       metrics: res.metrics || "",
-      ...(res.error
-        ? {
-            error: true,
-            errorMessage: res.errorMessage || "",
-            ...(res.errorHint ? { errorHint: res.errorHint } : {}),
-            errorRetryable: Boolean(res.errorRetryable),
-          }
-        : {}),
+      ...chatErrorFields(res),
     };
     if (side === "B") turn.compare.valB = nextVal;
     else turn.compare.valA = nextVal;
@@ -1380,6 +1352,11 @@ async function handleChatSubmit(e) {
     return;
   }
 
+  const session = getActiveSession();
+  if (session.turns.at(-1)?.failedDraft) {
+    session.turns.pop();
+    renderActiveSessionFeed();
+  }
   input.value = "";
   clearAttachedImage();
   await runChatTurn(text, imgData);
@@ -1402,6 +1379,13 @@ async function regenerateLastTurn() {
   const lastUser = lastUserIdx >= 0 ? session.turns[lastUserIdx] : null;
   if (!lastUser || lastUser.role !== "user") return;
 
+  if (lastUser.failedDraft) {
+    delete lastUser.failedDraft;
+    if ($("chat-input").value === lastUser.text && state.attachedImageDataUrl === lastUser.fullImage) {
+      $("chat-input").value = "";
+      clearAttachedImage();
+    }
+  }
   // Drop trailing assistant turn(s) only after preflight and user-turn lookup succeed
   session.turns.length = lastUserIdx + 1;
   renderActiveSessionFeed();
@@ -1590,6 +1574,10 @@ export function bindChatEvents() {
       return;
     }
 
+    if (e.target.closest("button[data-chat-configure]")) {
+      openModelCatalogFromChat();
+      return;
+    }
     const retryBtn = e.target.closest("button[data-chat-retry]");
     if (retryBtn) {
       if (retryBtn.dataset.chatRetry === "compare") {
