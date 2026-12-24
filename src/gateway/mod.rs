@@ -152,6 +152,23 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/catalog/add", post(api_catalog::api_catalog_add))
         .route("/catalog/import", post(api_catalog::api_catalog_import))
         .route(
+            "/catalog/download-preview",
+            post(api_catalog::api_catalog_download_preview),
+        )
+        .route("/catalog/download", post(api_catalog::api_catalog_download))
+        .route(
+            "/catalog/download/{job_id}/pause",
+            post(api_catalog::api_catalog_download_pause),
+        )
+        .route(
+            "/catalog/download/{job_id}/resume",
+            post(api_catalog::api_catalog_download_resume),
+        )
+        .route(
+            "/catalog/download/{job_id}/retry",
+            post(api_catalog::api_catalog_download_retry),
+        )
+        .route(
             "/catalog/delete-plan",
             post(api_catalog::api_catalog_delete_plan),
         )
