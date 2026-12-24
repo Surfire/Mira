@@ -14,6 +14,7 @@ pub const MAC_LOCAL_ID: &str = "mac_local";
 pub const KIND_LOCAL_MAC: &str = "local_mac";
 pub const KIND_REMOTE_SSH: &str = "remote_ssh";
 pub const KIND_COLAB_GATE: &str = "colab_gate";
+pub const KIND_OPENAI_PROVIDER: &str = "openai_provider";
 pub const DEFAULT_COLAB_FALLBACK_TIMEOUT_SECS: u64 = 60;
 pub const DEFAULT_COLAB_IDLE_TIMEOUT_MIN: u32 = 10;
 
@@ -445,8 +446,8 @@ fn merge_opt_string(req_val: Option<String>, existing_val: Option<&String>) -> O
     }
 }
 
-/// Normalize legacy and canonical node kinds into the 3 first-class kinds:
-/// `local_mac`, `remote_ssh`, or `colab_gate`.
+/// Normalize legacy and canonical node kinds into the 4 first-class kinds:
+/// `local_mac`, `remote_ssh`, `colab_gate`, or `openai_provider`.
 pub fn canonical_node_kind(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "local_mac" | "local-mac" | "mac_local" | "mac-local" | "apple_silicon" => {
@@ -455,6 +456,8 @@ pub fn canonical_node_kind(raw: &str) -> Option<&'static str> {
         "remote_ssh" | "remote-ssh" | "ssh-ephemeral-cuda" | "ssh_ephemeral_cuda" | "ssh-cuda"
         | "wsl_cuda" | "wsl-cuda" => Some(KIND_REMOTE_SSH),
         "colab_gate" | "colab-gate" | "colab" => Some(KIND_COLAB_GATE),
+        "openai_provider" | "openai-provider" | "openai" | "openai_compatible"
+        | "openai-compatible" | "provider" | "external" => Some(KIND_OPENAI_PROVIDER),
         _ => None,
     }
 }
@@ -505,6 +508,7 @@ pub fn slugify_node_id(label: &str, canonical_kind: &str) -> String {
     let prefix = match canonical_kind {
         KIND_REMOTE_SSH => "ssh",
         KIND_COLAB_GATE => "colab",
+        KIND_OPENAI_PROVIDER => "provider",
         _ => "node",
     };
     format!("{prefix}_{}", &Uuid::new_v4().to_string()[..6])
@@ -680,6 +684,35 @@ pub fn has_enabled_colab_gate(cfg: &MiraConfig) -> bool {
     active_colab_gate_node(cfg).is_some()
 }
 
+pub fn enabled_openai_provider_nodes(cfg: &MiraConfig) -> Vec<(String, NodeConfig)> {
+    cfg.nodes
+        .iter()
+        .filter(|(_, n)| n.enabled && canonical_node_kind(&n.kind) == Some(KIND_OPENAI_PROVIDER))
+        .map(|(id, n)| (id.clone(), n.clone()))
+        .collect()
+}
+
+pub fn openai_provider_node_by_id(cfg: &MiraConfig, node_id: &str) -> Option<(String, NodeConfig)> {
+    let trimmed = node_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(n) = cfg.nodes.get(trimmed)
+        && n.enabled
+        && canonical_node_kind(&n.kind) == Some(KIND_OPENAI_PROVIDER)
+    {
+        return Some((trimmed.to_string(), n.clone()));
+    }
+    cfg.nodes
+        .iter()
+        .find(|(id, n)| {
+            id.eq_ignore_ascii_case(trimmed)
+                && n.enabled
+                && canonical_node_kind(&n.kind) == Some(KIND_OPENAI_PROVIDER)
+        })
+        .map(|(id, n)| (id.clone(), n.clone()))
+}
+
 fn default_label_for(id: &str, kind: &str) -> String {
     match kind {
         KIND_LOCAL_MAC => "Apple Silicon (Local Mac)".to_string(),
@@ -687,6 +720,7 @@ fn default_label_for(id: &str, kind: &str) -> String {
         KIND_REMOTE_SSH => format!("Remote SSH ({id})"),
         KIND_COLAB_GATE if id == "colab" => "Elastic Colab Gate".to_string(),
         KIND_COLAB_GATE => format!("Colab Gate ({id})"),
+        KIND_OPENAI_PROVIDER => format!("OpenAI Provider ({id})"),
         _ => id.to_string(),
     }
 }
@@ -719,6 +753,7 @@ fn capabilities_for(kind: &str, cfg: &MiraConfig) -> Vec<String> {
             "colab_vlm".to_string(),
             "sulphur3".to_string(),
         ],
+        KIND_OPENAI_PROVIDER => vec!["openai_compatible".to_string(), "chat".to_string()],
         _ => Vec::new(),
     }
 }
@@ -730,7 +765,7 @@ pub fn normalize_upsert(
 ) -> Result<(String, NodeConfig)> {
     let canonical_kind = canonical_node_kind(&req.kind).ok_or_else(|| {
         anyhow!(
-            "unsupported node kind '{}'; expected local_mac, remote_ssh, or colab_gate",
+            "unsupported node kind '{}'; expected local_mac, remote_ssh, colab_gate, or openai_provider",
             req.kind
         )
     })?;
@@ -763,6 +798,11 @@ pub fn normalize_upsert(
         KIND_COLAB_GATE => {
             let raw = merge_opt_string(req.base_url, existing.and_then(|e| e.base_url.as_ref()))
                 .unwrap_or_else(|| "http://127.0.0.1:18788".to_string());
+            Some(validate_base_url(&raw)?)
+        }
+        KIND_OPENAI_PROVIDER => {
+            let raw = merge_opt_string(req.base_url, existing.and_then(|e| e.base_url.as_ref()))
+                .ok_or_else(|| anyhow!("openai_provider node requires base_url"))?;
             Some(validate_base_url(&raw)?)
         }
         _ => match merge_opt_string(req.base_url, existing.and_then(|e| e.base_url.as_ref())) {
@@ -1110,7 +1150,9 @@ pub async fn probe_node(
     http: &reqwest::Client,
 ) -> Result<(NodeProbeResult, Option<WslGpuTelemetry>)> {
     let kind = canonical_node_kind(kind_raw).ok_or_else(|| {
-        anyhow!("unsupported node kind '{kind_raw}'; expected local_mac, remote_ssh, or colab_gate")
+        anyhow!(
+            "unsupported node kind '{kind_raw}'; expected local_mac, remote_ssh, colab_gate, or openai_provider"
+        )
     })?;
     let started = Instant::now();
 
@@ -1402,6 +1444,80 @@ pub async fn probe_node(
                 },
                 None,
             ))
+        }
+        KIND_OPENAI_PROVIDER => {
+            let raw_url = node
+                .base_url
+                .as_deref()
+                .ok_or_else(|| anyhow!("base_url is required for openai_provider probe"))?;
+            let base = validate_base_url(raw_url)?;
+            let models_url = if base.ends_with("/v1") {
+                format!("{base}/models")
+            } else {
+                format!("{base}/v1/models")
+            };
+            let resp = http
+                .get(&models_url)
+                .timeout(Duration::from_secs(4))
+                .send()
+                .await;
+            let latency_ms = started.elapsed().as_millis() as u64;
+            match resp {
+                Ok(r) if r.status().is_success() => {
+                    let body = r.json::<serde_json::Value>().await.unwrap_or_default();
+                    let count = body
+                        .get("data")
+                        .and_then(|v| v.as_array())
+                        .map_or(0, Vec::len);
+                    let summary = if count > 0 {
+                        format!("OpenAI-compatible endpoint reachable · {count} models")
+                    } else {
+                        "OpenAI-compatible endpoint reachable".to_string()
+                    };
+                    Ok((
+                        NodeProbeResult {
+                            ok: true,
+                            reachable: true,
+                            summary,
+                            latency_ms,
+                            details: serde_json::json!({
+                                "kind": KIND_OPENAI_PROVIDER,
+                                "base_url": base,
+                                "models_url": models_url,
+                                "models_count": count,
+                            }),
+                        },
+                        None,
+                    ))
+                }
+                Ok(r) => Ok((
+                    NodeProbeResult {
+                        ok: true,
+                        reachable: false,
+                        summary: format!("OpenAI provider returned HTTP {}", r.status()),
+                        latency_ms,
+                        details: serde_json::json!({
+                            "kind": KIND_OPENAI_PROVIDER,
+                            "base_url": base,
+                            "http_status": r.status().as_u16(),
+                        }),
+                    },
+                    None,
+                )),
+                Err(err) => Ok((
+                    NodeProbeResult {
+                        ok: true,
+                        reachable: false,
+                        summary: format!("OpenAI provider unreachable at {base}: {err}"),
+                        latency_ms,
+                        details: serde_json::json!({
+                            "kind": KIND_OPENAI_PROVIDER,
+                            "base_url": base,
+                        }),
+                    },
+                    None,
+                )),
+            }
         }
         _ => Err(anyhow!("unsupported node kind '{kind}'")),
     }
@@ -1703,5 +1819,43 @@ mod tests {
             normalize_upsert(Some("colab"), clear_colab, Some(&colab_existing)).unwrap();
         assert_eq!(cleared_colab.accelerator_order, None);
         assert_eq!(cleared_colab.fallback_node, None);
+    }
+
+    #[test]
+    fn openai_provider_node_validates_base_url_and_capabilities() {
+        assert_eq!(
+            canonical_node_kind("openai_provider"),
+            Some(KIND_OPENAI_PROVIDER)
+        );
+        assert_eq!(canonical_node_kind("provider"), Some(KIND_OPENAI_PROVIDER));
+        assert_eq!(canonical_node_kind("external"), Some(KIND_OPENAI_PROVIDER));
+
+        let missing_url: NodeUpsertRequest = serde_json::from_value(serde_json::json!({
+            "id": "openrouter",
+            "kind": "openai_provider",
+            "label": "OpenRouter"
+        }))
+        .unwrap();
+        assert!(normalize_upsert(None, missing_url, None).is_err());
+
+        let ssrf_url: NodeUpsertRequest = serde_json::from_value(serde_json::json!({
+            "id": "bad_provider",
+            "kind": "openai_provider",
+            "base_url": "http://169.254.169.254/latest"
+        }))
+        .unwrap();
+        assert!(normalize_upsert(None, ssrf_url, None).is_err());
+
+        let ok_req: NodeUpsertRequest = serde_json::from_value(serde_json::json!({
+            "id": "openai_lab",
+            "kind": "provider",
+            "label": "External OpenAI",
+            "base_url": "https://api.example.com/v1/"
+        }))
+        .unwrap();
+        let (id, node) = normalize_upsert(None, ok_req, None).unwrap();
+        assert_eq!(id, "openai_lab");
+        assert_eq!(node.kind, KIND_OPENAI_PROVIDER);
+        assert_eq!(node.base_url.as_deref(), Some("https://api.example.com/v1"));
     }
 }
