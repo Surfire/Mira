@@ -9,6 +9,30 @@ private extension NSToolbarItem.Identifier {
     static let miraSettings = NSToolbarItem.Identifier("io.mira.studio.toolbar.settings")
 }
 
+private final class SettingsHostingController: NSHostingController<SettingsView> {
+    private var resizingWindow = false
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        fitWindowToContent()
+    }
+
+    func fitWindowToContent() {
+        guard !resizingWindow, let window = view.window else { return }
+        resizingWindow = true
+        defer { resizingWindow = false }
+
+        let size = view.fittingSize
+        guard size.width > 0, size.height > 0 else { return }
+        let frame = window.frame
+        var fitted = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
+        fitted.origin = NSPoint(x: frame.minX, y: frame.maxY - fitted.height)
+        if abs(frame.width - fitted.width) >= 1 || abs(frame.height - fitted.height) >= 1 {
+            window.setFrame(fitted, display: window.isVisible)
+        }
+    }
+}
+
 /// Subclass of `WKWebView` that delegates drops to Web Studio's native DOM handlers once loaded,
 /// falling back to `FileDropRouter` -> `window.__miraReceiveDrop` when the live page is not ready.
 @MainActor
@@ -388,25 +412,27 @@ public final class AppWindowManager: NSObject {
             return
         }
 
-        let hosting = NSHostingController(rootView: SettingsView(store: store))
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 396),
-            styleMask: [.titled, .closable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
+        let window = Self.makeSettingsWindow(store: store)
+        window.delegate = self
+        window.center()
+        settingsWindow = window
+        promoteToRegularAndActivate(window)
+    }
+
+    static func makeSettingsWindow(store: MiraStore) -> NSWindow {
+        let hosting = SettingsHostingController(rootView: SettingsView(store: store))
+        hosting.sizingOptions = .intrinsicContentSize
+        let window = NSWindow(contentViewController: hosting)
+        window.styleMask = [.titled, .closable]
         window.title = store.strings.text(.settingsTitle)
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
         window.isReleasedWhenClosed = false
         window.backgroundColor = MiraPalette.dynamicWindowNSColor()
-        window.contentViewController = hosting
-        window.delegate = self
-        window.center()
-
-        settingsWindow = window
-        promoteToRegularAndActivate(window)
+        hosting.view.layoutSubtreeIfNeeded()
+        hosting.fitWindowToContent()
+        return window
     }
 
     // MARK: - Testable Navigation & Teardown Hooks

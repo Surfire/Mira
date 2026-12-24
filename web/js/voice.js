@@ -1,6 +1,7 @@
-import { state, $, escapeHtml, escapeAttr, hooks } from "./state.js";
+import { state, $, escapeHtml, escapeAttr, hooks, getLoadState, beginLoad } from "./state.js";
 import { t, onLocaleChange } from "./i18n.js";
 import { apiJson, safeUrl } from "./api.js";
+import { renderLoadNotice, submissionError } from "./errors.js";
 import { showToast, confirmDialog } from "./modal.js";
 
 const EXPRESSIVENESS_PRESETS = {
@@ -554,10 +555,27 @@ function syncInstructChipHighlight() {
   });
 }
 
+function renderVoiceErrorState() {
+  const load = getLoadState("voices");
+  renderLoadNotice($("voice-error"), load.error, {
+    resource: "voices",
+    title: t("error.voices_title", "无法加载音色列表"),
+    cached: load.hasValue,
+  });
+  if (load.error && !load.hasValue && $("tts-voice")) {
+    $("tts-voice").innerHTML = `<option value="" disabled selected>${escapeHtml(
+      t("error.voices_unavailable_option", "音色加载失败")
+    )}</option>`;
+  }
+}
+
 export async function refreshVoices({ selectVoiceId = null, selectProfile = null } = {}) {
+  const finish = beginLoad("voices");
   try {
     const data = await apiJson("/api/voices");
-    state.voices = Array.isArray(data.voices) ? data.voices : [];
+    if (!Array.isArray(data?.voices)) throw new Error("Invalid voice list");
+    if (!finish()) return;
+    state.voices = data.voices;
     if (Array.isArray(data.prompt_cards) && data.prompt_cards.length > 0) {
       voicePromptCards = data.prompt_cards;
     }
@@ -582,12 +600,22 @@ export async function refreshVoices({ selectVoiceId = null, selectProfile = null
     }
     if (selectProfile) selectedProfileId = selectProfile;
 
+    renderVoiceErrorState();
     renderTtsVoiceOptions(selectVoiceId);
     syncTtsVoiceControls({ applyParams: Boolean(selectVoiceId), syncLanguage: Boolean(selectVoiceId) });
     renderProfilesView();
   } catch (e) {
+    if (!finish(e)) return;
     console.error("voices load failed", e);
+    renderVoiceErrorState();
+    renderProfilesView();
   }
+}
+
+function showVoiceError(status, err, upload = false) {
+  const message = upload && err.status === 413 ? t("error.audio_limit") : submissionError(err);
+  status.textContent = message;
+  showToast({ message, type: "error" });
 }
 
 async function runTts() {
@@ -644,8 +672,7 @@ async function runTts() {
     $("tts-status").textContent = "";
     hooks.markOverviewDirty();
   } catch (err) {
-    $("tts-status").textContent = err.message;
-    showToast({ message: err.message, type: "error" });
+    showVoiceError($("tts-status"), err);
   } finally {
     $("btn-tts-run").disabled = false;
   }
@@ -692,8 +719,7 @@ async function runAsr() {
     $("asr-status").textContent = `${res.duration_sec}s · RTF ${res.rtf}`;
     hooks.markOverviewDirty();
   } catch (err) {
-    $("asr-status").textContent = err.message;
-    showToast({ message: err.message, type: "error" });
+    showVoiceError($("asr-status"), err, true);
   } finally {
     $("btn-asr-run").disabled = false;
   }
@@ -755,6 +781,10 @@ function renderRoster() {
   const active = getSelectedProfile();
 
   if (!cloned.length) {
+    if (getLoadState("voices").error && !getLoadState("voices").hasValue) {
+      listEl.innerHTML = "";
+      return;
+    }
     listEl.innerHTML =
       `<div class="voice-roster-empty">` +
       `<div class="empty-title" style="font-size:15px">${escapeHtml(t("voice.empty_roster_title", "创建你的第一个声音角色"))}</div>` +
@@ -1757,6 +1787,7 @@ function renderQualityReport(res) {
 
 async function handleSaveStyle(e) {
   e.preventDefault();
+  if ($("btn-voice-save-style").disabled) return;
   const profile = getSelectedProfile();
   if (!profile) return;
 
@@ -1832,8 +1863,7 @@ async function handleSaveStyle(e) {
 
     await refreshVoices({ selectProfile: profile.id });
   } catch (err) {
-    if (statusEl) statusEl.textContent = err.message;
-    showToast({ message: err.message, type: "error" });
+    showVoiceError(statusEl, err, true);
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -1841,6 +1871,7 @@ async function handleSaveStyle(e) {
 
 function renderVoiceLocaleRefresh() {
   renderTtsVoiceOptions();
+  renderVoiceErrorState();
   syncTtsVoiceControls({ applyParams: false, syncLanguage: false });
   renderProfilesView();
   updateRecMeterUi(recDurationSec, isRecording);

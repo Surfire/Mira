@@ -18,6 +18,7 @@ Pure Python 3 stdlib `unittest` (zero network/GPU/model-weight requirements):
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import Future
 import http.client
 import importlib.util
 import io
@@ -282,7 +283,85 @@ class AsrWorkerPhaseBAndCancelTests(unittest.TestCase):
                     streaming_model_dir=str(sv_dir),
                     sherpa_module=fake_sherpa,
                 )
+                queued = {sid: threading.Event() for sid in ("sess-a", "sess-b", "sess-c", "sess-drop")}
+                queued_futures: dict[str, Future[tuple[str, float]]] = {}
+                dropped = threading.Event()
+                triggered_at: dict[str, float] = {}
+                completed_at: dict[str, float] = {}
+                cancel_session = rt.cancel_session
+                record_and_check_stale = rt._record_and_check_stale
+                await_future = rt._await_future_with_cancel
+
+                # Include lock contention and the queued handler's wakeup, but not
+                # client thread scheduling or HTTP transit on either connection.
+                def observe_cancel(session_id: str, gen: int | None) -> int:
+                    triggered_at[session_id] = time.monotonic()
+                    return cancel_session(session_id, gen)
+
+                def observe_supersession(
+                    session_id: str | None, gen: int | None, req_seq: int | None, partial: bool
+                ) -> bool:
+                    if session_id is not None and session_id in queued_futures:
+                        triggered_at[session_id] = time.monotonic()
+                    return record_and_check_stale(session_id, gen, req_seq, partial)
+
+                def observe_queued(
+                    future: Future[tuple[str, float]],
+                    ctx: asr_worker._RequestCancelCtx,
+                ) -> tuple[str, float]:
+                    # The runtime has submitted the decode and the blocker still owns the executor.
+                    sid = ctx.session_id
+                    if sid in queued and ctx.req_seq == 1:
+                        queued_futures[sid] = future
+
+                        def on_done(_: Future[tuple[str, float]]) -> None:
+                            completed_at[sid] = time.monotonic()
+                            if sid == "sess-drop":
+                                dropped.set()
+
+                        future.add_done_callback(on_done)
+                        queued[sid].set()
+                    return await_future(future, ctx)
+
+                rt.cancel_session = observe_cancel
+                rt._record_and_check_stale = observe_supersession
+                rt._await_future_with_cancel = observe_queued
                 harness = _LiveServerHarness(rt)
+                responses: dict[str, tuple[int, dict[str, object]]] = {}
+
+                def start_queued(sid: str, gen: int) -> threading.Thread:
+                    def request() -> None:
+                        responses[sid] = harness.request(
+                            "POST",
+                            f"/transcribe_pcm?session_id={sid}&gen={gen}&req_seq=1&partial=true",
+                            body=pcm,
+                            timeout=5.0,
+                        )
+
+                    thread = threading.Thread(target=request, daemon=True)
+                    thread.start()
+                    self.assertTrue(queued[sid].wait(timeout=1.0), f"{sid} did not enter the queue")
+                    return thread
+
+                def assert_evicted(sid: str, thread: threading.Thread, trigger: str) -> None:
+                    thread.join(timeout=1.0)
+                    self.assertFalse(thread.is_alive())
+                    self.assertTrue(queued_futures[sid].cancelled())
+                    evict_ms = (completed_at[sid] - triggered_at[sid]) * 1000.0
+                    self.assertGreaterEqual(evict_ms, 0.0, f"{sid} cancelled before {trigger}")
+                    self.assertLess(evict_ms, 10.0, f"{trigger} eviction took {evict_ms:.2f}ms >= 10ms")
+                    status, data = responses[sid]
+                    self.assertEqual(status, 200)
+                    self.assertEqual(
+                        data,
+                        {
+                            "ok": False,
+                            "cancelled": True,
+                            "reason": "stale_or_cancelled",
+                            "backend": "sherpa-onnx",
+                        },
+                    )
+
                 try:
                     # Start Task 1 occupying _cpu_executor
                     t1_res: dict[str, object] = {}
@@ -301,30 +380,7 @@ class AsrWorkerPhaseBAndCancelTests(unittest.TestCase):
                     t1.start()
                     self.assertTrue(blocker_entered.wait(timeout=2.0))
 
-                    # Case A: Queued task cancelled via POST /cancel in < 10ms while Task 1 is still blocked!
-                    queued_cancel: dict[str, object] = {}
-                    q_started = threading.Event()
-
-                    def _run_queued_a() -> None:
-                        conn = http.client.HTTPConnection("127.0.0.1", harness.port, timeout=5.0)
-                        conn.request(
-                            "POST",
-                            "/transcribe_pcm?session_id=sess-a&gen=1&req_seq=1&partial=true",
-                            body=pcm,
-                        )
-                        q_started.set()
-                        resp = conn.getresponse()
-                        queued_cancel["done_at"] = time.monotonic()
-                        queued_cancel["status"] = resp.status
-                        queued_cancel["json"] = json.loads(resp.read().decode("utf-8"))
-                        conn.close()
-
-                    ta = threading.Thread(target=_run_queued_a, daemon=True)
-                    ta.start()
-                    self.assertTrue(q_started.wait(timeout=1.0))
-                    time.sleep(0.015)  # Ensure request is parked on executor queue
-
-                    t_cancel = time.monotonic()
+                    ta = start_queued("sess-a", gen=1)
                     st_c, js_c = harness.request(
                         "POST",
                         "/cancel",
@@ -333,48 +389,10 @@ class AsrWorkerPhaseBAndCancelTests(unittest.TestCase):
                     )
                     self.assertEqual(st_c, 200)
                     self.assertEqual(js_c["min_valid_gen"], 2)
-                    ta.join(timeout=1.0)
-                    self.assertFalse(ta.is_alive())
-                    evict_ms_a = (float(queued_cancel["done_at"]) - t_cancel) * 1000.0  # type: ignore[arg-type]
-                    self.assertLess(
-                        evict_ms_a,
-                        10.0,
-                        f"POST /cancel queued task eviction took {evict_ms_a:.2f}ms >= 10ms",
-                    )
-                    self.assertEqual(
-                        queued_cancel["json"],
-                        {
-                            "ok": False,
-                            "cancelled": True,
-                            "reason": "stale_or_cancelled",
-                            "backend": "sherpa-onnx",
-                        },
-                    )
+                    assert_evicted("sess-a", ta, "POST /cancel")
 
-                    # Case B: Queued task superseded by newer `gen` in < 10ms!
-                    queued_gen: dict[str, object] = {}
-                    qb_started = threading.Event()
-
-                    def _run_queued_b() -> None:
-                        conn = http.client.HTTPConnection("127.0.0.1", harness.port, timeout=5.0)
-                        conn.request(
-                            "POST",
-                            "/transcribe_pcm?session_id=sess-b&gen=0&req_seq=1&partial=true",
-                            body=pcm,
-                        )
-                        qb_started.set()
-                        resp = conn.getresponse()
-                        queued_gen["done_at"] = time.monotonic()
-                        queued_gen["json"] = json.loads(resp.read().decode("utf-8"))
-                        conn.close()
-
-                    tb = threading.Thread(target=_run_queued_b, daemon=True)
-                    tb.start()
-                    self.assertTrue(qb_started.wait(timeout=1.0))
-                    time.sleep(0.015)
-
+                    tb = start_queued("sess-b", gen=0)
                     newer_gen_res: dict[str, object] = {}
-                    t_newer_gen = time.monotonic()
                     tb_new = threading.Thread(
                         target=lambda: newer_gen_res.update(
                             {
@@ -388,40 +406,10 @@ class AsrWorkerPhaseBAndCancelTests(unittest.TestCase):
                         daemon=True,
                     )
                     tb_new.start()
-                    tb.join(timeout=1.0)
-                    self.assertFalse(tb.is_alive())
-                    evict_ms_b = (float(queued_gen["done_at"]) - t_newer_gen) * 1000.0  # type: ignore[arg-type]
-                    self.assertLess(
-                        evict_ms_b,
-                        10.0,
-                        f"newer gen eviction took {evict_ms_b:.2f}ms >= 10ms",
-                    )
-                    self.assertTrue(queued_gen["json"]["cancelled"])  # type: ignore[index]
+                    assert_evicted("sess-b", tb, "newer gen")
 
-                    # Case C: Queued partial superseded by newer `req_seq` in < 10ms!
-                    queued_seq: dict[str, object] = {}
-                    qc_started = threading.Event()
-
-                    def _run_queued_c() -> None:
-                        conn = http.client.HTTPConnection("127.0.0.1", harness.port, timeout=5.0)
-                        conn.request(
-                            "POST",
-                            "/transcribe_pcm?session_id=sess-c&gen=0&req_seq=1&partial=true",
-                            body=pcm,
-                        )
-                        qc_started.set()
-                        resp = conn.getresponse()
-                        queued_seq["done_at"] = time.monotonic()
-                        queued_seq["json"] = json.loads(resp.read().decode("utf-8"))
-                        conn.close()
-
-                    tc = threading.Thread(target=_run_queued_c, daemon=True)
-                    tc.start()
-                    self.assertTrue(qc_started.wait(timeout=1.0))
-                    time.sleep(0.015)
-
+                    tc = start_queued("sess-c", gen=0)
                     newer_seq_res: dict[str, object] = {}
-                    t_newer_seq = time.monotonic()
                     tc_new = threading.Thread(
                         target=lambda: newer_seq_res.update(
                             {
@@ -435,27 +423,19 @@ class AsrWorkerPhaseBAndCancelTests(unittest.TestCase):
                         daemon=True,
                     )
                     tc_new.start()
-                    tc.join(timeout=1.0)
-                    self.assertFalse(tc.is_alive())
-                    evict_ms_c = (float(queued_seq["done_at"]) - t_newer_seq) * 1000.0  # type: ignore[arg-type]
-                    self.assertLess(
-                        evict_ms_c,
-                        10.0,
-                        f"newer req_seq eviction took {evict_ms_c:.2f}ms >= 10ms",
-                    )
-                    self.assertTrue(queued_seq["json"]["cancelled"])  # type: ignore[index]
+                    assert_evicted("sess-c", tc, "newer req_seq")
 
-                    # Case D: Client TCP socket drops while queued -> skipped without running decode!
-                    raw_sock = socket.create_connection(("127.0.0.1", harness.port), timeout=3.0)
+                    # A client disconnect also cancels the queued task without decoding.
                     raw_req = (
                         f"POST /transcribe_pcm?session_id=sess-drop&gen=0&req_seq=1&partial=true HTTP/1.1\r\n"
                         f"Host: 127.0.0.1:{harness.port}\r\n"
                         f"Content-Length: {len(pcm)}\r\n\r\n"
                     ).encode("ascii") + pcm
-                    raw_sock.sendall(raw_req)
-                    time.sleep(0.015)
-                    raw_sock.close()
-                    time.sleep(0.02)
+                    with socket.create_connection(("127.0.0.1", harness.port), timeout=3.0) as raw_sock:
+                        raw_sock.sendall(raw_req)
+                        self.assertTrue(queued["sess-drop"].wait(timeout=1.0), "disconnect request never queued")
+                    self.assertTrue(dropped.wait(timeout=1.0), "disconnect did not remove the queued future")
+                    self.assertTrue(queued_futures["sess-drop"].cancelled())
 
                     # Release blocker: ONLY blocker (#1), sess-b gen=1 (#2), and sess-c req_seq=2 (#3) may decode!
                     release_blocker.set()

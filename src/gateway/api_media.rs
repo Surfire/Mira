@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::{Multipart, Path, Query, State};
+use axum::extract::{Extension, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -12,6 +12,7 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::colab::ColabViewFetchError;
@@ -46,6 +47,14 @@ use super::error::MiraError;
 pub(crate) struct JobsQuery {
     limit: Option<usize>,
     modality: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct GalleryQuery {
+    limit: Option<usize>,
+    modality: Option<String>,
+    #[serde(default)]
+    compact: bool,
 }
 
 #[derive(Deserialize)]
@@ -135,6 +144,7 @@ pub(crate) async fn resolve_route_with_health(
     modality: RouteModality,
     req_node: Option<&str>,
     req_model: Option<&str>,
+    eval: Option<&crate::eval::EvalParams>,
 ) -> anyhow::Result<RouteDecision> {
     let cfg = state.cfg_snapshot();
     let mut reachability: HashMap<String, bool> = HashMap::new();
@@ -153,6 +163,24 @@ pub(crate) async fn resolve_route_with_health(
     for _ in 0..=max_probes {
         let decision =
             CapabilityRouter::resolve(&cfg, modality, req_node, req_model, &reachability)?;
+        // An evaluation measures one node. A fallback would misattribute results and
+        // could spend cloud credits without consent. Never probe or dispatch a substitute.
+        if let Some(params) = eval {
+            let actual = decision.target.node_id();
+            if decision.used_fallback
+                || !req_node.is_some_and(|node| node.eq_ignore_ascii_case(actual))
+            {
+                anyhow::bail!(
+                    "evaluation requires node '{}'; fallback to '{actual}' is disabled",
+                    req_node.unwrap_or_default()
+                );
+            }
+            if matches!(decision.target, RouteTarget::Colab(_)) && !params.allow_cloud_wake {
+                anyhow::bail!("Colab evaluation requires allow_cloud_wake: true");
+            }
+            return Ok(decision);
+        }
+
         if let RouteTarget::RemoteSsh(ref node_id) = decision.target
             && !reachability.contains_key(node_id)
             && node_affects_media_failover(&cfg, modality, req_node, req_model, node_id)
@@ -533,6 +561,7 @@ pub(crate) async fn resolve_ref_artifacts_into_images(
 async fn dispatch_image_job_with_warnings(
     state: &AppState,
     mut req: ImageGenRequest,
+    eval: Option<&crate::eval::EvalParams>,
 ) -> Result<(String, Vec<String>), (StatusCode, String)> {
     if req.prompt.trim().is_empty() {
         return Err((
@@ -552,6 +581,7 @@ async fn dispatch_image_job_with_warnings(
         RouteModality::Image,
         req.node.as_deref(),
         req.model.as_deref(),
+        eval,
     )
     .await
     .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
@@ -591,14 +621,16 @@ async fn dispatch_image_job_with_warnings(
 pub(crate) async fn dispatch_image_job(
     state: &AppState,
     req: ImageGenRequest,
+    eval: Option<&crate::eval::EvalParams>,
 ) -> Result<String, (StatusCode, String)> {
-    let (job_id, _) = dispatch_image_job_with_warnings(state, req).await?;
+    let (job_id, _) = dispatch_image_job_with_warnings(state, req, eval).await?;
     Ok(job_id)
 }
 
 pub(crate) async fn dispatch_video_job(
     state: &AppState,
     mut req: VideoGenRequest,
+    eval: Option<&crate::eval::EvalParams>,
 ) -> Result<String, (StatusCode, String)> {
     resolve_ref_artifacts_into_images(
         &state.outputs_dir,
@@ -612,6 +644,7 @@ pub(crate) async fn dispatch_video_job(
         RouteModality::Video,
         req.node.as_deref(),
         req.model.as_deref(),
+        eval,
     )
     .await
     .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?;
@@ -652,6 +685,7 @@ pub(crate) async fn dispatch_workflow_job(
         RouteModality::Workflow,
         req.node.as_deref(),
         req.model.as_deref(),
+        None,
     )
     .await?;
     match decision.target {
@@ -845,7 +879,7 @@ pub(crate) async fn v1_images_generations(
     }
     let sync_wait = q.wait.unwrap_or(false) || req.sync.unwrap_or(false);
 
-    let job_id = match dispatch_image_job(&state, req).await {
+    let job_id = match dispatch_image_job(&state, req, None).await {
         Ok(id) => id,
         Err((status, msg)) => return json_error(&headers, status, msg),
     };
@@ -920,7 +954,7 @@ pub(crate) async fn v1_videos_generations(
     headers: HeaderMap,
     Json(req): Json<VideoGenRequest>,
 ) -> Response {
-    match dispatch_video_job(&state, req).await {
+    match dispatch_video_job(&state, req, None).await {
         Ok(job_id) => json_with_cors(
             &headers,
             StatusCode::ACCEPTED,
@@ -979,7 +1013,11 @@ pub(crate) async fn api_list_voices(
     headers: HeaderMap,
 ) -> Response {
     let cfg_snap = state.cfg_snapshot();
-    let voices = state.voice.list_voices();
+    let Ok(voices) = state.voice.list_voices().await else {
+        return MiraError::service_unavailable("Could not read the voice directory")
+            .with_code("voice_directory_unavailable")
+            .into_response_with_cors(&headers);
+    };
     json_with_cors(
         &headers,
         StatusCode::OK,
@@ -1070,7 +1108,12 @@ pub(crate) async fn api_upsert_voice_style(
     let mut filename = "clip.wav".to_string();
     let mut opts = StyleUploadOptions::default();
 
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => return json_error(&headers, err.status(), err.body_text()),
+        };
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "file" => {
@@ -1081,9 +1124,7 @@ pub(crate) async fn api_upsert_voice_style(
                 }
                 match field.bytes().await {
                     Ok(b) => audio_bytes = Some(b.to_vec()),
-                    Err(err) => {
-                        return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
-                    }
+                    Err(err) => return json_error(&headers, err.status(), err.body_text()),
                 }
             }
             "style_id" => {
@@ -1358,7 +1399,12 @@ async fn handle_transcription_multipart(
     let mut language = "Chinese".to_string();
     let mut response_format = "json".to_string();
 
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => return json_error(&headers, err.status(), err.body_text()),
+        };
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "file" => {
@@ -1367,9 +1413,7 @@ async fn handle_transcription_multipart(
                 }
                 match field.bytes().await {
                     Ok(b) => audio_bytes = Some(b.to_vec()),
-                    Err(err) => {
-                        return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
-                    }
+                    Err(err) => return json_error(&headers, err.status(), err.body_text()),
                 }
             }
             "language" => {
@@ -1654,6 +1698,11 @@ pub(crate) async fn api_cancel_job(
                 }),
             )
         }
+        crate::jobs::CancelOutcome::Finalizing => json_error(
+            &headers,
+            StatusCode::CONFLICT,
+            "The download is finalizing and can no longer be cancelled.",
+        ),
         crate::jobs::CancelOutcome::AlreadyTerminal(status) => json_with_cors(
             &headers,
             StatusCode::OK,
@@ -2010,6 +2059,11 @@ pub(crate) async fn api_fetch_job(
             "ok": true,
             "id": id,
             "job_id": id,
+            "modality": rec.modality,
+            "node": rec.node,
+            "model": rec.model,
+            "created_at": rec.created_at,
+            "finished_at": rec.finished_at,
             "status": "succeeded",
             "delivery_state": "local",
             "artifact_path": primary_url,
@@ -2107,17 +2161,22 @@ pub(crate) async fn api_delete_job(
 
 pub(crate) async fn api_gallery(
     State(state): State<Arc<AppState>>,
-    Query(q): Query<JobsQuery>,
+    Query(q): Query<GalleryQuery>,
     headers: HeaderMap,
 ) -> Response {
     let limit = q.limit.unwrap_or(24).clamp(1, 100);
-    let jobs = state
+    let Ok(jobs) = state
         .ledger
         .list_jobs_filtered_async(limit, q.modality, Some("succeeded".to_string()))
         .await
-        .unwrap_or_default();
+    else {
+        return MiraError::service_unavailable("Could not load the gallery from task history")
+            .with_code("ledger_unavailable")
+            .into_response_with_cors(&headers);
+    };
 
     let outputs_dir = state.outputs_dir.clone();
+    let compact = q.compact;
     let items = tokio::task::spawn_blocking(move || {
         let mut items = Vec::new();
         for job in jobs {
@@ -2173,12 +2232,22 @@ pub(crate) async fn api_gallery(
                 "gen_sec": meta.get("gen_sec"),
                 "load_sec": meta.get("load_sec"),
                 "warm_hit": meta.get("warm_hit"),
-                "metadata": meta,
             });
-            if let Some(tu) = thumb_url
-                && let Some(map) = item.as_object_mut()
-            {
-                map.insert("thumb_url".to_string(), serde_json::Value::String(tu));
+            let metadata = if compact {
+                // These fields are consumed by the Studio details and remix controls.
+                serde_json::Value::Object(
+                    ["quant", "lyrics", "instrumental"]
+                        .into_iter()
+                        .filter_map(|key| meta.get(key).map(|value| (key.to_owned(), value.clone())))
+                        .collect(),
+                )
+            } else {
+                meta
+            };
+            let fields = item.as_object_mut().expect("gallery item object");
+            fields.insert("metadata".to_string(), metadata);
+            if let Some(tu) = thumb_url {
+                fields.insert("thumb_url".to_string(), serde_json::Value::String(tu));
             }
             items.push(item);
         }
@@ -2247,6 +2316,7 @@ enum JobSseState {
 
 pub(crate) async fn api_job_events(
     State(state): State<Arc<AppState>>,
+    Extension(stop): Extension<CancellationToken>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
@@ -2273,10 +2343,7 @@ pub(crate) async fn api_job_events(
                 ts: Utc::now().to_rfc3339(),
                 kind: "status".to_string(),
                 message: job.step_info.clone().unwrap_or_else(|| job.status.clone()),
-                data: Some(serde_json::json!({
-                    "status": job.status,
-                    "progress_pct": job.progress_pct.unwrap_or(0.0),
-                })),
+                data: Some(crate::jobs::JobRegistry::status_event_payload(&job)),
             };
             let stream = futures_util::stream::unfold(
                 JobSseState::EmitOnceThen {
@@ -2360,7 +2427,7 @@ pub(crate) async fn api_job_events(
                     }
                 },
             );
-            return Sse::new(stream)
+            return Sse::new(stream.take_until(stop.cancelled_owned()))
                 .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
                 .into_response();
         }
@@ -2440,16 +2507,14 @@ pub(crate) async fn api_list_workflows(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    let workflows = state
-        .ledger
-        .list_workflows_async(50)
-        .await
-        .unwrap_or_default();
-    json_with_cors(
-        &headers,
-        StatusCode::OK,
-        serde_json::json!({ "workflows": workflows }),
-    )
+    match state.ledger.list_workflows_async(50).await {
+        Ok(workflows) => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::json!({ "workflows": workflows }),
+        ),
+        Err(err) => json_error(&headers, StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
 }
 
 pub(crate) async fn api_run_workflow(
@@ -2476,7 +2541,7 @@ pub(crate) async fn api_generate_image(
     headers: HeaderMap,
     Json(req): Json<ImageGenRequest>,
 ) -> Response {
-    match dispatch_image_job_with_warnings(&state, req).await {
+    match dispatch_image_job_with_warnings(&state, req, None).await {
         Ok((job_id, warnings)) => {
             let mut body = serde_json::json!({
                 "job_id": job_id,
@@ -2497,7 +2562,7 @@ pub(crate) async fn api_generate_video(
     headers: HeaderMap,
     Json(req): Json<VideoGenRequest>,
 ) -> Response {
-    match dispatch_video_job(&state, req).await {
+    match dispatch_video_job(&state, req, None).await {
         Ok(job_id) => json_with_cors(
             &headers,
             StatusCode::ACCEPTED,

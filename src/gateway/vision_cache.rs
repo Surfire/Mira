@@ -349,7 +349,7 @@ pub(crate) fn decode_base64_standard(input: &str) -> Result<Vec<u8>, &'static st
     };
     let mut out = Vec::with_capacity(num_chunks * 3 - pad);
 
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = idx + 1 == num_chunks;
         let v0 = DECODE[chunk[0] as usize];
         let v1 = DECODE[chunk[1] as usize];
@@ -1192,20 +1192,20 @@ mod tests {
 
     #[test]
     fn sliding_ttl_refreshes_on_get_data_uri_hit_and_expires_after_idle() {
-        let cache = VisionByteCache::with_limits(4096, 1024, Duration::from_millis(120));
+        let cache = VisionByteCache::with_limits(4096, 1024, Duration::from_millis(300));
         let img = sample_png_bytes(77, 120);
         let put = cache.put_validated("image/png", &img).unwrap();
 
-        // t ~ 70ms (< 120ms): get_data_uri hits and refreshes last_accessed.
-        std::thread::sleep(Duration::from_millis(70));
+        // t ~ 120ms (< 300ms): get_data_uri hits and refreshes last_accessed.
+        std::thread::sleep(Duration::from_millis(120));
         assert!(cache.get_data_uri(&put.sha256).is_some());
 
-        // t ~ 140ms (> 120ms since initial insert, ~70ms since last access): still alive!
-        std::thread::sleep(Duration::from_millis(70));
+        // t ~ 320ms (> 300ms since initial insert, ~200ms since last access): still alive!
+        std::thread::sleep(Duration::from_millis(200));
         assert!(cache.get_data_uri(&put.sha256).is_some());
 
-        // Idle 140ms (> 120ms without access): now expired and purged on read.
-        std::thread::sleep(Duration::from_millis(140));
+        // Idle 350ms (> 300ms without access): now expired and purged on read.
+        std::thread::sleep(Duration::from_millis(350));
         assert!(cache.get_data_uri(&put.sha256).is_none());
         assert_eq!(cache.total_stored_bytes(), 0);
     }
@@ -1213,7 +1213,7 @@ mod tests {
     #[test]
     fn lazy_expiry_purges_stale_entries_before_evicting_live_entries() {
         // Each 120B PNG takes 182 stored bytes; 400B budget fits 2 items (364B), not 3 (546B).
-        let cache = VisionByteCache::with_limits(400, 150, Duration::from_millis(80));
+        let cache = VisionByteCache::with_limits(400, 150, Duration::from_millis(260));
         let img_a = sample_png_bytes(10, 120);
         let img_b = sample_png_bytes(11, 120);
         let img_c = sample_png_bytes(12, 120);
@@ -1221,12 +1221,12 @@ mod tests {
         let ra = cache.put_validated("image/png", &img_a).unwrap();
         let rb = cache.put_validated("image/png", &img_b).unwrap();
 
-        // At t ~ 50ms (< 80ms), refresh B via get_data_uri while leaving A untouched.
-        std::thread::sleep(Duration::from_millis(50));
+        // At t ~ 120ms (< 260ms), refresh B via get_data_uri while leaving A untouched.
+        std::thread::sleep(Duration::from_millis(120));
         assert!(cache.get_data_uri(&rb.sha256).is_some());
 
-        // At t ~ 90ms: A is expired (90ms >= 80ms), while B is still live (40ms < 80ms).
-        std::thread::sleep(Duration::from_millis(40));
+        // At t ~ 280ms: A is expired (280ms >= 260ms), while B is still live (160ms < 260ms).
+        std::thread::sleep(Duration::from_millis(160));
         let rc = cache.put_validated("image/png", &img_c).unwrap();
 
         // Lazy expiry before LRU eviction purges expired A and preserves live B + C.
