@@ -2017,6 +2017,7 @@ async function confirmCatalogDownload(payload) {
         repo_or_url: preview.repo_or_url,
         source: preview.source,
         revision: preview.revision,
+        manifest_digest: preview.manifest_digest,
         files,
         confirm: true,
       }),
@@ -2040,9 +2041,12 @@ async function confirmCatalogDownload(payload) {
     }
   } catch (err) {
     if (preview !== activeDownloadPreview) return;
+    if (err.status === 400) resetDownloadPreview();
+    else {
+      btn.textContent = orig;
+      updateDownloadPreviewSelectedSummary();
+    }
     showAddModelFeedback(false, err?.message || String(err));
-    btn.textContent = orig;
-    updateDownloadPreviewSelectedSummary();
   }
 }
 

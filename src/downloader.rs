@@ -107,6 +107,7 @@ pub struct DownloadPreviewResponse {
     pub requires_custom_code: bool,
     pub custom_code_files: Vec<String>,
     pub recommended_files: Vec<String>,
+    pub manifest_digest: String,
     pub files: Vec<DownloadPreviewFile>,
 }
 
@@ -1376,6 +1377,23 @@ pub async fn preview_download_with_config(
 
     let requires_custom_code = fetched.has_auto_map || !custom_code_files.is_empty();
 
+    // Keep file order, local presence and free space out of the identity.
+    let identities: BTreeMap<_, _> = files
+        .iter()
+        .map(|f| (&f.rfilename, (f.size_bytes, &f.sha256, &f.git_blob)))
+        .collect();
+    let manifest_digest = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(
+            &node,
+            &target_dir_str,
+            &fetched.source,
+            &repo_or_url,
+            &fetched.revision,
+            identities
+        ))?)
+    );
+
     Ok(DownloadPreviewResponse {
         ok: true,
         source: fetched.source,
@@ -1390,6 +1408,7 @@ pub async fn preview_download_with_config(
         requires_custom_code,
         custom_code_files,
         recommended_files,
+        manifest_digest,
         files,
     })
 }
@@ -1800,6 +1819,15 @@ pub async fn start_unified_download_with_runtime(
         &runtime.preview,
     )
     .await?;
+    if req
+        .manifest_digest
+        .as_ref()
+        .is_some_and(|d| d != &preview.manifest_digest)
+    {
+        return Err(anyhow!(
+            "download manifest changed since preview; preview again"
+        ));
+    }
     let mut selected = req.files.unwrap_or(preview.recommended_files);
     if selected.is_empty() {
         return Err(anyhow!(
@@ -1821,26 +1849,8 @@ pub async fn start_unified_download_with_runtime(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let identities: Vec<_> = files
-        .iter()
-        .map(|f| (&f.rfilename, f.size_bytes, &f.sha256, &f.git_blob))
-        .collect();
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(
-            &preview.source,
-            &repo_or_url,
-            &preview.revision,
-            identities,
-        ))?)
-    );
-    if req.manifest_digest.as_ref().is_some_and(|d| d != &digest) {
-        return Err(anyhow!(
-            "download manifest changed since the previous attempt; preview again"
-        ));
-    }
     let req = DownloadExecuteRequest {
-        manifest_digest: Some(digest),
+        manifest_digest: Some(preview.manifest_digest),
         node,
         repo_or_url,
         modality: Some(modality),
