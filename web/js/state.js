@@ -1,5 +1,8 @@
 export const VIEWS = ["overview", "chat", "image", "video", "music", "voice", "models"];
 
+const loads = new Map();
+const initialLoad = { error: null, hasValue: false, pending: false };
+
 export const $ = (id) => document.getElementById(id);
 
 export const state = {
@@ -35,6 +38,7 @@ export const state = {
   imgRefs: [],
   vidRefs: [],
   galleryById: {},
+  galleryItems: {},
   imageGalleryIds: [],
   imageLightboxIndex: -1,
   currentMetaJobId: null,
@@ -69,6 +73,23 @@ export const state = {
   updateInfo: null,
   activeJobs: { image: null, video: null, music: null },
 };
+
+export function getLoadState(resource) {
+  return loads.get(resource) ?? initialLoad;
+}
+
+// Each resource accepts results only from its latest request.
+export function beginLoad(resource) {
+  const load = { ...getLoadState(resource), pending: true };
+  loads.set(resource, load);
+  return (error = null) => {
+    if (loads.get(resource) !== load) return false;
+    load.pending = false;
+    load.error = error;
+    load.hasValue ||= !error;
+    return true;
+  };
+}
 
 // Cross-module hooks populated during boot to avoid circular imports
 export const hooks = {
@@ -107,6 +128,7 @@ export const hooks = {
   refreshTaskDrawer: () => Promise.resolve(),
   syncMobileTopbarTitle: () => {},
   closeMobileNav: () => {},
+  syncOverviewOnboarding: () => {},
 };
 
 export function escapeHtml(s) {

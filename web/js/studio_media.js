@@ -1,6 +1,7 @@
-import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks } from "./state.js";
+import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, getLoadState, beginLoad } from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson, authHeaders, safeUrl, buildAudioDownloadUrl, watchJobEvents } from "./api.js";
+import { renderLoadNotice } from "./errors.js";
 import { openModal, closeModal, isModalOpen, showToast } from "./modal.js";
 import { renderMusicStage } from "./music.js";
 import { findNodeRecord, getNodeReadiness } from "./models_nodes.js";
@@ -472,78 +473,111 @@ export function setVideoRefFrame(dataUrl, label) {
   renderStudioRefs("video");
 }
 
+function galleryStageId(modality) {
+  return modality === "image" ? "img-preview" : modality === "video" ? "vid-preview" : "music-preview";
+}
+
+function renderGalleryError(modality) {
+  const resource = `gallery:${modality}`;
+  const load = getLoadState(resource);
+  const title = modality === "image"
+    ? t("error.gallery_image_title", "无法加载作品画廊")
+    : modality === "video"
+    ? t("error.gallery_video_title", "无法加载视频放映台")
+    : t("error.gallery_music_title", "无法加载音乐作品");
+  renderLoadNotice($(`${modality}-gallery-error`), load.error, { resource, title, cached: load.hasValue });
+}
+
+export function renderGalleryLocaleRefresh(modality) {
+  renderGalleryError(modality);
+  const items = state.galleryItems[modality];
+  if (items && !state.activeJobs[modality]) {
+    renderGalleryItems(modality, items.filter((it) => !state.pendingDeletedJobIds.has(it.job_id)));
+  }
+}
+
 export async function refreshGallery(modality) {
-  const stageId = modality === "image" ? "img-preview" : modality === "video" ? "vid-preview" : "music-preview";
-  const stage = $(stageId);
-  if (!stage) return;
+  const resource = `gallery:${modality}`;
+  const finish = beginLoad(resource);
+  let items;
   try {
     const data = await apiJson(`/api/gallery?modality=${encodeURIComponent(modality)}&limit=24`);
-    const items = (data.items || []).filter((it) => !state.pendingDeletedJobIds.has(it.job_id));
-    for (const it of items) state.galleryById[it.job_id] = it;
+    if (!Array.isArray(data?.items)) throw new Error("Invalid gallery items");
+    items = data.items.filter((it) => !state.pendingDeletedJobIds.has(it.job_id));
+  } catch (error) {
+    if (finish(error)) renderGalleryError(modality);
+    return;
+  }
+  if (!finish()) return;
+  state.galleryItems[modality] = items;
+  for (const item of items) state.galleryById[item.job_id] = item;
+  renderGalleryError(modality);
+  renderGalleryItems(modality, items);
+}
 
-    if (modality === "image") {
-      state.imageGalleryIds = items.map((it) => it.job_id);
-    }
-    if (modality === "music") {
-      renderMusicStage(items);
-      return;
-    }
+function renderGalleryItems(modality, items) {
+  const stage = $(galleryStageId(modality));
+  if (!stage) return;
+  if (modality === "image") {
+    state.imageGalleryIds = items.map((it) => it.job_id);
+  }
+  if (modality === "music") {
+    renderMusicStage(items);
+    return;
+  }
 
-    if (!items.length) {
-      const titleKey = modality === "image" ? "image.gallery_title" : "video.gallery_title";
-      const fallbackTitle = modality === "image" ? "作品画廊" : "视频放映台";
-      stage.innerHTML = `<div class="empty-canvas"><div class="empty-title">${escapeHtml(t(titleKey, fallbackTitle))}</div><div class="empty-sub">${escapeHtml(t("gallery.empty_sub", "暂无本地归档资产。"))}</div></div>`;
-      return;
-    }
+  if (!items.length) {
+    const titleKey = modality === "image" ? "image.gallery_title" : "video.gallery_title";
+    const fallbackTitle = modality === "image" ? "作品画廊" : "视频放映台";
+    stage.innerHTML = `<div class="empty-canvas"><div class="empty-title">${escapeHtml(t(titleKey, fallbackTitle))}</div><div class="empty-sub">${escapeHtml(t("gallery.empty_sub", "暂无本地归档资产。"))}</div></div>`;
+    return;
+  }
 
-    stage.innerHTML = `<div class="gallery-grid">${items
-      .map((it) => {
-        const isVideo = modality === "video";
-        const mediaUrl = safeUrl(it.media_url);
-        const thumbUrl = it.thumb_url ? safeUrl(it.thumb_url) : "";
-        const isPortrait = isVideo && it.width && it.height && Number(it.height) > Number(it.width);
-        const mediaClass = isVideo ? `asset-media is-video ${isPortrait ? "is-portrait" : "is-landscape"}` : "asset-media";
-        const media = !isVideo
-          ? `<button type="button" class="img-preview-trigger" data-image-lightbox="${escapeAttr(it.job_id)}" aria-label="${escapeAttr(t("lightbox.image_title", "图片预览"))}"><img src="${escapeAttr(thumbUrl || mediaUrl)}" loading="lazy" decoding="async" onerror="if(this.dataset.fallback){this.src=this.dataset.fallback;this.dataset.fallback='';}" data-fallback="${escapeAttr(mediaUrl)}" alt="asset" /></button>
-             <div class="asset-vignette">
-               <button type="button" class="vignette-btn" data-quick-ref="${escapeAttr(it.job_id)}">${escapeHtml(t("action.use_as_ref", "设为参考图"))}</button>
-               <button type="button" class="vignette-btn" data-quick-vid-ref="${escapeAttr(it.job_id)}">${escapeHtml(t("action.use_as_video_frame", "用作视频首帧"))}</button>
-               <button type="button" class="vignette-btn" data-send-chat-img="${escapeAttr(it.job_id)}">${escapeHtml(t("action.send_to_chat", "发往对话识图"))}</button>
-             </div>`
-          : `<button type="button" class="video-poster-trigger" data-video-lightbox="${escapeAttr(it.job_id)}" aria-label="${escapeAttr(t("action.theater_play", "放大播放"))}">
-               ${thumbUrl ? `<img src="${escapeAttr(thumbUrl)}" loading="lazy" decoding="async" onerror="this.classList.add('hidden')" alt="video poster" />` : ""}
-               <span class="video-poster-play" aria-hidden="true">▶</span>
-             </button>`;
-        const shortModel = (it.model || "").split("/").pop();
-        const dim = it.width && it.height ? `${it.width}×${it.height}` : "";
-        const stepsTxt = it.steps ? t("meta.steps_short", { steps: it.steps }, `${it.steps}步`) : "";
-        const perf = [dim, stepsTxt, it.gen_sec ? `${it.gen_sec}s` : ""].filter(Boolean).join(" · ");
-        const refTag = it.has_input_image ? `<span class="pill pill-amber">${isVideo ? "I2V" : "I2I"}</span>` : "";
-        const quickChainActions = isVideo
-          ? `<button type="button" class="link-btn" data-continue-video="${escapeAttr(it.job_id)}">${escapeHtml(t("action.continue_last_frame", "尾帧续拍"))}</button><button type="button" class="link-btn" data-video-lightbox="${escapeAttr(it.job_id)}">${escapeHtml(t("action.theater_play", "放大播放"))}</button>`
-          : `<button type="button" class="link-btn" data-quick-vid-ref="${escapeAttr(it.job_id)}">${escapeHtml(t("action.use_as_video_frame", "用作视频首帧"))}</button><button type="button" class="link-btn" data-send-chat-img="${escapeAttr(it.job_id)}">${escapeHtml(t("action.send_to_chat_short", "识图"))}</button>`;
-        return `<article class="asset-card" data-asset-card="${escapeAttr(it.job_id)}">
-          <div class="${mediaClass}">${media}</div>
-          <div class="asset-body">
-            <div class="asset-tags"><span class="pill">${escapeHtml(shortModel)}</span>${refTag}</div>
-            <div class="asset-prompt" title="${escapeAttr(it.prompt)}">${escapeHtml(it.prompt || it.job_id)}</div>
-            <div class="asset-foot">
-              <span>${escapeHtml(perf || it.job_id)}</span>
-              <div class="inline-actions">
-                ${quickChainActions}
-                <button type="button" class="link-btn" data-quick-remix="${escapeAttr(it.job_id)}">${escapeHtml(t("action.remix", "复用"))}</button>
-                <button type="button" class="link-btn" data-meta-job="${escapeAttr(it.job_id)}">${escapeHtml(t("action.details", "详情"))}</button>
-                <a class="link-btn" href="${escapeAttr(mediaUrl)}" download>${escapeHtml(t("action.download", "下载"))}</a>
-                <button type="button" class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="${escapeAttr(modality)}">${escapeHtml(t("action.delete", "删除"))}</button>
-              </div>
+  stage.innerHTML = `<div class="gallery-grid">${items
+    .map((it) => {
+      const isVideo = modality === "video";
+      const mediaUrl = safeUrl(it.media_url);
+      const thumbUrl = it.thumb_url ? safeUrl(it.thumb_url) : "";
+      const isPortrait = isVideo && it.width && it.height && Number(it.height) > Number(it.width);
+      const mediaClass = isVideo ? `asset-media is-video ${isPortrait ? "is-portrait" : "is-landscape"}` : "asset-media";
+      const media = !isVideo
+        ? `<button type="button" class="img-preview-trigger" data-image-lightbox="${escapeAttr(it.job_id)}" aria-label="${escapeAttr(t("lightbox.image_title", "图片预览"))}"><img src="${escapeAttr(thumbUrl || mediaUrl)}" loading="lazy" decoding="async" onerror="if(this.dataset.fallback){this.src=this.dataset.fallback;this.dataset.fallback='';}" data-fallback="${escapeAttr(mediaUrl)}" alt="asset" /></button>
+           <div class="asset-vignette">
+             <button type="button" class="vignette-btn" data-quick-ref="${escapeAttr(it.job_id)}">${escapeHtml(t("action.use_as_ref", "设为参考图"))}</button>
+             <button type="button" class="vignette-btn" data-quick-vid-ref="${escapeAttr(it.job_id)}">${escapeHtml(t("action.use_as_video_frame", "用作视频首帧"))}</button>
+             <button type="button" class="vignette-btn" data-send-chat-img="${escapeAttr(it.job_id)}">${escapeHtml(t("action.send_to_chat", "发往对话识图"))}</button>
+           </div>`
+        : `<button type="button" class="video-poster-trigger" data-video-lightbox="${escapeAttr(it.job_id)}" aria-label="${escapeAttr(t("action.theater_play", "放大播放"))}">
+             ${thumbUrl ? `<img src="${escapeAttr(thumbUrl)}" loading="lazy" decoding="async" onerror="this.classList.add('hidden')" alt="video poster" />` : ""}
+             <span class="video-poster-play" aria-hidden="true">▶</span>
+           </button>`;
+      const shortModel = (it.model || "").split("/").pop();
+      const dim = it.width && it.height ? `${it.width}×${it.height}` : "";
+      const stepsTxt = it.steps ? t("meta.steps_short", { steps: it.steps }, `${it.steps}步`) : "";
+      const perf = [dim, stepsTxt, it.gen_sec ? `${it.gen_sec}s` : ""].filter(Boolean).join(" · ");
+      const refTag = it.has_input_image ? `<span class="pill pill-amber">${isVideo ? "I2V" : "I2I"}</span>` : "";
+      const quickChainActions = isVideo
+        ? `<button type="button" class="link-btn" data-continue-video="${escapeAttr(it.job_id)}">${escapeHtml(t("action.continue_last_frame", "尾帧续拍"))}</button><button type="button" class="link-btn" data-video-lightbox="${escapeAttr(it.job_id)}">${escapeHtml(t("action.theater_play", "放大播放"))}</button>`
+        : `<button type="button" class="link-btn" data-quick-vid-ref="${escapeAttr(it.job_id)}">${escapeHtml(t("action.use_as_video_frame", "用作视频首帧"))}</button><button type="button" class="link-btn" data-send-chat-img="${escapeAttr(it.job_id)}">${escapeHtml(t("action.send_to_chat_short", "识图"))}</button>`;
+      return `<article class="asset-card" data-asset-card="${escapeAttr(it.job_id)}">
+        <div class="${mediaClass}">${media}</div>
+        <div class="asset-body">
+          <div class="asset-tags"><span class="pill">${escapeHtml(shortModel)}</span>${refTag}</div>
+          <div class="asset-prompt" title="${escapeAttr(it.prompt)}">${escapeHtml(it.prompt || it.job_id)}</div>
+          <div class="asset-foot">
+            <span>${escapeHtml(perf || it.job_id)}</span>
+            <div class="inline-actions">
+              ${quickChainActions}
+              <button type="button" class="link-btn" data-quick-remix="${escapeAttr(it.job_id)}">${escapeHtml(t("action.remix", "复用"))}</button>
+              <button type="button" class="link-btn" data-meta-job="${escapeAttr(it.job_id)}">${escapeHtml(t("action.details", "详情"))}</button>
+              <a class="link-btn" href="${escapeAttr(mediaUrl)}" download>${escapeHtml(t("action.download", "下载"))}</a>
+              <button type="button" class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="${escapeAttr(modality)}">${escapeHtml(t("action.delete", "删除"))}</button>
             </div>
           </div>
-        </article>`;
-      })
-      .join("")}</div>`;
-  } catch (e) {
-    console.error("gallery load failed", e);
-  }
+        </div>
+      </article>`;
+    })
+    .join("")}</div>`;
 }
 
 export function openVideoLightbox(jobId) {

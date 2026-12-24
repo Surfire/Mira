@@ -69,11 +69,12 @@ pub(crate) async fn api_overview(
     headers: HeaderMap,
 ) -> Response {
     let cfg_snap = state.cfg_snapshot();
-    let telemetry = match state.telemetry.fresh_snapshot(Duration::from_secs(2)) {
-        Some(snap) => snap,
-        None => state.telemetry.collect_once().await,
-    };
-    let (summary, recent_jobs, today) = match state.ledger.overview_bundle_async(15).await {
+    let telemetry = state.telemetry.display_snapshot().await;
+    let (bundle, voices) = tokio::join!(
+        state.ledger.overview_bundle_async(15),
+        state.voice.voice_count()
+    );
+    let (summary, recent_jobs, today) = match bundle {
         Ok(bundle) => (Some(bundle.summary), bundle.recent_jobs, bundle.today),
         Err(_) => (None, Vec::new(), OverviewTodayStats::default()),
     };
@@ -83,7 +84,6 @@ pub(crate) async fn api_overview(
         .into_iter()
         .filter(|j| crate::jobs::is_active_status(&j.status))
         .collect();
-    let voices = state.voice.list_voices();
 
     json_with_cors(
         &headers,
@@ -91,7 +91,7 @@ pub(crate) async fn api_overview(
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "default_locale": cfg_snap.server.default_locale,
-            "default_model": state.arbiter.default_model_cached(),
+            "default_model": state.arbiter.lookup_default_cached(),
             "max_hot": cfg_snap.llm.max_hot,
             "api_key_configured": !cfg_snap.server.api_key.is_empty(),
             "telemetry": telemetry,
@@ -99,7 +99,7 @@ pub(crate) async fn api_overview(
             "today": today,
             "active_jobs": active_jobs,
             "recent_jobs": recent_jobs,
-            "voices_count": voices.len(),
+            "voices_count": voices.ok(),
         }),
     )
 }
@@ -167,10 +167,7 @@ pub(crate) async fn api_update_check(
 
 pub(crate) async fn api_telemetry_stream(State(state): State<Arc<AppState>>) -> Response {
     let rx: broadcast::Receiver<_> = state.telemetry.subscribe();
-    let initial = match state.telemetry.fresh_snapshot(Duration::from_secs(2)) {
-        Some(snap) => snap,
-        None => state.telemetry.collect_once().await,
-    };
+    let initial = state.telemetry.display_snapshot().await;
 
     let first = futures_util::stream::once(async move {
         let payload = serde_json::to_string(&initial).unwrap_or_default();

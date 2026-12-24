@@ -170,9 +170,13 @@ pub(crate) async fn api_list_models(
         return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let force = is_truthy_query(q.refresh.as_deref());
-    let models = state.arbiter.model_snapshots_async(force).await;
+    let snapshot = if force {
+        state.telemetry.collect_models(true).await
+    } else {
+        state.telemetry.display_snapshot().await
+    };
     let max_hot = state.cfg_snapshot().llm.max_hot;
-    let default_model = state.arbiter.default_model_cached();
+    let default_model = state.arbiter.lookup_default_cached();
     json_with_cors(
         &headers,
         StatusCode::OK,
@@ -180,7 +184,8 @@ pub(crate) async fn api_list_models(
             "default_model": default_model,
             "max_hot": max_hot,
             "gpu_share": state.arbiter.gpu_share(),
-            "models": models,
+            "models": snapshot.models,
+            "sampled_at": snapshot.ts,
         }),
     )
 }
