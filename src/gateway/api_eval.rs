@@ -10,7 +10,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use chrono::Utc;
 use futures_util::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -40,24 +40,28 @@ use super::api_media::{dispatch_image_job, dispatch_video_job, encode_base64_sta
 use super::auth::{check_access, json_error, json_with_cors};
 use super::error::MiraError;
 
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct EvalRunRequest {
-    #[serde(default)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EvalRunRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     pub model_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suite: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_eval_scenarios",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub scenarios: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modality: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_cloud_wake: Option<bool>,
 }
 
@@ -71,7 +75,7 @@ pub(crate) struct EvalCompareRequest {
     pub model_ids: Vec<String>,
     #[serde(default)]
     pub suite: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_eval_scenarios")]
     pub scenarios: Vec<String>,
     #[serde(default)]
     pub modality: Option<String>,
@@ -83,6 +87,12 @@ pub(crate) struct EvalCompareRequest {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub allow_cloud_wake: Option<bool>,
+}
+
+fn deserialize_eval_scenarios<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2275,6 +2285,24 @@ mod tests {
     use crate::eval::evals_dir;
     use crate::gateway::{build_router, tests::make_test_state};
     use crate::nodes::KIND_COLAB_GATE;
+
+    #[test]
+    fn eval_request_accepts_legacy_null_scenarios_and_rejects_non_strings() {
+        let body = serde_json::json!({
+            "model_id": "test-model",
+            "model_ids": ["test-model", "second-test-model"],
+            "scenarios": null
+        });
+        let single: super::EvalRunRequest = serde_json::from_value(body.clone()).unwrap();
+        let compare: super::EvalCompareRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(single.scenarios.is_empty());
+        assert!(compare.scenarios.is_empty());
+
+        let mut malformed = body;
+        malformed["scenarios"] = serde_json::json!(["reading", 123]);
+        assert!(serde_json::from_value::<super::EvalRunRequest>(malformed.clone()).is_err());
+        assert!(serde_json::from_value::<super::EvalCompareRequest>(malformed).is_err());
+    }
 
     #[derive(Clone)]
     struct MockUpstreamState {

@@ -2083,7 +2083,11 @@ async function runModelEval() {
   const scenarios =
     suite === "scenario"
       ? Array.from($("eval-scenarios-grid")?.querySelectorAll("input[type='checkbox']:checked") || []).map((c) => c.value)
-      : null;
+      : undefined;
+  if (scenarios?.length === 0) {
+    showToast({ message: t("eval.scenarios_required", "请选择至少一个验证场景。"), type: "error" });
+    return;
+  }
 
   const runBtn = $("btn-eval-run");
   const cancelBtn = $("btn-eval-cancel");
@@ -2109,7 +2113,7 @@ async function runModelEval() {
         node: activeEvalTarget.node || "mac_local",
         model_id: modelId,
         suite,
-        scenarios: scenarios && scenarios.length ? scenarios : null,
+        scenarios,
         reasoning_effort: reasoningEffort || null,
         allow_cloud_wake: false,
       }),

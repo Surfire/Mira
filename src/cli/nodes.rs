@@ -171,7 +171,9 @@ pub enum ModelsAction {
         /// Evaluation suite: quick, scenario, or standard
         #[arg(long, default_value = "quick")]
         suite: String,
-        /// Specific scenarios when using --suite scenario (repeatable)
+        /// Scenario for --suite scenario (repeatable): reading, chinese, translation, json,
+        /// arithmetic, logic, long_context, throughput, tool_calls, image_url, video_url,
+        /// asr, tts, image_gen, video_gen, music_gen
         #[arg(long = "scenario")]
         scenarios: Vec<String>,
         /// Optional reasoning effort override (none, low, medium, high, xhigh)
@@ -617,19 +619,15 @@ pub(crate) async fn run_model_eval(
     reasoning_effort: Option<&str>,
     allow_cloud_wake: bool,
 ) -> Result<serde_json::Value> {
-    let scenarios_val = if scenarios.is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::json!(scenarios)
-    };
-    let body = serde_json::json!({
-        "node": node,
-        "model_id": model_id,
-        "suite": suite,
-        "scenarios": scenarios_val,
-        "reasoning_effort": reasoning_effort,
-        "allow_cloud_wake": allow_cloud_wake,
-    });
+    let body = serde_json::to_value(gateway::EvalRunRequest {
+        node: Some(node.to_string()),
+        model_id: model_id.to_string(),
+        suite: Some(suite.to_string()),
+        scenarios: scenarios.to_vec(),
+        reasoning_effort: reasoning_effort.map(str::to_string),
+        allow_cloud_wake: Some(allow_cloud_wake),
+        ..Default::default()
+    })?;
     client
         .post_json("/api/eval/run", Some(&body), Duration::from_secs(60))
         .await
@@ -2077,7 +2075,7 @@ mod tests {
             "--suite",
             "scenario",
             "--scenario",
-            "code",
+            "reading",
             "--scenario",
             "tool_calls",
             "--reasoning-effort",
@@ -2096,7 +2094,7 @@ mod tests {
                 assert_eq!(model_id, "incoai/Qwen4-35B-A3B-Splash");
                 assert_eq!(node, "mac_local");
                 assert_eq!(suite, "scenario");
-                assert_eq!(scenarios, vec!["code", "tool_calls"]);
+                assert_eq!(scenarios, vec!["reading", "tool_calls"]);
                 assert_eq!(reasoning_effort.as_deref(), Some("low"));
                 assert!(!allow_cloud_wake);
             }
@@ -2175,14 +2173,17 @@ mod tests {
             )
             .route(
                 "/api/eval/run",
-                post(|Json(body): Json<serde_json::Value>| async move {
-                    assert_eq!(body["allow_cloud_wake"], false);
+                post(|Json(json): Json<serde_json::Value>| async move {
+                    assert!(json.get("scenarios").is_none());
+                    let body: gateway::EvalRunRequest = serde_json::from_value(json).unwrap();
+                    assert_eq!(body.allow_cloud_wake, Some(false));
+                    assert!(body.scenarios.is_empty());
                     Json(serde_json::json!({
                         "ok": true,
                         "run_id": "eval-run-1",
                         "job_id": "eval-job-1",
-                        "model_id": body["model_id"],
-                        "suite": body["suite"]
+                        "model_id": body.model_id,
+                        "suite": body.suite
                     }))
                 }),
             )

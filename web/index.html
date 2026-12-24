@@ -1758,16 +1758,15 @@ print("GPU:", gpu)
         <div class="stack hidden" id="eval-scenarios-wrap" style="gap:6px">
           <label style="font-size:12px;color:var(--text-secondary)" data-i18n="eval.scenarios_label">选择验证场景</label>
           <div class="eval-scenario-grid" id="eval-scenarios-grid">
-            <label class="check-pill"><input type="checkbox" value="text" checked /><span>Text</span></label>
-            <label class="check-pill"><input type="checkbox" value="chinese" checked /><span>Chinese</span></label>
-            <label class="check-pill"><input type="checkbox" value="translation" /><span>Translation</span></label>
-            <label class="check-pill"><input type="checkbox" value="json" checked /><span>JSON Schema</span></label>
-            <label class="check-pill"><input type="checkbox" value="code" checked /><span>Code Unit</span></label>
-            <label class="check-pill"><input type="checkbox" value="math" /><span>Math</span></label>
-            <label class="check-pill"><input type="checkbox" value="reasoning" /><span>Reasoning</span></label>
-            <label class="check-pill"><input type="checkbox" value="long_context" /><span>Long Context</span></label>
-            <label class="check-pill"><input type="checkbox" value="tool_calls" checked /><span>Tool Calls</span></label>
-            <label class="check-pill"><input type="checkbox" value="vision" /><span>Vision</span></label>
+            <label class="check-pill"><input type="checkbox" value="reading" checked /><span data-i18n="eval.scenario_reading">阅读理解</span></label>
+            <label class="check-pill"><input type="checkbox" value="chinese" checked /><span data-i18n="eval.scenario_chinese">中文写作</span></label>
+            <label class="check-pill"><input type="checkbox" value="translation" /><span data-i18n="eval.scenario_translation">翻译</span></label>
+            <label class="check-pill"><input type="checkbox" value="json" checked /><span data-i18n="eval.scenario_json">JSON 结构</span></label>
+            <label class="check-pill"><input type="checkbox" value="arithmetic" /><span data-i18n="eval.scenario_arithmetic">算术</span></label>
+            <label class="check-pill"><input type="checkbox" value="logic" /><span data-i18n="eval.scenario_logic">逻辑推理</span></label>
+            <label class="check-pill"><input type="checkbox" value="long_context" /><span data-i18n="eval.scenario_long_context">长上下文</span></label>
+            <label class="check-pill"><input type="checkbox" value="tool_calls" checked /><span data-i18n="eval.scenario_tool_calls">工具调用</span></label>
+            <label class="check-pill"><input type="checkbox" value="image_url" /><span data-i18n="eval.scenario_image_url">图像理解</span></label>
           </div>
         </div>
 

@@ -38,6 +38,7 @@ use crate::voice::VoiceManager;
 use crate::web;
 use crate::wsl::WslRunner;
 
+pub use api_eval::EvalRunRequest;
 pub use api_system::{
     MIRA_RELEASES_API_URL, MIRA_RELEASES_PAGE_URL, MIRA_REPO_URL, MIRA_SLOGAN_EN, MIRA_SLOGAN_ZH,
     UpdateCheckResult, check_github_release, is_newer_version,
