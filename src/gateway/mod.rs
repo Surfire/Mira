@@ -1,4 +1,5 @@
 mod api_catalog;
+mod api_eval;
 mod api_media;
 mod api_models;
 mod api_nodes;
@@ -162,6 +163,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/catalog/item",
             delete(api_catalog::api_catalog_delete_item),
         )
+        .route("/eval/run", post(api_eval::api_eval_run))
+        .route("/eval/runs", get(api_eval::api_eval_runs))
+        .route("/eval/runs/{id}", get(api_eval::api_eval_get_run))
+        .route("/eval/compare", post(api_eval::api_eval_compare))
         .route(
             "/voices",
             get(api_media::api_list_voices).post(api_media::api_create_voice),
