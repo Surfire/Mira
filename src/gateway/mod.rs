@@ -1,4 +1,5 @@
 mod api_catalog;
+mod api_eval;
 mod api_media;
 mod api_models;
 mod api_nodes;
@@ -37,6 +38,7 @@ use crate::voice::VoiceManager;
 use crate::web;
 use crate::wsl::WslRunner;
 
+pub use api_eval::EvalRunRequest;
 pub use api_system::{
     MIRA_RELEASES_API_URL, MIRA_RELEASES_PAGE_URL, MIRA_REPO_URL, MIRA_SLOGAN_EN, MIRA_SLOGAN_ZH,
     UpdateCheckResult, check_github_release, is_newer_version,
@@ -140,17 +142,51 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/nodes/{id}/probe", post(api_nodes::api_probe_saved_node))
         .route("/models", get(api_models::api_list_models))
+        .route("/models/default", post(api_models::api_set_default_model))
         .route("/models/{*id_action}", post(api_models::api_model_action))
         .route(
             "/llm/gpu-share",
             get(api_models::api_get_gpu_share).post(api_models::api_set_gpu_share),
         )
-        .route("/catalog", get(api_catalog::api_catalog))
+        .route(
+            "/catalog",
+            get(api_catalog::api_catalog).post(api_catalog::api_catalog_add),
+        )
         .route("/catalog/add", post(api_catalog::api_catalog_add))
+        .route("/catalog/import", post(api_catalog::api_catalog_import))
+        .route(
+            "/catalog/download-preview",
+            post(api_catalog::api_catalog_download_preview),
+        )
+        .route("/catalog/download", post(api_catalog::api_catalog_download))
+        .route(
+            "/catalog/download/{job_id}/pause",
+            post(api_catalog::api_catalog_download_pause),
+        )
+        .route(
+            "/catalog/download/{job_id}/resume",
+            post(api_catalog::api_catalog_download_resume),
+        )
+        .route(
+            "/catalog/download/{job_id}/retry",
+            post(api_catalog::api_catalog_download_retry),
+        )
+        .route(
+            "/catalog/delete-plan",
+            post(api_catalog::api_catalog_delete_plan),
+        )
+        .route(
+            "/catalog/delete-execute",
+            post(api_catalog::api_catalog_delete_execute),
+        )
         .route(
             "/catalog/item",
             delete(api_catalog::api_catalog_delete_item),
         )
+        .route("/eval/run", post(api_eval::api_eval_run))
+        .route("/eval/runs", get(api_eval::api_eval_runs))
+        .route("/eval/runs/{id}", get(api_eval::api_eval_get_run))
+        .route("/eval/compare", post(api_eval::api_eval_compare))
         .route(
             "/voices",
             get(api_media::api_list_voices).post(api_media::api_create_voice),
@@ -354,10 +390,12 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         Arc::clone(&ledger),
         outputs_dir.clone(),
     );
-    let catalog = CatalogStore::new(
-        catalog::default_custom_models_path(),
-        catalog::default_mac_mlx_cache_dir(),
-    );
+    let custom_models_path = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("models.json"))
+        .unwrap_or_else(catalog::default_custom_models_path);
+    let catalog = CatalogStore::new(custom_models_path, catalog::default_mac_mlx_cache_dir());
 
     telemetry.spawn_background();
 
@@ -5516,22 +5554,26 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let gal: serde_json::Value = client
-            .get(format!("{base}/api/gallery?modality=image&limit=1"))
-            .bearer_auth(&cfg.server.api_key)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let items = gal["items"].as_array().unwrap();
-        assert_eq!(
-            items.len(),
-            1,
-            "gallery must filter status='succeeded' inside SQL before LIMIT: {gal:?}"
-        );
-        assert_eq!(items[0]["job_id"].as_str(), Some("job-evicted-ok"));
+        for compact in [false, true] {
+            let gal: serde_json::Value = client
+                .get(format!(
+                    "{base}/api/gallery?modality=image&limit=1&compact={compact}"
+                ))
+                .bearer_auth(&cfg.server.api_key)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let items = gal["items"].as_array().unwrap();
+            assert_eq!(
+                items.len(),
+                1,
+                "gallery must filter status='succeeded' inside SQL before LIMIT: {gal:?}"
+            );
+            assert_eq!(items[0]["job_id"].as_str(), Some("job-evicted-ok"));
+        }
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -5705,6 +5747,30 @@ mod tests {
         let large_png = build_test_rgb_png(1024, 1024);
         assert!(large_png.len() > 1_000_000);
         std::fs::write(outputs_dir.join("job-thumb-img/out.png"), &large_png).unwrap();
+
+        let image_metadata = serde_json::json!({
+            "prompt": "An editorial desk under a warm lamp",
+            "negative_prompt": "blurred surfaces, blown highlights",
+            "width": 1024, "height": 1024, "steps": 34, "guidance": 7.5, "seed": 1234,
+            "quant": "q4",
+            "worker": {"version": "test", "resolution": [1024, 1024], "device": "test"},
+        });
+        let music_metadata = serde_json::json!({
+            "prompt": "Test fixture",
+            "lyrics": "[Verse]\nFixture text",
+            "instrumental": false,
+            "timing": {"duration_sec": 60, "queue_sec": 4.1, "generation_sec": 22.5},
+        });
+        for (id, metadata) in [
+            ("job-thumb-img", &image_metadata),
+            ("job-thumb-audio", &music_metadata),
+        ] {
+            std::fs::write(
+                outputs_dir.join(id).join("metadata.json"),
+                serde_json::to_vec(metadata).unwrap(),
+            )
+            .unwrap();
+        }
 
         // 2. Valid WAV audio artifact
         let wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00";
@@ -5880,16 +5946,67 @@ mod tests {
         assert_eq!(audio_resp.status(), StatusCode::OK);
         assert_eq!(audio_resp.bytes().await.unwrap().as_ref(), wav_bytes);
 
-        // GET /api/gallery emits thumb_url for image and video only, omitting for audio/music
-        let gal: serde_json::Value = client
-            .get(format!("{base}/api/gallery?limit=10"))
+        // Both gallery responses use the same ordering and top-level fields.
+        let fetch_gallery = |compact: bool| {
+            let query = if compact {
+                "limit=10&compact=true"
+            } else {
+                "limit=10"
+            };
+            let request = client
+                .get(format!("{base}/api/gallery?{query}"))
+                .bearer_auth(&cfg.server.api_key);
+            async move {
+                request
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap()
+            }
+        };
+        let full = fetch_gallery(false).await;
+        let compact = fetch_gallery(true).await;
+        eprintln!(
+            "gallery body bytes: full={}, compact={}",
+            full.len(),
+            compact.len()
+        );
+        assert!(compact.len() < full.len());
+        let mut expected: serde_json::Value = serde_json::from_slice(&full).unwrap();
+        for item in expected["items"].as_array_mut().unwrap() {
+            item["metadata"] = match item["job_id"].as_str().unwrap() {
+                "job-thumb-img" => {
+                    assert_eq!(item["metadata"], image_metadata);
+                    serde_json::json!({"quant": "q4"})
+                }
+                "job-thumb-audio" => {
+                    assert_eq!(item["metadata"], music_metadata);
+                    serde_json::json!({"lyrics": "[Verse]\nFixture text", "instrumental": false})
+                }
+                _ => serde_json::json!({}),
+            };
+        }
+        let gal: serde_json::Value = serde_json::from_slice(&compact).unwrap();
+        assert_eq!(gal, expected);
+
+        let details: serde_json::Value = client
+            .get(format!("{base}/api/artifacts/job-thumb-img/metadata.json"))
             .bearer_auth(&cfg.server.api_key)
             .send()
             .await
             .unwrap()
+            .error_for_status()
+            .unwrap()
             .json()
             .await
             .unwrap();
+        assert_eq!(details, image_metadata);
+
+        // The compact gallery still emits thumb_url for image and video only.
         let items = gal["items"].as_array().unwrap();
         let find_item = |id: &str| {
             items
@@ -6306,6 +6423,21 @@ mod tests {
         assert!(zh_id.starts_with("voice-"), "got id {zh_id}");
         assert_eq!(created["voice"]["ready"], false);
 
+        let overview: serde_json::Value = client
+            .get(format!("{base}/api/overview"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            overview["voices_count"],
+            list_resp["voices"].as_array().unwrap().len() + 1,
+            "new voices without a reference recording still count"
+        );
+
         for bad_id in ["Vivian", "vivian", "../escape", "bad/slash"] {
             let bad = client
                 .post(format!("{base}/api/voices"))
@@ -6449,6 +6581,27 @@ mod tests {
         assert_eq!(del_json["id"], zh_id);
         assert!(!voices_dir.join(&zh_id).exists());
 
+        // An unreadable library must not replace the user's last good list with built-ins.
+        std::fs::rename(&voices_dir, dir.join("moved-voices")).unwrap();
+        std::fs::write(&voices_dir, "not a directory").unwrap();
+        let unavailable = client
+            .get(format!("{base}/api/voices"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let overview: serde_json::Value = client
+            .get(format!("{base}/api/overview"))
+            .bearer_auth(&cfg.server.api_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(overview["voices_count"].is_null());
+
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6506,6 +6659,7 @@ mod tests {
             max_memory: "52G".to_string(),
             extra_args: Vec::new(),
             weight_key: "/models/qwen4/model.safetensors".to_string(),
+            ..Default::default()
         };
         let mut specs = BTreeMap::new();
         specs.insert(spec.model_id.clone(), spec.clone());

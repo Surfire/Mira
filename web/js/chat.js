@@ -84,18 +84,75 @@ function handlePreflightFailure(check) {
   if (!check || check.ok || check.reason === "empty_input") return;
   if (check.reason === "no_model") {
     syncChatModelReadiness();
+    return;
   }
   if (check.message) {
     showToast({ message: check.message, type: "error" });
   }
 }
 
+function getSelectedModelMeta(modelId) {
+  if (!modelId) return null;
+  return state.models.find((m) => m.model_id === modelId) || null;
+}
+
+export function syncChatReasoningOptions() {
+  const select = $("chat-reasoning");
+  if (!select) return;
+  const activeModelId = String($("chat-model-a")?.value || "").trim();
+  const meta = getSelectedModelMeta(activeModelId);
+  const supported =
+    Array.isArray(meta?.reasoning_efforts) && meta.reasoning_efforts.length > 0
+      ? meta.reasoning_efforts
+      : ["none", "low", "medium", "high"];
+  const defaultEffort = meta?.default_reasoning_effort || supported[0] || "none";
+  const supportsNone = supported.includes("none");
+  const prevValue = select.value;
+
+  const labelFor = (effort) => {
+    switch (effort) {
+      case "none":
+        return t("chat.reasoning_none", "快速直出");
+      case "low":
+        return supportsNone
+          ? t("chat.reasoning_low", "轻度思考")
+          : t("chat.reasoning_low_fast", "快速 · 低思考");
+      case "medium":
+        return t("chat.reasoning_medium", "中度思考");
+      case "high":
+        return t("chat.reasoning_high", "深度思考");
+      case "xhigh":
+        return t("chat.reasoning_xhigh", "极深思考");
+      default:
+        return effort;
+    }
+  };
+
+  const choices = supported.map((effort) => [effort, labelFor(effort)]);
+  const nextSignature = JSON.stringify(choices);
+  if (select.dataset.effortSig !== nextSignature) {
+    select.innerHTML = "";
+    for (const [effort, label] of choices) {
+      const opt = document.createElement("option");
+      opt.value = effort;
+      opt.textContent = label;
+      select.appendChild(opt);
+    }
+    select.dataset.effortSig = nextSignature;
+  }
+
+  if (prevValue && supported.includes(prevValue)) {
+    select.value = prevValue;
+  } else {
+    select.value = defaultEffort;
+  }
+}
+
 export function syncChatModelReadiness() {
   if (isSyncingModelSelect) return;
+  syncChatReasoningOptions();
   const selA = $("chat-model-a");
   const notice = $("chat-empty-model-notice");
-  const noticeText = $("chat-empty-model-notice-text");
-  const noticeCta = $("btn-chat-configure-models");
   if (!selA) return;
 
   isSyncingModelSelect = true;
@@ -123,18 +180,11 @@ export function syncChatModelReadiness() {
       delete selA.dataset.empty;
     }
 
-    if (notice) {
-      notice.classList.toggle("hidden", hasModels);
-      if (noticeText) {
-        noticeText.textContent = t(
-          "chat.no_model_notice",
-          "当前暂无可用对话模型，暂时无法发送消息。请先前往模型中心加载或添加模型。"
-        );
-      }
-      if (noticeCta) {
-        noticeCta.textContent = t("chat.configure_models", "配置模型");
-      }
-    }
+    const modelSelected = Boolean(selA.value);
+    notice?.classList.toggle("hidden", modelSelected);
+    const reasoning = $("chat-reasoning");
+    if (reasoning) reasoning.disabled = !modelSelected;
+    setStreamingUi(hasActiveStream());
   } finally {
     isSyncingModelSelect = false;
   }
@@ -455,17 +505,18 @@ function renderEmptyFeed() {
   const shortModel = activeModel ? activeModel.split("/").pop() : "";
   const title = activeModel
     ? t("chat.empty_title_ready", { model: shortModel }, `对话已就绪 · ${shortModel}`)
-    : t("chat.empty_title_unconfigured", "尚未加载可用对话模型");
+    : t("chat.empty_title", "本地多模态对话与识图");
   const sub = activeModel
     ? t("chat.empty_sub", "输入问题、粘贴或拖入图片开始对话，也可在右上角选择第二个模型并行测速对比。")
-    : t("chat.empty_sub_unconfigured", "请先前往「模型中心」加载本地模型或配置远端对话节点，返回后即可开始对话。");
+    : "";
   feed.innerHTML = `<div class="empty-canvas">
     <div class="empty-title">${escapeHtml(title)}</div>
-    <div class="empty-sub">${escapeHtml(sub)}</div>
+    ${sub ? `<div class="empty-sub">${escapeHtml(sub)}</div>` : ""}
   </div>`;
 }
 
 export function refreshChatLocale() {
+  syncChatReasoningOptions();
   renderSessionSelect();
   syncChatModelReadiness();
   if (!hasActiveStream()) {
@@ -781,13 +832,20 @@ export async function streamCompletion(
   };
 
   try {
+    const modelMeta = getSelectedModelMeta(model);
+    const chosenEffort = $("chat-reasoning")?.value;
+    const supportedEfforts = modelMeta?.reasoning_efforts;
+    const effectiveReasoning =
+      chosenEffort && (!Array.isArray(supportedEfforts) || supportedEfforts.includes(chosenEffort))
+        ? chosenEffort
+        : modelMeta?.default_reasoning_effort || "none";
     const reqPayload = {
       model,
       messages,
       stream: true,
       stream_options: { include_usage: true },
       temperature: parseFloat($("chat-temp")?.value || "0.7"),
-      reasoning_effort: $("chat-reasoning")?.value || "none",
+      reasoning_effort: effectiveReasoning,
     };
     const rawMaxTokens = $("chat-max-tokens")?.value?.trim();
     if (rawMaxTokens) {
@@ -935,7 +993,8 @@ export async function streamCompletion(
 }
 
 function setStreamingUi(isStreaming) {
-  if ($("btn-chat-send")) $("btn-chat-send").disabled = isStreaming;
+  const send = $("btn-chat-send");
+  if (send) send.disabled = isStreaming || !$("chat-model-a")?.value;
   $("btn-chat-stop")?.classList.toggle("hidden", !isStreaming);
 }
 
@@ -1291,11 +1350,7 @@ export function bindChatEvents() {
 
   const selA = $("chat-model-a");
   if (selA) {
-    selA.addEventListener("change", () => {
-      if ($("chat-feed")?.querySelector(".empty-canvas") && !hasActiveStream()) {
-        renderEmptyFeed();
-      }
-    });
+    selA.addEventListener("change", syncChatModelReadiness);
     if (typeof MutationObserver !== "undefined") {
       const modelObserver = new MutationObserver(() => syncChatModelReadiness());
       modelObserver.observe(selA, { childList: true });
@@ -1352,7 +1407,7 @@ export function bindChatEvents() {
   });
 
   $("chat-input")?.addEventListener("keydown", (e) => {
-    if (e.isComposing) return;
+    if (e.isComposing || $("btn-chat-send")?.disabled) return;
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
       $("chat-form")?.requestSubmit();
