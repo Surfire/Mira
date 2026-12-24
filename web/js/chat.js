@@ -53,6 +53,12 @@ function hasAvailableChatModel() {
   return Array.isArray(state.chatModelEntries) && state.chatModelEntries.length > 0;
 }
 
+// Discovery may report Colab before local models. Never infer consent to send history off-device.
+function defaultLocalChatModel(exclude = "") {
+  const local = state.chatModelEntries.filter((e) => e.group === "local" && !e.id.startsWith("colab/") && e.id !== exclude);
+  return (local.find((e) => e.isDefault) || local.find((e) => e.state === "ready") || local[0])?.id || "";
+}
+
 function shortModelName(modelId) {
   const entry = getChatEntry(modelId);
   if (entry?.label) return entry.label;
@@ -83,10 +89,13 @@ export function validateChatPreflight({
     return {
       ok: false,
       reason: "no_model",
-      message: t("chat.no_model", "请先选择一个对话模型"),
+      message: resolvedA ? t("chat.model_unavailable", { model: resolvedA }) : t("chat.no_model"),
     };
   }
 
+  if (modelB === undefined && state.chatCompareMode && !resolvedB) {
+    return { ok: false, reason: "invalid_compare_model", message: t("chat.pick_compare_model") };
+  }
   if (resolvedB) {
     if (resolvedB === resolvedA) {
       return {
@@ -99,7 +108,7 @@ export function validateChatPreflight({
       return {
         ok: false,
         reason: "invalid_compare_model",
-        message: t("chat.no_model", "请先选择一个对话模型"),
+        message: t("chat.model_unavailable", { model: resolvedB }),
       };
     }
   }
@@ -222,9 +231,8 @@ function syncModelButtonsUi() {
     else if (entryA?.state === "loading") dotA.classList.add("is-loading");
   }
   if (labelA) {
-    labelA.textContent = entryA
-      ? entryA.label
-      : t("chat.no_models_option", "暂无可用对话模型");
+    labelA.textContent = entryA?.label || state.chatModelA ||
+      (hasModels ? t("chat.choose_model") : t("chat.no_models_option"));
   }
 
   const cmpPill = $("chat-compare-pill");
@@ -239,34 +247,26 @@ function syncModelButtonsUi() {
   }
   if (labelB) {
     const entryB = getChatEntry(state.chatModelB);
-    labelB.textContent = entryB
-      ? entryB.label
-      : t("chat.pick_compare_model", "选择对比模型");
+    labelB.textContent = entryB?.label || state.chatModelB || t("chat.pick_compare_model");
   }
 }
 
 export function syncChatModelReadiness() {
   syncModelButtonsUi();
   syncChatReasoningOptions();
-  const ready = Boolean(getChatEntry(state.chatModelA));
-  $("chat-empty-model-notice")?.classList.toggle("hidden", ready);
-  $("btn-chat-reasoning").disabled = !ready;
-  setStreamingUi(hasActiveStream());
+  const check = validateChatPreflight();
+  $("chat-empty-model-notice")?.classList.toggle("hidden", check.ok);
+  if (!check.ok) {
+    $("chat-empty-model-notice-text").textContent =
+      state.chatModelA || hasAvailableChatModel() ? check.message : t("chat.no_model_notice");
+  }
+  $("btn-chat-reasoning").disabled = check.reason === "no_model";
+  setStreamingUi(hasActiveStream(), check.ok);
   syncWelcomeText();
 }
 
 export function syncChatModels() {
-  const entries = state.chatModelEntries || [];
-  if (entries.length) {
-    if (!state.chatModelA || !entries.some((e) => e.id === state.chatModelA)) {
-      const defEntry = entries.find((e) => e.isDefault) || entries.find((e) => e.state === "ready") || entries[0];
-      state.chatModelA = defEntry.id;
-    }
-    if (state.chatModelB && (!getChatEntry(state.chatModelB) || state.chatModelB === state.chatModelA)) {
-      state.chatModelB = "";
-      state.chatCompareMode = false;
-    }
-  }
+  if (!state.chatModelA) state.chatModelA = defaultLocalChatModel(state.chatModelB);
   syncChatModelReadiness();
   const pop = $("chat-model-popover");
   if (pop && !pop.classList.contains("hidden")) {
@@ -284,8 +284,7 @@ export function selectChatModel(preferredId, fallbackId = "") {
   state.chatModelA = chosen;
   localStorage.setItem(MODEL_PREF_KEY, chosen);
   if (state.chatModelB === chosen) {
-    const other = entries.find((e) => e.id !== chosen);
-    state.chatModelB = other ? other.id : "";
+    state.chatModelB = defaultLocalChatModel(chosen);
   }
   syncChatModelReadiness();
 }
@@ -766,17 +765,10 @@ async function openChatSession(sessionId, restoring = false) {
   if (hasActiveStream()) stopActiveStreams();
   stashComposer();
 
-  // Restore session's model if still available
-  if (target.model_id && (!hasAvailableChatModel() || getChatEntry(target.model_id))) {
-    state.chatModelA = target.model_id;
-  }
-  if (target.compare_model_id && (!hasAvailableChatModel() || getChatEntry(target.compare_model_id))) {
-    state.chatCompareMode = true;
-    state.chatModelB = target.compare_model_id;
-  } else {
-    state.chatCompareMode = false;
-    state.chatModelB = "";
-  }
+  // Keep unavailable selections visible until discovery catches up or the user changes them.
+  state.chatModelB = target.compare_model_id || "";
+  state.chatCompareMode = Boolean(state.chatModelB);
+  state.chatModelA = target.model_id || defaultLocalChatModel(state.chatModelB);
   activateSession(target);
 }
 
@@ -1137,8 +1129,7 @@ function syncWelcomeText() {
   const titleEl = $("chat-welcome-title");
   const subEl = $("chat-welcome-sub");
   if (!titleEl || !subEl) return;
-  const activeModel = hasAvailableChatModel() ? String(state.chatModelA || "").trim() : "";
-  if (activeModel) {
+  if (hasAvailableChatModel()) {
     titleEl.textContent = t("chat.welcome_heading", "有什么可以帮你的？");
     subEl.textContent = t(
       "chat.empty_sub",
@@ -1191,7 +1182,7 @@ function renderCardErrorBanner(card, failure, { retryAction = "regen", compareSi
     action = `<button type="button" class="btn-soft" data-open-settings>${escapeHtml(t("action.update_token"))}</button>`;
   } else if (missingModel) {
     action = `<button type="button" class="btn-soft" data-chat-configure>${escapeHtml(t("chat.configure_models"))}</button>`;
-  } else if (errorDetail?.retryable ?? (!errorStatus || errorStatus >= 500 || errorStatus === 429 || errorStatus === 408)) {
+  } else if (retryAction && (errorDetail?.retryable ?? (!errorStatus || errorStatus >= 500 || errorStatus === 429 || errorStatus === 408))) {
     action = `<button type="button" class="msg-action-btn is-retry" data-chat-retry="${escapeAttr(retryAction)}"${sideAttr}>${escapeHtml(t("chat.retry"))}</button>`;
   }
   banner.innerHTML = `<span class="inline-error-copy msg-error-text">${escapeHtml(errorMessage || t("status.failed"))}<span>${escapeHtml(hint)}</span></span>${action}`;
@@ -1362,18 +1353,19 @@ function renderActiveSessionFeed() {
   setEmptyLayoutState(false);
   feed.innerHTML = "";
   session.turns.forEach((turn, idx) => {
+    const showRegenerate = idx === session.turns.length - 1 && session.turns[idx - 1]?.role === "user";
     if (turn.role === "user") {
       feed.appendChild(createUserMessageElement(turn.text, turn.thumb));
       for (const [model, failure] of turn.failedDraft || []) {
-        const card = createAssistantMessageCard(model);
+        const card = createAssistantMessageCard(model, { showRegenerate: false });
         populateAssistantCard(card, failure);
         feed.appendChild(card.box);
       }
     } else if (turn.compare && turn.compare.modelA && turn.compare.modelB) {
       const wrap = document.createElement("div");
       wrap.className = "compare-grid";
-      const cardA = createAssistantMessageCard(turn.compare.modelA, { turnIndex: idx, showRegenerate: true });
-      const cardB = createAssistantMessageCard(turn.compare.modelB, { turnIndex: idx, showRegenerate: true });
+      const cardA = createAssistantMessageCard(turn.compare.modelA, { turnIndex: idx, showRegenerate });
+      const cardB = createAssistantMessageCard(turn.compare.modelB, { turnIndex: idx, showRegenerate });
       cardA.box.dataset.compareSide = "A";
       cardB.box.dataset.compareSide = "B";
       populateAssistantCard(cardA, turn.compare.valA, { retryAction: "compare", compareSide: "A" });
@@ -1383,8 +1375,8 @@ function renderActiveSessionFeed() {
       wrap.appendChild(cardB.box);
       feed.appendChild(wrap);
     } else {
-      const card = createAssistantMessageCard(turn.model || "Assistant", { turnIndex: idx });
-      populateAssistantCard(card, turn, { retryAction: "regen" });
+      const card = createAssistantMessageCard(turn.model || "Assistant", { turnIndex: idx, showRegenerate });
+      populateAssistantCard(card, turn, { retryAction: showRegenerate ? "regen" : null });
       feed.appendChild(card.box);
     }
   });
@@ -1677,12 +1669,12 @@ function replacementFailure(result, signal) {
   return null;
 }
 
-function setStreamingUi(isStreaming) {
+function setStreamingUi(isStreaming, modelReady = validateChatPreflight().ok) {
   const sendBtn = $("btn-chat-send");
   const stopBtn = $("btn-chat-stop");
   if (sendBtn) {
     sendBtn.classList.toggle("hidden", isStreaming);
-    sendBtn.disabled = isStreaming || sessionBusy(getActiveSession()) || !getChatEntry(state.chatModelA);
+    sendBtn.disabled = isStreaming || sessionBusy(getActiveSession()) || !modelReady;
   }
   stopBtn?.classList.toggle("hidden", !isStreaming);
 }
@@ -1743,6 +1735,7 @@ async function runChatTurn(text, imageDataUrl, retryUserIndex = null) {
       autoResizeChatInput();
       clearAttachedImage();
     }
+    feed.querySelectorAll('[data-chat-regen], [data-chat-retry="regen"]').forEach((button) => button.remove());
     feed.appendChild(createUserMessageElement(text, thumb));
 
     if (!session.title) {
@@ -2094,15 +2087,14 @@ function toggleCompareMode() {
   if (state.chatCompareMode) {
     state.chatCompareMode = false;
     state.chatModelB = "";
-    syncModelButtonsUi();
+    syncChatModelReadiness();
     return;
   }
   state.chatCompareMode = true;
   if (!state.chatModelB || state.chatModelB === state.chatModelA) {
-    const other = state.chatModelEntries.find((e) => e.id !== state.chatModelA);
-    state.chatModelB = other ? other.id : "";
+    state.chatModelB = defaultLocalChatModel(state.chatModelA);
   }
-  syncModelButtonsUi();
+  syncChatModelReadiness();
   if (!state.chatModelB) {
     toggleModelPopover("B");
   }
@@ -2153,7 +2145,7 @@ export function bindChatEvents() {
   $("btn-chat-compare-exit")?.addEventListener("click", () => {
     state.chatCompareMode = false;
     state.chatModelB = "";
-    syncModelButtonsUi();
+    syncChatModelReadiness();
   });
 
   // Popover triggers
@@ -2191,16 +2183,11 @@ export function bindChatEvents() {
     if (modelPickerTarget === "B") {
       state.chatModelB = id;
       state.chatCompareMode = true;
+      syncChatModelReadiness();
     } else {
-      state.chatModelA = id;
-      localStorage.setItem(MODEL_PREF_KEY, id);
-      if (state.chatModelB === id) {
-        const other = state.chatModelEntries.find((x) => x.id !== id);
-        state.chatModelB = other ? other.id : "";
-      }
+      selectChatModel(id);
     }
     closeAllChatPopovers();
-    syncChatModelReadiness();
   });
 
   // Reasoning popover selection
