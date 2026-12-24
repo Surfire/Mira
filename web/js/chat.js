@@ -550,7 +550,7 @@ function stashComposer() {
   const current = getActiveSession();
   current._text = $("chat-input").value;
   current._image = state.attachedImageDataUrl;
-  if (current._text || current._image || current.turns.length) rememberSession(current);
+  if (current._text || current._image || current._reader || current.turns.length) rememberSession(current);
 }
 
 function activateSession(session) {
@@ -615,7 +615,7 @@ async function saveSession(session, patch = null) {
 }
 
 async function retrySave(session) {
-  if (!session || sessionBusy(session)) return;
+  if (!session?._saveError || sessionBusy(session)) return;
   const copy = session._saveError === "chat.save_copy";
   if (copy) {
     const active = session.id === state.activeChatSessionId;
@@ -636,6 +636,23 @@ async function readSession(id) {
   return session;
 }
 
+async function importDestination(original, updated, turns) {
+  // A second import must also recognize a previously created conflict copy.
+  const suffix = `_local_${updated}`;
+  const copy = original.slice(0, 128 - suffix.length) + suffix;
+  for (const id of [original, copy]) {
+    try {
+      const existing = await readSession(id);
+      if (JSON.stringify(existing.turns.map(compactTurnForApi)) === JSON.stringify(turns)) return null;
+    } catch (err) {
+      if (err.status === 404) return id;
+      throw err;
+    }
+  }
+  // Neither version is a safe destination. Keep the original browser data untouched.
+  throw new Error(t("chat.import_failed"));
+}
+
 // The old browser store can outlive a gateway or a deletion. Import only on explicit confirmation.
 async function importLocalSessions() {
   const btn = $("btn-chat-import");
@@ -647,18 +664,12 @@ async function importLocalSessions() {
     const local = JSON.parse(localStorage.getItem(LEGACY_SESSIONS_KEY));
     const sessions = [];
     for (const item of local) {
-      if (!Array.isArray(item.turns) || !/^[a-zA-Z0-9_-]{1,128}$/.test(item.id)) throw new Error();
+      if (!Array.isArray(item.turns) || typeof item.id !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(item.id)) throw new Error();
       if (!item.turns.length) continue;
       const turns = item.turns.map(compactTurnForApi);
-      const updated = Number(item.updatedAt) || 0;
-      let id = item.id;
-      try {
-        const existing = await readSession(id);
-        if (JSON.stringify(existing.turns.map(compactTurnForApi)) === JSON.stringify(turns)) continue;
-        id = `${id}_local_${updated}`;
-      } catch (err) {
-        if (err.status !== 404) throw err;
-      }
+      const updated = Number.isSafeInteger(item.updatedAt) ? item.updatedAt : 0;
+      const id = await importDestination(item.id, updated, turns);
+      if (!id) continue;
       sessions.push({
         id, title: String(item.title || ""), turns,
         model_id: turns.findLast((turn) => turn.model)?.model || "",
@@ -673,6 +684,13 @@ async function importLocalSessions() {
         body: JSON.stringify({ sessions }),
       });
       if (!res.ok || res.imported + res.skipped !== sessions.length) throw new Error();
+      if (res.skipped) {
+        // Another tab may have created an ID since our read.
+        for (const item of sessions) {
+          const saved = await readSession(item.id);
+          if (JSON.stringify(saved.turns.map(compactTurnForApi)) !== JSON.stringify(item.turns)) throw new Error();
+        }
+      }
       imported = res.imported;
     }
     showToast({ message: imported ? t("chat.migrated_sessions", { n: imported }) : t("chat.import_unchanged"), type: "ok" });
@@ -726,7 +744,7 @@ async function openChatSession(sessionId, restoring = false) {
       if (openingSession !== request || !state.chatSessions.includes(target) || target._deleting) return;
       Object.assign(target, data, { _loaded: true });
     }
-    if (restoring && ($("chat-input").value || state.attachedImageDataUrl || hasActiveStream())) return;
+    if (restoring && ($("chat-input").value || state.attachedImageDataUrl || draftSession?._reader || hasActiveStream())) return;
   } catch (err) {
     if (openingSession === request) showToast({ message: err.message, type: "error" });
     return;
@@ -1386,13 +1404,19 @@ export function clearAttachedImage() {
   }
 }
 
-function readImageFile(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(new Error("Failed to read image"));
-    reader.readAsDataURL(file);
-  });
+function attachImageFile(file) {
+  const session = getActiveSession();
+  const reader = new FileReader();
+  session._reader?.abort();
+  session._reader = reader;
+  reader.onload = () => {
+    const url = String(reader.result || "");
+    if (session.id === state.activeChatSessionId) setAttachedImage(url, file.name || "image.png");
+    else session._image = url;
+  };
+  reader.onerror = () => showToast({ message: t("toast.image_read_failed", "读取图片失败"), type: "error" });
+  reader.onloadend = () => { session._reader = null; };
+  reader.readAsDataURL(file);
 }
 
 /* --- Streaming Completion --- */
@@ -1458,7 +1482,7 @@ export async function streamCompletion(
     else mdStream.update(content);
     card.box.dataset.rawText = content;
     card.metricsEl.textContent = formatMetrics();
-    scrollFeedToBottom(false);
+    if (card.box.isConnected) scrollFeedToBottom(false);
   };
 
   const scheduleFlush = () => {
@@ -1621,6 +1645,11 @@ export async function streamCompletion(
     card.box.classList.remove("is-streaming");
   }
 
+  if (aborted && !content) {
+    const failure = { error: true, errorMessage: t("chat.stopped") };
+    renderCardErrorBanner(card, failure, { retryAction, compareSide });
+    return { content, reasoning, metrics: card.metricsEl.textContent, ...failure, partial: false };
+  }
   return { content, reasoning, metrics: card.metricsEl.textContent, error: false, errorMessage: "", partial: false };
 }
 
@@ -1635,13 +1664,17 @@ function setStreamingUi(isStreaming) {
 }
 
 export function stopActiveStreams() {
-  for (const ctrl of activeControllers) {
-    try {
-      ctrl.abort();
-    } catch {
-      // noop
+  const session = getActiveSession();
+  const pending = session.turns.at(-1);
+  if (hasActiveStream() && pending?.role === "user" && !pending.failedDraft) {
+    // Switching away must not add an unanswered request to the next prompt.
+    pending.failedDraft = [[session.model_id, { error: true, errorMessage: t("chat.stopped") }]];
+    if (!$("chat-input").value && !state.attachedImageDataUrl) {
+      $("chat-input").value = pending.text;
+      if (pending.fullImage) setAttachedImage(pending.fullImage);
     }
   }
+  for (const ctrl of activeControllers) ctrl.abort();
   activeControllers = [];
   setStreamingUi(false);
 }
@@ -1671,7 +1704,8 @@ async function runChatTurn(text, imageDataUrl, { skipAppendUser = false } = {}) 
   const thumb = !skipAppendUser && imageDataUrl ? await createLightThumbnail(imageDataUrl) : null;
   if (ctrlA.signal.aborted) {
     if (activeControllers[0] === ctrlA) {
-      stopActiveStreams();
+      activeControllers = [];
+      setStreamingUi(false);
       renderActiveSessionFeed();
     }
     return false;
@@ -2274,33 +2308,21 @@ export function bindChatEvents() {
   });
 
   // Clipboard ⌘V image paste into Chat
-  chatInput?.addEventListener("paste", async (e) => {
+  chatInput?.addEventListener("paste", (e) => {
     const items = Array.from(e.clipboardData?.items || []);
     const imgItem = items.find((it) => it.type.startsWith("image/"));
     if (!imgItem) return;
     e.preventDefault();
     const file = imgItem.getAsFile();
     if (!file) return;
-    try {
-      const owner = state.activeChatSessionId;
-      const dataUrl = await readImageFile(file);
-      if (owner === state.activeChatSessionId) setAttachedImage(dataUrl, file.name || "pasted-image.png");
-    } catch {
-      showToast({ message: t("toast.image_read_failed", "读取图片失败"), type: "error" });
-    }
+    attachImageFile(file);
   });
 
   // File picker
-  $("chat-image-file")?.addEventListener("change", async (e) => {
+  $("chat-image-file")?.addEventListener("change", (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    try {
-      const owner = state.activeChatSessionId;
-      const dataUrl = await readImageFile(f);
-      if (owner === state.activeChatSessionId) setAttachedImage(dataUrl, f.name);
-    } catch {
-      showToast({ message: t("toast.image_read_failed", "读取图片失败"), type: "error" });
-    }
+    attachImageFile(f);
   });
 
   // Drag-and-Drop onto Chat view
@@ -2316,18 +2338,12 @@ export function bindChatEvents() {
     chatView.addEventListener("dragleave", (e) => {
       if (!chatView.contains(e.relatedTarget)) composer?.classList.remove("is-dragover");
     });
-    chatView.addEventListener("drop", async (e) => {
+    chatView.addEventListener("drop", (e) => {
       composer?.classList.remove("is-dragover");
       const file = Array.from(e.dataTransfer?.files || []).find((f) => f.type.startsWith("image/"));
       if (!file) return;
       e.preventDefault();
-      try {
-        const owner = state.activeChatSessionId;
-        const dataUrl = await readImageFile(file);
-        if (owner === state.activeChatSessionId) setAttachedImage(dataUrl, file.name);
-      } catch {
-        showToast({ message: t("toast.image_read_failed", "读取图片失败"), type: "error" });
-      }
+      attachImageFile(file);
     });
   }
 
