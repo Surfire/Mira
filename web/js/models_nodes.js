@@ -12,6 +12,13 @@ let catalogSearchQuery = "";
 let addModelMode = "repo";
 let activeDetailTarget = null;
 let activeDeleteTarget = null;
+let latestEvalByModel = {};
+const selectedCompareModels = new Map();
+let activeDownloadPreview = null;
+let activeCatalogJobIsDownload = false;
+let activeEvalTarget = { mode: "single", node: "mac_local", modelId: "", runId: null };
+let activeEvalWatch = null;
+let activeEvalJobId = null;
 
 function formatBytesHuman(bytes) {
   const n = Number(bytes);
@@ -23,6 +30,67 @@ function formatBytesHuman(bytes) {
   if (n >= mib) return `${(n / mib).toFixed(1)} MB`;
   if (n >= kib) return `${(n / kib).toFixed(1)} KB`;
   return `${Math.round(n)} B`;
+}
+
+function formatSpeedBps(bps) {
+  const n = Number(bps);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  const mib = 1024 * 1024;
+  if (n >= mib) return `${(n / mib).toFixed(1)} MB/s`;
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB/s`;
+  return `${Math.round(n)} B/s`;
+}
+
+function formatEtaSecs(secs) {
+  const n = Number(secs);
+  if (!Number.isFinite(n) || n < 0) return "";
+  const s = Math.round(n);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return `${m}m ${String(rem).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
+
+function syncCompareSelectedButton() {
+  const btn = $("btn-compare-selected");
+  if (!btn) return;
+  const count = selectedCompareModels.size;
+  btn.classList.toggle("hidden", count === 0);
+  btn.disabled = count < 2;
+  btn.textContent =
+    count > 0
+      ? t("catalog.compare_selected_count", { count }, `对比已选 (${count})`)
+      : t("catalog.compare_selected", "对比已选模型");
+}
+
+function renderEvalBadgeHtml(modelId, node) {
+  const ev = latestEvalByModel[modelId];
+  if (!ev) return "";
+  const passed = Number(ev.passed_cases ?? 0);
+  const total = Number(ev.total_cases ?? 0);
+  const tps = Number(ev.median_decode_tok_per_sec);
+  const ttft = Number(ev.median_ttft_ms);
+  const parts = [];
+  if (total > 0) parts.push(`${passed}/${total}`);
+  if (Number.isFinite(tps) && tps > 0) parts.push(`${Math.round(tps)} tok/s`);
+  else if (Number.isFinite(ttft) && ttft > 0) parts.push(`${Math.round(ttft)} ms`);
+  if (!parts.length && ev.status) parts.push(String(ev.status));
+  const allPass = total > 0 && passed === total;
+  const cls = ev.contended
+    ? "is-contended"
+    : allPass
+    ? "is-pass"
+    : total > 0 && passed < total
+    ? "is-fail"
+    : "";
+  const tip = `${t("eval.latest_label", "最后实测")}: ${parts.join(" · ")}${ev.contended ? " (contended)" : ""}`;
+  return `<button type="button" class="eval-badge ${cls}" title="${escapeAttr(tip)}" data-eval-open-run="${escapeAttr(
+    ev.id || ""
+  )}" data-model-test-id="${escapeAttr(modelId)}" data-model-test-node="${escapeAttr(node || "mac_local")}">${escapeHtml(
+    parts.join(" · ")
+  )}${ev.contended ? " ⚠" : ""}</button>`;
 }
 
 function normalizeGpuShare(raw) {
@@ -601,6 +669,11 @@ function buildModelRowCells(m, splashById) {
     );
   }
   primaryActions.push(
+    `<button type="button" class="btn-soft" data-model-test-id="${escapeAttr(mid)}" data-model-test-node="${escapeAttr(
+      m.node || "mac_local"
+    )}">${escapeHtml(t("catalog.action_test", "测试"))}</button>`
+  );
+  primaryActions.push(
     `<button type="button" class="btn-soft" data-model-detail-id="${escapeAttr(m.id)}" data-model-detail-node="${escapeAttr(
       m.node
     )}">${escapeHtml(t("action.details", "详情"))}</button>`
@@ -648,7 +721,15 @@ function buildModelRowCells(m, splashById) {
     <div class="row-more-popover">${moreItems.join("")}</div>
   </details>`;
 
-  return `<td>
+  const isSelected = selectedCompareModels.has(mid);
+  const evalBadgeHtml = renderEvalBadgeHtml(mid, m.node);
+
+  return `<td class="catalog-select-col">
+      <input type="checkbox" class="catalog-row-check" data-select-model-id="${escapeAttr(mid)}" data-select-model-node="${escapeAttr(
+        m.node || "mac_local"
+      )}" ${isSelected ? "checked" : ""} aria-label="${escapeAttr(displayName)}" />
+    </td>
+    <td>
       <div class="catalog-model-cell">
         <div class="catalog-model-title">
           <button type="button" class="catalog-model-link" data-model-detail-id="${escapeAttr(m.id)}" data-model-detail-node="${escapeAttr(
@@ -658,9 +739,10 @@ function buildModelRowCells(m, splashById) {
           ${isPinned ? '<span class="pill pill-amber">PIN</span>' : ""}
           ${m.source === "custom" ? `<span class="pill">${escapeHtml(t("catalog.badge_custom", "自定义"))}</span>` : ""}
           ${capPills.join("")}
+          ${evalBadgeHtml}
         </div>
-        ${repoLine ? `<div class="catalog-model-repo">${escapeHtml(repoLine)}</div>` : ""}
-        ${detailLine ? `<div class="catalog-model-detail">${escapeHtml(detailLine)}</div>` : ""}
+        ${repoLine ? `<div class="catalog-model-repo" title="${escapeAttr(repoLine)}">${escapeHtml(repoLine)}</div>` : ""}
+        ${detailLine ? `<div class="catalog-model-detail" title="${escapeAttr(detailLine)}">${escapeHtml(detailLine)}</div>` : ""}
       </div>
     </td>
     <td><span class="catalog-node-badge ${nMeta.cls}">${escapeHtml(nMeta.label)}</span></td>
@@ -697,7 +779,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
 
   if (!visible.length) {
     if (items.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty-row">
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-row">
         <div class="catalog-empty-state">
           <div class="catalog-empty-title">${escapeHtml(t("catalog.empty_no_models", "尚未发现本机或远端模型"))}</div>
           <div class="catalog-empty-sub">${escapeHtml(t("catalog.empty_no_models_sub", "扫描本机已缓存的 MLX / Splash 权重，或直接添加新模型后即可开始对话与创作。"))}</div>
@@ -709,7 +791,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
         </div>
       </td></tr>`;
     } else {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty-row">
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-row">
         <div class="catalog-empty-state">
           <div class="catalog-empty-title">${escapeHtml(t("catalog.empty", "当前筛选下暂无模型"))}</div>
           <div class="inline-actions catalog-empty-actions">
@@ -836,6 +918,26 @@ export async function refreshModels() {
   }
 }
 
+export async function refreshEvalSummary() {
+  try {
+    const data = await apiJson("/api/eval/runs?limit=50");
+    if (data?.latest_by_model && typeof data.latest_by_model === "object") {
+      latestEvalByModel = data.latest_by_model;
+    } else if (Array.isArray(data?.runs)) {
+      const map = {};
+      for (const r of data.runs) {
+        if (r?.model_id && !map[r.model_id]) map[r.model_id] = r;
+      }
+      latestEvalByModel = map;
+    }
+    if (state.activeView === "models") {
+      renderModelsTable({ patchOnly: true });
+    }
+  } catch {
+    // Eval backend may be unavailable in older builds; degrade quietly
+  }
+}
+
 export async function refreshCatalog(refreshWsl = false) {
   const wslBtn = $("btn-catalog-refresh-wsl");
   if (refreshWsl && wslBtn) wslBtn.disabled = true;
@@ -848,6 +950,7 @@ export async function refreshCatalog(refreshWsl = false) {
     renderModelsTable();
     renderCustomStudioChips();
     populateModelSelects();
+    refreshEvalSummary();
   } catch (e) {
     console.warn("catalog fetch failed", e);
     renderModelsTable();
@@ -902,39 +1005,80 @@ export async function refreshWslCache(prune = false) {
 
 function watchCatalogJob(jobId, opts = {}) {
   const showInModal = Boolean(opts.showInModal);
+  const isDownload = Boolean(opts.isDownload);
   if (state.activeCatalogWatch) {
     state.activeCatalogWatch.close();
     state.activeCatalogWatch = null;
   }
   state.activeCatalogJobId = jobId;
+  activeCatalogJobIsDownload = isDownload;
   hooks.updateGlobalJobsBadge?.();
 
   const targets = [
     {
       monitor: $("catalog-job-monitor"),
+      phase: $("catalog-job-phase"),
       step: $("catalog-job-step"),
+      metrics: $("catalog-job-metrics"),
       bar: $("catalog-job-bar"),
       logs: $("catalog-job-logs"),
+      pauseBtn: $("btn-catalog-job-pause"),
+      resumeBtn: $("btn-catalog-job-resume"),
+      retryBtn: $("btn-catalog-job-retry"),
       cancelBtn: $("btn-catalog-job-cancel"),
     },
   ];
   if (showInModal) {
     targets.push({
       monitor: $("add-model-job-monitor"),
+      phase: $("add-model-job-phase"),
       step: $("add-model-job-step"),
+      metrics: $("add-model-job-metrics"),
       bar: $("add-model-job-bar"),
       logs: $("add-model-job-logs"),
+      pauseBtn: $("btn-add-model-job-pause"),
+      resumeBtn: $("btn-add-model-job-resume"),
+      retryBtn: $("btn-add-model-job-retry"),
       cancelBtn: $("btn-add-model-job-cancel"),
     });
   }
 
+  const syncDownloadButtons = (phaseStr, paused, finished, failed) => {
+    for (const el of targets) {
+      if (el.phase) {
+        if (phaseStr) {
+          el.phase.classList.remove("hidden");
+          const pLow = String(phaseStr).toLowerCase();
+          el.phase.textContent =
+            pLow === "paused"
+              ? t("catalog.dl_paused", "已暂停")
+              : pLow === "verifying"
+              ? t("catalog.dl_verifying", "校验中")
+              : pLow === "downloading"
+              ? t("catalog.dl_downloading", "下载中")
+              : phaseStr;
+        } else {
+          el.phase.classList.add("hidden");
+        }
+      }
+      el.pauseBtn?.classList.toggle("hidden", !isDownload || finished || paused);
+      el.resumeBtn?.classList.toggle("hidden", !isDownload || finished || !paused);
+      el.retryBtn?.classList.toggle("hidden", !isDownload || !failed);
+      el.cancelBtn?.classList.toggle("hidden", finished);
+    }
+  };
+
   for (const el of targets) {
     el.monitor?.classList.remove("hidden");
     if (el.logs) el.logs.textContent = "";
+    if (el.metrics) {
+      el.metrics.textContent = "";
+      el.metrics.classList.add("hidden");
+    }
     if (el.bar) el.bar.style.width = "4%";
     if (el.step) el.step.textContent = `${jobId} ...`;
-    el.cancelBtn?.classList.remove("hidden");
   }
+  syncDownloadButtons(isDownload ? "downloading" : "", false, false, false);
 
   state.activeCatalogWatch = watchJobEvents(jobId, {
     onLog(d) {
@@ -945,28 +1089,81 @@ function watchCatalogJob(jobId, opts = {}) {
       }
     },
     onStatus(d) {
+      const payload = d?.data || {};
+      const bytesDone = Number(payload.bytes_done);
+      const bytesTotal = Number(payload.bytes_total);
+      const speed = formatSpeedBps(payload.speed_bps);
+      const eta = formatEtaSecs(payload.eta_secs);
+      const paused = Boolean(payload.paused || String(payload.phase || "").toLowerCase() === "paused");
+      const phaseStr = paused ? "paused" : payload.phase || (isDownload ? "downloading" : "");
+
+      let pct = payload.progress_pct != null ? Number(payload.progress_pct) : null;
+      if ((pct == null || !Number.isFinite(pct)) && Number.isFinite(bytesDone) && Number.isFinite(bytesTotal) && bytesTotal > 0) {
+        pct = (bytesDone / bytesTotal) * 100;
+      }
+
+      const metricParts = [];
+      if (Number.isFinite(bytesDone) && Number.isFinite(bytesTotal) && bytesTotal > 0) {
+        metricParts.push(`${formatBytesHuman(bytesDone)} / ${formatBytesHuman(bytesTotal)}`);
+      } else if (Number.isFinite(bytesDone) && bytesDone > 0) {
+        metricParts.push(formatBytesHuman(bytesDone));
+      }
+      if (speed) metricParts.push(speed);
+      if (eta) metricParts.push(`ETA ${eta}`);
+
       for (const el of targets) {
         if (el.step && d.message) el.step.textContent = d.message;
-        if (el.bar && d.data?.progress_pct != null) {
-          el.bar.style.width = `${Math.min(100, d.data.progress_pct)}%`;
+        if (el.bar && pct != null && Number.isFinite(pct)) {
+          el.bar.style.width = `${Math.max(0, Math.min(100, pct)).toFixed(1)}%`;
         }
+        if (el.metrics) {
+          if (metricParts.length) {
+            el.metrics.textContent = metricParts.join(" · ");
+            el.metrics.classList.remove("hidden");
+          }
+        }
+      }
+      if (isDownload) {
+        syncDownloadButtons(phaseStr, paused, false, false);
       }
     },
     onFinish(d) {
       state.activeCatalogWatch = null;
-      state.activeCatalogJobId = null;
       const st = normalizeStatusKey(d.data?.status || d.kind || "done");
-      for (const el of targets) {
-        el.cancelBtn?.classList.add("hidden");
-        if (el.step) el.step.textContent = `${t(`status.${st}`, st)} · ${d.message || ""}`;
-        if (el.bar && d.kind === "done") el.bar.style.width = "100%";
+      const failed = st === "failed" || st === "error" || st === "cancelled";
+      if (!failed) {
+        state.activeCatalogJobId = null;
       }
+      for (const el of targets) {
+        if (el.step) el.step.textContent = `${t(`status.${st}`, st)} · ${d.message || ""}`;
+        if (el.bar && !failed) el.bar.style.width = "100%";
+      }
+      syncDownloadButtons(st, false, true, failed);
       refreshCatalog(false);
       hooks.markOverviewDirty();
       hooks.updateGlobalJobsBadge?.();
       if (typeof opts.onDone === "function") opts.onDone(d);
     },
   });
+}
+
+async function controlDownloadJob(action) {
+  const jobId = state.activeCatalogJobId;
+  if (!jobId) return;
+  try {
+    const res = await apiJson(`/api/catalog/download/${encodeURIComponent(jobId)}/${encodeURIComponent(action)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    if (action === "retry") {
+      const nextJobId = res?.job_id || jobId;
+      watchCatalogJob(nextJobId, { showInModal: !$("add-model-modal")?.classList.contains("hidden"), isDownload: true });
+    }
+    showToast({ message: `${action}: ${jobId}`, type: "ok" });
+  } catch (err) {
+    showToast({ message: err?.message || String(err), type: "error" });
+  }
 }
 
 async function runColabPrepare() {
@@ -1121,17 +1318,69 @@ function openModelDetailDrawer(node, id) {
     <div class="stack" style="gap:8px">
       <strong style="font-size:13px">${escapeHtml(t("catalog.detail_assets_title", "物理文件与资产清单"))} (${assets.length})</strong>
       ${assetsHtml}
+    </div>
+    <div class="stack" style="gap:8px">
+      <strong style="font-size:13px">${escapeHtml(t("catalog.detail_eval_title", "历史实测记录"))}</strong>
+      <div id="model-detail-eval-history" class="detail-eval-list">
+        <div class="node-foot">${escapeHtml(t("catalog.detail_eval_loading", "正在加载实测记录..."))}</div>
+      </div>
     </div>`;
 
   if (footEl) {
     const mid = splash?.model_id || m.id;
     const isChatMac = (m.modality || "chat") === "chat" && nMeta.filterKey === "mac_local";
     footEl.innerHTML = `
+      <button type="button" class="btn-soft" data-detail-test-id="${escapeAttr(mid)}" data-detail-test-node="${escapeAttr(m.node)}">${escapeHtml(t("catalog.action_test", "测试"))}</button>
       ${isChatMac ? `<button type="button" class="btn-soft" data-detail-default="${escapeAttr(mid)}">${escapeHtml(t("catalog.action_set_default", "设为默认对话模型"))}</button>` : ""}
       <button type="button" class="btn-ghost-danger" data-detail-delete-id="${escapeAttr(m.id)}" data-detail-delete-node="${escapeAttr(m.node)}">${escapeHtml(t("catalog.action_safe_delete", "安全卸载 / 移除"))}</button>
     `;
   }
   openModal("model-detail-modal");
+  loadModelDetailEvalHistory(splash?.model_id || m.id, m.node);
+}
+
+async function loadModelDetailEvalHistory(modelId, node) {
+  const box = $("model-detail-eval-history");
+  if (!box) return;
+  try {
+    const data = await apiJson(`/api/eval/runs?model_id=${encodeURIComponent(modelId)}&limit=10`);
+    const runs = Array.isArray(data?.runs) ? data.runs : [];
+    if (!runs.length) {
+      box.innerHTML = `<div class="node-foot">${escapeHtml(t("catalog.detail_eval_empty", "暂无该模型的实测记录，可点击下方「测试」立即验证。"))}</div>`;
+      return;
+    }
+    box.innerHTML = runs
+      .map((r) => {
+        const passed = Number(r.passed_cases ?? 0);
+        const total = Number(r.total_cases ?? 0);
+        const tps = Number(r.median_decode_tok_per_sec);
+        const ttft = Number(r.median_ttft_ms);
+        const when = r.finished_at || r.created_at || "";
+        const metrics = [
+          total > 0 ? `${passed}/${total}` : r.status || "--",
+          Number.isFinite(tps) && tps > 0 ? `${tps.toFixed(1)} tok/s` : "",
+          Number.isFinite(ttft) && ttft > 0 ? `${Math.round(ttft)} ms` : "",
+          r.contended ? "⚠ contended" : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return `<div class="detail-eval-row" data-detail-eval-run="${escapeAttr(r.id || "")}" data-detail-eval-model="${escapeAttr(
+          modelId
+        )}" data-detail-eval-node="${escapeAttr(node || "mac_local")}">
+          <div>
+            <strong>${escapeHtml(r.suite || "quick")}</strong>
+            ${when ? `<div class="node-foot">${escapeHtml(String(when).slice(0, 19).replace("T", " "))}</div>` : ""}
+          </div>
+          <div class="inline-actions">
+            <span>${escapeHtml(metrics)}</span>
+            ${pill(normalizeStatusKey(r.status || (total > 0 && passed === total ? "succeeded" : "failed")))}
+          </div>
+        </div>`;
+      })
+      .join("");
+  } catch {
+    box.innerHTML = `<div class="node-foot">${escapeHtml(t("catalog.detail_eval_empty", "暂无该模型的实测记录，可点击下方「测试」立即验证。"))}</div>`;
+  }
 }
 
 function formatDeleteFileEntryHtml(entry) {
@@ -1484,6 +1733,9 @@ function setAddModelMode(mode) {
   $("add-model-import-group")?.classList.toggle("hidden", !isImport);
   $("add-model-adv")?.classList.toggle("hidden", isImport);
   $("add-model-download-wrap")?.classList.toggle("hidden", isImport);
+  if (isImport) {
+    $("download-preview-panel")?.classList.add("hidden");
+  }
   const submitBtn = $("btn-add-model-submit");
   if (submitBtn) {
     submitBtn.textContent = isImport
@@ -1491,6 +1743,575 @@ function setAddModelMode(mode) {
       : t("catalog.add_submit", "添加模型");
   }
   $("add-model-feedback")?.classList.add("hidden");
+}
+
+function updateDownloadPreviewSelectedSummary() {
+  const listEl = $("download-preview-files");
+  const sumEl = $("download-preview-selected-summary");
+  const confirmBtn = $("btn-confirm-download");
+  if (!listEl || !activeDownloadPreview) return;
+  const checks = Array.from(listEl.querySelectorAll("input[type='checkbox'][data-dl-file]"));
+  const selected = checks.filter((c) => c.checked);
+  let totalBytes = 0;
+  for (const c of selected) {
+    const sz = Number(c.dataset.dlBytes || 0);
+    if (Number.isFinite(sz) && sz > 0) totalBytes += sz;
+  }
+  if (sumEl) {
+    sumEl.textContent = `${selected.length} / ${checks.length} · ${formatBytesHuman(totalBytes)}`;
+  }
+  if (confirmBtn) {
+    confirmBtn.disabled = selected.length === 0;
+  }
+}
+
+function renderDownloadPreview(data) {
+  activeDownloadPreview = data;
+  const panel = $("download-preview-panel");
+  const badgesEl = $("download-preview-badges");
+  const customCodeEl = $("download-preview-custom-code");
+  const metaEl = $("download-preview-meta");
+  const filesEl = $("download-preview-files");
+  if (!panel || !metaEl || !filesEl) return;
+
+  panel.classList.remove("hidden");
+
+  if (badgesEl) {
+    const badges = [];
+    if (data.source) badges.push(`<span class="pill">${escapeHtml(data.source)}</span>`);
+    if (data.revision) badges.push(`<span class="mono-pill">${escapeHtml(data.revision)}</span>`);
+    if (data.license) badges.push(`<span class="pill">${escapeHtml(data.license)}</span>`);
+    badges.push(
+      data.gated
+        ? `<span class="pill pill-amber">${escapeHtml(t("catalog.dl_gated_badge", "需鉴权 (Gated)"))}</span>`
+        : `<span class="pill">${escapeHtml(t("catalog.dl_open_badge", "公开可下载"))}</span>`
+    );
+    badgesEl.innerHTML = badges.join("");
+  }
+
+  if (customCodeEl) {
+    const hasCustom = Boolean(data.requires_custom_code);
+    customCodeEl.classList.toggle("hidden", !hasCustom);
+    if (hasCustom) {
+      const files = Array.isArray(data.custom_code_files) && data.custom_code_files.length
+        ? data.custom_code_files.join(", ")
+        : "trust_remote_code";
+      customCodeEl.textContent = t(
+        "catalog.dl_custom_code_warn",
+        { files },
+        `检测到自定义执行代码（默认不执行）：${files}`
+      );
+    }
+  }
+
+  const diskFree = data.disk_free_bytes != null ? formatBytesHuman(data.disk_free_bytes) : "--";
+  const estTotal = data.estimated_total_bytes != null ? formatBytesHuman(data.estimated_total_bytes) : "--";
+  metaEl.innerHTML = `
+    <div class="detail-kv-item">
+      <span class="detail-kv-label">${escapeHtml(t("catalog.dl_target_dir", "目标目录"))}</span>
+      <span class="detail-kv-val mono-input" style="font-size:11.5px">${escapeHtml(data.target_dir || "--")}</span>
+    </div>
+    <div class="detail-kv-item">
+      <span class="detail-kv-label">${escapeHtml(t("catalog.dl_disk_free", "磁盘剩余 / 预计下载"))}</span>
+      <span class="detail-kv-val">${escapeHtml(`${diskFree} / ${estTotal}`)}</span>
+    </div>
+  `;
+
+  const files = Array.isArray(data.files) ? data.files : [];
+  filesEl.innerHTML = files.length
+    ? files
+        .map((f) => {
+          const checked = Boolean(f.selected_default);
+          const bytes = Number(f.size_bytes || 0);
+          return `<label class="dl-file-row">
+            <div class="dl-file-row-left">
+              <input type="checkbox" data-dl-file="${escapeAttr(f.rfilename)}" data-dl-bytes="${escapeAttr(bytes)}" ${
+            checked ? "checked" : ""
+          } />
+              <span class="dl-file-name">${escapeHtml(f.rfilename)}</span>
+            </div>
+            <div class="dl-file-meta">
+              ${f.quant_tag ? `<span class="pill">${escapeHtml(f.quant_tag)}</span>` : ""}
+              ${f.role ? `<span class="pill">${escapeHtml(f.role)}</span>` : ""}
+              ${f.already_present ? `<span class="pill pill-amber">${escapeHtml(t("catalog.dl_already_present", "已存在"))}</span>` : ""}
+              <span>${escapeHtml(formatBytesHuman(bytes))}</span>
+            </div>
+          </label>`;
+        })
+        .join("")
+    : `<div class="node-foot">--</div>`;
+
+  updateDownloadPreviewSelectedSummary();
+}
+
+async function previewCatalogDownload() {
+  const repo = $("add-model-repo")?.value.trim() || "";
+  if (!repo) {
+    showAddModelFeedback(false, t("catalog.add_need_repo", "请填写模型仓库 ID 或直链 URL"));
+    $("add-model-repo")?.focus();
+    return;
+  }
+  const btn = $("btn-preview-download");
+  const orig = btn?.textContent || "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = t("catalog.dl_preview_loading", "正在获取仓库文件清单...");
+  }
+  $("add-model-feedback")?.classList.add("hidden");
+  try {
+    const source = $("add-model-source")?.value || null;
+    const revision = $("add-model-revision")?.value.trim() || null;
+    const payload = {
+      source,
+      repo_or_url: repo,
+      node: $("add-model-node")?.value || "mac_local",
+      revision,
+      modality: $("add-model-modality")?.value || null,
+    };
+    const data = await apiJson("/api/catalog/download-preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    renderDownloadPreview(data);
+  } catch (err) {
+    showAddModelFeedback(false, err?.message || String(err));
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  }
+}
+
+async function confirmCatalogDownload() {
+  if (!activeDownloadPreview) return;
+  const listEl = $("download-preview-files");
+  const files = Array.from(listEl?.querySelectorAll("input[type='checkbox'][data-dl-file]:checked") || []).map(
+    (c) => c.dataset.dlFile
+  );
+  if (!files.length) {
+    showAddModelFeedback(false, t("catalog.dl_need_files", "请至少勾选一个需要下载的文件"));
+    return;
+  }
+  const btn = $("btn-confirm-download");
+  const orig = btn?.textContent || "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = t("catalog.add_submitting", "正在提交...");
+  }
+  try {
+    const res = await apiJson("/api/catalog/download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        node: activeDownloadPreview.node || $("add-model-node")?.value || "mac_local",
+        repo_or_url: activeDownloadPreview.repo_or_url || $("add-model-repo")?.value.trim(),
+        source: activeDownloadPreview.source || $("add-model-source")?.value || null,
+        revision: activeDownloadPreview.revision || $("add-model-revision")?.value.trim() || null,
+        files,
+        modality: $("add-model-modality")?.value || null,
+        name: $("add-model-name")?.value.trim() || null,
+        confirm: true,
+      }),
+    });
+    await refreshCatalog(false);
+    if (res?.already_installed) {
+      const msg = t(
+        "catalog.dl_already_installed",
+        { dir: res.target_dir || activeDownloadPreview.target_dir || "" },
+        `目标文件已完整存在，已直接复用：${res.target_dir || ""}`
+      );
+      showAddModelFeedback(true, msg);
+      showToast({ message: msg, type: "ok" });
+    } else if (res?.job_id) {
+      showAddModelFeedback(true, t("catalog.dl_started", { id: res.job_id }, `已启动后台下载任务：${res.job_id}`));
+      watchCatalogJob(res.job_id, { showInModal: true, isDownload: true });
+    } else {
+      showAddModelFeedback(true, res?.message || t("catalog.add_saved", "模型已添加到模型中心"));
+    }
+  } catch (err) {
+    showAddModelFeedback(false, err?.message || String(err));
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  }
+}
+
+/* --- Model Test Center & Side-by-Side Comparison --- */
+function setEvalMode(mode) {
+  const m = mode === "compare" ? "compare" : "single";
+  activeEvalTarget.mode = m;
+  $("eval-mode-switch")?.querySelectorAll("button[data-eval-mode]").forEach((btn) => {
+    const active = btn.dataset.evalMode === m;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  $("eval-pane-single")?.classList.toggle("hidden", m !== "single");
+  $("eval-pane-compare")?.classList.toggle("hidden", m !== "compare");
+  if (m === "compare") {
+    renderEvalCompareChips();
+  }
+}
+
+function renderEvalCompareChips() {
+  const wrap = $("eval-compare-chips");
+  if (!wrap) return;
+  const entries = Array.from(selectedCompareModels.entries());
+  if (!entries.length) {
+    wrap.innerHTML = `<span class="node-foot">${escapeHtml(t("catalog.compare_need_two", "请先勾选至少 2 个模型进行对比"))}</span>`;
+    return;
+  }
+  wrap.innerHTML = entries
+    .map(
+      ([id, node]) =>
+        `<span class="pill pill-amber">${escapeHtml(id.split("/").pop())} <span style="opacity:0.7">(${escapeHtml(
+          catalogNodeMeta(node).short
+        )})</span></span>`
+    )
+    .join("");
+}
+
+function renderEvalRunResults(run) {
+  const banner = $("eval-contended-banner");
+  const summaryEl = $("eval-summary-strip");
+  const tbody = $("eval-cases-tbody");
+  if (!tbody) return;
+
+  if (!run) {
+    banner?.classList.add("hidden");
+    summaryEl?.classList.add("hidden");
+    tbody.innerHTML = `<tr><td colspan="7" class="empty-row">${escapeHtml(
+      t("eval.empty_cases", "点击「开始测试」运行真实节点端到端验证，结果将展示在此处。")
+    )}</td></tr>`;
+    return;
+  }
+
+  banner?.classList.toggle("hidden", !run.contended);
+
+  if (summaryEl) {
+    const passed = Number(run.passed_cases ?? 0);
+    const total = Number(run.total_cases ?? (Array.isArray(run.cases) ? run.cases.length : 0));
+    const ttft = run.median_ttft_ms != null ? `${Math.round(Number(run.median_ttft_ms))} ms` : "--";
+    const decode = run.median_decode_tok_per_sec != null ? `${Number(run.median_decode_tok_per_sec).toFixed(1)} tok/s` : "--";
+    const mem = run.peak_memory_mb != null ? `${(Number(run.peak_memory_mb) / 1024).toFixed(2)} GB` : "--";
+    summaryEl.classList.remove("hidden");
+    summaryEl.innerHTML = `
+      <div class="eval-kpi-card"><span class="eval-kpi-label">${escapeHtml(t("eval.kpi_pass", "通过率"))}</span><span class="eval-kpi-value">${passed}/${total}</span></div>
+      <div class="eval-kpi-card"><span class="eval-kpi-label">${escapeHtml(t("eval.kpi_ttft", "中位 TTFT"))}</span><span class="eval-kpi-value">${escapeHtml(ttft)}</span></div>
+      <div class="eval-kpi-card"><span class="eval-kpi-label">${escapeHtml(t("eval.kpi_decode", "中位解码速率"))}</span><span class="eval-kpi-value">${escapeHtml(decode)}</span></div>
+      <div class="eval-kpi-card"><span class="eval-kpi-label">${escapeHtml(t("eval.kpi_memory", "峰值内存"))}</span><span class="eval-kpi-value">${escapeHtml(mem)}</span></div>
+    `;
+  }
+
+  const cases = Array.isArray(run.cases) ? run.cases : [];
+  if (!cases.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="empty-row">${escapeHtml(run.error || run.status || "--")}</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = cases
+    .map((c) => {
+      const stPill = c.skipped
+        ? `<span class="pill">${escapeHtml(t("eval.case_skip", "跳过"))}</span>`
+        : c.passed
+        ? `<span class="eval-badge is-pass">${escapeHtml(t("eval.case_pass", "通过"))}</span>`
+        : `<span class="eval-badge is-fail">${escapeHtml(t("eval.case_fail", "失败"))}</span>`;
+      const ttft = c.ttft_ms != null ? `${Math.round(Number(c.ttft_ms))} ms` : "--";
+      const tps = c.decode_tok_per_sec != null ? `${Number(c.decode_tok_per_sec).toFixed(1)} tok/s` : "--";
+      const rTok = c.reasoning_tokens != null ? Number(c.reasoning_tokens) : 0;
+      const cTok = c.content_tokens != null ? Number(c.content_tokens) : 0;
+      const tokStr = rTok || cTok ? `${rTok} / ${cTok}` : "--";
+      const dur = c.duration_ms != null ? `${(Number(c.duration_ms) / 1000).toFixed(2)}s` : "--";
+      const detail = c.error || c.preview || "";
+      return `<tr>
+        <td><strong>${escapeHtml(c.name || "--")}</strong></td>
+        <td>${stPill}</td>
+        <td>${escapeHtml(ttft)}</td>
+        <td>${escapeHtml(tps)}</td>
+        <td>${escapeHtml(tokStr)}</td>
+        <td>${escapeHtml(dur)}</td>
+        <td class="eval-case-detail">${escapeHtml(detail)}</td>
+      </tr>`;
+    })
+    .join("");
+}
+
+async function loadEvalRunById(runId) {
+  if (!runId) return;
+  try {
+    const data = await apiJson(`/api/eval/runs/${encodeURIComponent(runId)}`);
+    const run = data?.run || data;
+    renderEvalRunResults(run);
+  } catch (err) {
+    showToast({ message: err?.message || String(err), type: "error" });
+  }
+}
+
+async function openEvalCenterModal({ mode = "single", node = "mac_local", modelId = "", runId = null } = {}) {
+  activeEvalTarget = { mode, node: node || "mac_local", modelId: modelId || "", runId };
+  const nMeta = catalogNodeMeta(activeEvalTarget.node);
+  if ($("eval-center-subtitle")) {
+    $("eval-center-subtitle").textContent =
+      mode === "compare"
+        ? `${selectedCompareModels.size} models`
+        : `${activeEvalTarget.modelId} · ${nMeta.label}`;
+  }
+  $("eval-job-monitor")?.classList.add("hidden");
+  $("eval-compare-feedback")?.classList.add("hidden");
+  setEvalMode(mode);
+  openModal("eval-center-modal");
+
+  if (mode === "single") {
+    const targetRunId = runId || latestEvalByModel[modelId]?.id || null;
+    if (targetRunId) {
+      await loadEvalRunById(targetRunId);
+    } else {
+      renderEvalRunResults(null);
+    }
+  } else {
+    renderEvalCompareChips();
+  }
+}
+
+async function runModelEval() {
+  const modelId = activeEvalTarget.modelId;
+  if (!modelId) return;
+  const suite = $("eval-suite-select")?.value || "quick";
+  const reasoningEffort = $("eval-reasoning-select")?.value || null;
+  const scenarios =
+    suite === "scenario"
+      ? Array.from($("eval-scenarios-grid")?.querySelectorAll("input[type='checkbox']:checked") || []).map((c) => c.value)
+      : null;
+
+  const runBtn = $("btn-eval-run");
+  const cancelBtn = $("btn-eval-cancel");
+  const monitor = $("eval-job-monitor");
+  const stepEl = $("eval-job-step");
+  const barEl = $("eval-job-bar");
+  const logsEl = $("eval-job-logs");
+
+  if (runBtn) {
+    runBtn.disabled = true;
+    runBtn.textContent = t("eval.running", "测试运行中...");
+  }
+  if (activeEvalWatch) {
+    activeEvalWatch.close();
+    activeEvalWatch = null;
+  }
+
+  try {
+    const res = await apiJson("/api/eval/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        node: activeEvalTarget.node || "mac_local",
+        model_id: modelId,
+        suite,
+        scenarios: scenarios && scenarios.length ? scenarios : null,
+        reasoning_effort: reasoningEffort || null,
+        allow_cloud_wake: false,
+      }),
+    });
+    const runId = res?.run_id;
+    const jobId = res?.job_id;
+    activeEvalJobId = jobId || null;
+
+    if (jobId) {
+      monitor?.classList.remove("hidden");
+      cancelBtn?.classList.remove("hidden");
+      if (logsEl) logsEl.textContent = "";
+      if (barEl) barEl.style.width = "6%";
+      if (stepEl) stepEl.textContent = `${t("eval.running", "测试运行中...")} (${jobId})`;
+
+      activeEvalWatch = watchJobEvents(jobId, {
+        onLog(d) {
+          if (logsEl) {
+            logsEl.textContent += (d.message || "") + "\n";
+            logsEl.scrollTop = logsEl.scrollHeight;
+          }
+        },
+        onStatus(d) {
+          if (stepEl && d.message) stepEl.textContent = d.message;
+          if (barEl && d.data?.progress_pct != null) {
+            barEl.style.width = `${Math.min(100, Number(d.data.progress_pct))}%`;
+          }
+        },
+        async onFinish(d) {
+          activeEvalWatch = null;
+          activeEvalJobId = null;
+          cancelBtn?.classList.add("hidden");
+          if (runBtn) {
+            runBtn.disabled = false;
+            runBtn.textContent = t("eval.run_btn", "开始测试");
+          }
+          if (barEl && d.kind === "done") barEl.style.width = "100%";
+          if (stepEl) stepEl.textContent = d.message || t("status.succeeded", "已完成");
+          if (runId) await loadEvalRunById(runId);
+          await refreshEvalSummary();
+        },
+      });
+    } else if (runId) {
+      await loadEvalRunById(runId);
+      await refreshEvalSummary();
+      if (runBtn) {
+        runBtn.disabled = false;
+        runBtn.textContent = t("eval.run_btn", "开始测试");
+      }
+    }
+  } catch (err) {
+    showToast({ message: err?.message || String(err), type: "error" });
+    if (runBtn) {
+      runBtn.disabled = false;
+      runBtn.textContent = t("eval.run_btn", "开始测试");
+    }
+  }
+}
+
+function renderEvalComparison(data) {
+  const wrap = $("eval-compare-table-wrap");
+  if (!wrap) return;
+  const rows = Array.isArray(data?.runs)
+    ? data.runs
+    : Array.isArray(data?.entries)
+    ? data.entries
+    : Array.isArray(data?.models)
+    ? data.models
+    : [];
+  if (!rows.length) {
+    wrap.innerHTML = `<div class="empty-row" style="padding:18px">${escapeHtml(
+      data?.message || t("eval.compare_empty", "请勾选 2 个及以上模型并点击「生成对比报告」。")
+    )}</div>`;
+    return;
+  }
+  const warnHtml =
+    Array.isArray(data?.warnings) && data.warnings.length
+      ? `<div class="detail-alert" style="margin-bottom:8px">${data.warnings.map((w) => escapeHtml(w)).join("<br>")}</div>`
+      : "";
+  wrap.innerHTML = `${warnHtml}<table>
+    <thead>
+      <tr>
+        <th>${escapeHtml(t("eval.compare_col_model", "模型 / 运行"))}</th>
+        <th>${escapeHtml(t("eval.compare_col_suite", "套件"))}</th>
+        <th>${escapeHtml(t("eval.compare_col_pass", "通过率"))}</th>
+        <th>${escapeHtml(t("eval.compare_col_ttft", "TTFT"))}</th>
+        <th>${escapeHtml(t("eval.compare_col_decode", "解码 tok/s"))}</th>
+        <th>${escapeHtml(t("eval.compare_col_tokens", "总 Tokens"))}</th>
+        <th>${escapeHtml(t("eval.compare_col_memory", "峰值内存"))}</th>
+        <th>${escapeHtml(t("eval.compare_col_params", "参数 / 状态"))}</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${rows
+        .map((r) => {
+          const passed = Number(r.passed_cases ?? 0);
+          const total = Number(r.total_cases ?? 0);
+          const passStr = total > 0 ? `${passed}/${total}` : r.status || "--";
+          const ttft = r.median_ttft_ms != null ? `${Math.round(Number(r.median_ttft_ms))} ms` : "--";
+          const tps = r.median_decode_tok_per_sec != null ? `${Number(r.median_decode_tok_per_sec).toFixed(1)} tok/s` : "--";
+          const hasSplitTotal = r.total_reasoning_tokens != null || r.total_content_tokens != null;
+          const hasLegacySplit = r.reasoning_tokens != null || r.content_tokens != null;
+          const tokens = hasSplitTotal
+            ? String(Number(r.total_reasoning_tokens || 0) + Number(r.total_content_tokens || 0))
+            : r.total_tokens != null
+            ? String(r.total_tokens)
+            : hasLegacySplit
+            ? String(Number(r.reasoning_tokens || 0) + Number(r.content_tokens || 0))
+            : "--";
+          const mem = r.peak_memory_mb != null ? `${(Number(r.peak_memory_mb) / 1024).toFixed(2)} GB` : "--";
+          const effort = r.params?.reasoning_effort ?? r.reasoning_effort ?? "";
+          const params = [
+            effort ? `effort=${effort}` : "",
+            r.backend_version || "",
+            r.contended ? "⚠ contended" : "",
+          ]
+            .filter(Boolean)
+            .join(" · ") || r.status || "--";
+          return `<tr>
+            <td><strong>${escapeHtml(r.model_id || r.run_id || r.id || "--")}</strong></td>
+            <td>${escapeHtml(r.suite || "--")}</td>
+            <td>${escapeHtml(passStr)}</td>
+            <td>${escapeHtml(ttft)}</td>
+            <td>${escapeHtml(tps)}</td>
+            <td>${escapeHtml(tokens)}</td>
+            <td>${escapeHtml(mem)}</td>
+            <td class="eval-case-detail">${escapeHtml(params)}</td>
+          </tr>`;
+        })
+        .join("")}
+    </tbody>
+  </table>`;
+}
+
+async function runEvalComparison() {
+  const entries = Array.from(selectedCompareModels.entries());
+  if (entries.length < 2) {
+    showToast({ message: t("catalog.compare_need_two", "请先勾选至少 2 个模型进行对比"), type: "error" });
+    return;
+  }
+  const btn = $("btn-eval-compare-run");
+  const fb = $("eval-compare-feedback");
+  const orig = btn?.textContent || "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = t("eval.compare_running", "正在生成对比...");
+  }
+  fb?.classList.add("hidden");
+  try {
+    const modelIds = entries.map(([id]) => id);
+    const node = entries[0]?.[1] || "mac_local";
+    const suite = $("eval-compare-suite")?.value || "quick";
+    const data = await apiJson("/api/eval/compare", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ node, model_ids: modelIds, suite }),
+    });
+    renderEvalComparison(data);
+    const queuedIds = Array.isArray(data?.job_ids)
+      ? data.job_ids
+      : Array.isArray(data?.queued_job_ids)
+      ? data.queued_job_ids
+      : data?.job_id
+      ? [data.job_id]
+      : [];
+    if (queuedIds.length) {
+      if (fb) {
+        fb.className = "probe-banner ok";
+        fb.textContent =
+          data.message ||
+          `Queued comparison batch${data.batch_id ? ` ${data.batch_id}` : ""} (${queuedIds.join(", ")})`;
+      }
+      if (Array.isArray(data?.run_ids) && data.run_ids.length) {
+        const lastJobId = queuedIds[queuedIds.length - 1];
+        watchJobEvents(lastJobId, {
+          async onFinish() {
+            try {
+              const cmp = await apiJson("/api/eval/compare", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ run_ids: data.run_ids }),
+              });
+              renderEvalComparison(cmp);
+              await refreshEvalSummary();
+            } catch {
+              // noop
+            }
+          },
+        });
+      }
+    }
+  } catch (err) {
+    if (fb) {
+      fb.className = "probe-banner fail";
+      fb.textContent = err?.message || String(err);
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  }
 }
 
 export function openAddModelModal() {
@@ -1506,12 +2327,16 @@ export function openAddModelModal() {
   setAddModelMode("repo");
   if ($("add-model-modality")) $("add-model-modality").value = "image";
   if ($("add-model-repo")) $("add-model-repo").value = "";
+  if ($("add-model-source")) $("add-model-source").value = "";
+  if ($("add-model-revision")) $("add-model-revision").value = "";
   if ($("add-model-import-path")) $("add-model-import-path").value = "";
   if ($("add-model-name")) $("add-model-name").value = "";
   if ($("add-model-steps")) $("add-model-steps").value = "";
   if ($("add-model-guidance")) $("add-model-guidance").value = "";
   if ($("add-model-download")) $("add-model-download").checked = true;
   if ($("add-model-adv")) $("add-model-adv").open = false;
+  activeDownloadPreview = null;
+  $("download-preview-panel")?.classList.add("hidden");
   $("add-model-feedback")?.classList.add("hidden");
   $("add-model-job-monitor")?.classList.add("hidden");
   renderAddModelExamples();
@@ -2515,6 +3340,13 @@ export function bindModelsNodesEvents() {
     $("add-model-repo").value = ex.dataset.exampleRepo;
     $("add-model-repo").focus();
   });
+  $("btn-preview-download")?.addEventListener("click", previewCatalogDownload);
+  $("btn-confirm-download")?.addEventListener("click", confirmCatalogDownload);
+  $("download-preview-files")?.addEventListener("change", (e) => {
+    if (e.target.matches("input[type='checkbox'][data-dl-file]")) {
+      updateDownloadPreviewSelectedSummary();
+    }
+  });
   $("add-model-form")?.addEventListener("submit", submitAddModel);
 
   // Model Detail Drawer
@@ -2522,7 +3354,27 @@ export function bindModelsNodesEvents() {
   $("model-detail-modal")?.addEventListener("click", (e) => {
     if (e.target.id === "model-detail-modal") closeModal("model-detail-modal");
   });
+  $("model-detail-body")?.addEventListener("click", (e) => {
+    const evalRow = e.target.closest(".detail-eval-row[data-detail-eval-run]");
+    if (evalRow) {
+      openEvalCenterModal({
+        mode: "single",
+        node: evalRow.dataset.detailEvalNode,
+        modelId: evalRow.dataset.detailEvalModel,
+        runId: evalRow.dataset.detailEvalRun,
+      });
+    }
+  });
   $("model-detail-footer")?.addEventListener("click", async (e) => {
+    const testBtn = e.target.closest("button[data-detail-test-id]");
+    if (testBtn) {
+      openEvalCenterModal({
+        mode: "single",
+        node: testBtn.dataset.detailTestNode,
+        modelId: testBtn.dataset.detailTestId,
+      });
+      return;
+    }
     const defBtn = e.target.closest("button[data-detail-default]");
     if (defBtn) {
       defBtn.disabled = true;
@@ -2539,6 +3391,44 @@ export function bindModelsNodesEvents() {
     if (delBtn) {
       await openDeletePlanModal(delBtn.dataset.detailDeleteNode, delBtn.dataset.detailDeleteId);
     }
+  });
+
+  // Model Test Center & Comparison Modal
+  $("btn-eval-center-close")?.addEventListener("click", () => closeModal("eval-center-modal"));
+  $("eval-center-modal")?.addEventListener("click", (e) => {
+    if (e.target.id === "eval-center-modal") closeModal("eval-center-modal");
+  });
+  $("eval-mode-switch")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-eval-mode]");
+    if (btn) setEvalMode(btn.dataset.evalMode);
+  });
+  $("eval-suite-select")?.addEventListener("change", (e) => {
+    $("eval-scenarios-wrap")?.classList.toggle("hidden", e.target.value !== "scenario");
+  });
+  $("btn-eval-run")?.addEventListener("click", runModelEval);
+  $("btn-eval-cancel")?.addEventListener("click", () => {
+    if (activeEvalJobId) {
+      apiJson(`/api/jobs/${encodeURIComponent(activeEvalJobId)}/cancel`, { method: "POST" });
+    }
+  });
+  $("btn-eval-compare-run")?.addEventListener("click", runEvalComparison);
+  $("btn-compare-selected")?.addEventListener("click", () => {
+    if (selectedCompareModels.size < 2) {
+      showToast({ message: t("catalog.compare_need_two", "请先勾选至少 2 个模型进行对比"), type: "error" });
+      return;
+    }
+    openEvalCenterModal({ mode: "compare" });
+  });
+  $("catalog-select-all")?.addEventListener("change", (e) => {
+    const checked = Boolean(e.target.checked);
+    document.querySelectorAll("#models-tbody input.catalog-row-check[data-select-model-id]").forEach((cb) => {
+      cb.checked = checked;
+      const id = cb.dataset.selectModelId;
+      const node = cb.dataset.selectModelNode || "mac_local";
+      if (checked) selectedCompareModels.set(id, node);
+      else selectedCompareModels.delete(id);
+    });
+    syncCompareSelectedButton();
   });
 
   // Two-Phase Safe Delete Preview Modal
@@ -2580,6 +3470,12 @@ export function bindModelsNodesEvents() {
   };
   $("btn-catalog-job-cancel")?.addEventListener("click", cancelCatalogJob);
   $("btn-add-model-job-cancel")?.addEventListener("click", cancelCatalogJob);
+  $("btn-catalog-job-pause")?.addEventListener("click", () => controlDownloadJob("pause"));
+  $("btn-add-model-job-pause")?.addEventListener("click", () => controlDownloadJob("pause"));
+  $("btn-catalog-job-resume")?.addEventListener("click", () => controlDownloadJob("resume"));
+  $("btn-add-model-job-resume")?.addEventListener("click", () => controlDownloadJob("resume"));
+  $("btn-catalog-job-retry")?.addEventListener("click", () => controlDownloadJob("retry"));
+  $("btn-add-model-job-retry")?.addEventListener("click", () => controlDownloadJob("retry"));
 
   $("catalog-filter-pills")?.addEventListener("click", (e) => {
     const pillBtn = e.target.closest("button[data-catalog-filter]");
@@ -2626,6 +3522,16 @@ export function bindModelsNodesEvents() {
     }
   });
 
+  $("models-tbody")?.addEventListener("change", (e) => {
+    const cb = e.target.closest("input.catalog-row-check[data-select-model-id]");
+    if (!cb) return;
+    const id = cb.dataset.selectModelId;
+    const node = cb.dataset.selectModelNode || "mac_local";
+    if (cb.checked) selectedCompareModels.set(id, node);
+    else selectedCompareModels.delete(id);
+    syncCompareSelectedButton();
+  });
+
   $("models-tbody")?.addEventListener("click", async (e) => {
     const emptyAct = e.target.closest("button[data-empty-act]");
     if (emptyAct) {
@@ -2668,6 +3574,17 @@ export function bindModelsNodesEvents() {
         });
         renderModelsTable();
       }
+      return;
+    }
+
+    const testBtn = e.target.closest("button[data-model-test-id]");
+    if (testBtn) {
+      openEvalCenterModal({
+        mode: "single",
+        node: testBtn.dataset.modelTestNode,
+        modelId: testBtn.dataset.modelTestId,
+        runId: testBtn.dataset.evalOpenRun || null,
+      });
       return;
     }
 

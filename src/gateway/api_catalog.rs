@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use bytes::Bytes;
@@ -10,7 +10,9 @@ use serde::Deserialize;
 use crate::catalog::{
     self, CatalogAddRequest, CatalogDeleteError, CatalogDeleteExecuteRequest,
     CatalogDeletePlanRequest, CatalogDeleteRequest, CatalogImportRequest, CatalogModel,
+    DownloadExecuteRequest, DownloadPreviewRequest,
 };
+use crate::jobs::{PauseOutcome, is_active_status};
 
 use super::AppState;
 use super::auth::{check_access, json_error, json_with_cors};
@@ -83,6 +85,7 @@ pub(crate) async fn api_catalog_add(
     };
 
     let mut job_id: Option<String> = None;
+    let mut already_installed = false;
     let mut detail = if is_provider {
         format!(
             "External OpenAI-compatible provider ({}) · query/test only",
@@ -102,24 +105,67 @@ pub(crate) async fn api_catalog_add(
             .and_then(|n| crate::nodes::canonical_node_kind(&n.kind));
         match saved.node.as_str() {
             "mac_local" => {
-                let hf_endpoint = cfg_snap
-                    .nodes
-                    .get("wsl_cuda")
-                    .and_then(|n| n.hf_endpoint.clone())
-                    .unwrap_or_else(|| "https://hf-mirror.com".to_string());
-                match catalog::spawn_mac_download_job(
-                    state.catalog.mac_mlx_cache_dir().to_path_buf(),
-                    hf_endpoint,
-                    saved.repo_or_url.clone(),
+                let dl_req = DownloadExecuteRequest {
+                    node: "mac_local".to_string(),
+                    repo_or_url: saved.repo_or_url.clone(),
+                    source: req.source.clone(),
+                    revision: None,
+                    files: None,
+                    modality: Some(saved.modality.clone()),
+                    name: Some(saved.name.clone()),
+                    target_subdir: None,
+                    confirm: true,
+                };
+                match catalog::start_catalog_download(
+                    dl_req,
+                    cfg_snap.clone(),
+                    Arc::clone(&state.catalog),
+                    Arc::clone(&state.arbiter),
+                    Arc::clone(&state.wsl),
                     Arc::clone(&state.jobs),
                     Arc::clone(&state.ledger),
-                ) {
-                    Ok(id) => {
-                        detail = "Downloading on Mac (ModelScope-first)".to_string();
-                        job_id = Some(id);
+                )
+                .await
+                {
+                    Ok(resp) => {
+                        already_installed = resp.already_installed;
+                        job_id = resp.job_id;
+                        detail = if resp.already_installed {
+                            format!("Already installed & verified at {}", resp.target_dir)
+                        } else {
+                            format!(
+                                "Downloading on Mac ({}) -> {}",
+                                resp.backend.as_deref().unwrap_or("unified"),
+                                resp.target_dir
+                            )
+                        };
                     }
-                    Err(err) => {
-                        return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string());
+                    Err(unified_err) => {
+                        tracing::warn!(error = %unified_err, "unified Mac download preview/start failed; falling back to legacy Mac download job");
+                        let hf_endpoint = cfg_snap
+                            .nodes
+                            .get("wsl_cuda")
+                            .and_then(|n| n.hf_endpoint.clone())
+                            .unwrap_or_else(|| "https://hf-mirror.com".to_string());
+                        match catalog::spawn_mac_download_job(
+                            state.catalog.mac_mlx_cache_dir().to_path_buf(),
+                            hf_endpoint,
+                            saved.repo_or_url.clone(),
+                            Arc::clone(&state.jobs),
+                            Arc::clone(&state.ledger),
+                        ) {
+                            Ok(id) => {
+                                detail = "Downloading on Mac (ModelScope-first)".to_string();
+                                job_id = Some(id);
+                            }
+                            Err(err) => {
+                                return json_error(
+                                    &headers,
+                                    StatusCode::BAD_REQUEST,
+                                    err.to_string(),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -190,7 +236,9 @@ pub(crate) async fn api_catalog_add(
         detail,
         format: saved.format,
         quantization: saved.quantization,
-        install_state: Some(if job_id.is_some() {
+        install_state: Some(if already_installed {
+            "installed".to_string()
+        } else if job_id.is_some() {
             "downloading".to_string()
         } else {
             "remote".to_string()
@@ -220,6 +268,204 @@ pub(crate) async fn api_catalog_add(
             "job_id": job_id,
         }),
     )
+}
+
+pub(crate) async fn api_catalog_download_preview(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<DownloadPreviewRequest>,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let cfg_snap = state.cfg_snapshot();
+    match catalog::preview_catalog_download(&req, &cfg_snap).await {
+        Ok(resp) => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::to_value(resp).unwrap_or_default(),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+pub(crate) async fn api_catalog_download(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<DownloadExecuteRequest>,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !req.confirm {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "explicit confirmation required (set confirm=true after reviewing preview)",
+        );
+    }
+    let cfg_snap = state.cfg_snapshot();
+    match catalog::start_catalog_download(
+        req,
+        cfg_snap,
+        Arc::clone(&state.catalog),
+        Arc::clone(&state.arbiter),
+        Arc::clone(&state.wsl),
+        Arc::clone(&state.jobs),
+        Arc::clone(&state.ledger),
+    )
+    .await
+    {
+        Ok(resp) => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::to_value(resp).unwrap_or_default(),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+pub(crate) async fn api_catalog_download_pause(
+    State(state): State<Arc<AppState>>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match state.jobs.pause_job(&job_id) {
+        PauseOutcome::Updated | PauseOutcome::AlreadyInState => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "job_id": job_id,
+                "status": "paused",
+                "paused": true,
+            }),
+        ),
+        PauseOutcome::NotPausable => json_error(
+            &headers,
+            StatusCode::CONFLICT,
+            format!("job '{job_id}' does not support pause/resume"),
+        ),
+        PauseOutcome::AlreadyTerminal(st) => json_error(
+            &headers,
+            StatusCode::CONFLICT,
+            format!("job '{job_id}' cannot be paused (status: {st})"),
+        ),
+        PauseOutcome::NotFound => json_error(
+            &headers,
+            StatusCode::NOT_FOUND,
+            format!("download job '{job_id}' not found"),
+        ),
+    }
+}
+
+pub(crate) async fn api_catalog_download_resume(
+    State(state): State<Arc<AppState>>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match state.jobs.resume_job(&job_id) {
+        PauseOutcome::Updated | PauseOutcome::AlreadyInState => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "job_id": job_id,
+                "status": "running",
+                "paused": false,
+            }),
+        ),
+        PauseOutcome::NotPausable => json_error(
+            &headers,
+            StatusCode::CONFLICT,
+            format!("job '{job_id}' does not support pause/resume"),
+        ),
+        PauseOutcome::AlreadyTerminal(st) => json_error(
+            &headers,
+            StatusCode::CONFLICT,
+            format!("job '{job_id}' cannot be resumed (status: {st})"),
+        ),
+        PauseOutcome::NotFound => json_error(
+            &headers,
+            StatusCode::NOT_FOUND,
+            format!("download job '{job_id}' not found"),
+        ),
+    }
+}
+
+pub(crate) async fn api_catalog_download_retry(
+    State(state): State<Arc<AppState>>,
+    Path(job_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_access(&state, &headers) {
+        return json_error(&headers, StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if let Some(job) = state.jobs.get(&job_id)
+        && is_active_status(&job.status)
+    {
+        return json_error(
+            &headers,
+            StatusCode::CONFLICT,
+            format!(
+                "download job '{job_id}' is still active (status: {}); cancel before retrying",
+                job.status
+            ),
+        );
+    }
+    let Some(spec_val) = state.jobs.get_retry_spec(&job_id) else {
+        return json_error(
+            &headers,
+            StatusCode::NOT_FOUND,
+            format!("download job '{job_id}' not found or has no retry metadata"),
+        );
+    };
+    let mut retry_req: DownloadExecuteRequest = match serde_json::from_value(spec_val) {
+        Ok(r) => r,
+        Err(err) => {
+            return json_error(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("corrupt retry metadata for '{job_id}': {err}"),
+            );
+        }
+    };
+    retry_req.confirm = true;
+
+    let cfg_snap = state.cfg_snapshot();
+    match catalog::start_catalog_download(
+        retry_req,
+        cfg_snap,
+        Arc::clone(&state.catalog),
+        Arc::clone(&state.arbiter),
+        Arc::clone(&state.wsl),
+        Arc::clone(&state.jobs),
+        Arc::clone(&state.ledger),
+    )
+    .await
+    {
+        Ok(resp) => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "retried_from": job_id,
+                "already_installed": resp.already_installed,
+                "target_dir": resp.target_dir,
+                "files_reused": resp.files_reused,
+                "job_id": resp.job_id,
+                "backend": resp.backend,
+                "message": resp.message,
+            }),
+        ),
+        Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
 }
 
 pub(crate) async fn api_catalog_import(
@@ -1101,6 +1347,129 @@ mod tests {
 
         server.abort();
         gate_server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_control_handlers_enforce_auth_confirm_pause_resume_and_retry_guards() {
+        let dir = std::env::temp_dir().join(format!("mira-dl-api-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "dl-api-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("hf").to_string_lossy().into_owned();
+        let cfg_path = dir.join("mira.toml");
+        fs::write(&cfg_path, toml::to_string_pretty(&cfg).unwrap()).unwrap();
+
+        let state = make_test_state(&dir, cfg.clone(), cfg_path, None);
+        let jobs_ref = Arc::clone(&state.jobs);
+
+        let app = Router::new()
+            .route(
+                "/api/catalog/download-preview",
+                post(super::api_catalog_download_preview),
+            )
+            .route("/api/catalog/download", post(super::api_catalog_download))
+            .route(
+                "/api/catalog/download/{job_id}/pause",
+                post(super::api_catalog_download_pause),
+            )
+            .route(
+                "/api/catalog/download/{job_id}/resume",
+                post(super::api_catalog_download_resume),
+            )
+            .route(
+                "/api/catalog/download/{job_id}/retry",
+                post(super::api_catalog_download_retry),
+            )
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+        let key = &cfg.server.api_key;
+
+        // 1) Unauthorized rejected
+        let unauth = client
+            .post(format!("{base}/api/catalog/download"))
+            .json(&serde_json::json!({ "node": "mac_local", "repo_or_url": "acme/m", "confirm": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2) confirm=false rejected with 400
+        let no_confirm = client
+            .post(format!("{base}/api/catalog/download"))
+            .bearer_auth(key)
+            .json(&serde_json::json!({ "node": "mac_local", "repo_or_url": "acme/m", "confirm": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_confirm.status(), StatusCode::BAD_REQUEST);
+
+        // 3) Pause / Resume lifecycle on a pausable job
+        let _cancel_rx = jobs_ref.create_job(
+            "dl-ctrl-1".into(),
+            "download".into(),
+            "mac_local".into(),
+            "acme/m".into(),
+        );
+        let _pause_rx = jobs_ref.set_pausable("dl-ctrl-1", true).unwrap();
+
+        let p_resp: serde_json::Value = client
+            .post(format!("{base}/api/catalog/download/dl-ctrl-1/pause"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(p_resp["ok"], true);
+        assert_eq!(p_resp["status"], "paused");
+        assert_eq!(p_resp["paused"], true);
+
+        // Active (paused) job cannot be retried -> 409 Conflict
+        let retry_active = client
+            .post(format!("{base}/api/catalog/download/dl-ctrl-1/retry"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retry_active.status(), StatusCode::CONFLICT);
+
+        let r_resp: serde_json::Value = client
+            .post(format!("{base}/api/catalog/download/dl-ctrl-1/resume"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_resp["ok"], true);
+        assert_eq!(r_resp["status"], "running");
+        assert_eq!(r_resp["paused"], false);
+
+        // 4) Unknown job returns 404
+        let missing = client
+            .post(format!("{base}/api/catalog/download/no-such-job/pause"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }
