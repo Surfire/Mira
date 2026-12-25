@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/Surfire/Mira/main/docs/brand/mira-logo.svg" width="64" height="64" alt="Mira Logo">
 </p>
 
-<h1 align="center">Mira Wiki (v0.3.2)</h1>
+<h1 align="center">Mira Wiki (v0.3.3)</h1>
 
 <p align="center">
   <strong>简体中文使用文档</strong> · <strong>English Documentation</strong><br>
@@ -22,7 +22,7 @@
 
 ## 🇨🇳 简体中文文档导航
 
-**Mira v0.3.2** 在网关重启后自动恢复已打开的本机 Studio 实时连接，保留当前视图和草稿，无需手动重载页面。
+**Mira v0.3.3** 简化单用户 SQLite 对话历史接口与按需导入体验，新增升级回归冒烟脚本，并将 Rust CI 下沉至 Linux 消除 macOS 队列等待。
 
 | 主题分类 | 文档页面 | 你将了解 |
 | :--- | :--- | :--- |
@@ -38,7 +38,7 @@
 
 ## 🇺🇸 English Documentation
 
-**Mira v0.3.2** reconnects open local Studio pages automatically after a gateway restart, keeping the current view and draft in place.
+**Mira v0.3.3** simplifies single-user SQLite chat history and legacy import UX, adds an automated chat upgrade smoke script, and shifts Rust CI to Ubuntu for fast, reliable runs.
 
 | Category | Guide | What You Will Learn |
 | :--- | :--- | :--- |

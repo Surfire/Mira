@@ -8,7 +8,7 @@ description: >-
 
 # Mira Agent Skill
 
-CLI and MCP reference for Mira `v0.3.2`.
+CLI and MCP reference for Mira `v0.3.3`.
 
 Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Music inference (`Splash 1.9.0 / 1.9.1` + `MLX`), ephemeral remote SSH/WSL CUDA image/video/Python workflows, and explicit-only Colab GPU & VLM routing.
 

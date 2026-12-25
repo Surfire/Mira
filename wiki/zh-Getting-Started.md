@@ -2,7 +2,7 @@
 
 # 快速安装与首次启动
 
-本指南适用于 Apple Silicon macOS 上的 **Mira v0.3.2**。
+本指南适用于 Apple Silicon macOS 上的 **Mira v0.3.3**。
 
 ---
 
@@ -44,7 +44,7 @@
 ```sh
 git clone https://github.com/Surfire/Mira.git
 cd Mira
-git switch --detach v0.3.2
+git switch --detach v0.3.3
 cargo build --release --locked
 # 可选：构建原生 macOS 菜单栏应用与桌面小组件
 MIRA_EMBED_DAEMON=1 bash scripts/build-macos-app.sh
