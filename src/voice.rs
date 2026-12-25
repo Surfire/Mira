@@ -2,6 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,61 @@ pub const CUSTOM_VOICES: &[&str] = &[
     "Vivian", "Serena", "Ryan", "Aiden", "Uncle_Fu", "Dylan", "Eric", "Ono_Anna", "Sohee",
 ];
 
+pub const STREAM_SPEECH_SAMPLE_RATE: u32 = 24_000;
+
 const MAX_VOICE_LOG_BYTES: u64 = 5 * 1024 * 1024;
+const DEFAULT_VOICE_IDLE_UNLOAD_SECS: u64 = 600;
+const HIGH_MEM_VOICE_RESIDENCY_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+const VAD_PROBE_UNKNOWN: u8 = 0;
+const VAD_PROBE_ENERGY: u8 = 1;
+const VAD_PROBE_SILERO: u8 = 2;
+
+#[cfg(target_os = "macos")]
+fn detect_host_ram_bytes_and_apple_silicon() -> (u64, bool) {
+    use std::sync::OnceLock;
+    static TOTAL_MEM_BYTES: OnceLock<u64> = OnceLock::new();
+    let total = *TOTAL_MEM_BYTES.get_or_init(|| {
+        let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
+        let mut memsize: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                (&mut memsize as *mut u64).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 { memsize } else { 0 }
+    });
+    (total, cfg!(target_arch = "aarch64"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_host_ram_bytes_and_apple_silicon() -> (u64, bool) {
+    (0, false)
+}
+
+/// On >=64 GiB Apple Silicon hosts, keep voice checkpoints warm (`idle_unload_secs = 0`)
+/// unless the user explicitly configured a shorter non-default idle TTL (< 600s).
+pub(crate) fn effective_voice_idle_unload_secs(
+    raw_idle_unload: &str,
+    host_ram_bytes: u64,
+    is_apple_silicon: bool,
+) -> u64 {
+    let parsed = parse_duration_secs(raw_idle_unload, DEFAULT_VOICE_IDLE_UNLOAD_SECS);
+    if is_apple_silicon
+        && host_ram_bytes >= HIGH_MEM_VOICE_RESIDENCY_BYTES
+        && parsed >= DEFAULT_VOICE_IDLE_UNLOAD_SECS
+    {
+        0
+    } else {
+        parsed
+    }
+}
 
 fn voice_log_path(data_dir: &Path, worker_name: &str) -> PathBuf {
     let safe: String = worker_name
@@ -619,6 +674,44 @@ pub struct SpeechResult {
     pub verification: Option<AsrVerification>,
 }
 
+/// Live chunked WAV stream from `POST /synthesize_stream` (24 kHz 16-bit mono PCM WAV with
+/// `0xFFFFFFFF` streaming chunk sizes), proxied directly without disk or full-file RAM buffering.
+#[derive(Debug)]
+pub struct SpeechStreamResponse {
+    pub content_type: &'static str,
+    pub sample_rate: u32,
+    pub voice: String,
+    pub mode: String,
+    pub style: Option<String>,
+    pub response: reqwest::Response,
+}
+
+impl SpeechStreamResponse {
+    pub fn into_response(self) -> reqwest::Response {
+        self.response
+    }
+
+    pub fn bytes_stream(self) -> impl futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> {
+        self.response.bytes_stream()
+    }
+}
+
+struct ResolvedSpeechPlan {
+    text: String,
+    profile: VoiceProfile,
+    effective_model: String,
+    use_moss: bool,
+    worker_mode: String,
+    resolved_style_id: Option<String>,
+    resolved_ref_audio: Option<String>,
+    resolved_ref_text: String,
+    temp: f32,
+    top_p: Option<f32>,
+    top_k: Option<u32>,
+    repetition_penalty: Option<f32>,
+    default_max_tokens: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscriptSegment {
     pub start: f64,
@@ -664,6 +757,7 @@ pub struct VoiceManager {
     http: reqwest::Client,
     tts_worker: AsyncMutex<Option<ManagedWorker>>,
     asr_worker: AsyncMutex<Option<ManagedWorker>>,
+    asr_vad_probe: AtomicU8,
     profile_lock: parking_lot::Mutex<()>,
     asr_timeout: Duration,
 }
@@ -689,6 +783,7 @@ impl VoiceManager {
             http,
             tts_worker: AsyncMutex::new(None),
             asr_worker: AsyncMutex::new(None),
+            asr_vad_probe: AtomicU8::new(VAD_PROBE_UNKNOWN),
             profile_lock: parking_lot::Mutex::new(()),
             asr_timeout,
         })
@@ -696,6 +791,8 @@ impl VoiceManager {
 
     #[cfg(test)]
     pub(crate) async fn attach_external_workers_for_test(&self, tts_port: u16, asr_port: u16) {
+        self.asr_vad_probe
+            .store(VAD_PROBE_UNKNOWN, AtomicOrdering::Relaxed);
         *self.tts_worker.lock().await = Some(ManagedWorker {
             port: tts_port,
             child: None,
@@ -1311,7 +1408,9 @@ impl VoiceManager {
             return Err(anyhow!("tts_worker.py not found at {}", script.display()));
         }
         let port = Self::alloc_loopback_port()?;
-        let idle_secs = parse_duration_secs(&cfg.voice.tts.idle_unload, 600);
+        let (host_ram, is_apple_si) = detect_host_ram_bytes_and_apple_silicon();
+        let idle_secs =
+            effective_voice_idle_unload_secs(&cfg.voice.tts.idle_unload, host_ram, is_apple_si);
         let clone_dir = expand_tilde(&cfg.voice.tts.clone_model_dir);
         let custom_dir = expand_tilde(&cfg.voice.tts.custom_voice_model_dir);
         let moss_dir = if cfg.voice.tts.moss_model_dir.trim().is_empty() {
@@ -1412,7 +1511,9 @@ impl VoiceManager {
             return Err(anyhow!("asr_worker.py not found at {}", script.display()));
         }
         let port = Self::alloc_loopback_port()?;
-        let idle_secs = parse_duration_secs(&cfg.voice.asr.idle_unload, 600);
+        let (host_ram, is_apple_si) = detect_host_ram_bytes_and_apple_silicon();
+        let idle_secs =
+            effective_voice_idle_unload_secs(&cfg.voice.asr.idle_unload, host_ram, is_apple_si);
         let model = expand_tilde(&cfg.voice.asr.model_id);
         let streaming_backend = cfg.voice.asr.normalized_streaming_backend();
         let streaming_model_dir = expand_tilde(cfg.voice.asr.streaming_model_dir.trim());
@@ -1472,6 +1573,8 @@ impl VoiceManager {
             port,
             child: Some(child),
         });
+        self.asr_vad_probe
+            .store(VAD_PROBE_UNKNOWN, AtomicOrdering::Relaxed);
         Ok(port)
     }
 
@@ -1522,6 +1625,8 @@ impl VoiceManager {
     }
 
     pub async fn shutdown(&self) {
+        self.asr_vad_probe
+            .store(VAD_PROBE_UNKNOWN, AtomicOrdering::Relaxed);
         if let Some(mut w) = self.tts_worker.lock().await.take()
             && let Some(ref mut child) = w.child
         {
@@ -1534,10 +1639,15 @@ impl VoiceManager {
         }
     }
 
-    pub async fn synthesize(&self, req: SpeechRequest) -> Result<SpeechResult> {
+    async fn resolve_speech_plan(
+        &self,
+        req: &SpeechRequest,
+    ) -> std::result::Result<ResolvedSpeechPlan, VoiceOpError> {
         let text = req.input.trim().to_string();
         if text.is_empty() {
-            return Err(anyhow!("input text cannot be empty"));
+            return Err(VoiceOpError::BadRequest(
+                "input text cannot be empty".to_string(),
+            ));
         }
         let profile = if let Some(speaker) = CUSTOM_VOICES
             .iter()
@@ -1546,7 +1656,8 @@ impl VoiceManager {
             builtin_profile(speaker)
         } else {
             self.list_voices()
-                .await?
+                .await
+                .map_err(|e| VoiceOpError::Internal(e.to_string()))?
                 .into_iter()
                 .find(|v| v.id.eq_ignore_ascii_case(&req.voice))
                 .unwrap_or_else(|| VoiceProfile {
@@ -1568,10 +1679,10 @@ impl VoiceManager {
         let (effective_model, use_moss) =
             resolve_tts_model_and_is_moss(req.model.as_deref(), &cfg.voice.tts.default_model);
         if use_moss && cfg.voice.tts.moss_model_dir.trim().is_empty() {
-            return Err(anyhow!(
+            return Err(VoiceOpError::BadRequest(format!(
                 "MOSS-TTS requested via model '{}' but [voice.tts].moss_model_dir is not configured in mira.toml",
                 effective_model
-            ));
+            )));
         }
 
         let mut resolved_style_id: Option<String> = None;
@@ -1586,10 +1697,10 @@ impl VoiceManager {
             if profile.ready == Some(false)
                 || (profile.styles.is_empty() && profile.ref_audio.is_none())
             {
-                return Err(anyhow!(
+                return Err(VoiceOpError::BadRequest(format!(
                     "voice '{}' has no recorded reference styles yet; record or upload a style before synthesizing",
                     profile.id
-                ));
+                )));
             }
             let chosen_style: Option<&VoiceStyleProfile> = if let Some(req_style) = req
                 .style
@@ -1603,12 +1714,12 @@ impl VoiceManager {
                     .find(|s| s.id.eq_ignore_ascii_case(req_style));
                 if matched.is_none() {
                     let avail: Vec<&str> = profile.styles.iter().map(|s| s.id.as_str()).collect();
-                    return Err(anyhow!(
+                    return Err(VoiceOpError::NotFound(format!(
                         "style '{}' not found on voice '{}' (available: {})",
                         req_style,
                         profile.id,
                         avail.join(", ")
-                    ));
+                    )));
                 }
                 matched
             } else if let Some(ref def_id) = profile.default_style {
@@ -1622,9 +1733,7 @@ impl VoiceManager {
             };
 
             if let Some(st) = chosen_style {
-                let disk_path = self
-                    .resolve_style_audio_path(&profile.id, &st.id)
-                    .map_err(|e| anyhow!("{e}"))?;
+                let disk_path = self.resolve_style_audio_path(&profile.id, &st.id)?;
                 resolved_ref_audio = Some(disk_path.to_string_lossy().into_owned());
                 if !st.ref_text.is_empty() {
                     resolved_ref_text = st.ref_text.clone();
@@ -1637,10 +1746,10 @@ impl VoiceManager {
             } else if let Some(ref legacy_path) = profile.ref_audio {
                 resolved_ref_audio = Some(legacy_path.clone());
             } else {
-                return Err(anyhow!(
+                return Err(VoiceOpError::BadRequest(format!(
                     "voice '{}' has no playable reference audio",
                     profile.id
-                ));
+                )));
             }
         }
 
@@ -1661,19 +1770,6 @@ impl VoiceManager {
             profile.mode.clone()
         };
 
-        let tts_port = self.ensure_tts_worker().await?;
-        let job_id = format!("tts-{}", &Uuid::new_v4().to_string()[..8]);
-        let job_dir = expand_tilde(&cfg.storage.outputs_dir).join(&job_id);
-        fs::create_dir_all(&job_dir)?;
-
-        let started = Instant::now();
-        let created_at = Utc::now().to_rfc3339();
-        let max_attempts = if req.verify_asr {
-            1 + req.max_retries.min(3)
-        } else {
-            1
-        };
-        let base_seed = req.seed.unwrap_or(102515);
         let temp = req
             .temperature
             .or(style_temp)
@@ -1687,6 +1783,144 @@ impl VoiceManager {
         let top_k = req.top_k.or(style_top_k);
         let repetition_penalty = req.repetition_penalty.or(style_rep_pen);
         let default_max_tokens = if use_moss { 375 } else { 1400 };
+
+        Ok(ResolvedSpeechPlan {
+            text,
+            profile,
+            effective_model,
+            use_moss,
+            worker_mode,
+            resolved_style_id,
+            resolved_ref_audio,
+            resolved_ref_text,
+            temp,
+            top_p,
+            top_k,
+            repetition_penalty,
+            default_max_tokens,
+        })
+    }
+
+    /// Stream live 24 kHz 16-bit mono PCM WAV audio (`0xFFFFFFFF` streaming WAV header + chunked
+    /// PCM16LE frames) directly from `POST /synthesize_stream` without buffering on disk or in RAM.
+    pub async fn synthesize_speech_stream(
+        &self,
+        req: SpeechRequest,
+    ) -> std::result::Result<SpeechStreamResponse, VoiceOpError> {
+        let plan = self.resolve_speech_plan(&req).await?;
+        let tts_port = self
+            .ensure_tts_worker()
+            .await
+            .map_err(|e| VoiceOpError::Internal(e.to_string()))?;
+
+        let mut payload = serde_json::json!({
+            "text": plan.text,
+            "mode": plan.worker_mode,
+            "ref_audio": plan.resolved_ref_audio,
+            "ref_text": plan.resolved_ref_text,
+            "speaker": plan.profile.id,
+            "instruct": req.instruct,
+            "language": req.language,
+            "temperature": plan.temp,
+            "max_tokens": req.max_tokens.unwrap_or(plan.default_max_tokens),
+            "seed": req.seed,
+            "loudnorm": req.loudnorm,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(v) = plan.top_p {
+                obj.insert("top_p".to_string(), serde_json::json!(v));
+            }
+            if let Some(v) = plan.top_k {
+                obj.insert("top_k".to_string(), serde_json::json!(v));
+            }
+            if let Some(v) = plan.repetition_penalty {
+                obj.insert("repetition_penalty".to_string(), serde_json::json!(v));
+            }
+        }
+
+        let resp = self
+            .http
+            .post(format!("http://127.0.0.1:{tts_port}/synthesize_stream"))
+            .json(&payload)
+            .timeout(Duration::from_secs(180))
+            .send()
+            .await
+            .map_err(|e| {
+                VoiceOpError::Internal(format!("TTS streaming worker request failed: {e}"))
+            })?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body_txt = resp.text().await.unwrap_or_default();
+            let err_msg = serde_json::from_str::<serde_json::Value>(&body_txt)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| e.as_str())
+                        .map(ToString::to_string)
+                })
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    let trimmed = body_txt.trim();
+                    if trimmed.is_empty() {
+                        format!("TTS streaming synthesis failed (HTTP {status})")
+                    } else {
+                        trimmed.to_string()
+                    }
+                });
+            return Err(match status.as_u16() {
+                400 => VoiceOpError::BadRequest(err_msg),
+                403 => VoiceOpError::Forbidden(err_msg),
+                404 => VoiceOpError::NotFound(err_msg),
+                409 => VoiceOpError::Conflict(err_msg),
+                _ => VoiceOpError::Internal(err_msg),
+            });
+        }
+
+        Ok(SpeechStreamResponse {
+            content_type: "audio/wav",
+            sample_rate: STREAM_SPEECH_SAMPLE_RATE,
+            voice: plan.profile.id,
+            mode: plan.worker_mode,
+            style: plan.resolved_style_id,
+            response: resp,
+        })
+    }
+
+    pub async fn synthesize(&self, req: SpeechRequest) -> Result<SpeechResult> {
+        let ResolvedSpeechPlan {
+            text,
+            profile,
+            effective_model,
+            use_moss,
+            worker_mode,
+            resolved_style_id,
+            resolved_ref_audio,
+            resolved_ref_text,
+            temp,
+            top_p,
+            top_k,
+            repetition_penalty,
+            default_max_tokens,
+        } = self
+            .resolve_speech_plan(&req)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+
+        let cfg = self.cfg_snapshot();
+        let tts_port = self.ensure_tts_worker().await?;
+        let job_id = format!("tts-{}", &Uuid::new_v4().to_string()[..8]);
+        let job_dir = expand_tilde(&cfg.storage.outputs_dir).join(&job_id);
+        fs::create_dir_all(&job_dir)?;
+
+        let started = Instant::now();
+        let created_at = Utc::now().to_rfc3339();
+        let max_attempts = if req.verify_asr {
+            1 + req.max_retries.min(3)
+        } else {
+            1
+        };
+        let base_seed = req.seed.unwrap_or(102515);
 
         let mut candidates: Vec<SpeechCandidate> = Vec::with_capacity(max_attempts);
         // Skip per-candidate loudnorm during ASR verification retries; normalize only the winner once.
@@ -2190,6 +2424,96 @@ impl VoiceManager {
             backend,
             cancelled: false,
         })
+    }
+
+    /// Classify 20ms PCM16LE subframes via Sherpa-ONNX Silero VAD when the running ASR worker
+    /// advertises `"vad_backend": "silero-vad"` on `/health`, returning `None` (zero hot-path
+    /// overhead after initial probe) so callers seamlessly fall back to `EnergyVad`.
+    pub(crate) async fn classify_asr_vad_subframes(
+        &self,
+        session_id: &str,
+        pcm_s16le: &[u8],
+        sample_rate: u32,
+        silence_end_ms: u64,
+        reset: bool,
+    ) -> Option<Vec<bool>> {
+        let probe = self.asr_vad_probe.load(AtomicOrdering::Relaxed);
+        if probe == VAD_PROBE_ENERGY {
+            return None;
+        }
+        let port = self
+            .asr_worker
+            .lock()
+            .await
+            .as_ref()
+            .map(|w| w.port)
+            .filter(|&p| p > 0)?;
+
+        if probe == VAD_PROBE_UNKNOWN {
+            let is_silero = match self
+                .http
+                .get(format!("http://127.0.0.1:{port}/health"))
+                .timeout(Duration::from_millis(250))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => resp
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v.get("vad_backend")
+                            .and_then(|b| b.as_str())
+                            .map(|s| s == "silero-vad")
+                    })
+                    .unwrap_or(false),
+                _ => return None,
+            };
+            if !is_silero {
+                self.asr_vad_probe
+                    .store(VAD_PROBE_ENERGY, AtomicOrdering::Relaxed);
+                return None;
+            }
+            self.asr_vad_probe
+                .store(VAD_PROBE_SILERO, AtomicOrdering::Relaxed);
+        }
+
+        let sr_str = sample_rate.to_string();
+        let sil_str = silence_end_ms.to_string();
+        let reset_str = if reset { "true" } else { "false" };
+        let url = reqwest::Url::parse_with_params(
+            &format!("http://127.0.0.1:{port}/vad"),
+            &[
+                ("session_id", session_id),
+                ("sample_rate", sr_str.as_str()),
+                ("silence_end_ms", sil_str.as_str()),
+                ("reset", reset_str),
+            ],
+        )
+        .ok()?;
+        let usable_len = pcm_s16le.len() & !1;
+        let resp = self
+            .http
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(pcm_s16le[..usable_len].to_vec())
+            .timeout(Duration::from_millis(80))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            self.asr_vad_probe
+                .store(VAD_PROBE_ENERGY, AtomicOrdering::Relaxed);
+            return None;
+        }
+        let data: serde_json::Value = resp.json().await.ok()?;
+        if data.get("backend").and_then(|v| v.as_str()) != Some("silero-vad") {
+            self.asr_vad_probe
+                .store(VAD_PROBE_ENERGY, AtomicOrdering::Relaxed);
+            return None;
+        }
+        let arr = data.get("frames")?.as_array()?;
+        Some(arr.iter().map(|v| v.as_bool().unwrap_or(false)).collect())
     }
 }
 
@@ -4728,6 +5052,270 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0]["session_id"], "sess-live");
         assert_eq!(hits[0]["gen"], 7);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_voice_idle_unload_secs_keeps_64gib_apple_silicon_warm_and_honors_shorter_ttl() {
+        let gib = 1024_u64 * 1024 * 1024;
+        // >= 64 GiB Apple Silicon: default 10m (or longer) -> 0 (warm residency)
+        assert_eq!(effective_voice_idle_unload_secs("10m", 64 * gib, true), 0);
+        assert_eq!(effective_voice_idle_unload_secs("20m", 128 * gib, true), 0);
+        assert_eq!(effective_voice_idle_unload_secs("", 64 * gib, true), 0);
+        // Shorter explicit non-default TTLs are honored
+        assert_eq!(effective_voice_idle_unload_secs("3m", 128 * gib, true), 180);
+        assert_eq!(effective_voice_idle_unload_secs("45s", 64 * gib, true), 45);
+        assert_eq!(effective_voice_idle_unload_secs("0s", 64 * gib, true), 0);
+        // < 64 GiB or non-Apple-Silicon preserves 10-minute idle unloading
+        assert_eq!(effective_voice_idle_unload_secs("10m", 32 * gib, true), 600);
+        assert_eq!(
+            effective_voice_idle_unload_secs("10m", 128 * gib, false),
+            600
+        );
+    }
+
+    #[tokio::test]
+    async fn synthesize_speech_stream_streams_live_wav_chunks_without_disk_buffering_and_maps_errors()
+     {
+        use axum::body::Body;
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use futures_util::StreamExt;
+        use tokio::sync::Notify;
+
+        fn build_streaming_24k_wav_header() -> Vec<u8> {
+            let mut h = Vec::with_capacity(44);
+            h.extend_from_slice(b"RIFF");
+            h.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+            h.extend_from_slice(b"WAVEfmt ");
+            h.extend_from_slice(&16_u32.to_le_bytes());
+            h.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+            h.extend_from_slice(&1_u16.to_le_bytes()); // mono
+            h.extend_from_slice(&24_000_u32.to_le_bytes());
+            h.extend_from_slice(&48_000_u32.to_le_bytes());
+            h.extend_from_slice(&2_u16.to_le_bytes());
+            h.extend_from_slice(&16_u16.to_le_bytes());
+            h.extend_from_slice(b"data");
+            h.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+            h
+        }
+
+        let release_second_chunk = Arc::new(Notify::new());
+        let release_cl = Arc::clone(&release_second_chunk);
+        let captured: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_cl = Arc::clone(&captured);
+
+        let tts_app = Router::new().route(
+            "/synthesize_stream",
+            post(move |Json(payload): Json<serde_json::Value>| {
+                let release = Arc::clone(&release_cl);
+                let captured = Arc::clone(&captured_cl);
+                async move {
+                    let text = payload
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if text == "TRIGGER_400" {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({"ok": false, "error": "invalid voice param"})),
+                        )
+                            .into_response();
+                    }
+                    if text == "TRIGGER_500" {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({"ok": false, "error": "engine failure"})),
+                        )
+                            .into_response();
+                    }
+                    captured.lock().unwrap().push(payload);
+
+                    let (tx, rx) = tokio::sync::mpsc::channel::<
+                        std::result::Result<bytes::Bytes, std::io::Error>,
+                    >(4);
+                    tokio::spawn(async move {
+                        let mut first = build_streaming_24k_wav_header();
+                        first.extend_from_slice(&[0x10, 0x05, 0x20, 0x06]);
+                        let _ = tx.send(Ok(bytes::Bytes::from(first))).await;
+                        release.notified().await;
+                        let _ = tx
+                            .send(Ok(bytes::Bytes::from_static(&[0x30, 0x07, 0x40, 0x08])))
+                            .await;
+                    });
+                    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "audio/wav")],
+                        Body::from_stream(stream),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, tts_app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mira-voice-stream-{}", Uuid::new_v4()));
+        let outputs_dir = dir.join("outputs");
+        fs::create_dir_all(&outputs_dir).unwrap();
+
+        let mut cfg = MiraConfig::default();
+        cfg.storage.outputs_dir = outputs_dir.to_string_lossy().into_owned();
+        cfg.storage.voices_dir = dir.join("voices").to_string_lossy().into_owned();
+        cfg.voice.tts.enabled = true;
+
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let vm = VoiceManager::new(Arc::new(RwLock::new(cfg)), ledger);
+        vm.attach_external_workers_for_test(port, port).await;
+
+        // 1. Validation & error mapping
+        let empty_err = vm
+            .synthesize_speech_stream(SpeechRequest {
+                input: "   ".into(),
+                voice: "Vivian".into(),
+                model: None,
+                language: "chinese".into(),
+                style: None,
+                temperature: None,
+                top_p: None,
+                top_k: None,
+                repetition_penalty: None,
+                max_tokens: None,
+                seed: None,
+                instruct: None,
+                loudnorm: true,
+                verify_asr: false,
+                max_retries: 0,
+                min_similarity: 0.88,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(empty_err, VoiceOpError::BadRequest(_)));
+
+        let bad_400 = vm
+            .synthesize_speech_stream(SpeechRequest {
+                input: "TRIGGER_400".into(),
+                voice: "Vivian".into(),
+                model: None,
+                language: "chinese".into(),
+                style: None,
+                temperature: None,
+                top_p: None,
+                top_k: None,
+                repetition_penalty: None,
+                max_tokens: None,
+                seed: None,
+                instruct: None,
+                loudnorm: true,
+                verify_asr: false,
+                max_retries: 0,
+                min_similarity: 0.88,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_400, VoiceOpError::BadRequest(ref m) if m.contains("invalid voice")));
+
+        let err_500 = vm
+            .synthesize_speech_stream(SpeechRequest {
+                input: "TRIGGER_500".into(),
+                voice: "Vivian".into(),
+                model: None,
+                language: "chinese".into(),
+                style: None,
+                temperature: None,
+                top_p: None,
+                top_k: None,
+                repetition_penalty: None,
+                max_tokens: None,
+                seed: None,
+                instruct: None,
+                loudnorm: true,
+                verify_asr: false,
+                max_retries: 0,
+                min_similarity: 0.88,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err_500, VoiceOpError::Internal(ref m) if m.contains("engine failure")));
+
+        // 2. Live streaming: receive WAV header + chunk 1 BEFORE chunk 2 is released!
+        let stream_resp = vm
+            .synthesize_speech_stream(SpeechRequest {
+                input: "第一句立即播放。第二句继续生成！".into(),
+                voice: "Vivian".into(),
+                model: None,
+                language: "chinese".into(),
+                style: None,
+                temperature: Some(0.75),
+                top_p: Some(0.92),
+                top_k: Some(40),
+                repetition_penalty: Some(1.1),
+                max_tokens: Some(800),
+                seed: Some(42),
+                instruct: Some("自然亲切".into()),
+                loudnorm: true,
+                verify_asr: false,
+                max_retries: 0,
+                min_similarity: 0.88,
+            })
+            .await
+            .expect("streaming response headers");
+        assert_eq!(stream_resp.content_type, "audio/wav");
+        assert_eq!(stream_resp.sample_rate, 24_000);
+        assert_eq!(stream_resp.voice, "Vivian");
+        assert_eq!(stream_resp.mode, "custom");
+
+        let mut byte_stream = stream_resp.bytes_stream();
+        let mut acc = Vec::new();
+        while acc.len() < 48 {
+            let chunk = tokio::time::timeout(Duration::from_secs(2), byte_stream.next())
+                .await
+                .expect("chunk 1 must stream before chunk 2 is released")
+                .expect("stream item")
+                .expect("valid bytes");
+            acc.extend_from_slice(&chunk);
+        }
+        assert_eq!(&acc[..4], b"RIFF");
+        assert_eq!(
+            u32::from_le_bytes(acc[4..8].try_into().unwrap()),
+            0xFFFF_FFFF
+        );
+        assert_eq!(&acc[8..12], b"WAVE");
+        assert_eq!(u32::from_le_bytes(acc[24..28].try_into().unwrap()), 24_000);
+        assert_eq!(
+            u32::from_le_bytes(acc[40..44].try_into().unwrap()),
+            0xFFFF_FFFF
+        );
+        assert_eq!(&acc[44..48], &[0x10, 0x05, 0x20, 0x06]);
+
+        release_second_chunk.notify_one();
+        while let Some(item) = tokio::time::timeout(Duration::from_secs(2), byte_stream.next())
+            .await
+            .expect("remaining stream")
+        {
+            acc.extend_from_slice(&item.expect("chunk 2 bytes"));
+        }
+        assert_eq!(acc.len(), 52);
+        assert_eq!(&acc[48..52], &[0x30, 0x07, 0x40, 0x08]);
+
+        // Zero disk buffering under outputs_dir!
+        assert_eq!(fs::read_dir(&outputs_dir).unwrap().count(), 0);
+
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["speaker"], "Vivian");
+        assert_eq!(sent[0]["instruct"], "自然亲切");
+        assert_eq!(sent[0]["top_k"], 40);
 
         srv.abort();
         let _ = fs::remove_dir_all(&dir);

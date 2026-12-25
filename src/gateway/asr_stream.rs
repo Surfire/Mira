@@ -31,11 +31,15 @@ const MAX_SILENCE_END_MS: u64 = 3_000;
 const DEFAULT_SILENCE_END_MS: u64 = 650;
 
 const MAX_UTTERANCE_SECS: usize = 60;
+const PARTIAL_SLIDING_WINDOW_SECS: usize = 10; // <= 160,000 samples @ 16kHz partial tail window
 const VAD_FRAME_MS: u64 = 20;
 const VAD_PREROLL_SILENCE_FRAMES: usize = 10; // 200ms pre-roll before onset
-const VAD_ONSET_REQUIRED_FRAMES: usize = 2; // >= 40ms active speech triggers speech_start
-const VAD_MIN_ENERGY_THRESHOLD: f64 = 0.012;
-const VAD_NOISE_MULTIPLIER: f64 = 3.0;
+const VAD_ONSET_REQUIRED_FRAMES: usize = 3; // >= 60ms active speech triggers speech_start (rejects <= 40ms keyboard clicks)
+const VAD_MIN_ENERGY_THRESHOLD: f64 = 0.013;
+const VAD_NOISE_MULTIPLIER: f64 = 3.2;
+const VAD_CODA_MIN_ENERGY_THRESHOLD: f64 = 0.0055; // lower hysteresis continuation floor preserves soft consonant codas
+const VAD_CODA_NOISE_MULTIPLIER: f64 = 1.8;
+const VAD_MAX_ONSET_CREST_FACTOR: f64 = 6.5; // rejects sharp impulsive mechanical keystrokes
 const MAX_QUEUED_MSGS_DURING_FINAL: usize = 512;
 
 fn default_model() -> String {
@@ -230,6 +234,21 @@ impl UtteranceBuffer {
         self.total_samples = 0;
         self.active_speech_samples = 0;
     }
+
+    /// Return a bounded 10-second trailing PCM16LE slice (`<= 160,000` samples @ 16kHz) for live
+    /// partials alongside whether the left edge of the utterance has slid past the window.
+    /// The full `self.buf` remains intact for `speech_end` / `eos` finalization.
+    pub(crate) fn partial_tail_snapshot(&self) -> (Vec<u8>, bool) {
+        let max_partial_bytes = (self.sample_rate as usize)
+            .saturating_mul(2)
+            .saturating_mul(PARTIAL_SLIDING_WINDOW_SECS);
+        if max_partial_bytes == 0 || self.buf.len() <= max_partial_bytes {
+            (self.buf.clone(), false)
+        } else {
+            let start = (self.buf.len() - max_partial_bytes) & !1;
+            (self.buf[start..].to_vec(), true)
+        }
+    }
 }
 
 /// Strictly monotonic character-level LCP tracker with ASCII word-boundary protection.
@@ -252,6 +271,62 @@ impl StablePrefixTracker {
     pub(crate) fn reset(&mut self) {
         self.committed.clear();
         self.prev_text = None;
+    }
+
+    /// Reconcile a bounded 10-second sliding-window partial transcript with the already-committed
+    /// prefix so live dictation text never loses earlier words when utterances exceed 10 seconds.
+    pub(crate) fn reconcile_sliding_window_text(&self, tail_text: &str) -> String {
+        if self.committed.is_empty() || tail_text.is_empty() {
+            return tail_text.to_string();
+        }
+        if tail_text.starts_with(&self.committed) {
+            return tail_text.to_string();
+        }
+
+        let tail_head_end = tail_text
+            .char_indices()
+            .nth(36)
+            .map(|(idx, _)| idx)
+            .unwrap_or(tail_text.len());
+        let tail_head = &tail_text[..tail_head_end];
+
+        let committed_chars: Vec<(usize, char)> = self.committed.char_indices().collect();
+        let search_start = committed_chars.len().saturating_sub(48);
+        for &(c_off, _) in &committed_chars[search_start..] {
+            let anchor = &self.committed[c_off..];
+            let anchor_chars = anchor.chars().count();
+            let has_non_ascii = !anchor.is_ascii();
+            let min_len = if has_non_ascii { 2 } else { 4 };
+            if anchor_chars < min_len {
+                break;
+            }
+            if let Some(t_off) = tail_head.find(anchor) {
+                let mut stitched =
+                    String::with_capacity(c_off + tail_text.len().saturating_sub(t_off));
+                stitched.push_str(&self.committed[..c_off]);
+                stitched.push_str(&tail_text[t_off..]);
+                return stitched;
+            }
+        }
+
+        let needs_space = self
+            .committed
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+            && tail_text
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        let mut fallback = String::with_capacity(
+            self.committed.len() + tail_text.len() + usize::from(needs_space),
+        );
+        fallback.push_str(&self.committed);
+        if needs_space {
+            fallback.push(' ');
+        }
+        fallback.push_str(tail_text);
+        fallback
     }
 
     pub(crate) fn update(&mut self, curr_text: &str) -> &str {
@@ -383,25 +458,59 @@ impl EnergyVad {
         self.reset();
     }
 
-    fn frame_rms(frame_pcm: &[u8], frame_samples: usize) -> f64 {
+    fn frame_rms_and_peak(frame_pcm: &[u8], frame_samples: usize) -> (f64, f64) {
         if frame_samples == 0 {
-            return 0.0;
+            return (0.0, 0.0);
         }
         let mut sum_sq = 0.0f64;
+        let mut peak = 0.0f64;
         for &chunk in frame_pcm.as_chunks::<2>().0 {
             let sample = i16::from_le_bytes(chunk);
-            let norm = f64::from(sample) / 32768.0;
+            let norm = (f64::from(sample) / 32768.0).abs();
+            if norm > peak {
+                peak = norm;
+            }
             sum_sq += norm * norm;
         }
-        (sum_sq / (frame_samples as f64)).sqrt()
+        ((sum_sq / (frame_samples as f64)).sqrt(), peak)
+    }
+
+    pub(crate) fn peek_complete_subframes_pcm(&self, raw_pcm: &[u8]) -> Vec<u8> {
+        let even_len = raw_pcm.len() & !1;
+        let total_len = self.pending_pcm.len() + even_len;
+        let complete_bytes = (total_len / self.frame_bytes) * self.frame_bytes;
+        if complete_bytes == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(complete_bytes);
+        let from_pending = self.pending_pcm.len().min(complete_bytes);
+        out.extend_from_slice(&self.pending_pcm[..from_pending]);
+        let needed_from_raw = complete_bytes - from_pending;
+        if needed_from_raw > 0 {
+            out.extend_from_slice(&raw_pcm[..needed_from_raw]);
+        }
+        out
     }
 
     /// Feed an arbitrary PCM16LE byte chunk (safely truncating any trailing odd byte) and invoke
     /// `on_transition` synchronously at the exact 20ms subframe boundary where `speech_start`
     /// or `speech_end` occurs.
+    #[cfg(test)]
     pub(crate) fn process_chunk<F>(
         &mut self,
         raw_pcm: &[u8],
+        utterance: &mut UtteranceBuffer,
+        on_transition: F,
+    ) where
+        F: FnMut(VadTransition, &mut UtteranceBuffer),
+    {
+        self.process_chunk_with_decisions(raw_pcm, None, utterance, on_transition);
+    }
+
+    pub(crate) fn process_chunk_with_decisions<F>(
+        &mut self,
+        raw_pcm: &[u8],
+        external_decisions: Option<&[bool]>,
         utterance: &mut UtteranceBuffer,
         mut on_transition: F,
     ) where
@@ -413,11 +522,17 @@ impl EnergyVad {
         }
         self.pending_pcm.extend_from_slice(&raw_pcm[..even_len]);
 
+        let num_frames = self.pending_pcm.len() / self.frame_bytes;
+        let valid_decisions = external_decisions.filter(|d| d.len() == num_frames);
+
         let mut offset = 0usize;
+        let mut frame_idx = 0usize;
         while offset + self.frame_bytes <= self.pending_pcm.len() {
             let frame = self.pending_pcm[offset..offset + self.frame_bytes].to_vec();
+            let ext_active = valid_decisions.map(|d| d[frame_idx]);
             offset += self.frame_bytes;
-            self.process_subframe(frame, utterance, &mut on_transition);
+            frame_idx += 1;
+            self.process_subframe(frame, ext_active, utterance, &mut on_transition);
         }
         if offset > 0 {
             self.pending_pcm.drain(..offset);
@@ -427,6 +542,7 @@ impl EnergyVad {
     fn process_subframe<F>(
         &mut self,
         frame: Vec<u8>,
+        external_active: Option<bool>,
         utterance: &mut UtteranceBuffer,
         on_transition: &mut F,
     ) where
@@ -435,9 +551,12 @@ impl EnergyVad {
         self.processed_samples = self
             .processed_samples
             .saturating_add(self.frame_samples as u64);
-        let rms = Self::frame_rms(&frame, self.frame_samples);
-        let threshold = (self.noise_floor * VAD_NOISE_MULTIPLIER).max(VAD_MIN_ENERGY_THRESHOLD);
-        let is_active = rms > threshold;
+        let (rms, peak) = Self::frame_rms_and_peak(&frame, self.frame_samples);
+        let onset_threshold =
+            (self.noise_floor * VAD_NOISE_MULTIPLIER).max(VAD_MIN_ENERGY_THRESHOLD);
+        let coda_threshold =
+            (self.noise_floor * VAD_CODA_NOISE_MULTIPLIER).max(VAD_CODA_MIN_ENERGY_THRESHOLD);
+        let is_impulsive_click = rms > 0.0 && (peak / rms) > VAD_MAX_ONSET_CREST_FACTOR;
 
         if !self.in_speech {
             if self.preroll.len() >= self.preroll_max_frames {
@@ -445,15 +564,25 @@ impl EnergyVad {
             }
             self.preroll.push_back(frame);
 
+            let (is_active, required_onset_frames) = match external_active {
+                // Silero VAD already enforces min_speech_duration (60ms) internally.
+                Some(silero_speech) => (silero_speech, 1),
+                None => (
+                    rms > onset_threshold && !is_impulsive_click,
+                    VAD_ONSET_REQUIRED_FRAMES,
+                ),
+            };
+
             if is_active {
                 self.onset_frames += 1;
-                if self.onset_frames >= VAD_ONSET_REQUIRED_FRAMES {
+                if self.onset_frames >= required_onset_frames {
                     self.in_speech = true;
+                    let triggered_frames = self.onset_frames;
                     self.onset_frames = 0;
                     self.silence_ms = 0;
 
                     let total_preroll = self.preroll.len();
-                    let active_start_idx = total_preroll.saturating_sub(VAD_ONSET_REQUIRED_FRAMES);
+                    let active_start_idx = total_preroll.saturating_sub(triggered_frames);
                     let mut idx = 0usize;
                     while let Some(pre_frame) = self.preroll.pop_front() {
                         let active = if idx >= active_start_idx {
@@ -473,25 +602,30 @@ impl EnergyVad {
                 }
             } else {
                 self.onset_frames = 0;
-                self.noise_floor = (0.95 * self.noise_floor + 0.05 * rms).clamp(0.0005, 0.08);
+                if !is_impulsive_click && rms <= onset_threshold {
+                    self.noise_floor = (0.95 * self.noise_floor + 0.05 * rms).clamp(0.0005, 0.08);
+                }
             }
-        } else if is_active {
-            self.silence_ms = 0;
-            utterance.push_pcm(&frame, self.frame_samples as u64);
         } else {
-            self.silence_ms = self.silence_ms.saturating_add(VAD_FRAME_MS);
-            utterance.push_pcm(&frame, 0);
-            if self.silence_ms >= self.silence_end_ms {
-                self.in_speech = false;
+            let is_active = external_active.unwrap_or(rms > coda_threshold);
+            if is_active {
                 self.silence_ms = 0;
-                self.onset_frames = 0;
-                self.preroll.clear();
-                on_transition(
-                    VadTransition::SpeechEnd {
-                        ms: self.stream_ms(),
-                    },
-                    utterance,
-                );
+                utterance.push_pcm(&frame, self.frame_samples as u64);
+            } else {
+                self.silence_ms = self.silence_ms.saturating_add(VAD_FRAME_MS);
+                utterance.push_pcm(&frame, 0);
+                if self.silence_ms >= self.silence_end_ms {
+                    self.in_speech = false;
+                    self.silence_ms = 0;
+                    self.onset_frames = 0;
+                    self.preroll.clear();
+                    on_transition(
+                        VadTransition::SpeechEnd {
+                            ms: self.stream_ms(),
+                        },
+                        utterance,
+                    );
+                }
             }
         }
         // Split at a whole VAD frame. Keep the detector active across the boundary.
@@ -504,6 +638,7 @@ impl EnergyVad {
 struct InflightPartial {
     epoch: u64,
     speech_ms: u64,
+    window_slid: bool,
     handle: JoinHandle<anyhow::Result<PcmTranscribeResult>>,
 }
 
@@ -584,6 +719,7 @@ impl Drop for SessionCancelGuard {
 struct SessionRuntime {
     session_id: String,
     vad: EnergyVad,
+    vad_needs_remote_reset: bool,
     utterance: UtteranceBuffer,
     prefix_tracker: StablePrefixTracker,
     inflight_partial: Option<InflightPartial>,
@@ -599,6 +735,7 @@ impl SessionRuntime {
         Self {
             session_id: Uuid::new_v4().simple().to_string(),
             vad: EnergyVad::new(cfg.sample_rate, cfg.silence_end_ms),
+            vad_needs_remote_reset: false,
             utterance: UtteranceBuffer::new(cfg.sample_rate),
             prefix_tracker: StablePrefixTracker::new(),
             inflight_partial: None,
@@ -624,6 +761,7 @@ impl SessionRuntime {
         self.reset_partials();
         self.utterance.clear();
         self.vad.reset();
+        self.vad_needs_remote_reset = true;
     }
 
     fn maybe_spawn_partial(
@@ -651,7 +789,7 @@ impl SessionRuntime {
             return;
         }
 
-        let pcm_snapshot = self.utterance.buf.clone();
+        let (pcm_snapshot, window_slid) = self.utterance.partial_tail_snapshot();
         let speech_ms = self.utterance.speech_ms();
         let epoch = self.utterance_epoch;
         self.partial_req_seq = self.partial_req_seq.saturating_add(1);
@@ -684,6 +822,7 @@ impl SessionRuntime {
         self.inflight_partial = Some(InflightPartial {
             epoch,
             speech_ms,
+            window_slid,
             handle,
         });
     }
@@ -847,37 +986,59 @@ async fn process_inbound_message(
 ) -> ControlFlow<()> {
     match msg {
         Message::Binary(data) => {
+            let subframes_pcm = rt.vad.peek_complete_subframes_pcm(&data);
+            let silero_decisions = if !subframes_pcm.is_empty() {
+                let reset_remote = std::mem::replace(&mut rt.vad_needs_remote_reset, false);
+                state
+                    .voice
+                    .classify_asr_vad_subframes(
+                        &rt.session_id,
+                        &subframes_pcm,
+                        cfg.sample_rate,
+                        cfg.silence_end_ms,
+                        reset_remote,
+                    )
+                    .await
+            } else {
+                None
+            };
+
             let mut actions: Vec<StepAction> = Vec::new();
             let auto_eos = cfg.auto_eos;
             let SessionRuntime { vad, utterance, .. } = rt;
-            vad.process_chunk(&data, utterance, |transition, utt| {
-                match transition {
-                    VadTransition::SpeechStart { ms } => {
-                        actions.push(StepAction::EmitVad {
-                            state: "speech_start",
-                            ms,
-                        });
-                        return;
+            vad.process_chunk_with_decisions(
+                &data,
+                silero_decisions.as_deref(),
+                utterance,
+                |transition, utt| {
+                    match transition {
+                        VadTransition::SpeechStart { ms } => {
+                            actions.push(StepAction::EmitVad {
+                                state: "speech_start",
+                                ms,
+                            });
+                            return;
+                        }
+                        VadTransition::SpeechEnd { ms } => {
+                            actions.push(StepAction::EmitVad {
+                                state: "speech_end",
+                                ms,
+                            });
+                        }
+                        VadTransition::SegmentFull => {}
                     }
-                    VadTransition::SpeechEnd { ms } => {
-                        actions.push(StepAction::EmitVad {
-                            state: "speech_end",
-                            ms,
-                        });
+                    if auto_eos {
+                        // A pause spanning the limit can leave a tail containing only silence.
+                        if utt.active_speech_samples == 0 {
+                            utt.clear();
+                        } else {
+                            actions.push(StepAction::FinalizeAutoEos {
+                                pcm: utt.take_pcm(),
+                            });
+                        }
                     }
-                    VadTransition::SegmentFull => {}
-                }
-                if auto_eos {
-                    // A pause spanning the limit can leave a tail containing only silence.
-                    if utt.active_speech_samples == 0 {
-                        utt.clear();
-                    } else {
-                        actions.push(StepAction::FinalizeAutoEos {
-                            pcm: utt.take_pcm(),
-                        });
-                    }
-                }
-            });
+                },
+            );
             if utterance.overflowed() {
                 return reject_long_utterance(socket).await;
             }
@@ -1011,14 +1172,19 @@ async fn handle_asr_ws(socket: WebSocket, state: Arc<AppState>, cfg: StreamSessi
                         if res.cancelled {
                             continue;
                         }
-                        let stable = rt.prefix_tracker.update(&res.text).to_string();
+                        let full_text = if finished.window_slid {
+                            rt.prefix_tracker.reconcile_sliding_window_text(&res.text)
+                        } else {
+                            res.text
+                        };
+                        let stable = rt.prefix_tracker.update(&full_text).to_string();
                         rt.partial_seq = rt.partial_seq.saturating_add(1);
                         if send_json_frame(
                             &mut socket,
                             serde_json::json!({
                                 "type": "partial",
                                 "seq": rt.partial_seq,
-                                "text": res.text,
+                                "text": full_text,
                                 "stable_prefix": stable,
                                 "speech_ms": finished.speech_ms,
                                 "asr_ms": res.asr_ms,
@@ -1198,18 +1364,18 @@ mod tests {
         assert!(!vad.in_speech());
         assert!(vad.noise_floor() < 0.01);
 
-        // 2. Single 20ms transient click (< 40ms onset requirement) followed by 100ms silence -> rejected!
-        let click_20ms = make_sine_pcm16le(sr, 20, 8_000, 440.0);
-        vad.process_chunk(&click_20ms, &mut utt, |ev, _| transitions.push(ev));
+        // 2. Short 20ms & 40ms transient clicks (< 60ms sustained onset requirement) followed by 200ms silence -> rejected!
+        let click_40ms = make_sine_pcm16le(sr, 40, 8_000, 440.0);
+        vad.process_chunk(&click_40ms, &mut utt, |ev, _| transitions.push(ev));
         let gap_200ms = make_sine_pcm16le(sr, 200, 50, 200.0); // distinct quiet pre-roll marker
         vad.process_chunk(&gap_200ms, &mut utt, |ev, _| transitions.push(ev));
         assert!(
             transitions.is_empty(),
-            "single 20ms click must not trigger speech_start"
+            "short <= 40ms click must not trigger speech_start"
         );
         assert!(utt.is_empty());
 
-        // 3. 300ms active speech (>= 40ms) -> triggers SpeechStart at +40ms AND preserves 200ms pre-roll!
+        // 3. 300ms active speech (>= 60ms) -> triggers SpeechStart at +60ms AND preserves 200ms pre-roll!
         let speech_300ms = make_sine_pcm16le(sr, 300, 9_000, 440.0);
         // Feed with an extra trailing odd byte to verify odd-byte truncation safety too
         let mut speech_with_odd = speech_300ms.clone();
@@ -1219,7 +1385,7 @@ mod tests {
         assert_eq!(transitions.len(), 1);
         assert!(matches!(
             transitions[0],
-            VadTransition::SpeechStart { ms: 760 }
+            VadTransition::SpeechStart { ms: 800 }
         ));
         assert!(vad.in_speech());
 
@@ -1238,7 +1404,7 @@ mod tests {
         assert_eq!(transitions.len(), 2);
         assert!(matches!(
             transitions[1],
-            VadTransition::SpeechEnd { ms: 1420 }
+            VadTransition::SpeechEnd { ms: 1440 }
         ));
         assert!(!vad.in_speech());
     }
@@ -2349,6 +2515,263 @@ mod tests {
                 .iter()
                 .any(|(s, g)| s == &sid && *g == (i64::MAX as u64)),
             "expected disconnect POST /cancel with terminal gen, got {cancels:?}"
+        );
+
+        gw_srv.abort();
+        asr_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refined_energy_vad_rejects_40ms_and_impulsive_clicks_and_preserves_soft_consonant_codas() {
+        let sr = 16_000u32;
+        let mut vad = EnergyVad::new(sr, 240);
+        let mut utt = UtteranceBuffer::new(sr);
+        let mut transitions = Vec::new();
+
+        // 1. 80ms of sharp mechanical keystrokes (high crest factor > 6.5: 2 loud samples per 320-sample 20ms frame)
+        let mut click_train = Vec::with_capacity(320 * 2 * 4);
+        for _ in 0..4 {
+            click_train.extend_from_slice(&28_000_i16.to_le_bytes());
+            click_train.extend_from_slice(&(-26_000_i16).to_le_bytes());
+            for _ in 0..318 {
+                click_train.extend_from_slice(&0_i16.to_le_bytes());
+            }
+        }
+        vad.process_chunk(&click_train, &mut utt, |ev, _| transitions.push(ev));
+        vad.process_chunk(&make_silence_pcm16le(sr, 100), &mut utt, |ev, _| {
+            transitions.push(ev)
+        });
+        assert!(
+            transitions.is_empty(),
+            "impulsive mechanical keyboard clicks must not trigger speech_start"
+        );
+
+        // 2. Active vowel speech (160ms) followed by 260ms soft consonant coda (amplitude 360 -> RMS ~0.0078,
+        //    longer than silence_end_ms=240ms!): soft coda must keep speech active without premature SpeechEnd!
+        vad.process_chunk(
+            &make_sine_pcm16le(sr, 160, 8_000, 320.0),
+            &mut utt,
+            |ev, _| transitions.push(ev),
+        );
+        assert_eq!(transitions.len(), 1);
+        assert!(matches!(transitions[0], VadTransition::SpeechStart { .. }));
+
+        let soft_coda_260ms = make_sine_pcm16le(sr, 260, 360, 1_800.0);
+        vad.process_chunk(&soft_coda_260ms, &mut utt, |ev, _| transitions.push(ev));
+        assert_eq!(
+            transitions.len(),
+            1,
+            "soft consonant coda must not trigger premature SpeechEnd"
+        );
+        assert!(vad.in_speech());
+
+        // 3. True trailing silence (260ms >= 240ms) now closes the utterance cleanly
+        vad.process_chunk(&make_silence_pcm16le(sr, 260), &mut utt, |ev, _| {
+            transitions.push(ev)
+        });
+        assert_eq!(transitions.len(), 2);
+        assert!(matches!(transitions[1], VadTransition::SpeechEnd { .. }));
+    }
+
+    #[test]
+    fn sliding_10s_partial_window_snapshot_and_prefix_stitching_preserve_early_words() {
+        let mut utt = UtteranceBuffer::new(16_000);
+        let first_5s = vec![0x11u8; 16_000 * 2 * 5];
+        let last_10s = vec![0x22u8; 16_000 * 2 * 10];
+        utt.push_pcm(&first_5s, 16_000 * 5);
+        utt.push_pcm(&last_10s, 16_000 * 10);
+
+        let (snap, slid) = utt.partial_tail_snapshot();
+        assert!(slid);
+        assert_eq!(snap.len(), 16_000 * 2 * 10); // strictly 160,000 samples = 320,000 bytes
+        assert!(snap.iter().all(|&b| b == 0x22));
+        // Full utterance buffer remains 15s for finalization!
+        assert_eq!(utt.len_bytes(), 16_000 * 2 * 15);
+
+        let mut tracker = StablePrefixTracker::new();
+        tracker.update("今天我们深入讨论实时语音架构");
+        tracker.update("今天我们深入讨论实时语音架构与双层推理");
+        assert_eq!(tracker.committed(), "今天我们深入讨论实时语音架构");
+
+        // At 13s, left edge slid past "今天我们深入", tail window returns "论实时语音架构与双层推理以及 gold 模型"
+        let stitched =
+            tracker.reconcile_sliding_window_text("论实时语音架构与双层推理以及 gold 模型");
+        assert_eq!(
+            stitched,
+            "今天我们深入讨论实时语音架构与双层推理以及 gold 模型"
+        );
+        let next_prefix = tracker.update(&stitched).to_string();
+        assert!(next_prefix.starts_with("今天我们深入讨论实时语音架构与双层推理"));
+    }
+
+    #[tokio::test]
+    async fn ws_two_tier_streaming_uses_silero_vad_bounds_10s_partials_and_upgrades_final() {
+        let dir = std::env::temp_dir().join(format!("mira-asr-ws-twotier-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let vad_hits = Arc::new(AtomicUsize::new(0));
+        let partial_byte_lens: Arc<parking_lot::Mutex<Vec<usize>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let final_byte_lens: Arc<parking_lot::Mutex<Vec<usize>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+        let vad_hits_c = Arc::clone(&vad_hits);
+        let p_lens_c = Arc::clone(&partial_byte_lens);
+        let f_lens_c = Arc::clone(&final_byte_lens);
+
+        let mock_asr = Router::new()
+            .route(
+                "/health",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "status": "ok",
+                        "loaded": true,
+                        "streaming_backend": "sherpa-onnx",
+                        "streaming_loaded": true,
+                        "vad_backend": "silero-vad",
+                    }))
+                }),
+            )
+            .route(
+                "/vad",
+                post(move |body: Bytes| {
+                    let vad_hits_c = Arc::clone(&vad_hits_c);
+                    async move {
+                        vad_hits_c.fetch_add(1, Ordering::SeqCst);
+                        let frame_bytes = 320 * 2; // 20ms @ 16kHz
+                        let n = body.len() / frame_bytes;
+                        let mut frames = Vec::with_capacity(n);
+                        for i in 0..n {
+                            let slice = &body[i * frame_bytes..(i + 1) * frame_bytes];
+                            let active = slice.iter().any(|&b| b != 0);
+                            frames.push(active);
+                        }
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "backend": "silero-vad",
+                            "frames": frames,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/transcribe_pcm",
+                post(move |AxumQuery(q): AxumQuery<MockPcmQuery>, body: Bytes| {
+                    let p_lens_c = Arc::clone(&p_lens_c);
+                    let f_lens_c = Arc::clone(&f_lens_c);
+                    async move {
+                        let audio_ms = ((body.len() / 2) as u64) * 1000 / 16_000;
+                        if q.partial == "true" {
+                            p_lens_c.lock().push(body.len());
+                            assert!(
+                                body.len() <= 16_000 * 2 * 10,
+                                "partial PCM must be bounded to <= 10s (320,000 bytes), got {}",
+                                body.len()
+                            );
+                            let txt = match q.req_seq.unwrap_or(1) {
+                                1 => "今天我们测试双层流式语音",
+                                2 => "今天我们测试双层流式语音识别架构",
+                                _ => "流式语音识别架构和 gold 模型",
+                            };
+                            axum::Json(serde_json::json!({
+                                "ok": true,
+                                "text": txt,
+                                "asr_ms": 12,
+                                "audio_ms": audio_ms,
+                                "backend": "sherpa-onnx",
+                            }))
+                        } else {
+                            f_lens_c.lock().push(body.len());
+                            axum::Json(serde_json::json!({
+                                "ok": true,
+                                "text": "今天我们测试双层流式语音识别架构和 code 模型。",
+                                "asr_ms": 68,
+                                "audio_ms": audio_ms,
+                                "backend": "qwen3-asr",
+                            }))
+                        }
+                    }
+                }),
+            );
+
+        let (gw_port, _state, gw_srv, asr_srv) = spawn_gateway_with_mock_asr(&dir, mock_asr).await;
+
+        let (code, _, ws_opt) = TestWsClient::connect_raw(
+            gw_port,
+            "/v1/audio/transcriptions/stream?language=zh&sample_rate=16000&auto_eos=true&partial_interval_ms=150&silence_end_ms=240",
+            Some("test-m3-secret"),
+        )
+        .await;
+        assert_eq!(code, 101);
+        let mut ws = ws_opt.unwrap();
+
+        // Deterministically synchronize on each partial event (zero sleep races!) before advancing
+        // past the 10-second sliding window threshold and finally triggering speech_end auto-EOS.
+        let mut partials = Vec::new();
+        for (expected_seq, dur_ms) in [(1_u64, 4_000_u64), (2, 4_000), (3, 4_500)] {
+            ws.send_binary(&make_sine_pcm16le(16_000, dur_ms, 8_000, 440.0))
+                .await
+                .unwrap();
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(3), ws.recv_json())
+                    .await
+                    .expect("timed out waiting for partial event")
+                    .expect("ws open");
+                if ev["type"] == "partial" {
+                    assert_eq!(ev["seq"].as_u64(), Some(expected_seq));
+                    partials.push(ev);
+                    break;
+                }
+            }
+        }
+
+        ws.send_binary(&make_silence_pcm16le(16_000, 300))
+            .await
+            .unwrap();
+
+        let final_ev = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), ws.recv_json())
+                .await
+                .unwrap()
+                .unwrap();
+            if ev["type"] == "partial" {
+                partials.push(ev);
+            } else if ev["type"] == "final" {
+                break ev;
+            }
+        };
+
+        assert!(
+            vad_hits.load(Ordering::SeqCst) >= 4,
+            "Silero /vad must be used"
+        );
+        assert!(partials.len() >= 3);
+        assert!(partials.iter().all(|p| p["backend"] == "sherpa-onnx"));
+        let prefixes: Vec<String> = partials
+            .iter()
+            .map(|p| p["stable_prefix"].as_str().unwrap().to_string())
+            .collect();
+        assert_strictly_monotonic_prefixes(&prefixes);
+        assert!(
+            partials.last().unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("今天我们测试双层流式语音识别架构"),
+            "sliding window partial must preserve early words, got {:?}",
+            partials.last()
+        );
+
+        // Partial #3 was strictly capped at 320,000 bytes (10s), while Final received all >= 12.5s (>= 400,000 bytes)!
+        let p_lens = partial_byte_lens.lock().clone();
+        assert_eq!(*p_lens.last().unwrap(), 16_000 * 2 * 10);
+        let f_lens = final_byte_lens.lock().clone();
+        assert_eq!(f_lens.len(), 1);
+        assert!(f_lens[0] >= 16_000 * 2 * 12);
+        assert_eq!(final_ev["backend"], "qwen3-asr");
+        assert_eq!(
+            final_ev["text"],
+            "今天我们测试双层流式语音识别架构和 code 模型。"
         );
 
         gw_srv.abort();
