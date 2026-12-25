@@ -35,10 +35,11 @@ use crate::wsl::{
 
 use super::AppState;
 use super::artifacts::{
-    AudioExportFormat, collect_job_artifacts, encode_image_file_as_base64, ensure_transcoded_audio,
-    extract_video_last_frame_png_base64, is_thumbnailable_media_filename, is_valid_media_bytes,
-    pick_primary_media_url, pick_valid_primary_media_file, resolve_artifact_file_strict,
-    resolve_job_artifact_readonly, serve_file_streaming,
+    AudioExportFormat, cached_gallery_meta, collect_job_artifacts, encode_image_file_as_base64,
+    ensure_transcoded_audio, extract_video_last_frame_png_base64, invalidate_gallery_meta_cache,
+    is_thumbnailable_media_filename, is_valid_media_bytes, pick_primary_media_url,
+    pick_valid_primary_media_file, resolve_artifact_file_strict, resolve_job_artifact_readonly,
+    serve_file_streaming, spawn_pregenerate_thumbnail_from_url,
 };
 use super::auth::{check_access, cors_headers, json_error, json_with_cors};
 use super::error::MiraError;
@@ -52,7 +53,9 @@ pub(crate) struct JobsQuery {
 #[derive(Deserialize)]
 pub(crate) struct GalleryQuery {
     limit: Option<usize>,
+    offset: Option<usize>,
     modality: Option<String>,
+    q: Option<String>,
     #[serde(default)]
     compact: bool,
 }
@@ -2058,6 +2061,12 @@ pub(crate) async fn api_fetch_job(
         Some("local".to_string()),
         None,
     );
+    invalidate_gallery_meta_cache(&id);
+    spawn_pregenerate_thumbnail_from_url(
+        state.outputs_dir.clone(),
+        id.clone(),
+        primary_url.as_deref(),
+    );
     info!(job_id = %id, artifact = ?primary_url, "recovered remote job artifact via fetch retry");
 
     json_with_cors(
@@ -2149,6 +2158,7 @@ pub(crate) async fn api_delete_job(
     }
     state.jobs.remove(&id);
     state.ledger.delete_job(&id).await;
+    invalidate_gallery_meta_cache(&id);
     if let Some((node_id, remote_job_id)) = remote_wsl_cleanup {
         state
             .wsl
@@ -2167,15 +2177,132 @@ pub(crate) async fn api_delete_job(
     )
 }
 
+pub(crate) fn normalize_gallery_modality(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    if trimmed.eq_ignore_ascii_case("all") {
+        None
+    } else {
+        Some(trimmed.to_ascii_lowercase())
+    }
+}
+
+pub(crate) fn build_gallery_page(
+    outputs_dir: &std::path::Path,
+    jobs: Vec<crate::ledger::JobRecord>,
+    offset: usize,
+    limit: usize,
+    search_q: Option<&str>,
+    compact: bool,
+) -> (Vec<serde_json::Value>, usize, bool, usize) {
+    let q_lower = search_q
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+
+    let mut matched = Vec::new();
+    for job in jobs {
+        if job.status != "succeeded" {
+            continue;
+        }
+        let cached = cached_gallery_meta(outputs_dir, &job);
+        let Some(ref fname) = cached.primary_file else {
+            continue;
+        };
+        if let Some(ref needle) = q_lower {
+            let prompt_str = cached
+                .metadata
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let matches_query = prompt_str.to_ascii_lowercase().contains(needle)
+                || job.model.to_ascii_lowercase().contains(needle)
+                || job.id.to_ascii_lowercase().contains(needle);
+            if !matches_query {
+                continue;
+            }
+        }
+        matched.push((job, fname.clone(), cached));
+    }
+
+    let total = matched.len();
+    let mut items = Vec::with_capacity(limit.min(total.saturating_sub(offset)));
+    for (job, fname, cached) in matched.into_iter().skip(offset).take(limit) {
+        let meta = cached.metadata;
+        let ref_image_url = if cached.has_ref {
+            Some(format!("/api/artifacts/{}/ref.png", job.id))
+        } else {
+            None
+        };
+        let media_url = format!("/api/artifacts/{}/{}", job.id, fname);
+        let thumb_url = if is_thumbnailable_media_filename(&fname) {
+            Some(format!("{media_url}?thumb=1"))
+        } else {
+            None
+        };
+
+        let mut item = serde_json::json!({
+            "job_id": job.id,
+            "modality": job.modality,
+            "node": job.node,
+            "model": job.model,
+            "created_at": job.created_at,
+            "duration_ms": job.duration_ms,
+            "peak_vram_mb": job.peak_vram_mb,
+            "avg_power_w": job.avg_power_w,
+            "media_url": media_url,
+            "ref_image_url": ref_image_url,
+            "filename": fname,
+            "prompt": meta.get("prompt").and_then(|v| v.as_str()).unwrap_or(""),
+            "negative_prompt": meta.get("negative_prompt").and_then(|v| v.as_str()).unwrap_or(""),
+            "width": meta.get("width"),
+            "height": meta.get("height"),
+            "steps": meta.get("steps"),
+            "guidance": meta.get("guidance"),
+            "seed": meta.get("seed"),
+            "num_frames": meta.get("num_frames"),
+            "fps": meta.get("fps"),
+            "lora": meta.get("lora"),
+            "has_input_image": meta.get("has_input_image").and_then(|v| v.as_bool()).unwrap_or(false),
+            "strength": meta.get("strength"),
+            "gen_sec": meta.get("gen_sec"),
+            "load_sec": meta.get("load_sec"),
+            "warm_hit": meta.get("warm_hit"),
+        });
+        let metadata = if compact {
+            // These fields are consumed by the Studio details and remix controls.
+            serde_json::Value::Object(
+                ["quant", "lyrics", "instrumental"]
+                    .into_iter()
+                    .filter_map(|key| meta.get(key).map(|value| (key.to_owned(), value.clone())))
+                    .collect(),
+            )
+        } else {
+            meta
+        };
+        let fields = item.as_object_mut().expect("gallery item object");
+        fields.insert("metadata".to_string(), metadata);
+        if let Some(tu) = thumb_url {
+            fields.insert("thumb_url".to_string(), serde_json::Value::String(tu));
+        }
+        items.push(item);
+    }
+
+    let next_offset = offset.saturating_add(items.len());
+    let has_more = next_offset < total;
+    (items, total, has_more, next_offset)
+}
+
 pub(crate) async fn api_gallery(
     State(state): State<Arc<AppState>>,
     Query(q): Query<GalleryQuery>,
     headers: HeaderMap,
 ) -> Response {
     let limit = q.limit.unwrap_or(24).clamp(1, 100);
+    let offset = q.offset.unwrap_or(0);
+    let modality_filter = normalize_gallery_modality(q.modality.as_deref());
     let Ok(jobs) = state
         .ledger
-        .list_jobs_filtered_async(limit, q.modality, Some("succeeded".to_string()))
+        .list_jobs_filtered_async(500, modality_filter, Some("succeeded".to_string()))
         .await
     else {
         return MiraError::service_unavailable("Could not load the gallery from task history")
@@ -2185,89 +2312,29 @@ pub(crate) async fn api_gallery(
 
     let outputs_dir = state.outputs_dir.clone();
     let compact = q.compact;
-    let items = tokio::task::spawn_blocking(move || {
-        let mut items = Vec::new();
-        for job in jobs {
-            if job.status != "succeeded" {
-                continue;
-            }
-            let resolved = resolve_job_artifact_readonly(&outputs_dir, &job);
-            let Some(fname) = resolved.primary_filename else {
-                continue;
-            };
-            let dir = outputs_dir.join(&job.id);
-            let meta: serde_json::Value = std::fs::read_to_string(dir.join("metadata.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or(serde_json::Value::Null);
-            let ref_image_url = if dir.join("ref.png").is_file() {
-                Some(format!("/api/artifacts/{}/ref.png", job.id))
-            } else {
-                None
-            };
-
-            let media_url = format!("/api/artifacts/{}/{}", job.id, fname);
-            let thumb_url = if is_thumbnailable_media_filename(&fname) {
-                Some(format!("{media_url}?thumb=1"))
-            } else {
-                None
-            };
-
-            let mut item = serde_json::json!({
-                "job_id": job.id,
-                "modality": job.modality,
-                "node": job.node,
-                "model": job.model,
-                "created_at": job.created_at,
-                "duration_ms": job.duration_ms,
-                "peak_vram_mb": job.peak_vram_mb,
-                "avg_power_w": job.avg_power_w,
-                "media_url": media_url,
-                "ref_image_url": ref_image_url,
-                "filename": fname,
-                "prompt": meta.get("prompt").and_then(|v| v.as_str()).unwrap_or(""),
-                "negative_prompt": meta.get("negative_prompt").and_then(|v| v.as_str()).unwrap_or(""),
-                "width": meta.get("width"),
-                "height": meta.get("height"),
-                "steps": meta.get("steps"),
-                "guidance": meta.get("guidance"),
-                "seed": meta.get("seed"),
-                "num_frames": meta.get("num_frames"),
-                "fps": meta.get("fps"),
-                "lora": meta.get("lora"),
-                "has_input_image": meta.get("has_input_image").and_then(|v| v.as_bool()).unwrap_or(false),
-                "strength": meta.get("strength"),
-                "gen_sec": meta.get("gen_sec"),
-                "load_sec": meta.get("load_sec"),
-                "warm_hit": meta.get("warm_hit"),
-            });
-            let metadata = if compact {
-                // These fields are consumed by the Studio details and remix controls.
-                serde_json::Value::Object(
-                    ["quant", "lyrics", "instrumental"]
-                        .into_iter()
-                        .filter_map(|key| meta.get(key).map(|value| (key.to_owned(), value.clone())))
-                        .collect(),
-                )
-            } else {
-                meta
-            };
-            let fields = item.as_object_mut().expect("gallery item object");
-            fields.insert("metadata".to_string(), metadata);
-            if let Some(tu) = thumb_url {
-                fields.insert("thumb_url".to_string(), serde_json::Value::String(tu));
-            }
-            items.push(item);
-        }
-        items
+    let search_q = q.q.clone();
+    let (items, total, has_more, next_offset) = tokio::task::spawn_blocking(move || {
+        build_gallery_page(
+            &outputs_dir,
+            jobs,
+            offset,
+            limit,
+            search_q.as_deref(),
+            compact,
+        )
     })
     .await
-    .unwrap_or_default();
+    .unwrap_or_else(|_| (Vec::new(), 0, false, offset));
 
     json_with_cors(
         &headers,
         StatusCode::OK,
-        serde_json::json!({ "items": items }),
+        serde_json::json!({
+            "items": items,
+            "total": total,
+            "has_more": has_more,
+            "next_offset": next_offset,
+        }),
     )
 }
 
@@ -2601,5 +2668,180 @@ pub(crate) async fn api_generate_music(
             }),
         ),
         Err(err) => json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    fn make_succeeded_job(
+        id: &str,
+        modality: &str,
+        model: &str,
+        artifact_file: &str,
+    ) -> crate::ledger::JobRecord {
+        crate::ledger::JobRecord {
+            id: id.to_string(),
+            modality: modality.to_string(),
+            node: "wsl_cuda".to_string(),
+            model: model.to_string(),
+            status: "succeeded".to_string(),
+            created_at: "2026-04-01T00:00:00Z".to_string(),
+            finished_at: Some("2026-04-01T00:00:04Z".to_string()),
+            duration_ms: Some(4000),
+            ttft_ms: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            tok_per_sec: None,
+            rtf: None,
+            peak_vram_mb: None,
+            avg_power_w: None,
+            gpu_seconds: None,
+            estimated_cu: None,
+            artifact_path: Some(format!("/api/artifacts/{id}/{artifact_file}")),
+            summary: None,
+            error: None,
+            delivery_state: None,
+            remote_handle: None,
+            request_mode: None,
+            queue_load_ms: None,
+            first_visible_ms: None,
+            output_chars: None,
+        }
+    }
+
+    #[test]
+    fn gallery_pagination_offset_search_modality_all_and_cache_invalidation() {
+        assert_eq!(normalize_gallery_modality(None), None);
+        assert_eq!(normalize_gallery_modality(Some("")), None);
+        assert_eq!(normalize_gallery_modality(Some("all")), None);
+        assert_eq!(normalize_gallery_modality(Some("ALL")), None);
+        assert_eq!(
+            normalize_gallery_modality(Some("Image")),
+            Some("image".to_string())
+        );
+
+        let root = std::env::temp_dir().join(format!("mira-gal-page-{}", Uuid::new_v4()));
+        let prefix = &Uuid::new_v4().to_string()[..8];
+        let j1 = format!("img-{prefix}-1");
+        let j2 = format!("vid-{prefix}-2");
+        let j3 = format!("img-{prefix}-3");
+        let j4 = format!("mus-{prefix}-4");
+
+        for (id, fname, bytes, prompt) in [
+            (
+                &j1,
+                "output.png",
+                b"\x89PNG\r\n\x1a\npng-data".as_slice(),
+                "Cyberpunk Neon Alley",
+            ),
+            (
+                &j2,
+                "output.mp4",
+                b"\x00\x00\x00\x18ftypmp42".as_slice(),
+                "Ocean Waves Sunset",
+            ),
+            (
+                &j3,
+                "output.png",
+                b"\x89PNG\r\n\x1a\npng-data-3".as_slice(),
+                "Neon Rain Cat",
+            ),
+            (
+                &j4,
+                "music.wav",
+                b"RIFF\x24\x00\x00\x00WAVEfmt ".as_slice(),
+                "Lofi Jazz Rain",
+            ),
+        ] {
+            let dir = root.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(fname), bytes).unwrap();
+            std::fs::write(
+                dir.join("metadata.json"),
+                serde_json::json!({ "prompt": prompt }).to_string(),
+            )
+            .unwrap();
+        }
+
+        let jobs = vec![
+            make_succeeded_job(&j1, "image", "Tongyi-MAI/Z-Image-Turbo", "output.png"),
+            make_succeeded_job(&j2, "video", "wsl/minimax-h3-video", "output.mp4"),
+            make_succeeded_job(&j3, "image", "wsl/minimax-h3-image", "output.png"),
+            make_succeeded_job(
+                &j4,
+                "music",
+                "mlx-community/MiniMax-Music3-8bit",
+                "music.wav",
+            ),
+        ];
+
+        // Page 1: limit=2, offset=0 across all 4 items
+        let (p1, total1, has_more1, next1) =
+            build_gallery_page(&root, jobs.clone(), 0, 2, None, true);
+        assert_eq!(total1, 4);
+        assert_eq!(p1.len(), 2);
+        assert!(has_more1);
+        assert_eq!(next1, 2);
+        assert_eq!(p1[0]["job_id"], j1);
+        assert_eq!(p1[1]["job_id"], j2);
+
+        // Page 2: limit=2, offset=2
+        let (p2, total2, has_more2, next2) =
+            build_gallery_page(&root, jobs.clone(), 2, 2, None, true);
+        assert_eq!(total2, 4);
+        assert_eq!(p2.len(), 2);
+        assert!(!has_more2);
+        assert_eq!(next2, 4);
+        assert_eq!(p2[0]["job_id"], j3);
+        assert_eq!(p2[1]["job_id"], j4);
+
+        // Search by prompt substring (case-insensitive)
+        let (q_prompt, q_total, q_more, q_next) =
+            build_gallery_page(&root, jobs.clone(), 0, 10, Some("nEoN"), true);
+        assert_eq!(q_total, 2);
+        assert!(!q_more);
+        assert_eq!(q_next, 2);
+        assert_eq!(q_prompt[0]["job_id"], j1);
+        assert_eq!(q_prompt[1]["job_id"], j3);
+
+        // Search by model substring
+        let (q_model, m_total, _, _) =
+            build_gallery_page(&root, jobs.clone(), 0, 10, Some("music3"), true);
+        assert_eq!(m_total, 1);
+        assert_eq!(q_model[0]["job_id"], j4);
+
+        // Search by job_id substring
+        let (q_id, id_total, _, _) =
+            build_gallery_page(&root, jobs.clone(), 0, 10, Some(&j2), true);
+        assert_eq!(id_total, 1);
+        assert_eq!(q_id[0]["job_id"], j2);
+
+        // Update metadata.json on disk & verify invalidation reflects updated prompt
+        std::fs::write(
+            root.join(&j1).join("metadata.json"),
+            r#"{"prompt":"Starlit Desert"}"#,
+        )
+        .unwrap();
+        let (cached_hit, _, _, _) =
+            build_gallery_page(&root, jobs.clone(), 0, 10, Some("starlit"), true);
+        assert_eq!(
+            cached_hit.len(),
+            0,
+            "cached entry should still hold old prompt before invalidation"
+        );
+
+        invalidate_gallery_meta_cache(&j1);
+        let (after_inv, _, _, _) = build_gallery_page(&root, jobs, 0, 10, Some("starlit"), true);
+        assert_eq!(after_inv.len(), 1);
+        assert_eq!(after_inv[0]["job_id"], j1);
+
+        invalidate_gallery_meta_cache(&j1);
+        invalidate_gallery_meta_cache(&j2);
+        invalidate_gallery_meta_cache(&j3);
+        invalidate_gallery_meta_cache(&j4);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

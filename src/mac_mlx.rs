@@ -466,10 +466,24 @@ impl MacMlxRunner {
         line: &str,
         done_ok: &mut bool,
         run_err: &mut Option<String>,
+        last_step: &mut Option<u32>,
+        last_total: &mut Option<u32>,
     ) {
+        if let Some((data_url, step, total)) =
+            crate::jobs::parse_mira_preview_line(line, *last_step, *last_total)
+        {
+            self.jobs.emit_preview(job_id, data_url, step, total);
+            return;
+        }
         if let Some(rest) = line.strip_prefix("MIRA_PROGRESS ")
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(rest)
         {
+            if let Some(s) = val.get("step").and_then(|v| v.as_u64()) {
+                *last_step = Some(s as u32);
+            }
+            if let Some(t) = val.get("total").and_then(|v| v.as_u64()) {
+                *last_total = Some(t as u32);
+            }
             let pct = val.get("pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let phase = val
                 .get("phase")
@@ -797,6 +811,8 @@ impl MacMlxRunner {
             }
 
             let mut line_buf = Vec::<u8>::new();
+            let mut last_step: Option<u32> = None;
+            let mut last_total: Option<u32> = None;
             loop {
                 let chunk_opt = tokio::select! {
                     c = resp.chunk() => Some(c),
@@ -822,7 +838,14 @@ impl MacMlxRunner {
                             let line = String::from_utf8_lossy(&raw_line)
                                 .trim_end_matches(&['\r', '\n'][..])
                                 .to_string();
-                            self.process_worker_line(&job_id, &line, &mut done_ok, &mut run_err);
+                            self.process_worker_line(
+                                &job_id,
+                                &line,
+                                &mut done_ok,
+                                &mut run_err,
+                                &mut last_step,
+                                &mut last_total,
+                            );
                         }
                     }
                     Ok(None) => {
@@ -830,7 +853,14 @@ impl MacMlxRunner {
                             let line = String::from_utf8_lossy(&line_buf)
                                 .trim_end_matches(&['\r', '\n'][..])
                                 .to_string();
-                            self.process_worker_line(&job_id, &line, &mut done_ok, &mut run_err);
+                            self.process_worker_line(
+                                &job_id,
+                                &line,
+                                &mut done_ok,
+                                &mut run_err,
+                                &mut last_step,
+                                &mut last_total,
+                            );
                         }
                         break;
                     }
@@ -878,6 +908,15 @@ impl MacMlxRunner {
                 run_err.or_else(|| Some("Mac MLX warm runner failed".to_string())),
             )
         };
+
+        if final_status == "succeeded" {
+            crate::gateway::artifacts::invalidate_gallery_meta_cache(&job_id);
+            crate::gateway::artifacts::spawn_pregenerate_thumbnail_from_url(
+                outputs_dir.clone(),
+                job_id.clone(),
+                primary_art.as_deref(),
+            );
+        }
 
         self.finalize_job(
             &job_id,

@@ -229,6 +229,78 @@ pub(crate) async fn stream_remote_artifacts(
     Ok(())
 }
 
+/// Build an in-memory POSIX ustar tar archive for batching multiple small workflow files
+/// (`workflow.py`, `job_payload.json`, input files) into a single SSH upload round trip.
+pub(crate) fn build_in_memory_tar(files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+    let mut archive = Vec::new();
+    for &(name, data) in files {
+        let name_bytes = name.as_bytes();
+        if name_bytes.is_empty() || name_bytes.len() > 100 {
+            return Err(anyhow!(
+                "tar entry name '{name}' exceeds 100-byte ustar limit"
+            ));
+        }
+        let mut header = [0u8; 512];
+        header[..name_bytes.len()].copy_from_slice(name_bytes);
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size_oct = format!("{:011o}\0", data.len());
+        header[124..136].copy_from_slice(size_oct.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+
+        let checksum: u32 = header.iter().map(|&b| b as u32).sum();
+        let cksum_str = format!("{checksum:06o}\0 ");
+        header[148..156].copy_from_slice(cksum_str.as_bytes());
+
+        archive.extend_from_slice(&header);
+        archive.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            archive.resize(archive.len() + (512 - rem), 0);
+        }
+    }
+    // Two 512-byte zero blocks terminate the tar stream.
+    archive.resize(archive.len() + 1024, 0);
+    Ok(archive)
+}
+
+/// Upload a batch of files into `remote_dir` (ensuring `remote_out` exists) over a single SSH command.
+pub(crate) async fn upload_files_batch(
+    host: &str,
+    remote_dir: &str,
+    remote_out: &str,
+    files: &[(&str, &[u8])],
+) -> Result<()> {
+    let tar_bytes = build_in_memory_tar(files)?;
+    let cmd = format!(
+        "mkdir -p {} && tar -C {} -xf -",
+        shell_quote(remote_out),
+        shell_quote(remote_dir)
+    );
+    let mut ssh = ssh_command(host, 8, &cmd)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to spawn ssh batch upload")?;
+    if let Some(mut stdin) = ssh.stdin.take() {
+        stdin.write_all(&tar_bytes).await?;
+        stdin.shutdown().await?;
+    }
+    let out = ssh.wait_with_output().await?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "batch upload failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_df_avail_gb(stdout: &str) -> Option<u64> {
     stdout.lines().rev().find_map(|line| {
         let digits: String = line.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -446,6 +518,40 @@ mod tests {
             !out_dir.join("metadata.json").exists(),
             "metadata.json must not be published when media validation fails"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_in_memory_tar_produces_extractable_ustar_archive() {
+        let root = std::env::temp_dir().join(format!("mira-tar-batch-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let script = b"print('hello world')\n";
+        let payload = b"{\"task\":\"image\",\"steps\":6}";
+        let archive =
+            build_in_memory_tar(&[("workflow.py", script), ("job_payload.json", payload)]).unwrap();
+        assert_eq!(archive.len() % 512, 0);
+        assert_eq!(&archive[257..263], b"ustar\0");
+
+        let mut child = std::process::Command::new("tar")
+            .args(["-C", &root.to_string_lossy(), "-xf", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            child.stdin.as_mut().unwrap().write_all(&archive).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "tar extract failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read(root.join("workflow.py")).unwrap(), script);
+        assert_eq!(fs::read(root.join("job_payload.json")).unwrap(), payload);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -24,7 +24,7 @@ use super::cache::{WSL_MIN_FREE_DISK_GB, WslCacheReport};
 use super::ssh::{
     decode_workflow_base64, nvidia_smi_expr_for, parse_nvidia_smi_csv,
     resolve_sandboxed_input_path, sanitize_remote_filename, shell_quote, ssh_command,
-    stream_remote_artifacts, uv_bin_expr_for,
+    stream_remote_artifacts, upload_files_batch, uv_bin_expr_for,
 };
 
 const WSL_WARM_PORT: u16 = 18091;
@@ -82,6 +82,87 @@ pub(crate) fn build_gpu_stream_remote_cmd(cfg: &NodeConfig) -> String {
     format!(
         "NVSMI=$({nvsmi_resolve}); [ -n \"$NVSMI\" ] && exec \"$NVSMI\" --query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw --format=csv,noheader,nounits -l 2"
     )
+}
+
+/// Soft-release VRAM held by ComfyUI (:18189) via `POST /free` while keeping the Python/CUDA
+/// runtime warm until its idle TTL; only falls back to process kill if soft release fails or times out.
+pub(crate) fn build_soft_release_comfy_cmd() -> String {
+    format!(
+        "if curl -fsS --max-time 2 http://127.0.0.1:{WSL_COMFY_H3_PORT}/system_stats >/dev/null 2>&1; then \
+           curl -fsS --max-time 10 -X POST http://127.0.0.1:{WSL_COMFY_H3_PORT}/free \
+             -H 'Content-Type: application/json' \
+             -d '{{\"unload_models\":true,\"free_memory\":true}}' >/dev/null 2>&1 \
+           || {{ if [ -f /tmp/mira-comfy-h3/pgid ]; then PGID=$(cat /tmp/mira-comfy-h3/pgid); kill -TERM -$PGID 2>/dev/null || true; sleep 0.4; kill -KILL -$PGID 2>/dev/null || true; rm -f /tmp/mira-comfy-h3/pgid; fi; }}; \
+         fi"
+    )
+}
+
+/// Soft-release VRAM held by warm diffusers runner (:18091) via `POST /unload` while keeping it warm;
+/// only falls back to shutdown/kill if soft release fails or times out.
+pub(crate) fn build_soft_release_diffusers_cmd() -> String {
+    format!(
+        "if curl -fsS --max-time 2 http://127.0.0.1:{WSL_WARM_PORT}/health >/dev/null 2>&1; then \
+           curl -fsS --max-time 8 -X POST http://127.0.0.1:{WSL_WARM_PORT}/unload \
+             -H 'Content-Type: application/json' -d '{{}}' >/dev/null 2>&1 \
+           || {{ curl -fsS --max-time 3 -X POST http://127.0.0.1:{WSL_WARM_PORT}/shutdown >/dev/null 2>&1 || true; \
+                if [ -f /tmp/mira-warm/pgid ]; then PGID=$(cat /tmp/mira-warm/pgid); kill -TERM -$PGID 2>/dev/null || true; sleep 0.4; kill -KILL -$PGID 2>/dev/null || true; rm -f /tmp/mira-warm/pgid; fi; }}; \
+         fi"
+    )
+}
+
+/// Single-round-trip preflight for warm diffusers jobs: soft-release ComfyUI VRAM (if running)
+/// and check whether `:18091` is already warm and healthy.
+pub(crate) fn build_warm_preflight_cmd() -> String {
+    format!(
+        "{}; curl -fsS --max-time 2 http://127.0.0.1:{WSL_WARM_PORT}/health",
+        build_soft_release_comfy_cmd()
+    )
+}
+
+/// Soft-release both warm WSL workers (:18091 and :18189) in one SSH round trip before an
+/// arbitrary PEP 723 workflow runs, falling back to process kill only on timeout/error.
+pub(crate) fn build_soft_release_all_cmd() -> String {
+    format!(
+        "{}; {}",
+        build_soft_release_diffusers_cmd(),
+        build_soft_release_comfy_cmd()
+    )
+}
+
+pub(crate) fn handle_wsl_worker_line(
+    jobs: &JobRegistry,
+    job_id: &str,
+    line: &str,
+    last_step: &mut Option<u32>,
+    last_total: &mut Option<u32>,
+) -> Option<serde_json::Value> {
+    if let Some((data_url, step, total)) =
+        crate::jobs::parse_mira_preview_line(line, *last_step, *last_total)
+    {
+        jobs.emit_preview(job_id, data_url, step, total);
+        return None;
+    }
+    if let Some(rest) = line.strip_prefix("MIRA_PROGRESS ")
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(rest)
+    {
+        if let Some(s) = val.get("step").and_then(|v| v.as_u64()) {
+            *last_step = Some(s as u32);
+        }
+        if let Some(t) = val.get("total").and_then(|v| v.as_u64()) {
+            *last_total = Some(t as u32);
+        }
+        let pct = val.get("pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let phase = val
+            .get("phase")
+            .and_then(|v| v.as_str())
+            .unwrap_or("running")
+            .to_string();
+        jobs.set_progress(job_id, pct, phase);
+        jobs.push_log(job_id, line.to_string());
+        return Some(val);
+    }
+    jobs.push_log(job_id, line.to_string());
+    None
 }
 
 pub fn is_wsl_h3_model(model: &str) -> bool {
@@ -1226,9 +1307,11 @@ impl WslRunner {
         if *cancel_rx.borrow() {
             return Err(anyhow!("cancelled by user"));
         }
-        // Fast check: is warm worker already alive on target SSH node?
+        // Single-round-trip preflight: soft-release ComfyUI (:18189) VRAM if active (keeping it warm)
+        // AND check whether warm diffusers worker (:18091) is already alive.
+        let preflight_cmd = build_warm_preflight_cmd();
         let health_cmd = format!("curl -fsS --max-time 2 http://127.0.0.1:{WSL_WARM_PORT}/health");
-        let check = ssh_command(host, 5, &health_cmd).output().await;
+        let check = ssh_command(host, 12, &preflight_cmd).output().await;
         if let Ok(out) = check
             && out.status.success()
         {
@@ -1238,15 +1321,6 @@ impl WslRunner {
             );
             return Ok(());
         }
-
-        // Ensure ComfyUI-H3 (:18189) releases VRAM before starting diffusers warm worker (:18091).
-        let _ = ssh_command(
-            host,
-            5,
-            "if [ -f /tmp/mira-comfy-h3/pgid ]; then PGID=$(cat /tmp/mira-comfy-h3/pgid); kill -TERM -$PGID 2>/dev/null || true; sleep 0.4; kill -KILL -$PGID 2>/dev/null || true; rm -f /tmp/mira-comfy-h3/pgid; fi",
-        )
-        .output()
-        .await;
 
         if *cancel_rx.borrow() {
             return Err(anyhow!("cancelled by user"));
@@ -1771,28 +1845,31 @@ impl WslRunner {
         let t_out = tokio::spawn(async move {
             if let Some(s) = stdout {
                 let mut lines = BufReader::new(s).lines();
+                let mut last_step: Option<u32> = None;
+                let mut last_total: Option<u32> = None;
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(rest) = line.strip_prefix("MIRA_PROGRESS ")
-                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(rest)
-                    {
-                        let pct = val.get("pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let phase = val
-                            .get("phase")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("running")
-                            .to_string();
-                        j_out.set_progress(&id_out, pct, phase);
-                    } else if let Some(rest) = line.strip_prefix("MIRA_DONE ") {
+                    if let Some(rest) = line.strip_prefix("MIRA_DONE ") {
                         *d_ok.lock().await = true;
                         if let Ok(val) = serde_json::from_str::<serde_json::Value>(rest)
                             && val.get("downloaded_new").and_then(|v| v.as_bool()) == Some(true)
                         {
                             *dl_new.lock().await = true;
                         }
-                    } else if let Some(rest) = line.strip_prefix("MIRA_ERROR ") {
-                        *r_err.lock().await = Some(rest.to_string());
+                        j_out.push_log(&id_out, line);
+                        continue;
                     }
-                    j_out.push_log(&id_out, line);
+                    if let Some(rest) = line.strip_prefix("MIRA_ERROR ") {
+                        *r_err.lock().await = Some(rest.to_string());
+                        j_out.push_log(&id_out, line);
+                        continue;
+                    }
+                    let _ = handle_wsl_worker_line(
+                        &j_out,
+                        &id_out,
+                        &line,
+                        &mut last_step,
+                        &mut last_total,
+                    );
                 }
             }
         });
@@ -1828,17 +1905,31 @@ impl WslRunner {
         if cleanup_ok && *downloaded_new.lock().await && cfg.model_cache_max_gb.unwrap_or(0) > 0 {
             self.auto_prune_cache(&node_name, &job_id).await;
         }
-        let post_snap = self.probe_gpu_for_node(Some(&node_name), None).await;
-        self.arm_post_idle_probe_if_warm_for(
-            &node_name,
-            &post_snap,
-            cfg.idle_ttl.as_deref(),
-            180,
-            30,
-        );
 
-        // Decouple GPU lock from network artifact transfer and remote cleanup.
+        // Decouple GPU lock from network artifact transfer, post-job GPU probe, and remote cleanup.
         drop(gpu_guard);
+        {
+            let probe_runner = Arc::clone(&self);
+            let probe_node = node_name.clone();
+            let idle_ttl_raw = cfg.idle_ttl.clone();
+            tokio::spawn(async move {
+                let lock = probe_runner.node_gpu_lock(&probe_node);
+                let Ok(_idle_check) = lock.try_lock() else {
+                    return;
+                };
+                drop(_idle_check);
+                let post_snap = probe_runner
+                    .probe_gpu_for_node(Some(&probe_node), None)
+                    .await;
+                probe_runner.arm_post_idle_probe_if_warm_for(
+                    &probe_node,
+                    &post_snap,
+                    idle_ttl_raw.as_deref(),
+                    180,
+                    30,
+                );
+            });
+        }
 
         let mut fetch_ok = false;
         let mut fetch_err: Option<String> = None;
@@ -1878,10 +1969,9 @@ impl WslRunner {
         }
 
         // Preserve `/tmp/mira-jobs/{job_id}` when inference succeeded but fetch failed so `/fetch` can recover it.
+        // Run cleanup asynchronously off the critical path so artifacts and SSE completion land immediately.
         if should_clean_remote_job_dir(cancelled, timed_out, inference_ok, fetch_ok) {
-            let _ = ssh_command(&host, 5, &format!("rm -rf /tmp/mira-jobs/{job_id}"))
-                .output()
-                .await;
+            self.spawn_best_effort_remote_cleanup(node_name.clone(), job_id.clone());
         } else {
             self.jobs.push_log(
                 &job_id,
@@ -1935,6 +2025,13 @@ impl WslRunner {
         if final_status != "succeeded" {
             artifacts.clear();
             primary_art = None;
+        } else {
+            crate::gateway::artifacts::invalidate_gallery_meta_cache(&job_id);
+            crate::gateway::artifacts::spawn_pregenerate_thumbnail_from_url(
+                self.outputs_dir.clone(),
+                job_id.clone(),
+                primary_art.as_deref(),
+            );
         }
 
         self.finalize_warm_job(
@@ -2110,7 +2207,8 @@ impl WslRunner {
         );
 
         if unload_before {
-            let _ = self.unload_warm_worker_for_node(Some(&node_name)).await;
+            let soft_cmd = build_soft_release_all_cmd();
+            let _ = ssh_command(&host, 12, &soft_cmd).output().await;
         }
 
         let local_out_dir = self.outputs_dir.join(&job_id);
@@ -2194,24 +2292,7 @@ impl WslRunner {
 
         self.jobs
             .set_progress(&job_id, 3.0, format!("syncing workflow to {node_name}"));
-        let setup_cmd = format!("mkdir -p {remote_out} && cat > {remote_dir}/workflow.py");
         let upload_res = async {
-            let mut ssh = ssh_command(&host, 8, &setup_cmd)
-                .stdin(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .context("failed to spawn ssh upload")?;
-            if let Some(mut stdin) = ssh.stdin.take() {
-                stdin.write_all(req.script.as_bytes()).await?;
-                stdin.shutdown().await?;
-            }
-            let out = ssh.wait_with_output().await?;
-            if !out.status.success() {
-                return Err(anyhow!(
-                    "upload failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                ));
-            }
             let (allowed_outputs, allowed_voices) = {
                 let guard = self.config.read().unwrap();
                 (
@@ -2219,6 +2300,8 @@ impl WslRunner {
                     expand_tilde(&guard.storage.voices_dir),
                 )
             };
+            let mut staged_inputs: Vec<(String, Vec<u8>)> =
+                Vec::with_capacity(req.input_files.len());
             for input in &req.input_files {
                 let bytes = if let Some(ref raw) = input.inline_bytes {
                     raw.clone()
@@ -2235,21 +2318,14 @@ impl WslRunner {
                     })?
                 };
                 let safe_name = sanitize_remote_filename(&input.name)?;
-                let remote_target = format!("{remote_dir}/{safe_name}");
-                let mut fssh =
-                    ssh_command(&host, 8, &format!("cat > {}", shell_quote(&remote_target)))
-                        .stdin(Stdio::piped())
-                        .spawn()?;
-                if let Some(mut stdin) = fssh.stdin.take() {
-                    stdin.write_all(&bytes).await?;
-                    stdin.shutdown().await?;
-                }
-                let fout = fssh.wait_with_output().await?;
-                if !fout.status.success() {
-                    return Err(anyhow!("failed uploading input {safe_name}"));
-                }
+                staged_inputs.push((safe_name, bytes));
             }
-            Ok::<(), anyhow::Error>(())
+            let mut batch: Vec<(&str, &[u8])> = Vec::with_capacity(1 + staged_inputs.len());
+            batch.push(("workflow.py", req.script.as_bytes()));
+            for (name, bytes) in &staged_inputs {
+                batch.push((name.as_str(), bytes.as_slice()));
+            }
+            upload_files_batch(&host, &remote_dir, &remote_out, &batch).await
         }
         .await;
 
@@ -2368,19 +2444,16 @@ impl WslRunner {
         let stdout_task = tokio::spawn(async move {
             if let Some(out) = stdout {
                 let mut lines = BufReader::new(out).lines();
+                let mut last_step: Option<u32> = None;
+                let mut last_total: Option<u32> = None;
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if let Some(rest) = line.strip_prefix("MIRA_PROGRESS ")
-                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(rest)
-                    {
-                        let pct = val.get("pct").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let phase = val
-                            .get("phase")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("running")
-                            .to_string();
-                        jobs_out.set_progress(&jid_out, pct, phase);
-                    }
-                    jobs_out.push_log(&jid_out, line);
+                    let _ = handle_wsl_worker_line(
+                        &jobs_out,
+                        &jid_out,
+                        &line,
+                        &mut last_step,
+                        &mut last_total,
+                    );
                 }
             }
         });
@@ -2415,31 +2488,48 @@ impl WslRunner {
             }
         };
 
-        let kill_cmd = format!(
-            "if [ -f {remote_pid} ]; then PGID=$(cat {remote_pid}); kill -TERM -$PGID 2>/dev/null || true; sleep 1; kill -KILL -$PGID 2>/dev/null || true; fi"
-        );
-        let kill_ok = matches!(
-            ssh_command(&host, 5, &kill_cmd).output().await,
-            Ok(out) if out.status.success()
-        );
-        if cancelled || timed_out {
-            cleanup_ok = kill_ok;
+        let clean_exit = !cancelled && !timed_out && exit_status.is_some_and(|s| s.success());
+        if !clean_exit {
+            let kill_cmd = format!(
+                "if [ -f {remote_pid} ]; then PGID=$(cat {remote_pid}); kill -TERM -$PGID 2>/dev/null || true; sleep 1; kill -KILL -$PGID 2>/dev/null || true; fi"
+            );
+            let kill_ok = matches!(
+                ssh_command(&host, 5, &kill_cmd).output().await,
+                Ok(out) if out.status.success()
+            );
+            if cancelled || timed_out {
+                cleanup_ok = kill_ok;
+            }
         }
 
         let _ = stdout_task.await;
         let _ = stderr_task.await;
         let (pk, avg_pw) = poller.stop().await;
-        let post_snap = self.probe_gpu_for_node(Some(&node_name), None).await;
-        self.arm_post_idle_probe_if_warm_for(
-            &node_name,
-            &post_snap,
-            cfg.idle_ttl.as_deref(),
-            300,
-            60,
-        );
 
-        // Decouple GPU lock from network artifact transfer and remote cleanup.
+        // Decouple GPU lock from network artifact transfer, post-job GPU probe, and remote cleanup.
         drop(gpu_guard);
+        {
+            let probe_runner = Arc::clone(&self);
+            let probe_node = node_name.clone();
+            let idle_ttl_raw = cfg.idle_ttl.clone();
+            tokio::spawn(async move {
+                let lock = probe_runner.node_gpu_lock(&probe_node);
+                let Ok(_idle_check) = lock.try_lock() else {
+                    return;
+                };
+                drop(_idle_check);
+                let post_snap = probe_runner
+                    .probe_gpu_for_node(Some(&probe_node), None)
+                    .await;
+                probe_runner.arm_post_idle_probe_if_warm_for(
+                    &probe_node,
+                    &post_snap,
+                    idle_ttl_raw.as_deref(),
+                    300,
+                    60,
+                );
+            });
+        }
 
         if !cancelled && *cancel_rx.borrow() {
             cancelled = true;
@@ -2487,10 +2577,9 @@ impl WslRunner {
         }
 
         // Preserve `/tmp/mira-jobs/{job_id}` when inference succeeded but fetch failed so `/fetch` can recover it.
+        // Run cleanup asynchronously off the critical path so artifacts and SSE completion land immediately.
         if should_clean_remote_job_dir(cancelled, timed_out, inference_ok, fetch_ok) {
-            let _ = ssh_command(&host, 5, &format!("rm -rf {remote_dir}"))
-                .output()
-                .await;
+            self.spawn_best_effort_remote_cleanup(node_name.clone(), job_id.clone());
         } else {
             self.jobs.push_log(
                 &job_id,
@@ -2542,6 +2631,13 @@ impl WslRunner {
         if final_status != "succeeded" {
             artifacts.clear();
             primary_art = None;
+        } else {
+            crate::gateway::artifacts::invalidate_gallery_meta_cache(&job_id);
+            crate::gateway::artifacts::spawn_pregenerate_thumbnail_from_url(
+                self.outputs_dir.clone(),
+                job_id.clone(),
+                primary_art.as_deref(),
+            );
         }
         let fetch_retryable =
             if delivery_state.as_deref() == Some("fetch_failed") && remote_handle.is_some() {
@@ -3007,5 +3103,122 @@ mod tests {
             .await;
         assert!(matches!(res, Err(WslRemoteFetchError::Transient(_))));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn soft_vram_release_commands_prefer_http_free_and_unload_with_kill_fallback() {
+        let comfy = build_soft_release_comfy_cmd();
+        assert!(comfy.contains("http://127.0.0.1:18189/free"));
+        assert!(comfy.contains("\"unload_models\":true"));
+        assert!(comfy.contains("\"free_memory\":true"));
+        assert!(comfy.contains("|| {"));
+        assert!(comfy.contains("/tmp/mira-comfy-h3/pgid"));
+
+        let diff = build_soft_release_diffusers_cmd();
+        assert!(diff.contains("http://127.0.0.1:18091/unload"));
+        assert!(diff.contains("|| {"));
+        assert!(diff.contains("/tmp/mira-warm/pgid"));
+
+        let preflight = build_warm_preflight_cmd();
+        assert!(preflight.contains("http://127.0.0.1:18189/free"));
+        assert!(preflight.contains("http://127.0.0.1:18091/health"));
+
+        let all = build_soft_release_all_cmd();
+        assert!(all.contains("http://127.0.0.1:18091/unload"));
+        assert!(all.contains("http://127.0.0.1:18189/free"));
+    }
+
+    #[tokio::test]
+    async fn handle_wsl_worker_line_emits_ephemeral_preview_without_polluting_logs() {
+        let jobs = JobRegistry::new();
+        let _cancel = jobs.create_job(
+            "img-wsl-prev".into(),
+            "image".into(),
+            "wsl_cuda".into(),
+            "wsl/minimax-h3-image".into(),
+        );
+        let mut rx = jobs.subscribe("img-wsl-prev").unwrap();
+        let mut last_step = None;
+        let mut last_total = None;
+
+        handle_wsl_worker_line(
+            &jobs,
+            "img-wsl-prev",
+            r#"MIRA_PROGRESS {"step":3,"total":6,"pct":50.0,"phase":"sampling step 3/6"}"#,
+            &mut last_step,
+            &mut last_total,
+        );
+        assert_eq!(last_step, Some(3));
+        assert_eq!(last_total, Some(6));
+
+        let data_url = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+        handle_wsl_worker_line(
+            &jobs,
+            "img-wsl-prev",
+            &format!("MIRA_PREVIEW {data_url}"),
+            &mut last_step,
+            &mut last_total,
+        );
+
+        let ev1 = rx.recv().await.unwrap();
+        assert_eq!(ev1.kind, "status");
+        let ev2 = rx.recv().await.unwrap();
+        assert_eq!(ev2.kind, "log");
+        let ev3 = rx.recv().await.unwrap();
+        assert_eq!(ev3.kind, "preview");
+        let payload = ev3.data.unwrap();
+        assert_eq!(payload["data_url"], data_url);
+        assert_eq!(payload["step"], 3);
+        assert_eq!(payload["total"], 6);
+
+        let job = jobs.get("img-wsl-prev").unwrap();
+        assert_eq!(
+            job.logs.len(),
+            1,
+            "MIRA_PREVIEW line must not pollute job logs"
+        );
+        assert!(!job.logs[0].contains("MIRA_PREVIEW"));
+    }
+
+    #[test]
+    fn comfy_binary_preview_frame_extraction_and_ref_dedup_python_contract() {
+        let worker_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("workers")
+            .join("wsl_comfy_h3.py");
+        let py = r#"
+import base64, hashlib, importlib.util, struct, sys
+spec = importlib.util.spec_from_file_location("wsl_comfy_h3", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+jpg = b"\xff\xd8\xff\xe0JFIF-preview"
+assert mod.extract_comfy_binary_preview(struct.pack(">II", 1, 1) + jpg) == "data:image/jpeg;base64," + base64.b64encode(jpg).decode("ascii")
+
+png = b"\x89PNG\r\n\x1a\nPNG-preview"
+assert mod.extract_comfy_binary_preview(struct.pack(">II", 1, 2) + png) == "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+
+meta = b'{"node":"38"}'
+assert mod.extract_comfy_binary_preview(struct.pack(">II", 4, len(meta)) + meta + jpg) == "data:image/jpeg;base64," + base64.b64encode(jpg).decode("ascii")
+assert mod.extract_comfy_binary_preview(b"short") is None
+assert mod.extract_comfy_binary_preview(struct.pack(">II", 9, 1) + jpg) is None
+
+w = mod.ComfyWsProgressWatcher("c1", {})
+w.prompt_id = "p1"
+assert not w.done_event.is_set()
+w._handle_msg({"type": "executing", "data": {"prompt_id": "p1", "node": None}})
+assert w.done_event.is_set()
+
+assert mod.dedup_ref_filename(b"ref-bytes") == hashlib.sha256(b"ref-bytes").hexdigest() + ".png"
+"#;
+        let out = std::process::Command::new("python3")
+            .args(["-B", "-c", py])
+            .arg(&worker_path)
+            .output()
+            .expect("python3 must run ComfyUI worker contract test");
+        assert!(
+            out.status.success(),
+            "ComfyUI preview/dedup test failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

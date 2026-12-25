@@ -8,7 +8,46 @@ import { findNodeRecord, getNodeReadiness, watchCatalogJob } from "./models_node
 
 const MAX_REF_IMAGES = 9;
 const MIN_RECOMMENDED_REF_SHORT_EDGE = 768;
+const GALLERY_PAGE_SIZE = 24;
 const activeWatchers = { image: null, video: null };
+const galleryPaging = {
+  image: { scope: "image", q: "", total: 0, hasMore: false, nextOffset: 0, loadingMore: false, debounceTimer: null },
+  video: { scope: "video", q: "", total: 0, hasMore: false, nextOffset: 0, loadingMore: false, debounceTimer: null },
+  music: { scope: "music", q: "", total: 0, hasMore: false, nextOffset: 0, loadingMore: false, debounceTimer: null },
+};
+
+function bi(zh, en) {
+  return String(state.locale || "").toLowerCase().startsWith("en") ? en : zh;
+}
+
+function getGalleryPaging(modality) {
+  if (!galleryPaging[modality]) {
+    galleryPaging[modality] = {
+      scope: modality,
+      q: "",
+      total: 0,
+      hasMore: false,
+      nextOffset: 0,
+      loadingMore: false,
+      debounceTimer: null,
+    };
+  }
+  return galleryPaging[modality];
+}
+
+function buildGalleryUrl(modality, offset = 0) {
+  const pg = getGalleryPaging(modality);
+  const effectiveModality = modality === "music" ? "music" : pg.scope || modality;
+  const params = new URLSearchParams({
+    modality: effectiveModality,
+    limit: String(GALLERY_PAGE_SIZE),
+    offset: String(Math.max(0, offset)),
+    compact: "true",
+  });
+  const q = String(pg.q || "").trim();
+  if (q) params.set("q", q);
+  return `/api/gallery?${params.toString()}`;
+}
 
 function readFileAsDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -499,9 +538,11 @@ export function renderGalleryLocaleRefresh(modality) {
 export async function refreshGallery(modality) {
   const resource = `gallery:${modality}`;
   const finish = beginLoad(resource);
+  const pg = getGalleryPaging(modality);
+  let data;
   let items;
   try {
-    const data = await apiJson(`/api/gallery?modality=${encodeURIComponent(modality)}&limit=24&compact=true`);
+    data = await apiJson(buildGalleryUrl(modality, 0));
     if (!Array.isArray(data?.items)) throw new Error("Invalid gallery items");
     items = data.items.filter((it) => !state.pendingDeletedJobIds.has(it.job_id));
   } catch (error) {
@@ -509,75 +550,289 @@ export async function refreshGallery(modality) {
     return;
   }
   if (!finish()) return;
+  pg.total = Number.isFinite(Number(data.total)) ? Number(data.total) : items.length;
+  pg.hasMore = Boolean(data.has_more);
+  pg.nextOffset = Number.isFinite(Number(data.next_offset)) ? Number(data.next_offset) : items.length;
+  pg.loadingMore = false;
   state.galleryItems[modality] = items;
   for (const item of items) state.galleryById[item.job_id] = item;
   renderGalleryError(modality);
   renderGalleryItems(modality, items);
 }
 
+async function loadMoreGallery(modality) {
+  const pg = getGalleryPaging(modality);
+  if (!pg.hasMore || pg.loadingMore) return;
+  pg.loadingMore = true;
+  const stage = $(galleryStageId(modality));
+  const btn = stage?.querySelector(`[data-gallery-load-more="${modality}"]`);
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = bi("加载中...", "Loading...");
+  }
+  try {
+    const data = await apiJson(buildGalleryUrl(modality, pg.nextOffset));
+    if (!Array.isArray(data?.items)) throw new Error("Invalid gallery items");
+    const existing = Array.isArray(state.galleryItems[modality]) ? state.galleryItems[modality] : [];
+    const seen = new Set(existing.map((it) => it.job_id));
+    const appended = [];
+    for (const it of data.items) {
+      if (!it?.job_id || state.pendingDeletedJobIds.has(it.job_id) || seen.has(it.job_id)) continue;
+      seen.add(it.job_id);
+      state.galleryById[it.job_id] = it;
+      appended.push(it);
+    }
+    const merged = existing.concat(appended);
+    pg.total = Number.isFinite(Number(data.total)) ? Number(data.total) : merged.length;
+    pg.hasMore = Boolean(data.has_more);
+    pg.nextOffset = Number.isFinite(Number(data.next_offset))
+      ? Number(data.next_offset)
+      : pg.nextOffset + data.items.length;
+    state.galleryItems[modality] = merged;
+    renderGalleryItems(modality, merged);
+  } catch (err) {
+    showToast({ message: submissionError(err), type: "error" });
+    if (btn && btn.isConnected) {
+      btn.disabled = false;
+      btn.textContent = bi("加载更多", "Load More");
+    }
+  } finally {
+    pg.loadingMore = false;
+  }
+}
+
+function ensureGalleryShell(modality, stage) {
+  let toolbar = stage.querySelector(`[data-gallery-toolbar="${modality}"]`);
+  let body = stage.querySelector(`[data-gallery-body="${modality}"]`);
+  if (toolbar && body) {
+    syncGalleryToolbar(modality, toolbar);
+    return body;
+  }
+
+  stage.innerHTML = "";
+  toolbar = document.createElement("div");
+  toolbar.className = "gallery-toolbar";
+  toolbar.dataset.galleryToolbar = modality;
+  toolbar.style.cssText =
+    "display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;";
+  toolbar.innerHTML = `<div class="inline-actions" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <div class="seg-mini" data-gallery-scope-group="${escapeAttr(modality)}">
+        <button type="button" class="seg-btn active" data-gallery-scope="${escapeAttr(modality)}"></button>
+        <button type="button" class="seg-btn" data-gallery-scope="all"></button>
+      </div>
+      <span class="pill" data-gallery-count style="display:none;"></span>
+    </div>
+    <div class="inline-actions" style="display:flex;align-items:center;gap:6px;">
+      <input type="search" data-gallery-search="${escapeAttr(modality)}" autocomplete="off" spellcheck="false"
+        style="padding:5px 10px;border-radius:8px;border:1px solid var(--line,rgba(128,128,128,0.28));background:var(--surface-2,transparent);color:inherit;font-size:12px;min-width:190px;max-width:260px;" />
+      <button type="button" class="link-btn hidden" data-gallery-search-clear="${escapeAttr(modality)}">×</button>
+    </div>`;
+
+  body = document.createElement("div");
+  body.className = "gallery-body";
+  body.dataset.galleryBody = modality;
+
+  stage.appendChild(toolbar);
+  stage.appendChild(body);
+
+  const pg = getGalleryPaging(modality);
+  const scopeGroup = toolbar.querySelector(`[data-gallery-scope-group="${modality}"]`);
+  scopeGroup?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-gallery-scope]");
+    if (!btn) return;
+    const nextScope = btn.dataset.galleryScope || modality;
+    if (pg.scope === nextScope) return;
+    pg.scope = nextScope;
+    syncGalleryToolbar(modality, toolbar);
+    refreshGallery(modality);
+  });
+
+  const searchInput = toolbar.querySelector(`input[data-gallery-search="${modality}"]`);
+  const clearBtn = toolbar.querySelector(`button[data-gallery-search-clear="${modality}"]`);
+  searchInput?.addEventListener("input", () => {
+    pg.q = searchInput.value;
+    clearBtn?.classList.toggle("hidden", !pg.q.trim());
+    if (pg.debounceTimer) clearTimeout(pg.debounceTimer);
+    pg.debounceTimer = setTimeout(() => {
+      pg.debounceTimer = null;
+      refreshGallery(modality);
+    }, 220);
+  });
+  clearBtn?.addEventListener("click", () => {
+    if (pg.debounceTimer) {
+      clearTimeout(pg.debounceTimer);
+      pg.debounceTimer = null;
+    }
+    pg.q = "";
+    if (searchInput) searchInput.value = "";
+    clearBtn.classList.add("hidden");
+    refreshGallery(modality);
+  });
+
+  body.addEventListener("click", (e) => {
+    const loadBtn = e.target.closest(`[data-gallery-load-more="${modality}"]`);
+    if (loadBtn) {
+      loadMoreGallery(modality);
+      return;
+    }
+    const resetBtn = e.target.closest(`[data-gallery-reset-search="${modality}"]`);
+    if (resetBtn) {
+      pg.q = "";
+      if (searchInput) searchInput.value = "";
+      clearBtn?.classList.add("hidden");
+      refreshGallery(modality);
+    }
+  });
+
+  syncGalleryToolbar(modality, toolbar);
+  return body;
+}
+
+function syncGalleryToolbar(modality, toolbar) {
+  const pg = getGalleryPaging(modality);
+  const ownBtn = toolbar.querySelector(`button[data-gallery-scope="${modality}"]`);
+  const allBtn = toolbar.querySelector('button[data-gallery-scope="all"]');
+  if (ownBtn) {
+    ownBtn.textContent =
+      modality === "image"
+        ? bi("图片", "Images")
+        : modality === "video"
+        ? bi("视频", "Videos")
+        : modalityLabel(modality);
+    ownBtn.classList.toggle("active", pg.scope === modality);
+  }
+  if (allBtn) {
+    allBtn.textContent = bi("全部", "All");
+    allBtn.classList.toggle("active", pg.scope === "all");
+  }
+  const searchInput = toolbar.querySelector(`input[data-gallery-search="${modality}"]`);
+  if (searchInput) {
+    searchInput.placeholder = bi("搜索提示词、模型或任务 ID...", "Search prompts, models, job IDs...");
+    if (document.activeElement !== searchInput && searchInput.value !== pg.q) {
+      searchInput.value = pg.q;
+    }
+  }
+  const clearBtn = toolbar.querySelector(`button[data-gallery-search-clear="${modality}"]`);
+  clearBtn?.classList.toggle("hidden", !String(pg.q || "").trim());
+
+  const countEl = toolbar.querySelector("[data-gallery-count]");
+  if (countEl) {
+    const shown = (state.galleryItems[modality] || []).length;
+    if (pg.total > 0) {
+      countEl.textContent = pg.total > shown ? `${shown} / ${pg.total}` : `${pg.total}`;
+      countEl.style.display = "";
+    } else {
+      countEl.style.display = "none";
+    }
+  }
+}
+
+function renderGalleryCard(stageModality, it) {
+  const itemMod = String(it.modality || stageModality).toLowerCase();
+  const isVideo = itemMod === "video";
+  const isAudio = itemMod === "music" || itemMod === "tts" || itemMod === "voice";
+  const mediaUrl = safeUrl(it.media_url);
+  const thumbUrl = it.thumb_url ? safeUrl(it.thumb_url) : "";
+  const isPortrait = isVideo && it.width && it.height && Number(it.height) > Number(it.width);
+  const mediaClass = isVideo
+    ? `asset-media is-video ${isPortrait ? "is-portrait" : "is-landscape"}`
+    : "asset-media";
+
+  let media;
+  if (isAudio) {
+    media = `<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:18px 12px;width:100%;height:100%;min-height:140px;">
+      <div style="font-size:26px;opacity:0.75;" aria-hidden="true">♪</div>
+      <audio controls preload="none" src="${escapeAttr(mediaUrl)}" style="width:100%;max-width:260px;"></audio>
+    </div>`;
+  } else if (!isVideo) {
+    media = `<button type="button" class="img-preview-trigger" data-image-lightbox="${escapeAttr(it.job_id)}" aria-label="${escapeAttr(t("lightbox.image_title", "图片预览"))}"><img src="${escapeAttr(thumbUrl || mediaUrl)}" loading="lazy" decoding="async" onerror="if(this.dataset.fallback){this.src=this.dataset.fallback;this.dataset.fallback='';}" data-fallback="${escapeAttr(mediaUrl)}" alt="asset" /></button>
+      <div class="asset-vignette">
+        <button type="button" class="vignette-btn" data-quick-ref="${escapeAttr(it.job_id)}">${escapeHtml(t("action.use_as_ref", "设为参考图"))}</button>
+        <button type="button" class="vignette-btn" data-quick-vid-ref="${escapeAttr(it.job_id)}">${escapeHtml(t("action.use_as_video_frame", "用作视频首帧"))}</button>
+        <button type="button" class="vignette-btn" data-send-chat-img="${escapeAttr(it.job_id)}">${escapeHtml(t("action.send_to_chat", "发往对话识图"))}</button>
+      </div>`;
+  } else {
+    media = `<button type="button" class="video-poster-trigger" data-video-lightbox="${escapeAttr(it.job_id)}" aria-label="${escapeAttr(t("action.theater_play", "放大播放"))}">
+        ${thumbUrl ? `<img src="${escapeAttr(thumbUrl)}" loading="lazy" decoding="async" onerror="this.classList.add('hidden')" alt="video poster" />` : ""}
+        <span class="video-poster-play" aria-hidden="true">▶</span>
+      </button>`;
+  }
+
+  const shortModel = (it.model || "").split("/").pop();
+  const dim = it.width && it.height ? `${it.width}×${it.height}` : "";
+  const stepsTxt = it.steps ? t("meta.steps_short", { steps: it.steps }, `${it.steps}步`) : "";
+  const perf = [dim, stepsTxt, it.gen_sec ? `${it.gen_sec}s` : ""].filter(Boolean).join(" · ");
+  const refTag = it.has_input_image ? `<span class="pill pill-amber">${isVideo ? "I2V" : "I2I"}</span>` : "";
+  const pg = getGalleryPaging(stageModality);
+  const modBadge =
+    pg.scope === "all" ? `<span class="pill">${escapeHtml(modalityLabel(itemMod))}</span>` : "";
+  const quickChainActions = isAudio
+    ? ""
+    : isVideo
+    ? `<button type="button" class="link-btn" data-continue-video="${escapeAttr(it.job_id)}">${escapeHtml(t("action.continue_last_frame", "尾帧续拍"))}</button><button type="button" class="link-btn" data-video-lightbox="${escapeAttr(it.job_id)}">${escapeHtml(t("action.theater_play", "放大播放"))}</button>`
+    : `<button type="button" class="link-btn" data-quick-vid-ref="${escapeAttr(it.job_id)}">${escapeHtml(t("action.use_as_video_frame", "用作视频首帧"))}</button><button type="button" class="link-btn" data-send-chat-img="${escapeAttr(it.job_id)}">${escapeHtml(t("action.send_to_chat_short", "识图"))}</button>`;
+
+  return `<article class="asset-card" data-asset-card="${escapeAttr(it.job_id)}">
+    <div class="${mediaClass}">${media}</div>
+    <div class="asset-body">
+      <div class="asset-tags">${modBadge}<span class="pill">${escapeHtml(shortModel)}</span>${refTag}</div>
+      <div class="asset-prompt" title="${escapeAttr(it.prompt)}">${escapeHtml(it.prompt || it.job_id)}</div>
+      <div class="asset-foot">
+        <span>${escapeHtml(perf || it.job_id)}</span>
+        <div class="inline-actions">
+          ${quickChainActions}
+          ${["image", "video", "music"].includes(itemMod) ? `<button type="button" class="link-btn" data-quick-remix="${escapeAttr(it.job_id)}">${escapeHtml(t("action.remix", "复用"))}</button>` : ""}
+          <button type="button" class="link-btn" data-meta-job="${escapeAttr(it.job_id)}">${escapeHtml(t("action.details", "详情"))}</button>
+          <a class="link-btn" href="${escapeAttr(mediaUrl)}" download>${escapeHtml(t("action.download", "下载"))}</a>
+          <button type="button" class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="${escapeAttr(stageModality)}">${escapeHtml(t("action.delete", "删除"))}</button>
+        </div>
+      </div>
+    </div>
+  </article>`;
+}
+
 function renderGalleryItems(modality, items) {
   const stage = $(galleryStageId(modality));
   if (!stage) return;
-  if (modality === "image") {
-    state.imageGalleryIds = items.map((it) => it.job_id);
-  }
   if (modality === "music") {
     renderMusicStage(items);
     return;
   }
 
+  const imageIds = items
+    .filter((it) => String(it.modality || modality).toLowerCase() === "image")
+    .map((it) => it.job_id);
+  if (modality === "image" || imageIds.length) {
+    state.imageGalleryIds = imageIds;
+  }
+
+  const pg = getGalleryPaging(modality);
+  const body = ensureGalleryShell(modality, stage);
+
   if (!items.length) {
+    if (String(pg.q || "").trim()) {
+      body.innerHTML = `<div class="empty-canvas">
+        <div class="empty-title">${escapeHtml(bi("未找到匹配的作品", "No matching assets"))}</div>
+        <div class="empty-sub">${escapeHtml(bi(`没有与「${pg.q.trim()}」匹配的历史作品。`, `No gallery assets matched "${pg.q.trim()}".`))}</div>
+        <div style="margin-top:10px;"><button type="button" class="btn-soft" data-gallery-reset-search="${escapeAttr(modality)}">${escapeHtml(bi("清空搜索", "Clear search"))}</button></div>
+      </div>`;
+      return;
+    }
     const titleKey = modality === "image" ? "image.gallery_title" : "video.gallery_title";
     const fallbackTitle = modality === "image" ? "作品画廊" : "视频放映台";
-    stage.innerHTML = `<div class="empty-canvas"><div class="empty-title">${escapeHtml(t(titleKey, fallbackTitle))}</div><div class="empty-sub">${escapeHtml(t("gallery.empty_sub", "暂无本地归档资产。"))}</div></div>`;
+    body.innerHTML = `<div class="empty-canvas"><div class="empty-title">${escapeHtml(t(titleKey, fallbackTitle))}</div><div class="empty-sub">${escapeHtml(t("gallery.empty_sub", "暂无本地归档资产。"))}</div></div>`;
     return;
   }
 
-  stage.innerHTML = `<div class="gallery-grid">${items
-    .map((it) => {
-      const isVideo = modality === "video";
-      const mediaUrl = safeUrl(it.media_url);
-      const thumbUrl = it.thumb_url ? safeUrl(it.thumb_url) : "";
-      const isPortrait = isVideo && it.width && it.height && Number(it.height) > Number(it.width);
-      const mediaClass = isVideo ? `asset-media is-video ${isPortrait ? "is-portrait" : "is-landscape"}` : "asset-media";
-      const media = !isVideo
-        ? `<button type="button" class="img-preview-trigger" data-image-lightbox="${escapeAttr(it.job_id)}" aria-label="${escapeAttr(t("lightbox.image_title", "图片预览"))}"><img src="${escapeAttr(thumbUrl || mediaUrl)}" loading="lazy" decoding="async" onerror="if(this.dataset.fallback){this.src=this.dataset.fallback;this.dataset.fallback='';}" data-fallback="${escapeAttr(mediaUrl)}" alt="asset" /></button>
-           <div class="asset-vignette">
-             <button type="button" class="vignette-btn" data-quick-ref="${escapeAttr(it.job_id)}">${escapeHtml(t("action.use_as_ref", "设为参考图"))}</button>
-             <button type="button" class="vignette-btn" data-quick-vid-ref="${escapeAttr(it.job_id)}">${escapeHtml(t("action.use_as_video_frame", "用作视频首帧"))}</button>
-             <button type="button" class="vignette-btn" data-send-chat-img="${escapeAttr(it.job_id)}">${escapeHtml(t("action.send_to_chat", "发往对话识图"))}</button>
-           </div>`
-        : `<button type="button" class="video-poster-trigger" data-video-lightbox="${escapeAttr(it.job_id)}" aria-label="${escapeAttr(t("action.theater_play", "放大播放"))}">
-             ${thumbUrl ? `<img src="${escapeAttr(thumbUrl)}" loading="lazy" decoding="async" onerror="this.classList.add('hidden')" alt="video poster" />` : ""}
-             <span class="video-poster-play" aria-hidden="true">▶</span>
-           </button>`;
-      const shortModel = (it.model || "").split("/").pop();
-      const dim = it.width && it.height ? `${it.width}×${it.height}` : "";
-      const stepsTxt = it.steps ? t("meta.steps_short", { steps: it.steps }, `${it.steps}步`) : "";
-      const perf = [dim, stepsTxt, it.gen_sec ? `${it.gen_sec}s` : ""].filter(Boolean).join(" · ");
-      const refTag = it.has_input_image ? `<span class="pill pill-amber">${isVideo ? "I2V" : "I2I"}</span>` : "";
-      const quickChainActions = isVideo
-        ? `<button type="button" class="link-btn" data-continue-video="${escapeAttr(it.job_id)}">${escapeHtml(t("action.continue_last_frame", "尾帧续拍"))}</button><button type="button" class="link-btn" data-video-lightbox="${escapeAttr(it.job_id)}">${escapeHtml(t("action.theater_play", "放大播放"))}</button>`
-        : `<button type="button" class="link-btn" data-quick-vid-ref="${escapeAttr(it.job_id)}">${escapeHtml(t("action.use_as_video_frame", "用作视频首帧"))}</button><button type="button" class="link-btn" data-send-chat-img="${escapeAttr(it.job_id)}">${escapeHtml(t("action.send_to_chat_short", "识图"))}</button>`;
-      return `<article class="asset-card" data-asset-card="${escapeAttr(it.job_id)}">
-        <div class="${mediaClass}">${media}</div>
-        <div class="asset-body">
-          <div class="asset-tags"><span class="pill">${escapeHtml(shortModel)}</span>${refTag}</div>
-          <div class="asset-prompt" title="${escapeAttr(it.prompt)}">${escapeHtml(it.prompt || it.job_id)}</div>
-          <div class="asset-foot">
-            <span>${escapeHtml(perf || it.job_id)}</span>
-            <div class="inline-actions">
-              ${quickChainActions}
-              <button type="button" class="link-btn" data-quick-remix="${escapeAttr(it.job_id)}">${escapeHtml(t("action.remix", "复用"))}</button>
-              <button type="button" class="link-btn" data-meta-job="${escapeAttr(it.job_id)}">${escapeHtml(t("action.details", "详情"))}</button>
-              <a class="link-btn" href="${escapeAttr(mediaUrl)}" download>${escapeHtml(t("action.download", "下载"))}</a>
-              <button type="button" class="danger-link" data-del-job="${escapeAttr(it.job_id)}" data-del-mod="${escapeAttr(modality)}">${escapeHtml(t("action.delete", "删除"))}</button>
-            </div>
-          </div>
-        </div>
-      </article>`;
-    })
-    .join("")}</div>`;
+  const cardsHtml = items.map((it) => renderGalleryCard(modality, it)).join("");
+  const loadMoreHtml = pg.hasMore
+    ? `<div class="gallery-load-more" style="display:flex;justify-content:center;padding:16px 0 4px;">
+        <button type="button" class="btn-soft" data-gallery-load-more="${escapeAttr(modality)}">${escapeHtml(
+          bi(`加载更多 (${items.length} / ${pg.total})`, `Load More (${items.length} / ${pg.total})`)
+        )}</button>
+      </div>`
+    : "";
+  body.innerHTML = `<div class="gallery-grid">${cardsHtml}</div>${loadMoreHtml}`;
 }
 
 export function openVideoLightbox(jobId) {
@@ -1225,6 +1480,33 @@ function undoEnhancePrompt(modality) {
   metaEl.classList.add("hidden");
 }
 
+function ensureLivePreviewElements(kind, monitorEl) {
+  const wrapId = `${kind}-live-preview`;
+  let wrap = $(wrapId);
+  if (!wrap && monitorEl) {
+    wrap = document.createElement("div");
+    wrap.id = wrapId;
+    wrap.className = "live-preview-stage hidden";
+    wrap.style.cssText =
+      "margin-top:10px;display:flex;align-items:center;gap:12px;padding:8px 10px;border-radius:10px;border:1px solid var(--line,rgba(128,128,128,0.22));background:var(--surface-2,rgba(128,128,128,0.06));";
+    wrap.innerHTML = `<img id="${escapeAttr(kind)}-live-preview-img" alt="live latent preview"
+        style="width:128px;max-height:128px;border-radius:8px;object-fit:cover;display:block;background:rgba(0,0,0,0.08);transition:opacity 120ms ease;" />
+      <div style="display:flex;flex-direction:column;gap:4px;min-width:0;">
+        <span class="pill pill-amber" id="${escapeAttr(kind)}-live-preview-badge" style="align-self:flex-start;"></span>
+        <span style="font-size:12px;opacity:0.75;" id="${escapeAttr(kind)}-live-preview-hint"></span>
+      </div>`;
+    const logToggle = monitorEl.querySelector(".log-toggle");
+    if (logToggle) monitorEl.insertBefore(wrap, logToggle);
+    else monitorEl.appendChild(wrap);
+  }
+  return {
+    wrap,
+    img: $(`${kind}-live-preview-img`),
+    badge: $(`${kind}-live-preview-badge`),
+    hint: $(`${kind}-live-preview-hint`),
+  };
+}
+
 function attachJobMonitor(kind, jobId, els, onDone) {
   if (activeWatchers[kind]) {
     activeWatchers[kind].close();
@@ -1237,7 +1519,53 @@ function attachJobMonitor(kind, jobId, els, onDone) {
   els.cancelBtn?.classList.remove("hidden");
   hooks.updateGlobalJobsBadge?.();
 
-  activeWatchers[kind] = watchJobEvents(jobId, {
+  const previewEls = ensureLivePreviewElements(kind, els.monitor);
+  if (previewEls.wrap) previewEls.wrap.classList.add("hidden");
+  if (previewEls.img) previewEls.img.removeAttribute("src");
+
+  let previewEs = null;
+  const closePreviewEs = () => {
+    if (!previewEs) return;
+    try {
+      previewEs.close();
+    } catch {
+      // noop
+    }
+    previewEs = null;
+  };
+  try {
+    previewEs = new EventSource(`/api/jobs/${encodeURIComponent(jobId)}/events`);
+    previewEs.addEventListener("preview", (ev) => {
+      try {
+        const d = JSON.parse(ev.data || "{}");
+        const src = safeUrl(d?.data?.data_url || "");
+        if (!src || !src.startsWith("data:image/") || !previewEls.wrap || !previewEls.img) return;
+        previewEls.img.src = src;
+        const step = d?.data?.step;
+        const total = d?.data?.total;
+        if (previewEls.badge) {
+          previewEls.badge.textContent =
+            step && total
+              ? `${bi("实时预览", "Live Preview")} · ${step}/${total}`
+              : bi("实时预览", "Live Preview");
+        }
+        if (previewEls.hint) {
+          previewEls.hint.textContent = bi("采样潜空间预览，成片完成后自动替换", "Latent preview — final render replaces automatically");
+        }
+        previewEls.wrap.classList.remove("hidden");
+      } catch {
+        // ignore malformed preview frame
+      }
+    });
+    previewEs.addEventListener("done", closePreviewEs);
+    previewEs.addEventListener("error", (ev) => {
+      if (ev.data) closePreviewEs();
+    });
+  } catch {
+    previewEs = null;
+  }
+
+  const baseWatcher = watchJobEvents(jobId, {
     onLog(d) {
       els.logs.textContent += (d.message || "") + "\n";
       els.logs.scrollTop = els.logs.scrollHeight;
@@ -1252,6 +1580,9 @@ function attachJobMonitor(kind, jobId, els, onDone) {
       }
     },
     onFinish(d) {
+      closePreviewEs();
+      if (previewEls.wrap) previewEls.wrap.classList.add("hidden");
+      if (previewEls.img) previewEls.img.removeAttribute("src");
       activeWatchers[kind] = null;
       state.activeJobs[kind] = null;
       els.cancelBtn?.classList.add("hidden");
@@ -1270,6 +1601,13 @@ function attachJobMonitor(kind, jobId, els, onDone) {
       onDone(d);
     },
   });
+
+  activeWatchers[kind] = {
+    close() {
+      closePreviewEs();
+      baseWatcher.close();
+    },
+  };
 }
 
 function partitionRefsForPayload(refs) {
