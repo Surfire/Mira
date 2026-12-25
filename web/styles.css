@@ -1204,6 +1204,8 @@ input[type="file"]::file-selector-button {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
   transition: border-color 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
 }
 .asset-card:hover {
@@ -1517,6 +1519,8 @@ html.mira-macos-app .canvas.is-chat-view {
   border-radius: 8px;
   cursor: pointer;
   color: var(--text-secondary);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 44px;
   transition: background 0.12s ease, color 0.12s ease;
 }
 .chat-session-item:hover {
@@ -1824,6 +1828,8 @@ html[data-theme="dark"] .chat-session-item.is-active {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
 }
 
 .msg.user {

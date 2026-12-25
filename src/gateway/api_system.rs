@@ -69,6 +69,58 @@ pub(crate) async fn health_handler(
     )
 }
 
+fn loopback_port_from_host(headers: &HeaderMap) -> Option<u16> {
+    let raw = headers.get(header::HOST)?.to_str().ok()?.trim();
+    if !super::auth::is_loopback_host(raw) {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("[::1]:") {
+        return rest.parse::<u16>().ok().filter(|&p| p > 0);
+    }
+    let (_, port_str) = raw.rsplit_once(':')?;
+    port_str.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+/// Unauthenticated, zero-secret loopback discovery contract (`GET /.well-known/mira.json`).
+pub(crate) async fn well_known_mira_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let cfg_snap = state.cfg_snapshot();
+    let port = loopback_port_from_host(&headers).unwrap_or(if cfg_snap.server.port > 0 {
+        cfg_snap.server.port
+    } else {
+        8003
+    });
+    let (_, local_ids) = state.arbiter.current_specs();
+    let cloud_providers = crate::nodes::enabled_openai_provider_nodes(&cfg_snap).len();
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "service": "mira",
+            "version": env!("CARGO_PKG_VERSION"),
+            "openai_base_url": format!("http://127.0.0.1:{port}/v1"),
+            "auth_required": !cfg_snap.server.api_key.is_empty(),
+            "capabilities": [
+                "chat",
+                "vision",
+                "prefill",
+                "vision_cache",
+                "asr",
+                "asr_stream",
+                "tts",
+                "images",
+                "videos",
+                "music"
+            ],
+            "local_models": local_ids.len(),
+            "cloud_providers": cloud_providers,
+            "bonjour_service": "_mira._tcp.local."
+        }),
+    )
+}
+
 pub(crate) async fn api_overview(
     Query(q): Query<RefreshQuery>,
     State(state): State<Arc<AppState>>,

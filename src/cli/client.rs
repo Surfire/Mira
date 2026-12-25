@@ -2,7 +2,10 @@ use std::fmt;
 use std::fs;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
@@ -73,6 +76,7 @@ pub struct CliContext {
     pub host_override: Option<String>,
     pub port_override: Option<u16>,
     pub json: bool,
+    pub no_autostart: bool,
 }
 
 impl CliContext {
@@ -94,6 +98,108 @@ pub struct DaemonClient {
     pub api_key: String,
     pub cfg: MiraConfig,
     pub http: reqwest::Client,
+    config_path: Option<PathBuf>,
+    host_override: Option<String>,
+    port_override: Option<u16>,
+    autostart_enabled: bool,
+    autostart_attempted: Arc<AtomicBool>,
+}
+
+pub fn is_loopback_base_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+pub fn should_attempt_autostart(
+    base_url: &str,
+    no_autostart_flag: bool,
+    env_no_autostart: Option<&str>,
+) -> bool {
+    if no_autostart_flag || !is_loopback_base_url(base_url) {
+        return false;
+    }
+    if let Some(val) = env_no_autostart {
+        let norm = val.trim().to_ascii_lowercase();
+        if matches!(norm.as_str(), "1" | "true" | "yes" | "on") {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "macos")]
+fn try_kickstart_macos_launch_agent() -> bool {
+    let uid = unsafe { libc::geteuid() };
+    let target = format!("gui/{uid}/local.mira.gateway");
+    Command::new("/bin/launchctl")
+        .args(["kickstart", &target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn spawn_detached_local_serve(
+    config_path: Option<&Path>,
+    host_override: Option<&str>,
+    port_override: Option<u16>,
+    data_dir: &str,
+) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut cmd = Command::new(exe);
+    if let Some(cfg_path) = config_path {
+        cmd.arg("--config").arg(cfg_path);
+    }
+    if let Some(host) = host_override {
+        cmd.arg("--host").arg(host);
+    }
+    if let Some(port) = port_override {
+        cmd.arg("--port").arg(port.to_string());
+    }
+    let logs_dir = expand_tilde(data_dir).join("logs");
+    let _ = fs::create_dir_all(&logs_dir);
+    let log_path = logs_dir.join("autostart.log");
+    let (stdout_cfg, stderr_cfg) = match fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(file) => match file.try_clone() {
+            Ok(file_err) => (Stdio::from(file), Stdio::from(file_err)),
+            Err(_) => (Stdio::from(file), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
+    cmd.arg("serve")
+        .stdin(Stdio::null())
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn().is_ok()
 }
 
 #[derive(Debug, Clone)]
@@ -121,7 +227,17 @@ impl DaemonClient {
         let cfg = ctx.load_config()?;
         let base_url = format!("http://{}:{}", cfg.server.host, cfg.server.port);
         let api_key = cfg.server.api_key.clone();
-        Self::new(base_url, api_key, cfg)
+        let env_no_autostart = std::env::var("MIRA_NO_AUTOSTART").ok();
+        let mut client = Self::new(base_url, api_key, cfg)?;
+        client.config_path = Some(ctx.config_path.clone());
+        client.host_override = ctx.host_override.clone();
+        client.port_override = ctx.port_override;
+        client.autostart_enabled = should_attempt_autostart(
+            &client.base_url,
+            ctx.no_autostart,
+            env_no_autostart.as_deref(),
+        );
+        Ok(client)
     }
 
     pub fn new(base_url: String, api_key: String, cfg: MiraConfig) -> Result<Self> {
@@ -131,7 +247,59 @@ impl DaemonClient {
             api_key,
             cfg,
             http,
+            config_path: None,
+            host_override: None,
+            port_override: None,
+            autostart_enabled: false,
+            autostart_attempted: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    async fn poll_health_up_to(&self, max_wait: Duration) -> bool {
+        let deadline = Instant::now() + max_wait;
+        let health_url = self.url("/health");
+        while Instant::now() < deadline {
+            if let Ok(resp) = self
+                .http
+                .get(&health_url)
+                .timeout(Duration::from_millis(350))
+                .send()
+                .await
+                && resp.status().is_success()
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// If loopback auto-wake is enabled and has not been attempted yet for this client,
+    /// try once to wake the local gateway and poll `/health` for up to 3s.
+    pub(crate) async fn try_wake_if_unreachable(&self, err: &reqwest::Error) -> bool {
+        if cfg!(test) || !err.is_connect() || !self.autostart_enabled {
+            return false;
+        }
+        if self.autostart_attempted.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if try_kickstart_macos_launch_agent()
+                && self.poll_health_up_to(Duration::from_secs(3)).await
+            {
+                return true;
+            }
+        }
+        if spawn_detached_local_serve(
+            self.config_path.as_deref(),
+            self.host_override.as_deref(),
+            self.port_override,
+            &self.cfg.storage.data_dir,
+        ) {
+            return self.poll_health_up_to(Duration::from_secs(3)).await;
+        }
+        false
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -153,10 +321,87 @@ impl DaemonClient {
         self.send_json(req).await
     }
 
+    /// Like `get_json`, but returns `Ok(None)` strictly on HTTP 404 Not Found,
+    /// propagating all other HTTP/auth/network errors.
+    pub async fn get_json_optional(
+        &self,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<Option<serde_json::Value>> {
+        let req = self
+            .http
+            .get(self.url(path))
+            .bearer_auth(&self.api_key)
+            .timeout(timeout);
+        let retry_req = req.try_clone();
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if let Some(cloned) = retry_req
+                    && self.try_wake_if_unreachable(&err).await
+                {
+                    cloned.send().await.map_err(|retry_err| {
+                        if retry_err.is_connect() || retry_err.is_timeout() {
+                            anyhow::Error::new(CliError::Unreachable {
+                                base: self.base_url.clone(),
+                                detail: retry_err.to_string(),
+                            })
+                        } else {
+                            anyhow::Error::new(CliError::General(format!(
+                                "request to {} failed: {retry_err}",
+                                self.base_url
+                            )))
+                        }
+                    })?
+                } else if err.is_connect() || err.is_timeout() {
+                    return Err(anyhow::Error::new(CliError::Unreachable {
+                        base: self.base_url.clone(),
+                        detail: err.to_string(),
+                    }));
+                } else {
+                    return Err(anyhow::Error::new(CliError::General(format!(
+                        "request to {} failed: {err}",
+                        self.base_url
+                    ))));
+                }
+            }
+        };
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let text = resp.text().await.unwrap_or_default();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(CliError::AuthFailed {
+                status: status.as_u16(),
+                detail: text,
+            }
+            .into());
+        }
+        if !status.is_success() {
+            return Err(CliError::General(format!("Mira API error ({status}): {text}")).into());
+        }
+        let val = serde_json::from_str(&text).map_err(|err| {
+            CliError::General(format!("invalid JSON from Mira daemon ({err}): {text}"))
+        })?;
+        Ok(Some(val))
+    }
+
     pub async fn post_json(
         &self,
         path: &str,
         body: Option<&serde_json::Value>,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
+        self.post_json_with_headers(path, body, &[], timeout).await
+    }
+
+    pub async fn post_json_with_headers(
+        &self,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        extra_headers: &[(&str, &str)],
         timeout: Duration,
     ) -> Result<serde_json::Value> {
         let mut req = self
@@ -164,9 +409,44 @@ impl DaemonClient {
             .post(self.url(path))
             .bearer_auth(&self.api_key)
             .timeout(timeout);
+        for (k, v) in extra_headers {
+            req = req.header(*k, *v);
+        }
         if let Some(payload) = body {
             req = req.json(payload);
         }
+        self.send_json(req).await
+    }
+
+    pub async fn put_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
+        let req = self
+            .http
+            .put(self.url(path))
+            .bearer_auth(&self.api_key)
+            .json(body)
+            .timeout(timeout);
+        self.send_json(req).await
+    }
+
+    pub async fn post_bytes_json(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
+        let req = self
+            .http
+            .post(self.url(path))
+            .bearer_auth(&self.api_key)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body)
+            .timeout(timeout);
         self.send_json(req).await
     }
 
@@ -203,19 +483,39 @@ impl DaemonClient {
     }
 
     pub async fn send_json(&self, req: reqwest::RequestBuilder) -> Result<serde_json::Value> {
-        let resp = req.send().await.map_err(|err| {
-            if err.is_connect() || err.is_timeout() {
-                anyhow::Error::new(CliError::Unreachable {
-                    base: self.base_url.clone(),
-                    detail: err.to_string(),
-                })
-            } else {
-                anyhow::Error::new(CliError::General(format!(
-                    "request to {} failed: {err}",
-                    self.base_url
-                )))
+        let retry_req = req.try_clone();
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if let Some(cloned) = retry_req
+                    && self.try_wake_if_unreachable(&err).await
+                {
+                    cloned.send().await.map_err(|retry_err| {
+                        if retry_err.is_connect() || retry_err.is_timeout() {
+                            anyhow::Error::new(CliError::Unreachable {
+                                base: self.base_url.clone(),
+                                detail: retry_err.to_string(),
+                            })
+                        } else {
+                            anyhow::Error::new(CliError::General(format!(
+                                "request to {} failed: {retry_err}",
+                                self.base_url
+                            )))
+                        }
+                    })?
+                } else if err.is_connect() || err.is_timeout() {
+                    return Err(anyhow::Error::new(CliError::Unreachable {
+                        base: self.base_url.clone(),
+                        detail: err.to_string(),
+                    }));
+                } else {
+                    return Err(anyhow::Error::new(CliError::General(format!(
+                        "request to {} failed: {err}",
+                        self.base_url
+                    ))));
+                }
             }
-        })?;
+        };
 
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
@@ -1372,5 +1672,46 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         server.abort();
+    }
+
+    #[test]
+    fn autostart_guard_allows_loopback_only_and_respects_disable_flags() {
+        assert!(is_loopback_base_url("http://127.0.0.1:8003"));
+        assert!(is_loopback_base_url("http://localhost:8003"));
+        assert!(is_loopback_base_url("http://[::1]:8003"));
+        assert!(!is_loopback_base_url("http://203.0.113.10:8003"));
+        assert!(!is_loopback_base_url("http://0.0.0.0:8003"));
+        assert!(!is_loopback_base_url("https://mira.example.com"));
+
+        assert!(should_attempt_autostart(
+            "http://127.0.0.1:8003",
+            false,
+            None
+        ));
+        assert!(!should_attempt_autostart(
+            "http://127.0.0.1:8003",
+            true,
+            None
+        ));
+        assert!(!should_attempt_autostart(
+            "http://127.0.0.1:8003",
+            false,
+            Some("1")
+        ));
+        assert!(!should_attempt_autostart(
+            "http://127.0.0.1:8003",
+            false,
+            Some("true")
+        ));
+        assert!(should_attempt_autostart(
+            "http://127.0.0.1:8003",
+            false,
+            Some("0")
+        ));
+        assert!(!should_attempt_autostart(
+            "http://198.51.100.50:8003",
+            false,
+            None
+        ));
     }
 }

@@ -44,7 +44,7 @@
   </picture>
 </p>
 
-> **Mira v0.3.3** 简化单用户 SQLite 对话会话接口与旧历史按需导入体验（消除空会话按钮噪音与冗余冲突副本），并将跨平台 Rust CI 下沉至 Linux 根治 macOS 队列排队问题，同时新增 `scripts/smoke-upgrade-chat.py` 自动化升级冒烟验证。[查看更新日志](CHANGELOG.md#v033)
+> **Mira v0.4.0** 解除本地 Splash 1.9.1 冷启与长文缓存封印（开机后台预热 `pinned_models`、`64G / 4K` 持久化前缀缓存与 Glimmer 原生 `q4_gs32_zpf16`），打通单端口 `8003` 本地 + 云端（OpenAI / DeepSeek / Google AI Studio / OpenRouter）统一转发与 `/.well-known/mira.json` 零配置发现，并升级 `mira chat`/`batch`/`tts --play` 协处理器与零卡顿 Studio。[查看更新日志](CHANGELOG.md#v040)
 
 排查构建差异时，请记录「关于 Mira」中的版本、提交、Web 摘要和本地修改标记。[密钥轮换](wiki/zh-Getting-Started.md) · [重启后性能对比](wiki/zh-Mac-Splash-and-Models.md)
 
@@ -264,7 +264,7 @@ cargo test --locked
 python3 -B scripts/test-asr-worker.py -v  # 需要 NumPy
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
-python3 -B scripts/check-release-readiness.py --version 0.3.3
+python3 -B scripts/check-release-readiness.py --version 0.4.0
 cargo build --release --locked
 python3 -B scripts/smoke-control-plane.py --isolated --studio --bin target/release/mira  # macOS / WebKit
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos

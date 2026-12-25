@@ -1,8 +1,54 @@
-import { state, $, escapeHtml, escapeAttr, canonicalNodeKind, hooks, applyModelSnapshot, getLoadState, beginLoad } from "./state.js";
+import {
+  state,
+  $,
+  escapeHtml,
+  escapeAttr,
+  canonicalNodeKind as baseCanonicalNodeKind,
+  hooks,
+  applyModelSnapshot,
+  getLoadState,
+  beginLoad,
+} from "./state.js";
 import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson, safeUrl, watchJobEvents } from "./api.js";
 import { renderLoadNotice, submissionError } from "./errors.js";
 import { openModal, closeModal, showToast, confirmDialog } from "./modal.js";
+
+function canonicalNodeKind(raw) {
+  const k = String(raw || "").trim().toLowerCase();
+  if (
+    [
+      "openai_provider",
+      "openai-provider",
+      "openai",
+      "openai_compatible",
+      "openai-compatible",
+      "provider",
+      "external",
+    ].includes(k)
+  ) {
+    return "openai_provider";
+  }
+  return baseCanonicalNodeKind(raw);
+}
+
+const CLOUD_PROVIDER_PRESETS = {
+  openai: { id: "openai", slug: "openai", label: "OpenAI", base_url: "https://api.openai.com/v1" },
+  deepseek: { id: "deepseek", slug: "deepseek", label: "DeepSeek", base_url: "https://api.deepseek.com/v1" },
+  gemini: {
+    id: "gemini",
+    slug: "gemini",
+    label: "Google AI Studio",
+    base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+  },
+  openrouter: {
+    id: "openrouter",
+    slug: "openrouter",
+    label: "OpenRouter",
+    base_url: "https://openrouter.ai/api/v1",
+  },
+  custom: { id: "custom", slug: "custom_cloud", label: "", base_url: "" },
+};
 
 let pendingSelectRefresh = false;
 let gpuShare = { target: 100, actual: null, mixed: false };
@@ -164,6 +210,12 @@ export function catalogNodeMeta(node, nodesList = state.nodes) {
   if (k === "colab" || k === "colab_gate" || kind === "colab_gate") {
     const label = matched?.label || t("catalog.node_colab", "云端 Colab");
     return { key: "colab", filterKey: "colab", cls: "is-colab", label, short: "Colab" };
+  }
+  if (kind === "openai_provider" || ["openai", "deepseek", "gemini", "openrouter"].includes(k) || k === "cloud") {
+    const presetLabel = CLOUD_PROVIDER_PRESETS[k]?.label;
+    const label = matched?.label || presetLabel || raw || t("catalog.node_cloud", "云端 API");
+    const short = label.length > 16 ? `${label.slice(0, 14)}…` : label;
+    return { key: matched?.id || raw || "cloud", filterKey: "cloud", cls: "is-colab", label, short };
   }
   if (matched) {
     const label = matched.label || matched.id;
@@ -364,6 +416,47 @@ export function populateModelSelects() {
         supportsVideo: false,
         isDefault: false,
       });
+      continue;
+    }
+    if (m.is_cloud || m.source === "cloud") {
+      seen.add(id);
+      const provId = String(m.node || m.owned_by || id.split("/")[0] || "cloud");
+      const provMeta = catalogNodeMeta(provId);
+      const shortModel = m.upstream_model || (id.startsWith(`${provId}/`) ? id.slice(provId.length + 1) : id);
+      const visionLikely = /vision|vl|gpt-4o|gpt-4\.1|gemini|claude|omni|pixtral/i.test(shortModel);
+      chatEntries.push({
+        id,
+        label: `${provMeta.short} · ${shortModel}`,
+        group: "custom",
+        state: "ready",
+        quant: "",
+        supportsVision: visionLikely,
+        supportsVideo: false,
+        isDefault: false,
+      });
+    }
+  }
+
+  for (const n of state.nodes) {
+    if (canonicalNodeKind(n.kind) !== "openai_provider" || n.enabled === false) continue;
+    const exposed = Array.isArray(n.exposed_models) ? n.exposed_models : [];
+    const provMeta = catalogNodeMeta(n.id);
+    for (const fullId of exposed) {
+      const id = String(fullId || "");
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const shortModel = id.startsWith(`${n.id}/`) ? id.slice(n.id.length + 1) : id;
+      const visionLikely = /vision|vl|gpt-4o|gpt-4\.1|gemini|claude|omni|pixtral/i.test(shortModel);
+      chatEntries.push({
+        id,
+        label: `${provMeta.short} · ${shortModel}`,
+        group: "custom",
+        state: "ready",
+        quant: "",
+        supportsVision: visionLikely,
+        supportsVideo: false,
+        isDefault: false,
+      });
     }
   }
 
@@ -426,36 +519,71 @@ export function populateModelSelects() {
 }
 
 function getEffectiveCatalogItems() {
-  if (state.catalogLoaded) return state.catalog;
-  return state.models.map((m) => ({
-    id: m.model_id,
-    name: m.model_id.split("/").pop(),
-    node: "mac_local",
-    modality: "chat",
-    source: "discovered",
-    repo_or_url: m.model_id,
-    size_gb: null,
-    status: m.state,
-    pinned: Boolean(m.pinned),
-    deletable: false,
-    detail: [m.family, m.port ? `:${m.port}` : "", m.inflight ? `inflight ${m.inflight}` : ""].filter(Boolean).join(" · "),
-  }));
+  const base = state.catalogLoaded
+    ? [...state.catalog]
+    : state.models.map((m) => ({
+        id: m.model_id,
+        name: m.model_id.split("/").pop(),
+        node: "mac_local",
+        modality: "chat",
+        source: "discovered",
+        repo_or_url: m.model_id,
+        size_gb: null,
+        status: m.state,
+        pinned: Boolean(m.pinned),
+        deletable: false,
+        detail: [m.family, m.port ? `:${m.port}` : "", m.inflight ? `inflight ${m.inflight}` : ""].filter(Boolean).join(" · "),
+      }));
+
+  const seen = new Set(base.map((x) => `${String(x.node || "").toLowerCase()}::${String(x.id || "")}`));
+  for (const n of state.nodes) {
+    if (canonicalNodeKind(n.kind) !== "openai_provider" || n.enabled === false) continue;
+    const exposed = Array.isArray(n.exposed_models) ? n.exposed_models : [];
+    for (const fullId of exposed) {
+      const id = String(fullId || "").trim();
+      if (!id) continue;
+      const dedupKey = `${String(n.id).toLowerCase()}::${id}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      const shortModel = id.startsWith(`${n.id}/`) ? id.slice(n.id.length + 1) : id;
+      base.push({
+        id,
+        name: shortModel,
+        node: n.id,
+        modality: "chat",
+        source: "cloud",
+        repo_or_url: id,
+        size_gb: null,
+        status: "ready",
+        runtime_state: "ready",
+        install_state: "remote",
+        pinned: false,
+        deletable: false,
+        supports_vision: /vision|vl|gpt-4o|gpt-4\.1|gemini|claude|omni|pixtral/i.test(shortModel),
+        detail: [n.base_url || "", n.masked_api_key || ""].filter(Boolean).join(" · "),
+      });
+    }
+  }
+  return base;
 }
 
 function renderCatalogCounts(items) {
   let mac = 0;
   let wsl = 0;
   let colab = 0;
+  let cloud = 0;
   for (const item of items) {
     const fk = catalogNodeMeta(item.node).filterKey;
     if (fk === "mac_local") mac += 1;
     else if (fk === "wsl_cuda") wsl += 1;
     else if (fk === "colab") colab += 1;
+    else if (fk === "cloud") cloud += 1;
   }
   if ($("catalog-count-all")) $("catalog-count-all").textContent = String(items.length);
   if ($("catalog-count-mac")) $("catalog-count-mac").textContent = String(mac);
   if ($("catalog-count-wsl")) $("catalog-count-wsl").textContent = String(wsl);
   if ($("catalog-count-colab")) $("catalog-count-colab").textContent = String(colab);
+  if ($("catalog-count-cloud")) $("catalog-count-cloud").textContent = String(cloud);
 }
 
 function renderStorageStrip() {
@@ -692,6 +820,7 @@ function buildModelRowCells(m, splashById) {
   }
 
   const mid = splash?.model_id || m.id;
+  const isCloudProviderModel = m.source === "cloud" || nMeta.filterKey === "cloud";
   const primaryActions = [];
   if (isSplash && status !== "loaded") {
     primaryActions.push(
@@ -713,11 +842,19 @@ function buildModelRowCells(m, splashById) {
       m.node || "mac_local"
     )}">${escapeHtml(t("catalog.action_test", "测试"))}</button>`
   );
-  primaryActions.push(
-    `<button type="button" class="btn-soft" data-model-detail-id="${escapeAttr(m.id)}" data-model-detail-node="${escapeAttr(
-      m.node
-    )}">${escapeHtml(t("action.details", "详情"))}</button>`
-  );
+  if (isCloudProviderModel) {
+    primaryActions.push(
+      `<button type="button" class="btn-soft" data-cloud-node-edit="${escapeAttr(m.node)}">${escapeHtml(
+        t("nodes.action.configure", "配置")
+      )}</button>`
+    );
+  } else {
+    primaryActions.push(
+      `<button type="button" class="btn-soft" data-model-detail-id="${escapeAttr(m.id)}" data-model-detail-node="${escapeAttr(
+        m.node
+      )}">${escapeHtml(t("action.details", "详情"))}</button>`
+    );
+  }
 
   const moreItems = [];
   if (isSplash) {
@@ -747,19 +884,23 @@ function buildModelRowCells(m, splashById) {
       )}</button>`
     );
   }
-  if (moreItems.length) {
-    moreItems.push('<div class="row-more-sep"></div>');
+  if (!isCloudProviderModel) {
+    if (moreItems.length) {
+      moreItems.push('<div class="row-more-sep"></div>');
+    }
+    moreItems.push(
+      `<button type="button" class="row-more-item is-danger" data-delete-plan-id="${escapeAttr(m.id)}" data-delete-plan-node="${escapeAttr(
+        m.node
+      )}">${escapeHtml(t("catalog.action_safe_delete", "安全卸载 / 移除"))}</button>`
+    );
   }
-  moreItems.push(
-    `<button type="button" class="row-more-item is-danger" data-delete-plan-id="${escapeAttr(m.id)}" data-delete-plan-node="${escapeAttr(
-      m.node
-    )}">${escapeHtml(t("catalog.action_safe_delete", "安全卸载 / 移除"))}</button>`
-  );
 
-  const moreMenu = `<details class="row-more-menu">
+  const moreMenu = moreItems.length
+    ? `<details class="row-more-menu">
     <summary class="btn-soft">${escapeHtml(t("catalog.action_more", "更多"))} ▾</summary>
     <div class="row-more-popover">${moreItems.join("")}</div>
-  </details>`;
+  </details>`
+    : "";
 
   const isSelected = selectedCompareModels.has(evalKey(m.node, mid));
   const evalBadgeHtml = renderEvalBadgeHtml(mid, m.node);
@@ -772,11 +913,14 @@ function buildModelRowCells(m, splashById) {
     <td>
       <div class="catalog-model-cell">
         <div class="catalog-model-title">
-          <button type="button" class="catalog-model-link" data-model-detail-id="${escapeAttr(m.id)}" data-model-detail-node="${escapeAttr(
-            m.node
-          )}">${escapeHtml(displayName)}</button>
+          <button type="button" class="catalog-model-link" ${
+            isCloudProviderModel
+              ? `data-cloud-node-edit="${escapeAttr(m.node)}"`
+              : `data-model-detail-id="${escapeAttr(m.id)}" data-model-detail-node="${escapeAttr(m.node)}"`
+          }>${escapeHtml(displayName)}</button>
           ${isDefault ? `<span class="pill pill-amber">${escapeHtml(t("catalog.badge_default", "默认"))}</span>` : ""}
           ${isPinned ? '<span class="pill pill-amber">PIN</span>' : ""}
+          ${isCloudProviderModel ? `<span class="pill pill-amber">${escapeHtml(t("catalog.badge_cloud", "云端"))}</span>` : ""}
           ${m.source === "custom" ? `<span class="pill">${escapeHtml(t("catalog.badge_custom", "自定义"))}</span>` : ""}
           ${capPills.join("")}
           ${evalBadgeHtml}
@@ -793,6 +937,15 @@ function buildModelRowCells(m, splashById) {
     </td>
     <td data-col-status>${pill(status)}</td>
     <td data-col-actions><div class="inline-actions">${primaryActions.join("")}${moreMenu}</div></td>`;
+}
+
+function hashRowCells(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return `${str.length.toString(36)}_${(h >>> 0).toString(16).padStart(8, "0")}`;
 }
 
 /**
@@ -872,9 +1025,10 @@ export function renderModelsTable({ patchOnly = false } = {}) {
         const tr = existingRows.get(evalKey(m.node, m.id));
         if (!tr) continue;
         const nextHtml = buildModelRowCells(m, splashById);
-        if (tr.dataset.rowHash !== nextHtml) {
+        const nextHash = hashRowCells(nextHtml);
+        if (tr.dataset.rowHash !== nextHash) {
           tr.innerHTML = nextHtml;
-          tr.dataset.rowHash = nextHtml;
+          tr.dataset.rowHash = nextHash;
         }
       }
       syncCompareSelectedButton();
@@ -885,7 +1039,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
   tbody.innerHTML = visible
     .map((m) => {
       const cells = buildModelRowCells(m, splashById);
-      return `<tr data-mid="${escapeAttr(m.id)}" data-node="${escapeAttr(m.node || "mac_local")}">${cells}</tr>`;
+      return `<tr data-mid="${escapeAttr(m.id)}" data-node="${escapeAttr(m.node || "mac_local")}" data-row-hash="${hashRowCells(cells)}">${cells}</tr>`;
     })
     .join("");
   syncCompareSelectedButton();
@@ -978,7 +1132,8 @@ export async function refreshModels({ force = false } = {}) {
     const data = await apiJson(force ? "/api/models?refresh=true" : "/api/models");
     if (!Array.isArray(data?.models)) throw new Error("Invalid model list");
     if (!finish()) return false;
-    applyModelSnapshot(data.models, data.sampled_at);
+    const localModels = data.models.filter((m) => !m?.is_cloud && m?.source !== "cloud");
+    applyModelSnapshot(localModels, data.sampled_at);
     if (!gpuShareBusy) {
       gpuShare = {
         target: normalizeGpuShare(data.gpu_share),
@@ -2596,7 +2751,9 @@ function slugifyNodeId(label, kind) {
     .replace(/^_+|_+$/g, "")
     .slice(0, 28);
   if (cleaned) return cleaned;
-  return kind === "colab_gate" ? "colab_cloud" : "remote_gpu";
+  if (kind === "colab_gate") return "colab_cloud";
+  if (kind === "openai_provider") return "custom_cloud";
+  return "remote_gpu";
 }
 
 function extractColabWorkflows(cw) {
@@ -2749,6 +2906,7 @@ export function syncStudioNodeSelects() {
     });
     for (const n of sorted) {
       const kind = canonicalNodeKind(n.kind);
+      if (kind === "openai_provider") continue;
       const val = kind === "colab_gate" ? n.id || "colab" : n.id || (kind === "local_mac" ? "mac_local" : "");
       if (!val || seen.has(val)) continue;
       seen.add(val);
@@ -2923,7 +3081,7 @@ export function renderComputeNodes() {
     )}</div></div>`;
     return;
   }
-  const order = { local_mac: 0, remote_ssh: 1, colab_gate: 2 };
+  const order = { local_mac: 0, remote_ssh: 1, colab_gate: 2, openai_provider: 3 };
   const sorted = [...state.nodes].sort((a, b) => {
     const ka = order[canonicalNodeKind(a.kind)] ?? 9;
     const kb = order[canonicalNodeKind(b.kind)] ?? 9;
@@ -2936,9 +3094,16 @@ export function renderComputeNodes() {
     .map((n) => {
       const kind = canonicalNodeKind(n.kind);
       const isBuiltin = Boolean(n.builtin) || n.id === "mac_local";
+      const isCloud = kind === "openai_provider";
       const kindLabel = t(`nodes.kind.${kind}`, kind);
       const kicker =
-        kind === "local_mac" ? "LOCAL · APPLE SILICON" : kind === "remote_ssh" ? "REMOTE SSH · CUDA" : "ELASTIC CLOUD · COLAB GATE";
+        kind === "local_mac"
+          ? "LOCAL · APPLE SILICON"
+          : kind === "remote_ssh"
+          ? "REMOTE SSH · CUDA"
+          : kind === "colab_gate"
+          ? "ELASTIC CLOUD · COLAB GATE"
+          : "CLOUD PROVIDER · OPENAI API";
       const statusStr = n.enabled === false ? "disabled" : n.status || "online";
       const endpoint = n.ssh_host || n.base_url || (kind === "local_mac" ? "127.0.0.1 (Local)" : "-");
       const caps = Array.isArray(n.capabilities) ? n.capabilities : [];
@@ -2948,11 +3113,25 @@ export function renderComputeNodes() {
         cacheParts.push(ord.join(" → "));
         cacheParts.push(`${n.fallback_timeout_secs ?? 60}s`);
         cacheParts.push(`${n.idle_timeout_min ?? 10}m idle`);
+      } else if (isCloud) {
+        if (n.preset && n.preset !== "custom") cacheParts.push(n.preset);
+        if (n.has_api_key && n.masked_api_key) {
+          cacheParts.push(t("nodes.cloud.key_saved", { masked: n.masked_api_key }, `已保存 ${n.masked_api_key}`));
+        } else {
+          cacheParts.push(t("nodes.cloud.key_missing", "未配置密钥"));
+        }
+        const exposedCount = Array.isArray(n.exposed_models) ? n.exposed_models.length : 0;
+        cacheParts.push(`${exposedCount} models`);
       } else {
         if (n.model_cache_dir) cacheParts.push(n.model_cache_dir);
         if (n.model_cache_max_gb) cacheParts.push(`${n.model_cache_max_gb} GB`);
         if (n.idle_ttl != null) cacheParts.push(`TTL ${n.idle_ttl}s`);
       }
+      const cloudSampleModels =
+        isCloud && Array.isArray(n.exposed_models) && n.exposed_models.length
+          ? n.exposed_models.slice(0, 4).join(" · ") +
+            (n.exposed_models.length > 4 ? ` (+${n.exposed_models.length - 4})` : "")
+          : "";
       const defaultModels = [n.default_image_model, n.default_video_model]
         .filter(Boolean)
         .map((m) => m.split("/").pop())
@@ -2987,15 +3166,16 @@ export function renderComputeNodes() {
             <span class="node-meta-v mono-input">${escapeHtml(endpoint)}</span>
           </div>
           <div class="node-meta-item">
-            <span class="node-meta-k">${escapeHtml(t("nodes.field.cache", "缓存与策略"))}</span>
+            <span class="node-meta-k">${escapeHtml(isCloud ? t("nodes.field.api_key", "密钥状态") : t("nodes.field.cache", "缓存与策略"))}</span>
             <span class="node-meta-v node-meta-tokens">${
               cacheParts.length
                 ? cacheParts.map((part) => `<span class="meta-token">${escapeHtml(part)}</span>`).join('<span class="meta-sep">·</span>')
                 : "-"
             }</span>
           </div>
+          ${cloudSampleModels ? `<div class="node-meta-item wide"><span class="node-meta-k">${escapeHtml(t("nodes.field.models", "已聚合模型"))}</span><span class="node-meta-v mono-input" style="font-size:11.5px">${escapeHtml(cloudSampleModels)}</span></div>` : ""}
           ${defaultModels ? `<div class="node-meta-item wide"><span class="node-meta-k">${escapeHtml(t("nodes.field.defaults", "默认模型"))}</span><span class="node-meta-v">${escapeHtml(defaultModels)}</span></div>` : ""}
-          ${n.detail && String(n.detail).trim() !== String(endpoint).trim() ? `<div class="node-meta-item wide"><span class="node-meta-v" style="color:var(--text-secondary);font-weight:400">${escapeHtml(n.detail)}</span></div>` : ""}
+          ${!isCloud && n.detail && String(n.detail).trim() !== String(endpoint).trim() ? `<div class="node-meta-item wide"><span class="node-meta-v" style="color:var(--text-secondary);font-weight:400">${escapeHtml(n.detail)}</span></div>` : ""}
         </div>
 
         ${caps.length ? `<div class="cap-row">${caps.map((c) => `<span class="cap-tag">${escapeHtml(c)}</span>`).join("")}</div>` : ""}
@@ -3005,7 +3185,9 @@ export function renderComputeNodes() {
 
         <div class="node-actions-bar">
           <div class="inline-actions">
-            <button type="button" class="btn-soft" data-node-probe="${escapeAttr(n.id)}">${escapeHtml(t("nodes.action.probe", "连通性探测"))}</button>
+            <button type="button" class="btn-soft" data-node-probe="${escapeAttr(n.id)}">${escapeHtml(
+        isCloud ? t("nodes.cloud.probe_fetch", "探测并拉取模型") : t("nodes.action.probe", "连通性探测")
+      )}</button>
             <button type="button" class="btn-soft" data-node-edit="${escapeAttr(n.id)}">${escapeHtml(t("nodes.action.configure", "配置"))}</button>
           </div>
           ${isBuiltin ? "" : `<button type="button" class="danger-link" data-node-delete="${escapeAttr(n.id)}">${escapeHtml(t("nodes.action.delete", "删除"))}</button>`}
@@ -3026,7 +3208,11 @@ async function probeNodeById(nodeId, btn) {
     if (node && canonicalNodeKind(node.kind) === "colab_gate") {
       await refreshColabWorkbench();
     }
-    renderComputeNodes();
+    if (node && canonicalNodeKind(node.kind) === "openai_provider" && res?.reachable) {
+      await Promise.all([refreshNodes(), refreshV1Models()]);
+    } else {
+      renderComputeNodes();
+    }
   } catch (err) {
     state.nodeProbes[nodeId] = { ok: false, reachable: false, summary: err.message };
     renderComputeNodes();
@@ -3045,8 +3231,34 @@ async function deleteNodeById(nodeId) {
   await apiJson(`/api/nodes/${encodeURIComponent(nodeId)}`, { method: "DELETE" });
   delete state.nodeProbes[nodeId];
   showToast({ message: t("toast.node_deleted", "算力节点已移除"), type: "ok" });
-  await refreshNodes();
+  await Promise.all([refreshNodes(), refreshV1Models()]);
   hooks.markOverviewDirty();
+}
+
+function applyCloudPreset(presetId, { forceOverwrite = false } = {}) {
+  const p = CLOUD_PROVIDER_PRESETS[presetId] || CLOUD_PROVIDER_PRESETS.custom;
+  state.nodeModal.preset = p.id;
+  $("node-cloud-presets")?.querySelectorAll("button[data-cloud-preset]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.cloudPreset === p.id);
+  });
+  if (state.nodeModal.mode === "create" || forceOverwrite) {
+    state.nodeModal.discoveredModels = null;
+    if (p.id !== "custom") {
+      $("node-label").value = p.label;
+      $("node-base-url").value = p.base_url;
+      if (!state.nodeModal.idTouched) {
+        $("node-id").value = p.slug;
+        $("node-id-preview").textContent = `id: ${p.slug}`;
+      }
+    } else if (forceOverwrite) {
+      $("node-label").value = "";
+      $("node-base-url").value = "";
+      if (!state.nodeModal.idTouched) {
+        $("node-id").value = "custom_cloud";
+        $("node-id-preview").textContent = "id: custom_cloud";
+      }
+    }
+  }
 }
 
 function setNodeModalKind(kind) {
@@ -3056,14 +3268,30 @@ function setNodeModalKind(kind) {
   });
   const isRemote = kind === "remote_ssh";
   const isColab = kind === "colab_gate";
+  const isCloud = kind === "openai_provider";
   $("node-field-ssh")?.classList.toggle("hidden", !isRemote);
   $("node-field-url")?.classList.toggle("hidden", isRemote);
   $("node-colab-config")?.classList.toggle("hidden", !isColab);
-  $("node-field-idle-ttl")?.classList.toggle("hidden", isColab);
-  $("node-field-cache-dir")?.classList.toggle("hidden", isColab);
-  $("node-field-cache-max")?.classList.toggle("hidden", isColab);
+  $("node-cloud-presets-wrap")?.classList.toggle("hidden", !isCloud);
+  $("node-cloud-config")?.classList.toggle("hidden", !isCloud);
+  $("node-field-idle-ttl")?.classList.toggle("hidden", isColab || isCloud);
+  $("node-field-cache-dir")?.classList.toggle("hidden", isColab || isCloud);
+  $("node-field-cache-max")?.classList.toggle("hidden", isColab || isCloud);
+  $("node-field-hf-endpoint")?.classList.toggle("hidden", isCloud);
+  $("node-field-default-img")?.classList.toggle("hidden", isCloud);
+  $("node-field-default-vid")?.classList.toggle("hidden", isCloud);
+  const testBtn = $("btn-node-test");
+  if (testBtn) {
+    testBtn.textContent = isCloud
+      ? t("nodes.cloud.probe_fetch", "探测并拉取模型")
+      : t("nodes.wizard.test", "测试连通性");
+  }
   if (isColab) syncColabPriorityCustomVisibility();
   if (state.nodeModal.mode === "create") {
+    if (isCloud) {
+      applyCloudPreset(state.nodeModal.preset || "openai", { forceOverwrite: true });
+      return;
+    }
     if (isColab && !$("node-base-url").value.trim()) $("node-base-url").value = "http://127.0.0.1:18788";
     if (isRemote && !$("node-cache-dir").value.trim()) $("node-cache-dir").value = "~/.cache/mira/models";
     if (isRemote && !$("node-cache-max-gb").value.trim()) $("node-cache-max-gb").value = "80";
@@ -3076,14 +3304,65 @@ function setNodeWizardStep(step) {
   $("node-step-2")?.classList.toggle("hidden", step !== 2);
   $("node-step-ind-1")?.classList.toggle("active", step === 1);
   $("node-step-ind-2")?.classList.toggle("active", step === 2);
-  if (step === 2) $("node-label")?.focus();
+  if (step === 2) {
+    if (state.nodeModal.kind === "openai_provider" && state.nodeModal.preset !== "custom") {
+      $("node-api-key")?.focus();
+    } else {
+      $("node-label")?.focus();
+    }
+  }
 }
 
 function syncDerivedNodeId() {
   if (state.nodeModal.mode !== "create" || state.nodeModal.idTouched) return;
+  if (state.nodeModal.kind === "openai_provider" && state.nodeModal.preset && state.nodeModal.preset !== "custom") {
+    const p = CLOUD_PROVIDER_PRESETS[state.nodeModal.preset];
+    if (p && $("node-label").value.trim() === p.label) {
+      $("node-id").value = p.slug;
+      $("node-id-preview").textContent = `id: ${p.slug}`;
+      return;
+    }
+  }
   const slug = slugifyNodeId($("node-label").value, state.nodeModal.kind);
   $("node-id").value = slug;
   $("node-id-preview").textContent = `id: ${slug}`;
+}
+
+function resetCloudModalSecretControls(existingNode = null) {
+  const keyInput = $("node-api-key");
+  const badge = $("node-api-key-badge");
+  const clearWrap = $("node-clear-key-wrap");
+  const clearCb = $("node-clear-api-key");
+  if (keyInput) keyInput.value = "";
+  if (clearCb) clearCb.checked = false;
+
+  if (existingNode && existingNode.has_api_key && existingNode.masked_api_key) {
+    if (badge) {
+      badge.textContent = t("nodes.cloud.key_saved", { masked: existingNode.masked_api_key }, `已保存 ${existingNode.masked_api_key}`);
+      badge.classList.remove("hidden");
+    }
+    if (keyInput) {
+      keyInput.placeholder = t(
+        "nodes.cloud.api_key_keep_placeholder",
+        { masked: existingNode.masked_api_key },
+        `留空保持已存密钥 (${existingNode.masked_api_key}) 不变`
+      );
+    }
+    clearWrap?.classList.remove("hidden");
+  } else {
+    badge?.classList.add("hidden");
+    if (keyInput) {
+      keyInput.placeholder = t("nodes.cloud.api_key_placeholder", "粘贴服务商 API Key（不会写入 mira.toml）");
+    }
+    clearWrap?.classList.add("hidden");
+  }
+}
+
+export function openCloudProviderModal(initialPreset = "openai") {
+  openNodeModal(null);
+  state.nodeModal.preset = initialPreset;
+  setNodeModalKind("openai_provider");
+  setNodeWizardStep(2);
 }
 
 export function openNodeModal(existingNode = null) {
@@ -3095,7 +3374,16 @@ export function openNodeModal(existingNode = null) {
   if (existingNode) {
     const kind = canonicalNodeKind(existingNode.kind);
     const isBuiltin = Boolean(existingNode.builtin) || existingNode.id === "mac_local";
-    state.nodeModal = { mode: "edit", kind, editingId: existingNode.id, builtin: isBuiltin, idTouched: true };
+    const preset = existingNode.preset || (CLOUD_PROVIDER_PRESETS[existingNode.id] ? existingNode.id : "custom");
+    state.nodeModal = {
+      mode: "edit",
+      kind,
+      preset,
+      editingId: existingNode.id,
+      builtin: isBuiltin,
+      idTouched: true,
+      discoveredModels: null,
+    };
     $("node-modal-title").textContent = t("nodes.wizard.edit_title", "配置算力节点");
     $("node-wizard-steps").classList.add("hidden");
     $("btn-node-back").classList.add("hidden");
@@ -3112,6 +3400,13 @@ export function openNodeModal(existingNode = null) {
     $("node-hf-endpoint").value = existingNode.hf_endpoint || "";
     $("node-default-img").value = existingNode.default_image_model || "";
     $("node-default-vid").value = existingNode.default_video_model || "";
+    if ($("node-cloud-models")) {
+      $("node-cloud-models").value = Array.isArray(existingNode.models) ? existingNode.models.join(", ") : "";
+    }
+    resetCloudModalSecretControls(existingNode);
+    $("node-cloud-presets")?.querySelectorAll("button[data-cloud-preset]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.cloudPreset === preset);
+    });
     const orderArr =
       Array.isArray(existingNode.accelerator_order) && existingNode.accelerator_order.length
         ? existingNode.accelerator_order.map((x) => String(x).trim().toUpperCase()).filter(Boolean)
@@ -3128,9 +3423,17 @@ export function openNodeModal(existingNode = null) {
     $("node-colab-idle-timeout").value = String(existingNode.idle_timeout_min ?? 10);
     setNodeModalKind(kind);
     setNodeWizardStep(2);
-    openModal("node-modal", { focusEl: $("node-label") });
+    openModal("node-modal", { focusEl: kind === "openai_provider" ? $("node-api-key") : $("node-label") });
   } else {
-    state.nodeModal = { mode: "create", kind: "remote_ssh", editingId: null, builtin: false, idTouched: false };
+    state.nodeModal = {
+      mode: "create",
+      kind: "remote_ssh",
+      preset: "openai",
+      editingId: null,
+      builtin: false,
+      idTouched: false,
+      discoveredModels: null,
+    };
     $("node-modal-title").textContent = t("nodes.wizard.add_title", "添加算力节点");
     $("node-wizard-steps").classList.remove("hidden");
     $("btn-node-back").classList.remove("hidden");
@@ -3147,6 +3450,8 @@ export function openNodeModal(existingNode = null) {
     $("node-hf-endpoint").value = "";
     $("node-default-img").value = "Tongyi-MAI/Z-Image-Turbo";
     $("node-default-vid").value = "Wan-AI/Wan2.2-TI2V-5B-Diffusers";
+    if ($("node-cloud-models")) $("node-cloud-models").value = "";
+    resetCloudModalSecretControls(null);
     $("node-colab-priority-preset").value = "G4,A100";
     $("node-colab-priority-custom").value = "G4,A100";
     $("node-colab-fallback-timeout").value = "60";
@@ -3159,6 +3464,8 @@ export function openNodeModal(existingNode = null) {
 
 function collectNodeDraft() {
   const kind = state.nodeModal.kind;
+  const isCloud = kind === "openai_provider";
+  const isColab = kind === "colab_gate";
   const label = $("node-label").value.trim();
   const id = $("node-id").value.trim() || slugifyNodeId(label, kind);
   const idleRaw = $("node-idle-ttl").value.trim();
@@ -3166,7 +3473,7 @@ function collectNodeDraft() {
   let acceleratorOrder = null;
   let fallbackTimeoutSecs = null;
   let idleTimeoutMin = null;
-  if (kind === "colab_gate") {
+  if (isColab) {
     const presetVal = $("node-colab-priority-preset")?.value || "G4,H100,A100";
     const csv = presetVal === "custom" ? $("node-colab-priority-custom")?.value || "" : presetVal;
     const parsed = parseColabOrderCsv(csv);
@@ -3178,19 +3485,28 @@ function collectNodeDraft() {
     fallbackTimeoutSecs = Number.isFinite(fbNum) && fbNum > 0 ? fbNum : 60;
     idleTimeoutMin = Number.isFinite(idNum) && idNum > 0 ? idNum : 10;
   }
+  const apiKeyVal = isCloud ? ($("node-api-key")?.value || "").trim() : "";
+  const clearKey = isCloud && Boolean($("node-clear-api-key")?.checked) && !apiKeyVal;
+  const modelsCsv = isCloud ? ($("node-cloud-models")?.value || "").trim() : "";
   return {
     id,
     kind,
+    preset: isCloud ? state.nodeModal.preset || "custom" : undefined,
     label: label || id,
     enabled: $("node-enabled").checked,
     ssh_host: kind === "remote_ssh" ? $("node-ssh-host").value.trim() || null : null,
     base_url: kind !== "remote_ssh" ? $("node-base-url").value.trim() || null : null,
-    idle_ttl: kind !== "colab_gate" && idleRaw !== "" ? parseInt(idleRaw, 10) : null,
-    model_cache_dir: kind !== "colab_gate" ? $("node-cache-dir").value.trim() || null : null,
-    model_cache_max_gb: kind !== "colab_gate" && cacheMaxRaw !== "" ? parseFloat(cacheMaxRaw) : null,
-    hf_endpoint: $("node-hf-endpoint").value.trim() || null,
-    default_image_model: $("node-default-img").value.trim() || null,
-    default_video_model: $("node-default-vid").value.trim() || null,
+    api_key: isCloud && apiKeyVal ? apiKeyVal : undefined,
+    clear_api_key: clearKey ? true : undefined,
+    models: isCloud ? modelsCsv : undefined,
+    discovered_models:
+      isCloud && Array.isArray(state.nodeModal.discoveredModels) ? state.nodeModal.discoveredModels : undefined,
+    idle_ttl: !isColab && !isCloud && idleRaw !== "" ? parseInt(idleRaw, 10) : null,
+    model_cache_dir: !isColab && !isCloud ? $("node-cache-dir").value.trim() || null : null,
+    model_cache_max_gb: !isColab && !isCloud && cacheMaxRaw !== "" ? parseFloat(cacheMaxRaw) : null,
+    hf_endpoint: !isCloud ? $("node-hf-endpoint").value.trim() || null : null,
+    default_image_model: !isCloud ? $("node-default-img").value.trim() || null : null,
+    default_video_model: !isCloud ? $("node-default-vid").value.trim() || null : null,
     accelerator_order: acceleratorOrder,
     fallback_timeout_secs: fallbackTimeoutSecs,
     idle_timeout_min: idleTimeoutMin,
@@ -3201,26 +3517,39 @@ function renderModalProbeBanner(res) {
   const banner = $("node-probe-banner");
   const ok = Boolean(res?.reachable);
   banner.className = `probe-banner ${ok ? "ok" : "fail"}`;
+  const fetchedModels = Array.isArray(res?.details?.models) ? res.details.models : [];
+  if (ok && state.nodeModal.kind === "openai_provider") {
+    state.nodeModal.discoveredModels = fetchedModels;
+  }
   const details =
     res?.details && typeof res.details === "object"
       ? Object.entries(res.details)
-          .filter(([, v]) => v != null && v !== "")
+          .filter(([k, v]) => k !== "models" && v != null && v !== "")
           .slice(0, 4)
           .map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`)
           .join(" · ")
       : "";
+  const modelsPreview = fetchedModels.length
+    ? `<div class="node-foot">${escapeHtml(
+        t("nodes.cloud.fetched_preview", { count: fetchedModels.length }, `已获取 ${fetchedModels.length} 个上游模型`)
+      )}: <span class="mono-input">${escapeHtml(
+        fetchedModels.slice(0, 6).join(", ") + (fetchedModels.length > 6 ? ` (+${fetchedModels.length - 6})` : "")
+      )}</span></div>`
+    : "";
   banner.innerHTML = `<div class="probe-banner-head">
       <span>${ok ? escapeHtml(t("nodes.probe.reachable", "连通成功")) : escapeHtml(t("nodes.probe.unreachable", "不可达"))}</span>
       <span>${res?.latency_ms != null ? `${res.latency_ms} ms` : ""}</span>
     </div>
     <div>${escapeHtml(res?.summary || "")}</div>
+    ${modelsPreview}
     ${details ? `<div class="node-foot">${escapeHtml(details)}</div>` : ""}`;
 }
 
 function validatedNodeDraft() {
   const draft = collectNodeDraft();
   const ssh = draft.kind === "remote_ssh";
-  if ((ssh && !draft.ssh_host) || (draft.kind === "colab_gate" && !draft.base_url)) {
+  const needsUrl = draft.kind === "colab_gate" || draft.kind === "openai_provider";
+  if ((ssh && !draft.ssh_host) || (needsUrl && !draft.base_url)) {
     const field = ssh ? t("nodes.wizard.ssh_host") : t("nodes.wizard.base_url");
     renderModalProbeBanner({ reachable: false, summary: t("nodes.required", { field }) });
     $(ssh ? "node-ssh-host" : "node-base-url").focus();
@@ -3233,6 +3562,7 @@ async function testNodeDraft() {
   const draft = validatedNodeDraft();
   if (!draft) return;
   const btn = $("btn-node-test");
+  const isCloud = draft.kind === "openai_provider";
   btn.disabled = true;
   btn.textContent = t("nodes.action.testing", "探测中...");
   try {
@@ -3247,7 +3577,9 @@ async function testNodeDraft() {
     renderModalProbeBanner({ reachable: false, summary: err.message });
   } finally {
     btn.disabled = false;
-    btn.textContent = t("nodes.wizard.test", "测试连通性");
+    btn.textContent = isCloud
+      ? t("nodes.cloud.probe_fetch", "探测并拉取模型")
+      : t("nodes.wizard.test", "测试连通性");
   }
 }
 
@@ -3268,13 +3600,53 @@ async function saveNodeDraft(e) {
     });
     closeModal("node-modal");
     showToast({ message: t("toast.node_saved", "算力节点已保存"), type: "ok" });
-    await refreshNodes();
+    await Promise.all([refreshNodes(), refreshV1Models(), refreshModels()]);
     hooks.markOverviewDirty();
   } catch (err) {
     renderModalProbeBanner({ reachable: false, summary: err.message });
   } finally {
     btn.disabled = false;
     btn.textContent = t("nodes.wizard.save", "保存节点");
+  }
+}
+
+async function copyClientOpenAiConfig() {
+  let baseUrl = `${window.location.origin}/v1`;
+  try {
+    const resp = await fetch("/.well-known/mira.json", { cache: "no-store" });
+    if (resp.ok) {
+      const wk = await resp.json();
+      if (typeof wk?.openai_base_url === "string" && wk.openai_base_url.trim()) {
+        baseUrl = wk.openai_base_url.trim();
+      }
+    }
+  } catch {
+    // Fall back to current window origin /v1
+  }
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(baseUrl);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = baseUrl;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    showToast({
+      message: t(
+        "nodes.copy_client_toast",
+        { url: baseUrl },
+        `已复制 Base URL: ${baseUrl}（请在客户端配置 mira.toml 中的 Bearer API Key）`
+      ),
+      type: "ok",
+    });
+  } catch {
+    showToast({ message: t("toast.copy_failed", "复制失败"), type: "error" });
   }
 }
 
@@ -3374,9 +3746,13 @@ export function bindModelsNodesEvents() {
     if (b.dataset.mtab === "flows") refreshWorkflows();
   });
 
-  // Compute Nodes modal
+  // Compute Nodes modal & Cloud Provider presets
   $("btn-refresh-nodes")?.addEventListener("click", refreshNodes);
   $("btn-add-node")?.addEventListener("click", () => openNodeModal(null));
+  $("btn-add-cloud-provider")?.addEventListener("click", () => openCloudProviderModal("openai"));
+  $("btn-catalog-add-cloud")?.addEventListener("click", () => openCloudProviderModal("openai"));
+  $("btn-copy-openai-config")?.addEventListener("click", copyClientOpenAiConfig);
+  $("btn-catalog-copy-openai")?.addEventListener("click", copyClientOpenAiConfig);
   $("btn-node-close")?.addEventListener("click", () => closeModal("node-modal"));
   $("node-modal")?.addEventListener("click", (e) => {
     if (e.target.id === "node-modal") closeModal("node-modal");
@@ -3384,6 +3760,10 @@ export function bindModelsNodesEvents() {
   $("node-type-grid")?.addEventListener("click", (e) => {
     const card = e.target.closest(".node-type-card");
     if (card) setNodeModalKind(card.dataset.nodeKind);
+  });
+  $("node-cloud-presets")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-cloud-preset]");
+    if (btn) applyCloudPreset(btn.dataset.cloudPreset, { forceOverwrite: true });
   });
   $("btn-node-next")?.addEventListener("click", () => setNodeWizardStep(2));
   $("btn-node-back")?.addEventListener("click", () => setNodeWizardStep(1));
@@ -3746,6 +4126,13 @@ export function bindModelsNodesEvents() {
     const detailBtn = e.target.closest("button[data-model-detail-id]");
     if (detailBtn) {
       openModelDetailDrawer(detailBtn.dataset.modelDetailNode, detailBtn.dataset.modelDetailId);
+      return;
+    }
+
+    const cloudEditBtn = e.target.closest("button[data-cloud-node-edit]");
+    if (cloudEditBtn) {
+      const node = state.nodes.find((x) => x.id === cloudEditBtn.dataset.cloudNodeEdit);
+      if (node) openNodeModal(node);
       return;
     }
 

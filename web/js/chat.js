@@ -1075,25 +1075,51 @@ export function rebuildChatHistoryFromSession(session) {
 
 /* --- Feed & Welcome State --- */
 
+let jumpPillRafId = null;
+let autoScrollTimerId = null;
+
 function updateJumpPill() {
-  const feed = $("chat-feed");
-  const pill = $("btn-chat-jump");
-  if (!feed || !pill) return;
-  const distFromBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
-  autoScrollLocked = distFromBottom > 32;
-  pill.classList.toggle("hidden", !autoScrollLocked);
+  if (jumpPillRafId) return;
+  jumpPillRafId = requestAnimationFrame(() => {
+    jumpPillRafId = null;
+    const feed = $("chat-feed");
+    const pill = $("btn-chat-jump");
+    if (!feed || !pill) return;
+    const distFromBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
+    autoScrollLocked = distFromBottom > 32;
+    pill.classList.toggle("hidden", !autoScrollLocked);
+  });
 }
 
 function scrollFeedToBottom(force = false) {
   const feed = $("chat-feed");
   if (!feed) return;
   if (force || !autoScrollLocked) {
-    feed.scrollTop = feed.scrollHeight;
+    // Setting a large scrollTop lets the browser clamp to max scroll without forcing
+    // a synchronous scrollHeight layout read after DOM writes.
+    feed.scrollTop = 1e9;
     if (force) {
       autoScrollLocked = false;
       $("btn-chat-jump")?.classList.add("hidden");
     }
   }
+}
+
+function scheduleStreamAutoScroll(isFinal = false) {
+  if (autoScrollLocked) return;
+  if (isFinal) {
+    if (autoScrollTimerId) {
+      clearTimeout(autoScrollTimerId);
+      autoScrollTimerId = null;
+    }
+    scrollFeedToBottom(false);
+    return;
+  }
+  if (autoScrollTimerId) return;
+  autoScrollTimerId = setTimeout(() => {
+    autoScrollTimerId = null;
+    if (!autoScrollLocked) scrollFeedToBottom(false);
+  }, 80);
 }
 
 function syncWelcomeText() {
@@ -1461,7 +1487,9 @@ export async function streamCompletion(
     else mdStream.update(content);
     card.box.dataset.rawText = content;
     card.metricsEl.textContent = formatMetrics();
-    if (card.box.isConnected) scrollFeedToBottom(false);
+    if (card.box.isConnected && !autoScrollLocked) {
+      scheduleStreamAutoScroll(isFinal === true);
+    }
   };
 
   const scheduleFlush = () => {

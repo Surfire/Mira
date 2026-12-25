@@ -54,14 +54,33 @@ export function pill(st) {
 }
 
 export function catalogNodeMeta(node) {
-  const k = String(node || "").toLowerCase();
+  const raw = String(node || "").trim();
+  const k = raw.toLowerCase();
   if (k === "mac_local" || k === "local_mac") {
-    return { key: "mac_local", cls: "is-mac", label: t("catalog.node_mac", "本机 Mac"), short: "Mac" };
+    return { key: "mac_local", filterKey: "mac_local", cls: "is-mac", label: t("catalog.node_mac", "本机 Mac"), short: "Mac" };
   }
   if (k === "colab" || k === "colab_gate") {
-    return { key: "colab", cls: "is-colab", label: t("catalog.node_colab", "云端 Colab"), short: "Colab" };
+    return { key: "colab", filterKey: "colab", cls: "is-colab", label: t("catalog.node_colab", "云端 Colab"), short: "Colab" };
   }
-  return { key: "wsl_cuda", cls: "is-wsl", label: t("catalog.node_wsl", "远端 WSL"), short: "WSL" };
+  const nodes = Array.isArray(state.nodes) ? state.nodes : [];
+  const matched = nodes.find((n) => String(n.id || "").toLowerCase() === k);
+  const rawKind = String(matched?.kind || "").toLowerCase();
+  const isCloud =
+    ["openai_provider", "openai-provider", "provider", "external"].includes(rawKind) ||
+    ["openai", "deepseek", "gemini", "openrouter"].includes(k) ||
+    k === "cloud";
+  if (isCloud) {
+    const presetLabels = {
+      openai: "OpenAI",
+      deepseek: "DeepSeek",
+      gemini: "Google AI Studio",
+      openrouter: "OpenRouter",
+    };
+    const label = matched?.label || presetLabels[k] || t("catalog.node_cloud", "云端 API");
+    const short = label.length > 14 ? `${label.slice(0, 12)}…` : label;
+    return { key: matched?.id || k, filterKey: "cloud", cls: "is-colab", label, short };
+  }
+  return { key: "wsl_cuda", filterKey: "wsl_cuda", cls: "is-wsl", label: t("catalog.node_wsl", "远端 WSL"), short: "WSL" };
 }
 
 export function applyTranslations(root = document) {

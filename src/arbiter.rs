@@ -13,9 +13,12 @@ const SPLASH_POLL_INITIAL_MS: u64 = 50;
 const SPLASH_POLL_MAX_MS: u64 = 400;
 const ADAPTIVE_ACTIVATIONS_MIN_APPLE_SILICON_GEN: u8 = 5;
 const ADAPTIVE_HIGH_CONCURRENCY_MIN_MEM_GIB: u64 = 96;
-const ADAPTIVE_HIGH_CONCURRENCY_LANES: u8 = 8;
+const ADAPTIVE_HIGH_CONCURRENCY_LANES: u8 = 4;
 const MAX_CONCURRENT_REQUESTS_LEGACY_18X: u8 = 8;
 const MAX_CONCURRENT_REQUESTS_19PLUS: u8 = 64;
+const PERSISTENT_CACHE_MIN_FREE_DISK_GIB: u64 = 150;
+const PERSISTENT_CACHE_MAX_DISK_SIZE: &str = "64G";
+const PERSISTENT_CACHE_HISTORY_SPACING: &str = "4K";
 
 use anyhow::{Context, Result, anyhow};
 use futures_util::future::join_all;
@@ -742,6 +745,24 @@ impl Arbiter {
         let mut guard = self.inner.lock();
         let prev_specs = std::mem::replace(&mut guard.specs, specs.clone());
         let _removed = guard.core.sync_catalog(&ordered_ids);
+        // Canonicalize any short-name aliases in `pinned_intent` against discovered specs
+        // so configured short names in `[llm].pinned_models` are protected by `reap_idle_models`
+        // and `plan_evictions`, and can be cleanly unpinned by canonical ID later.
+        let aliases_to_resolve: Vec<String> = guard
+            .core
+            .pinned_intent
+            .iter()
+            .filter(|id| !guard.specs.contains_key(*id))
+            .cloned()
+            .collect();
+        for alias in aliases_to_resolve {
+            if let Some(spec) = Self::lookup_spec_in(&guard.specs, &alias) {
+                guard.core.pinned_intent.remove(&alias);
+                guard.core.pinned.remove(&alias);
+                guard.core.pinned_intent.insert(spec.model_id.clone());
+                guard.core.pinned.insert(spec.model_id);
+            }
+        }
         for (id, spec) in prev_specs {
             if guard.core.retiring.contains(&id) {
                 guard.retiring_specs.insert(id, spec);
@@ -1092,13 +1113,13 @@ impl Arbiter {
 
     pub fn set_pinned(&self, model: &str, pinned: bool) -> bool {
         let mut guard = self.inner.lock();
-        let ok = guard.core.set_pinned(model, pinned);
-        if ok && !pinned && guard.core.states.get(model) == Some(&ResidencyState::Loaded) {
+        let canonical = Self::lookup_spec_in(&guard.specs, model)
+            .map(|s| s.model_id)
+            .unwrap_or_else(|| model.to_string());
+        let ok = guard.core.set_pinned(&canonical, pinned);
+        if ok && !pinned && guard.core.states.get(&canonical) == Some(&ResidencyState::Loaded) {
             // Reset idle countdown when unpinning so the model gets a full idle window.
-            guard
-                .core
-                .last_used_at
-                .insert(model.to_string(), Instant::now());
+            guard.core.last_used_at.insert(canonical, Instant::now());
         }
         ok
     }
@@ -1349,8 +1370,17 @@ impl Arbiter {
         let splash_bin = self.resolve_splash_bin();
         let hw = detect_host_hardware();
         let caps = self.probe_splash_capabilities(&splash_bin).await;
-        let serve_args =
-            build_splash_serve_args_for_host(spec, &self.cfg, self.gpu_share(), hw, caps);
+        let cache_free_gib = detect_cache_free_gib(spec);
+        let local_complete = is_local_model_complete_on_disk(spec);
+        let serve_args = build_splash_serve_args_for_host_with_context(
+            spec,
+            &self.cfg,
+            self.gpu_share(),
+            hw,
+            caps,
+            cache_free_gib,
+            local_complete,
+        );
         let logs_dir = self.logs_dir.lock().clone();
         let (stdout_io, stderr_io, log_path) = open_splash_log_stdio(&logs_dir, &spec.service);
         info!(
@@ -1359,6 +1389,8 @@ impl Arbiter {
             bin = %splash_bin.display(),
             apple_silicon_gen = ?hw.apple_silicon_gen,
             total_memory_gib = hw.total_memory_gib,
+            cache_free_gib = ?cache_free_gib,
+            local_complete,
             splash_probed = caps.probed,
             log = %log_path.display(),
             "cold-starting Splash backend"
@@ -1379,7 +1411,7 @@ impl Arbiter {
         if self.hf_cache.is_dir() {
             cmd.env("HF_HUB_CACHE", &self.hf_cache);
         }
-        if spec.draft_dir.is_some() {
+        if local_complete || spec.draft_dir.is_some() {
             cmd.env("HF_HUB_OFFLINE", "1");
         }
         cmd.stdin(Stdio::null())
@@ -1640,6 +1672,117 @@ impl Arbiter {
             guard.core.abort_release(&canonical);
         }
         Ok(ok)
+    }
+
+    /// Resolve configured `[llm].pinned_models` (in user-configured order) against discovered local
+    /// specs, deduplicated and capped at `llm.max_hot`. Missing models are logged cleanly and skipped
+    /// without consuming a `max_hot` slot.
+    pub(crate) fn select_pinned_prewarm_targets(
+        &self,
+        specs: &BTreeMap<String, ModelSpec>,
+    ) -> Vec<String> {
+        if self.cfg.max_hot == 0 || self.cfg.pinned_models.is_empty() {
+            return Vec::new();
+        }
+        let mut selected = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in &self.cfg.pinned_models {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(spec) = Self::lookup_spec_in(specs, trimmed) else {
+                warn!(
+                    model = trimmed,
+                    "configured pinned model not found in discovered local catalog; skipping startup pre-warm"
+                );
+                continue;
+            };
+            if !seen.insert(spec.model_id.clone()) {
+                continue;
+            }
+            if selected.len() >= self.cfg.max_hot {
+                info!(
+                    model = %spec.model_id,
+                    max_hot = self.cfg.max_hot,
+                    "deferring startup pre-warm for extra pinned model beyond llm.max_hot"
+                );
+                continue;
+            }
+            selected.push(spec.model_id);
+        }
+        selected
+    }
+
+    async fn run_pinned_prewarm(
+        self: Arc<Self>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Vec<String> {
+        if cancel.is_cancelled() {
+            return Vec::new();
+        }
+        let (specs, _) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Vec::new(),
+            res = self.refresh_models_async(false) => res,
+        };
+        let targets = self.select_pinned_prewarm_targets(&specs);
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let mut warmed = Vec::new();
+        for model_id in targets {
+            if cancel.is_cancelled() {
+                info!(
+                    model = %model_id,
+                    "cancelling remaining startup pinned pre-warm due to shutdown"
+                );
+                break;
+            }
+            info!(model = %model_id, "pre-warming pinned local Splash model on startup");
+            let load_result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    info!(
+                        model = %model_id,
+                        "cancelled in-flight startup pinned pre-warm due to shutdown"
+                    );
+                    break;
+                }
+                res = self.manual_load(&model_id) => res,
+            };
+            match load_result {
+                Ok(spec) => {
+                    info!(
+                        model = %spec.model_id,
+                        port = spec.port,
+                        "startup pre-warm completed; pinned model is resident"
+                    );
+                    warmed.push(spec.model_id);
+                }
+                Err(err) => {
+                    warn!(
+                        model = %model_id,
+                        %err,
+                        "startup pre-warm failed for pinned model; continuing"
+                    );
+                }
+            }
+        }
+        warmed
+    }
+
+    /// Spawn a background task that pre-warms configured `[llm].pinned_models` up to `llm.max_hot`
+    /// without blocking server bind or crashing if a configured model is missing or fails to start.
+    /// Cancelling `cancel` stops any in-flight or remaining pre-warm cleanly during shutdown.
+    pub fn spawn_pinned_prewarm(self: &Arc<Self>, cancel: tokio_util::sync::CancellationToken) {
+        if self.cfg.pinned_models.is_empty() || self.cfg.max_hot == 0 || cancel.is_cancelled() {
+            return;
+        }
+        let arbiter = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = arbiter.run_pinned_prewarm(cancel).await;
+        });
     }
 
     pub async fn manual_load(self: &Arc<Self>, model: &str) -> Result<ModelSpec> {
@@ -1941,6 +2084,27 @@ pub(crate) struct SplashCapabilities {
     pub supports_max_concurrent_requests: bool,
     pub supports_decode_gap: bool,
     pub supports_gpu_share: bool,
+    pub supports_offline: bool,
+    pub supports_max_cache_disk: bool,
+    pub supports_cache_history_spacing: bool,
+}
+
+fn help_supports_flag(help: &str, flag: &str) -> bool {
+    let bytes = help.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = help[start..].find(flag) {
+        let idx = start + offset;
+        let end = idx + flag.len();
+        let boundary_before = idx == 0
+            || !matches!(bytes[idx - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_');
+        let boundary_after = end == bytes.len()
+            || !matches!(bytes[end], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_');
+        if boundary_before && boundary_after {
+            return true;
+        }
+        start = end;
+    }
+    false
 }
 
 impl SplashCapabilities {
@@ -1956,22 +2120,28 @@ impl SplashCapabilities {
             supports_max_concurrent_requests: false,
             supports_decode_gap: false,
             supports_gpu_share: false,
+            supports_offline: false,
+            supports_max_cache_disk: false,
+            supports_cache_history_spacing: false,
         }
     }
 
     pub(crate) fn parse_help(help: &str) -> Self {
-        let supports_kv_format = help.contains("--kv-format");
+        let supports_kv_format = help_supports_flag(help, "--kv-format");
         Self {
             probed: true,
-            supports_activations: help.contains("--activations"),
+            supports_activations: help_supports_flag(help, "--activations"),
             supports_kv_format,
             supports_kv_nvfp4: supports_kv_format && help.contains("nvfp4"),
             supports_kv_q4_gs32_zpf16: supports_kv_format && help.contains("q4_gs32_zpf16"),
-            supports_mmproj: help.contains("--mmproj"),
-            supports_language_only: help.contains("--language-only"),
-            supports_max_concurrent_requests: help.contains("--max-concurrent-requests"),
-            supports_decode_gap: help.contains("--decode-gap"),
-            supports_gpu_share: help.contains("--gpu-share"),
+            supports_mmproj: help_supports_flag(help, "--mmproj"),
+            supports_language_only: help_supports_flag(help, "--language-only"),
+            supports_max_concurrent_requests: help_supports_flag(help, "--max-concurrent-requests"),
+            supports_decode_gap: help_supports_flag(help, "--decode-gap"),
+            supports_gpu_share: help_supports_flag(help, "--gpu-share"),
+            supports_offline: help_supports_flag(help, "--offline"),
+            supports_max_cache_disk: help_supports_flag(help, "--max-cache-disk"),
+            supports_cache_history_spacing: help_supports_flag(help, "--cache-history-spacing"),
         }
     }
 
@@ -2112,7 +2282,13 @@ fn resolve_kv_format(
             }
         }
         None | Some("auto") | Some("adaptive") => {
-            (family == "Qwen4-35B-A3B" && caps.supports_kv_nvfp4).then_some("nvfp4")
+            if family == "Qwen4-35B-A3B" && caps.supports_kv_nvfp4 {
+                Some("nvfp4")
+            } else if family == "Muse-Glimmer-1.5-30B" && caps.supports_kv_q4_gs32_zpf16 {
+                Some("q4_gs32_zpf16")
+            } else {
+                None
+            }
         }
         Some(other) => {
             warn!(
@@ -2257,12 +2433,105 @@ fn resolve_max_context(cfg: &LlmConfig) -> String {
         .to_string()
 }
 
+fn has_extra_flag(extra_args: &[String], flag: &str) -> bool {
+    let prefix = format!("{flag}=");
+    extra_args
+        .iter()
+        .any(|arg| arg == flag || arg.starts_with(&prefix))
+}
+
+fn splash_cache_dir_for_spec(spec: &ModelSpec) -> PathBuf {
+    let mut i = 0;
+    while i < spec.extra_args.len() {
+        let arg = &spec.extra_args[i];
+        if arg == "--cache-dir"
+            && let Some(dir) = spec.extra_args.get(i + 1)
+            && !dir.trim().is_empty()
+        {
+            return expand_tilde(dir.trim());
+        }
+        if let Some(dir) = arg.strip_prefix("--cache-dir=")
+            && !dir.trim().is_empty()
+        {
+            return expand_tilde(dir.trim());
+        }
+        i += 1;
+    }
+    expand_tilde("~/Library/Caches/Splash/prefix-cache")
+}
+
+fn detect_cache_free_gib(spec: &ModelSpec) -> Option<u64> {
+    let cache_dir = splash_cache_dir_for_spec(spec);
+    crate::downloader::disk_free_bytes_for_path(&cache_dir).map(|b| b / (1024 * 1024 * 1024))
+}
+
+fn is_local_model_spec_path(spec: &ModelSpec) -> bool {
+    let dir = spec.model_dir.trim();
+    !dir.is_empty()
+        && !spec.weight_key.trim().is_empty()
+        && !dir.starts_with("http://")
+        && !dir.starts_with("https://")
+        && Path::new(dir).is_absolute()
+}
+
+fn is_local_model_complete_on_disk(spec: &ModelSpec) -> bool {
+    if !is_local_model_spec_path(spec) {
+        return false;
+    }
+    let dir = spec.model_dir.trim();
+    let path = Path::new(dir);
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.is_file() {
+        let partial_part = PathBuf::from(format!("{dir}.part"));
+        let partial_inc = PathBuf::from(format!("{dir}.incomplete"));
+        meta.len() > 0 && !partial_part.exists() && !partial_inc.exists()
+    } else if meta.is_dir() {
+        let weight_ok = Path::new(&spec.weight_key).is_file() || path.join("config.json").is_file();
+        let has_incomplete = fs::read_dir(path)
+            .ok()
+            .map(|rd| {
+                rd.flatten().any(|entry| {
+                    let name = entry.file_name();
+                    let s = name.to_string_lossy();
+                    s.ends_with(".incomplete") || s.ends_with(".part")
+                })
+            })
+            .unwrap_or(false);
+        weight_ok && !has_incomplete
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
 fn build_splash_serve_args_for_host(
     spec: &ModelSpec,
     cfg: &LlmConfig,
     gpu_share: u8,
     hw: &HostHardwareProfile,
     caps: SplashCapabilities,
+) -> Vec<String> {
+    build_splash_serve_args_for_host_with_context(
+        spec,
+        cfg,
+        gpu_share,
+        hw,
+        caps,
+        None,
+        is_local_model_spec_path(spec),
+    )
+}
+
+fn build_splash_serve_args_for_host_with_context(
+    spec: &ModelSpec,
+    cfg: &LlmConfig,
+    gpu_share: u8,
+    hw: &HostHardwareProfile,
+    caps: SplashCapabilities,
+    cache_free_gib: Option<u64>,
+    local_model_complete: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "serve".to_string(),
@@ -2283,6 +2552,12 @@ fn build_splash_serve_args_for_host(
         args.push("--draft-model".to_string());
         args.push(draft_dir.clone());
     }
+    if local_model_complete
+        && caps.supports_offline
+        && !has_extra_flag(&spec.extra_args, "--offline")
+    {
+        args.push("--offline".to_string());
+    }
     let max_memory = resolve_max_memory(spec, cfg, hw);
     let max_context = resolve_max_context(cfg);
     args.extend([
@@ -2302,6 +2577,19 @@ fn build_splash_serve_args_for_host(
         "--persistent-cache".to_string(),
         "--no-webui".to_string(),
     ]);
+    if caps.supports_max_cache_disk
+        && cache_free_gib.is_some_and(|free| free >= PERSISTENT_CACHE_MIN_FREE_DISK_GIB)
+        && !has_extra_flag(&spec.extra_args, "--max-cache-disk")
+    {
+        args.push("--max-cache-disk".to_string());
+        args.push(PERSISTENT_CACHE_MAX_DISK_SIZE.to_string());
+    }
+    if caps.supports_cache_history_spacing
+        && !has_extra_flag(&spec.extra_args, "--cache-history-spacing")
+    {
+        args.push("--cache-history-spacing".to_string());
+        args.push(PERSISTENT_CACHE_HISTORY_SPACING.to_string());
+    }
 
     let act_override = resolve_activations(cfg, hw, caps);
     let kv_override = resolve_kv_format(cfg, &spec.family, caps);
@@ -2687,7 +2975,8 @@ mod tests {
             );
         }
 
-        // Adaptive default on 128 GiB M5 Max stays 8 when [llm].max_concurrent_requests is unset
+        // Adaptive default on 128 GiB M5 Max is 4 when [llm].max_concurrent_requests is unset
+        // (eliminating 8-lane cold-start calibration overhead while users needing 8+ still override explicitly).
         let adaptive_190 = build_splash_serve_args_for_host(
             &qwen4,
             &LlmConfig::default(),
@@ -2698,7 +2987,7 @@ mod tests {
         assert!(
             adaptive_190
                 .windows(2)
-                .any(|w| w == ["--max-concurrent-requests", "8"])
+                .any(|w| w == ["--max-concurrent-requests", "4"])
         );
 
         // Splash 1.8.2 help text (no --decode-gap) accepts 1..=8 and rejects 9..=64
@@ -2797,7 +3086,7 @@ mod tests {
             SplashCapabilities::parse_help("--kv-format {int8,bf16} --activations {auto,bf16}");
         let default_cfg = LlmConfig::default();
 
-        // 1) M5 Max 128 GB + Splash 1.8.2 -> automatically enables activations=auto, kv_format=nvfp4, max_concurrent_requests=8
+        // 1) M5 Max 128 GB + Splash 1.8.2 -> automatically enables activations=auto, kv_format=nvfp4, max_concurrent_requests=4
         let hw_m5_128 = HostHardwareProfile {
             apple_silicon_gen: Some(5),
             total_memory_gib: 128,
@@ -2817,7 +3106,7 @@ mod tests {
         assert!(
             args_m5_128
                 .windows(2)
-                .any(|w| w == ["--max-concurrent-requests", "8"])
+                .any(|w| w == ["--max-concurrent-requests", "4"])
         );
         // Non-Qwen4 on M5 Max 128 GB must NOT receive nvfp4 and must NOT duplicate --activations
         let q38_m5_128 =
@@ -2830,10 +3119,10 @@ mod tests {
         assert!(
             q38_m5_128
                 .windows(2)
-                .any(|w| w == ["--max-concurrent-requests", "8"])
+                .any(|w| w == ["--max-concurrent-requests", "4"])
         );
 
-        // 2) M5 Pro 48 GB + Splash 1.8.2 -> enables activations=auto & nvfp4, omits 8-lane concurrency (<96 GiB)
+        // 2) M5 Pro 48 GB + Splash 1.8.2 -> enables activations=auto & nvfp4, omits high-concurrency flag (<96 GiB)
         let hw_m5_48 = HostHardwareProfile {
             apple_silicon_gen: Some(5),
             total_memory_gib: 48,
@@ -2848,7 +3137,7 @@ mod tests {
         assert!(args_m5_48.windows(2).any(|w| w == ["--kv-format", "nvfp4"]));
         assert!(!args_m5_48.iter().any(|a| a == "--max-concurrent-requests"));
 
-        // 3) M4 Max 128 GB + Splash 1.8.2 -> omits M5-only --activations auto, keeps nvfp4 + 8 lanes
+        // 3) M4 Max 128 GB + Splash 1.8.2 -> omits M5-only --activations auto, keeps nvfp4 + 4 lanes
         let hw_m4_128 = HostHardwareProfile {
             apple_silicon_gen: Some(4),
             total_memory_gib: 128,
@@ -2864,10 +3153,10 @@ mod tests {
         assert!(
             args_m4_128
                 .windows(2)
-                .any(|w| w == ["--max-concurrent-requests", "8"])
+                .any(|w| w == ["--max-concurrent-requests", "4"])
         );
 
-        // 4) M2 Max 32 GB + Splash 1.8.2 -> omits M5 activations and 8 lanes, keeps Qwen4 nvfp4
+        // 4) M2 Max 32 GB + Splash 1.8.2 -> omits M5 activations and concurrency flag, keeps Qwen4 nvfp4
         let hw_m2_32 = HostHardwareProfile {
             apple_silicon_gen: Some(2),
             total_memory_gib: 32,
@@ -2893,11 +3182,11 @@ mod tests {
         assert!(!args_178.iter().any(|a| a == "--max-concurrent-requests"));
         assert!(!args_178.iter().any(|a| a == "--gpu-share"));
 
-        // 6) Explicit user overrides on M5 Max 128 GB always win over adaptive defaults
+        // 6) Explicit user overrides on M5 Max 128 GB always win over adaptive defaults (including 8+ lanes)
         let override_cfg = LlmConfig {
             kv_format: Some("int8".into()),
             activations: Some("bf16".into()),
-            max_concurrent_requests: Some(4),
+            max_concurrent_requests: Some(8),
             ..Default::default()
         };
         let args_override =
@@ -2915,7 +3204,7 @@ mod tests {
         assert!(
             args_override
                 .windows(2)
-                .any(|w| w == ["--max-concurrent-requests", "4"])
+                .any(|w| w == ["--max-concurrent-requests", "8"])
         );
     }
 
@@ -3690,8 +3979,8 @@ mod tests {
         assert!(!caps_190.supports_kv_q4_gs32_zpf16);
         assert!(caps_191.supports_kv_q4_gs32_zpf16);
 
-        // Default config on Splash 1.9.1: passes --mmproj and --draft-model, does NOT apply Qwen4 PLE/NVFP4,
-        // and does NOT blindly enable q4_gs32_zpf16 on short/default context.
+        // Default config on Splash 1.9.1: passes --mmproj, --draft-model, and auto-selects
+        // native 4-bit KV (`q4_gs32_zpf16`) for Muse Glimmer while omitting Qwen4 PLE/NVFP4.
         let args_default = build_splash_serve_args_for_host(
             &glimmer,
             &LlmConfig::default(),
@@ -3711,7 +4000,11 @@ mod tests {
             )
         );
         assert!(!args_default.iter().any(|a| a == "--ple-memory"));
-        assert!(!args_default.iter().any(|a| a == "--kv-format"));
+        assert!(
+            args_default
+                .windows(2)
+                .any(|w| w == ["--kv-format", "q4_gs32_zpf16"])
+        );
         assert!(
             args_default
                 .windows(2)
@@ -3721,6 +4014,32 @@ mod tests {
             args_default
                 .windows(2)
                 .any(|w| w == ["--max-context", "auto"])
+        );
+
+        // Splash 1.9.0 omits --kv-format under default config, and explicit int8/bf16 overrides auto q4_gs32_zpf16 on 1.9.1.
+        let args_190_default = build_splash_serve_args_for_host(
+            &glimmer,
+            &LlmConfig::default(),
+            100,
+            &hw_m5_128,
+            caps_190,
+        );
+        assert!(!args_190_default.iter().any(|a| a == "--kv-format"));
+        let cfg_int8_override = LlmConfig {
+            kv_format: Some("int8".into()),
+            ..Default::default()
+        };
+        let args_191_int8 = build_splash_serve_args_for_host(
+            &glimmer,
+            &cfg_int8_override,
+            100,
+            &hw_m5_128,
+            caps_191,
+        );
+        assert!(
+            args_191_int8
+                .windows(2)
+                .any(|w| w == ["--kv-format", "int8"])
         );
 
         // Explicit q4_gs32_zpf16 works on Splash 1.9.1 for Glimmer, but is safely ignored on Splash 1.9.0.
@@ -3901,6 +4220,545 @@ mod tests {
                 .iter()
                 .any(|a| a.role == "mmproj" && a.shared_by.len() == 2)
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pinned_prewarm_selection_resolves_aliases_skips_missing_and_respects_max_hot() {
+        let arbiter = make_test_arbiter(
+            2,
+            vec![
+                "ghost/missing-model".into(),
+                "model-b".into(),
+                "org/model-b".into(), // duplicate after alias resolution
+                "org/model-a".into(),
+                "org/model-c".into(), // exceeds max_hot=2
+            ],
+            "10m",
+        );
+        let mut specs = BTreeMap::new();
+        for (id, port) in [
+            ("org/model-a", 18101),
+            ("org/model-b", 18102),
+            ("org/model-c", 18103),
+        ] {
+            specs.insert(id.to_string(), make_mock_spec(id, port));
+        }
+
+        // Preserves user-configured order, resolves short alias, deduplicates, skips missing
+        // without consuming a max_hot slot, and caps cleanly at max_hot=2.
+        let targets = arbiter.select_pinned_prewarm_targets(&specs);
+        assert_eq!(
+            targets,
+            vec!["org/model-b".to_string(), "org/model-a".to_string()]
+        );
+
+        let arbiter_zero = make_test_arbiter(0, vec!["org/model-a".into()], "10m");
+        assert!(
+            arbiter_zero
+                .select_pinned_prewarm_targets(&specs)
+                .is_empty()
+        );
+
+        let arbiter_empty = make_test_arbiter(2, Vec::new(), "10m");
+        assert!(
+            arbiter_empty
+                .select_pinned_prewarm_targets(&specs)
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_pinned_prewarm_warms_resident_models_and_survives_missing_or_failing_models() {
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let released = Arc::new(AtomicBool::new(true));
+        let warm_pings = Arc::new(AtomicUsize::new(0));
+        let released_status = Arc::clone(&released);
+        let released_chat = Arc::clone(&released);
+        let pings_chat = Arc::clone(&warm_pings);
+
+        let app = axum::Router::new()
+            .route(
+                "/status",
+                get(move || {
+                    let is_released = released_status.load(Ordering::SeqCst);
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "ready": true,
+                            "weights": { "released": is_released, "restoring": false },
+                            "http": { "requests": { "active": 0 } }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    pings_chat.fetch_add(1, Ordering::SeqCst);
+                    released_chat.store(false, Ordering::SeqCst);
+                    async { axum::Json(serde_json::json!({ "choices": [] })) }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let arbiter = make_test_arbiter(
+            2,
+            vec![
+                "missing/never-installed".into(),
+                "test/broken-pinned".into(),
+                "healthy-pinned".into(),
+            ],
+            "10m",
+        );
+        let mut specs = BTreeMap::new();
+        specs.insert(
+            "test/broken-pinned".into(),
+            make_mock_spec("test/broken-pinned", dead_port),
+        );
+        specs.insert(
+            "test/healthy-pinned".into(),
+            make_mock_spec("test/healthy-pinned", ok_port),
+        );
+        arbiter.set_test_catalog(
+            specs,
+            vec!["test/broken-pinned".into(), "test/healthy-pinned".into()],
+        );
+
+        // Missing model is skipped, broken model logs & fails cleanly, healthy pinned model is warmed!
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let warmed = Arc::clone(&arbiter)
+            .run_pinned_prewarm(cancel.clone())
+            .await;
+        assert_eq!(warmed, vec!["test/healthy-pinned".to_string()]);
+        assert_eq!(warm_pings.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            arbiter.test_residency_state("test/healthy-pinned"),
+            Some(ResidencyState::Loaded)
+        );
+        assert_eq!(arbiter.test_inflight_count("test/healthy-pinned"), 0);
+
+        // Public non-blocking entrypoint spawns cleanly without blocking caller.
+        arbiter.spawn_pinned_prewarm(cancel);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pinned_prewarm_honors_cancellation_before_and_during_load() {
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let first_started = Arc::new(Notify::new());
+        let first_gate = Arc::new(Notify::new());
+        let second_hits = Arc::new(AtomicUsize::new(0));
+
+        let started_srv = Arc::clone(&first_started);
+        let gate_srv = Arc::clone(&first_gate);
+        let app_first = axum::Router::new()
+            .route(
+                "/status",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ready": true,
+                        "weights": { "released": true, "restoring": false },
+                        "http": { "requests": { "active": 0 } }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let started = Arc::clone(&started_srv);
+                    let gate = Arc::clone(&gate_srv);
+                    async move {
+                        started.notify_one();
+                        gate.notified().await;
+                        axum::Json(serde_json::json!({ "choices": [] }))
+                    }
+                }),
+            );
+
+        let second_hits_srv = Arc::clone(&second_hits);
+        let app_second = axum::Router::new()
+            .route(
+                "/status",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ready": true,
+                        "weights": { "released": true, "restoring": false },
+                        "http": { "requests": { "active": 0 } }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    second_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    async { axum::Json(serde_json::json!({ "choices": [] })) }
+                }),
+            );
+
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port1 = l1.local_addr().unwrap().port();
+        let s1 = tokio::spawn(async move {
+            let _ = axum::serve(l1, app_first).await;
+        });
+
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = l2.local_addr().unwrap().port();
+        let s2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, app_second).await;
+        });
+
+        let arbiter = make_test_arbiter(
+            2,
+            vec!["test/pinned-first".into(), "test/pinned-second".into()],
+            "10m",
+        );
+        let mut specs = BTreeMap::new();
+        specs.insert(
+            "test/pinned-first".into(),
+            make_mock_spec("test/pinned-first", port1),
+        );
+        specs.insert(
+            "test/pinned-second".into(),
+            make_mock_spec("test/pinned-second", port2),
+        );
+        arbiter.set_test_catalog(
+            specs,
+            vec!["test/pinned-first".into(), "test/pinned-second".into()],
+        );
+
+        // 1) Pre-cancelled token exits immediately without touching any model.
+        let precancel = tokio_util::sync::CancellationToken::new();
+        precancel.cancel();
+        let none_warmed = Arc::clone(&arbiter).run_pinned_prewarm(precancel).await;
+        assert!(none_warmed.is_empty());
+        assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+
+        // 2) Mid-flight cancellation drops model 1 cleanly (inflight -> 0) and skips model 2.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let handle = tokio::spawn(Arc::clone(&arbiter).run_pinned_prewarm(cancel.clone()));
+        tokio::time::timeout(Duration::from_secs(5), first_started.notified())
+            .await
+            .expect("first pinned model warm ping should start");
+        assert_eq!(arbiter.test_inflight_count("test/pinned-first"), 1);
+
+        cancel.cancel();
+        let warmed = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("prewarm task should exit promptly on cancellation")
+            .unwrap();
+        assert!(warmed.is_empty());
+        assert_eq!(arbiter.test_inflight_count("test/pinned-first"), 0);
+        assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+
+        first_gate.notify_waiters();
+        s1.abort();
+        s2.abort();
+    }
+
+    #[tokio::test]
+    async fn reap_idle_models_never_evicts_pinned_models_including_short_name_aliases() {
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pinned_releases = Arc::new(AtomicUsize::new(0));
+        let unpinned_releases = Arc::new(AtomicUsize::new(0));
+
+        let make_mock_server = |counter: Arc<AtomicUsize>| {
+            axum::Router::new()
+                .route(
+                    "/status",
+                    get(|| async {
+                        axum::Json(serde_json::json!({
+                            "ready": true,
+                            "weights": { "released": false, "restoring": false },
+                            "http": { "requests": { "active": 0 } }
+                        }))
+                    }),
+                )
+                .route(
+                    "/v1/memory/release",
+                    post(move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        async { axum::http::StatusCode::OK }
+                    }),
+                )
+        };
+
+        let l_pin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_pin = l_pin.local_addr().unwrap().port();
+        let s_pin = tokio::spawn({
+            let app = make_mock_server(Arc::clone(&pinned_releases));
+            async move {
+                let _ = axum::serve(l_pin, app).await;
+            }
+        });
+
+        let l_unpin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_unpin = l_unpin.local_addr().unwrap().port();
+        let s_unpin = tokio::spawn({
+            let app = make_mock_server(Arc::clone(&unpinned_releases));
+            async move {
+                let _ = axum::serve(l_unpin, app).await;
+            }
+        });
+
+        // Pin configured by short alias `"pinned-a"` instead of full canonical `"org/pinned-a"`.
+        let arbiter = make_test_arbiter(2, vec!["pinned-a".into()], "1s");
+        let mut specs = BTreeMap::new();
+        specs.insert(
+            "org/pinned-a".into(),
+            make_mock_spec("org/pinned-a", port_pin),
+        );
+        specs.insert(
+            "org/unpinned-b".into(),
+            make_mock_spec("org/unpinned-b", port_unpin),
+        );
+        arbiter.set_test_catalog(specs, vec!["org/pinned-a".into(), "org/unpinned-b".into()]);
+        assert_eq!(arbiter.pinned_models(), vec!["org/pinned-a".to_string()]);
+
+        {
+            let mut guard = arbiter.inner.lock();
+            guard.core.commit_acquire("org/pinned-a");
+            guard.core.release_inflight("org/pinned-a");
+            guard.core.commit_acquire("org/unpinned-b");
+            guard.core.release_inflight("org/unpinned-b");
+            let stale = Instant::now() - Duration::from_secs(600);
+            guard.core.last_used_at.insert("org/pinned-a".into(), stale);
+            guard
+                .core
+                .last_used_at
+                .insert("org/unpinned-b".into(), stale);
+        }
+
+        // Idle reaper must evict ONLY the expired unpinned model and keep pinned resident.
+        let reaped = arbiter.reap_idle_models().await;
+        assert_eq!(reaped, vec!["org/unpinned-b".to_string()]);
+        assert_eq!(pinned_releases.load(Ordering::SeqCst), 0);
+        assert_eq!(unpinned_releases.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            arbiter.test_residency_state("org/pinned-a"),
+            Some(ResidencyState::Loaded)
+        );
+        assert_eq!(
+            arbiter.test_residency_state("org/unpinned-b"),
+            Some(ResidencyState::Released)
+        );
+
+        // Explicit manual unload of a pinned model still succeeds.
+        assert!(arbiter.manual_release("org/pinned-a").await.unwrap());
+        assert_eq!(pinned_releases.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            arbiter.test_residency_state("org/pinned-a"),
+            Some(ResidencyState::Released)
+        );
+
+        s_pin.abort();
+        s_unpin.abort();
+    }
+
+    #[test]
+    fn splash_191_persistent_cache_sizing_spacing_offline_and_completeness_checks() {
+        let draftless_local = ModelSpec {
+            model_id: "local/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K".into(),
+            port: 8032,
+            service: "dyn_glimmer02".into(),
+            family: "Muse-Glimmer-1.5-30B".into(),
+            model_dir: "/models/glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf".into(),
+            draft_dir: None,
+            max_memory: "44G".into(),
+            extra_args: vec![],
+            weight_key: "/models/glimmer/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf".into(),
+            format: "gguf".into(),
+            ..Default::default()
+        };
+        let hw_m5_128 = HostHardwareProfile {
+            apple_silicon_gen: Some(5),
+            total_memory_gib: 128,
+        };
+
+        let caps_191 = SplashCapabilities::parse_help(
+            "--offline --mmproj FILE --kv-format {int8,bf16,nvfp4,q4_gs32_zpf16} --max-cache-disk SIZE --max-cache-disk-writes SIZE --cache-history-spacing TOKENS --max-concurrent-requests REQUESTS --decode-gap MS --gpu-share PERCENT --activations {auto,bf16}",
+        );
+        assert!(caps_191.supports_offline);
+        assert!(caps_191.supports_max_cache_disk);
+        assert!(caps_191.supports_cache_history_spacing);
+        assert!(caps_191.supports_kv_q4_gs32_zpf16);
+
+        // `--max-cache-disk-writes` alone must not falsely advertise `--max-cache-disk`.
+        let caps_190_legacy = SplashCapabilities::parse_help(
+            "--mmproj FILE --kv-format {int8,bf16,nvfp4} --max-cache-disk-writes SIZE --max-concurrent-requests REQUESTS --decode-gap MS --gpu-share PERCENT --activations {auto,bf16}",
+        );
+        assert!(!caps_190_legacy.supports_offline);
+        assert!(!caps_190_legacy.supports_max_cache_disk);
+        assert!(!caps_190_legacy.supports_cache_history_spacing);
+        assert!(!caps_190_legacy.supports_kv_q4_gs32_zpf16);
+
+        // 1) >=150 GiB free + complete draftless local model + Splash 1.9.1 ->
+        //    --offline, --max-cache-disk 64G, --cache-history-spacing 4K, --kv-format q4_gs32_zpf16, --max-concurrent-requests 4
+        let args_rich = build_splash_serve_args_for_host_with_context(
+            &draftless_local,
+            &LlmConfig::default(),
+            100,
+            &hw_m5_128,
+            caps_191,
+            Some(150),
+            true,
+        );
+        assert!(args_rich.iter().any(|a| a == "--offline"));
+        assert!(
+            args_rich
+                .windows(2)
+                .any(|w| w == ["--max-cache-disk", "64G"])
+        );
+        assert!(
+            args_rich
+                .windows(2)
+                .any(|w| w == ["--cache-history-spacing", "4K"])
+        );
+        assert!(
+            args_rich
+                .windows(2)
+                .any(|w| w == ["--kv-format", "q4_gs32_zpf16"])
+        );
+        assert!(
+            args_rich
+                .windows(2)
+                .any(|w| w == ["--max-concurrent-requests", "4"])
+        );
+
+        // 2) <150 GiB free -> omits --max-cache-disk (keeps Splash safe default), keeps --cache-history-spacing 4K.
+        let args_low_disk = build_splash_serve_args_for_host_with_context(
+            &draftless_local,
+            &LlmConfig::default(),
+            100,
+            &hw_m5_128,
+            caps_191,
+            Some(149),
+            true,
+        );
+        assert!(!args_low_disk.iter().any(|a| a == "--max-cache-disk"));
+        assert!(
+            args_low_disk
+                .windows(2)
+                .any(|w| w == ["--cache-history-spacing", "4K"])
+        );
+
+        // 3) Incomplete / non-local model omits --offline.
+        let args_incomplete = build_splash_serve_args_for_host_with_context(
+            &draftless_local,
+            &LlmConfig::default(),
+            100,
+            &hw_m5_128,
+            caps_191,
+            Some(200),
+            false,
+        );
+        assert!(!args_incomplete.iter().any(|a| a == "--offline"));
+
+        // 4) Splash 1.9.0 stays 100% compatible: omits --offline, --max-cache-disk, --cache-history-spacing, and q4_gs32_zpf16.
+        let args_190 = build_splash_serve_args_for_host_with_context(
+            &draftless_local,
+            &LlmConfig::default(),
+            100,
+            &hw_m5_128,
+            caps_190_legacy,
+            Some(500),
+            true,
+        );
+        assert!(!args_190.iter().any(|a| a == "--offline"));
+        assert!(!args_190.iter().any(|a| a == "--max-cache-disk"));
+        assert!(!args_190.iter().any(|a| a == "--cache-history-spacing"));
+        assert!(!args_190.iter().any(|a| a == "--kv-format"));
+
+        // 5) Explicit extra_args overrides for cache disk / spacing / offline are preserved without duplication.
+        let mut custom_spec = draftless_local.clone();
+        custom_spec.extra_args = vec![
+            "--max-cache-disk".into(),
+            "16G".into(),
+            "--cache-history-spacing=16K".into(),
+            "--offline".into(),
+        ];
+        let args_custom = build_splash_serve_args_for_host_with_context(
+            &custom_spec,
+            &LlmConfig::default(),
+            100,
+            &hw_m5_128,
+            caps_191,
+            Some(500),
+            true,
+        );
+        assert_eq!(args_custom.iter().filter(|a| *a == "--offline").count(), 1);
+        assert_eq!(
+            args_custom
+                .iter()
+                .filter(|a| *a == "--max-cache-disk")
+                .count(),
+            1
+        );
+        assert!(
+            args_custom
+                .windows(2)
+                .any(|w| w == ["--max-cache-disk", "16G"])
+        );
+        assert!(
+            args_custom
+                .iter()
+                .any(|a| a == "--cache-history-spacing=16K")
+        );
+        assert!(
+            !args_custom
+                .windows(2)
+                .any(|w| w == ["--cache-history-spacing", "4K"])
+        );
+
+        // 6) Disk completeness check on real temp files/dirs.
+        let tmp = std::env::temp_dir().join(format!("mira-complete-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let gguf_file = tmp.join("model.gguf");
+        fs::write(&gguf_file, b"GGUF-bytes").unwrap();
+        let mut gguf_spec = make_mock_spec("local/gguf", 18200);
+        gguf_spec.model_dir = gguf_file.to_string_lossy().into_owned();
+        gguf_spec.weight_key = gguf_file.to_string_lossy().into_owned();
+        assert!(is_local_model_complete_on_disk(&gguf_spec));
+
+        // Partial download sibling blocks offline completeness.
+        let part_file = PathBuf::from(format!("{}.part", gguf_file.display()));
+        fs::write(&part_file, b"partial").unwrap();
+        assert!(!is_local_model_complete_on_disk(&gguf_spec));
+        fs::remove_file(&part_file).unwrap();
+        assert!(is_local_model_complete_on_disk(&gguf_spec));
+
+        // Complete MLX dir with config.json vs incomplete marker.
+        let mlx_dir = tmp.join("mlx_model");
+        fs::create_dir_all(&mlx_dir).unwrap();
+        fs::write(mlx_dir.join("config.json"), b"{}").unwrap();
+        let mut mlx_spec = make_mock_spec("local/mlx", 18201);
+        mlx_spec.model_dir = mlx_dir.to_string_lossy().into_owned();
+        mlx_spec.weight_key = mlx_dir
+            .join("model.safetensors")
+            .to_string_lossy()
+            .into_owned();
+        assert!(is_local_model_complete_on_disk(&mlx_spec));
+
+        fs::write(mlx_dir.join("model.safetensors.incomplete"), b"x").unwrap();
+        assert!(!is_local_model_complete_on_disk(&mlx_spec));
 
         let _ = fs::remove_dir_all(&tmp);
     }

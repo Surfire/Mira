@@ -87,8 +87,13 @@ def parse_build_script_fallback_version(text: str) -> str | None:
 
 
 def parse_mcp_tool_names(mcp_rs_text: str) -> list[str]:
-    start = mcp_rs_text.find("pub fn tool_definitions()")
-    end = mcp_rs_text.find("fn is_known_tool(", start if start != -1 else 0)
+    start = mcp_rs_text.find("pub fn tool_definitions")
+    end = -1
+    if start != -1:
+        for marker in ("fn is_daily_driver_tool(", "fn is_known_tool(", "fn is_tool_allowed("):
+            idx = mcp_rs_text.find(marker, start)
+            if idx != -1 and (end == -1 or idx < end):
+                end = idx
     section = mcp_rs_text[start:end] if start != -1 and end != -1 else mcp_rs_text
     seen: list[str] = []
     for m in re.finditer(r'"name"\s*:\s*"(mira_[a-z0-9_]+)"', section):

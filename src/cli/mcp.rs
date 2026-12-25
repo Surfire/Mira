@@ -14,7 +14,9 @@ use mira::characters::{
 use mira::config::expand_tilde;
 
 use super::char::{AnchorExecParams, execute_char_anchor};
-use super::chat::{execute_chat, execute_enhance};
+use super::chat::{
+    ChatRequestOptions, build_response_format, execute_chat_with_options, execute_enhance,
+};
 use super::client::{
     CliContext, CliError, DaemonClient, build_transcription_multipart, read_file_as_base64,
 };
@@ -32,14 +34,31 @@ enum Framing {
     ContentLength,
 }
 
-pub async fn run_mcp_stdio(ctx: &CliContext) -> Result<()> {
+pub async fn run_mcp_stdio(ctx: &CliContext, admin: bool) -> Result<()> {
     let client = DaemonClient::from_context(ctx)?;
     let stdin = BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
-    serve_mcp_io(stdin, stdout, &client).await
+    if admin {
+        serve_mcp_io_with_options(stdin, stdout, &client, true).await
+    } else {
+        serve_mcp_io(stdin, stdout, &client).await
+    }
 }
 
-pub async fn serve_mcp_io<R, W>(mut reader: R, mut writer: W, client: &DaemonClient) -> Result<()>
+pub async fn serve_mcp_io<R, W>(reader: R, writer: W, client: &DaemonClient) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    serve_mcp_io_with_options(reader, writer, client, false).await
+}
+
+pub async fn serve_mcp_io_with_options<R, W>(
+    mut reader: R,
+    mut writer: W,
+    client: &DaemonClient,
+    admin: bool,
+) -> Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -49,7 +68,7 @@ where
             continue;
         }
         let response = match serde_json::from_str::<Value>(&raw_payload) {
-            Ok(msg) => handle_jsonrpc_message(client, msg).await,
+            Ok(msg) => handle_jsonrpc_message_with_options(client, msg, admin).await,
             Err(err) => Some(jsonrpc_error(
                 Value::Null,
                 -32700,
@@ -156,7 +175,16 @@ fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
     })
 }
 
+#[cfg(test)]
 async fn handle_jsonrpc_message(client: &DaemonClient, msg: Value) -> Option<Value> {
+    handle_jsonrpc_message_with_options(client, msg, true).await
+}
+
+async fn handle_jsonrpc_message_with_options(
+    client: &DaemonClient,
+    msg: Value,
+    admin: bool,
+) -> Option<Value> {
     let obj = match msg.as_object() {
         Some(o) => o,
         None => {
@@ -205,7 +233,14 @@ async fn handle_jsonrpc_message(client: &DaemonClient, msg: Value) -> Option<Val
             }),
         )),
         "ping" => Some(jsonrpc_ok(req_id, json!({}))),
-        "tools/list" => Some(jsonrpc_ok(req_id, json!({ "tools": tool_definitions() }))),
+        "tools/list" => {
+            let tools = if admin {
+                tool_definitions_for_mode(true)
+            } else {
+                tool_definitions()
+            };
+            Some(jsonrpc_ok(req_id, json!({ "tools": tools })))
+        }
         "tools/call" => {
             let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
                 return Some(jsonrpc_error(
@@ -218,7 +253,7 @@ async fn handle_jsonrpc_message(client: &DaemonClient, msg: Value) -> Option<Val
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            if !is_known_tool(name) {
+            if !is_tool_allowed(name, admin) {
                 return Some(jsonrpc_error(
                     req_id,
                     -32602,
@@ -228,7 +263,7 @@ async fn handle_jsonrpc_message(client: &DaemonClient, msg: Value) -> Option<Val
             match dispatch_tool_call(client, name, &args).await {
                 Ok(data) => {
                     let rendered =
-                        serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
+                        serde_json::to_string(&data).unwrap_or_else(|_| data.to_string());
                     Some(jsonrpc_ok(
                         req_id,
                         json!({
@@ -255,10 +290,14 @@ async fn handle_jsonrpc_message(client: &DaemonClient, msg: Value) -> Option<Val
 }
 
 pub fn tool_definitions() -> Vec<Value> {
-    vec![
+    tool_definitions_for_mode(false)
+}
+
+pub fn tool_definitions_for_mode(admin: bool) -> Vec<Value> {
+    let mut tools = vec![
         json!({
             "name": "mira_status",
-            "description": "Get live Mira gateway overview including Apple Silicon memory, loaded local models, WSL CUDA telemetry, and active jobs.",
+            "description": "Get live Mira gateway overview (Mac memory, loaded models, WSL CUDA telemetry, active jobs).",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -277,110 +316,8 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "mira_model_import",
-            "description": "Import existing local model weights (GGUF file or MLX/Splash directory) in-place into Mira Model Center without copying files.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["path"],
-                "properties": {
-                    "path": { "type": "string", "description": "Existing local filesystem path to model directory or GGUF file" },
-                    "node": { "type": "string", "description": "Target compute node (default: mac_local)" },
-                    "name": { "type": "string", "description": "Optional display name" },
-                    "modality": { "type": "string", "description": "Optional modality hint (chat, image, video, music, voice)" }
-                }
-            }
-        }),
-        json!({
-            "name": "mira_model_delete_plan",
-            "description": "Preview a safe two-phase model deletion plan (exact files to delete, shared files kept intact, exclusive reclaimable bytes, block reasons, and plan_token) without deleting anything.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["id"],
-                "properties": {
-                    "id": { "type": "string", "description": "Model ID or repo identifier" },
-                    "node": { "type": "string", "description": "Target compute node (default: mac_local)" },
-                    "delete_files": { "type": "boolean", "description": "Preview deleting exclusive weight files on disk (default: false)" },
-                    "permanent": { "type": "boolean", "description": "Preview permanent deletion instead of recoverable quarantine/trash (default: false)" }
-                }
-            }
-        }),
-        json!({
-            "name": "mira_model_delete",
-            "description": "Execute a previously previewed model deletion. Requires an explicit plan_token from mira_model_delete_plan and confirm=true; never auto-executes destructive deletion without a prior plan.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["id", "plan_token", "confirm"],
-                "properties": {
-                    "id": { "type": "string", "description": "Model ID or repo identifier" },
-                    "plan_token": { "type": "string", "description": "Exact plan_token returned by mira_model_delete_plan" },
-                    "confirm": { "type": "boolean", "description": "Must be explicitly true to confirm executing the planned deletion" },
-                    "node": { "type": "string", "description": "Target compute node (default: mac_local)" },
-                    "delete_files": { "type": "boolean", "description": "Must match the plan's delete_files setting (default: false)" },
-                    "permanent": { "type": "boolean", "description": "Must match the plan's permanent setting (default: false)" }
-                }
-            }
-        }),
-        json!({
-            "name": "mira_model_download_preview",
-            "description": "Preview repository files, target directory, free disk space, license/gated status, custom-code warnings, and recommended default weight files before downloading a model.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["repo_or_url"],
-                "properties": {
-                    "repo_or_url": { "type": "string", "description": "HuggingFace/ModelScope owner/repo or direct URL" },
-                    "node": { "type": "string", "description": "Target compute node (default: mac_local)" },
-                    "revision": { "type": "string", "description": "Optional git branch or commit revision" },
-                    "source": { "type": "string", "description": "Optional source override: huggingface or modelscope" },
-                    "modality": { "type": "string", "description": "Optional modality hint (chat, image, video, music, voice)" }
-                }
-            }
-        }),
-        json!({
-            "name": "mira_model_test",
-            "description": "Start a real end-to-end model evaluation suite (quick, scenario, or standard) against a target model on its node. Defaults allow_cloud_wake=false so cloud GPUs are never woken unexpectedly.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["model_id"],
-                "properties": {
-                    "model_id": { "type": "string", "description": "Target model ID to test" },
-                    "node": { "type": "string", "description": "Target compute node (default: mac_local)" },
-                    "suite": { "type": "string", "enum": ["quick", "scenario", "standard"], "description": "Evaluation suite (default: quick)" },
-                    "scenarios": { "type": "array", "items": { "type": "string" }, "description": "Non-empty list for the scenario suite. Use reading, chinese, translation, json, arithmetic, logic, long_context, throughput, tool_calls, image_url, video_url, asr, tts, image_gen, video_gen, or music_gen." },
-                    "reasoning_effort": { "type": "string", "description": "Optional reasoning effort tier (none, low, medium, high, xhigh)" },
-                    "allow_cloud_wake": { "type": "boolean", "description": "Allow waking a sleeping cloud node (default: false)" }
-                }
-            }
-        }),
-        json!({
-            "name": "mira_eval_results",
-            "description": "Inspect model evaluation results: list recent runs and latest_by_model summaries, fetch full per-case metrics for a specific run_id, or run a side-by-side comparison across run_ids or model_ids.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "run_id": { "type": "string", "description": "Specific evaluation run ID to fetch full per-case results for" },
-                    "model_id": { "type": "string", "description": "Optional model ID filter when listing recent runs" },
-                    "limit": { "type": "integer", "description": "Maximum runs to return when listing (default: 20)" },
-                    "compare_run_ids": { "type": "array", "items": { "type": "string" }, "description": "Compare specific evaluation run IDs side-by-side" },
-                    "compare_model_ids": { "type": "array", "items": { "type": "string" }, "description": "Compare 2+ models side-by-side on a node" },
-                    "node": { "type": "string", "description": "Target node for compare_model_ids (default: mac_local)" },
-                    "suite": { "type": "string", "enum": ["quick", "standard"], "description": "Optional suite for compare_model_ids" }
-                }
-            }
-        }),
-        json!({
-            "name": "mira_nodes",
-            "description": "List configured Mira compute nodes or probe a specific node's hardware readiness.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["list", "probe"], "description": "Operation to perform (default: list)" },
-                    "node_id": { "type": "string", "description": "Node ID to probe when action='probe' (e.g. mac_local, wsl_cuda, colab)" }
-                }
-            }
-        }),
-        json!({
             "name": "mira_chat",
-            "description": "Send a text or multimodal vision prompt to Mira's local Apple Silicon Splash LLM/VLM (or colab/<model> when explicitly requested).",
+            "description": "Send a text, multi-image, or video prompt to Mira's local Apple Silicon Splash LLM/VLM (or colab/<model> when explicitly requested).",
             "inputSchema": {
                 "type": "object",
                 "required": ["prompt"],
@@ -388,90 +325,85 @@ pub fn tool_definitions() -> Vec<Value> {
                     "prompt": { "type": "string", "description": "User prompt text" },
                     "model": { "type": "string", "description": "Optional model ID override" },
                     "system": { "type": "string", "description": "Optional system instruction" },
-                    "image_path": { "type": "string", "description": "Optional local image path for vision input" },
+                    "image_paths": { "type": "array", "items": { "type": "string" }, "description": "Local image paths for multimodal vision input (uses /v1/vision/cache when <=8 MiB)" },
+                    "image_path": { "type": "string", "description": "Single local image path (shorthand for image_paths)" },
+                    "video_path": { "type": "string", "description": "Optional local video path for multimodal video input" },
+                    "json_schema": { "type": "string", "description": "Optional JSON Schema (inline JSON string or path to .json file)" },
+                    "json_object": { "type": "boolean", "description": "Request OpenAI json_object response_format" },
+                    "session_id": { "type": "string", "description": "Optional session ID sent via X-Mira-Session-Id for KV prefix affinity" },
                     "temperature": { "type": "number" },
                     "max_tokens": { "type": "integer" },
-                    "reasoning_effort": { "type": "string", "description": "Optional reasoning effort tier (e.g. low, medium, high, xhigh; or none for Qwen)" }
+                    "reasoning_effort": { "type": "string", "description": "Optional reasoning effort tier (low, medium, high, xhigh; or none for Qwen)" }
                 }
             }
         }),
         json!({
-            "name": "mira_enhance",
-            "description": "Enhance an image or video generation prompt using a warm local Splash LLM.",
+            "name": "mira_speak",
+            "description": "Synthesize speech locally via Qwen3-TTS (supports multi-style cloned voices, CustomVoice instruct, prosody controls, and ASR verification) or list voices.",
             "inputSchema": {
                 "type": "object",
-                "required": ["prompt"],
                 "properties": {
-                    "prompt": { "type": "string", "description": "Raw prompt to enrich" },
-                    "modality": { "type": "string", "enum": ["image", "video"], "description": "Target modality (default: image)" },
-                    "target_model": { "type": "string", "description": "Target generation model ID" },
-                    "chat_model": { "type": "string", "description": "Optional local Splash chat model override" },
-                    "language": { "type": "string", "description": "Preferred output language (e.g. en, zh)" }
+                    "text": { "type": "string", "description": "Text to synthesize (required unless list_voices=true)" },
+                    "voice": { "type": "string", "description": "Voice ID or preset (default: Vivian)" },
+                    "style": { "type": "string", "description": "Optional style ID for multi-style cloned voices" },
+                    "language": { "type": "string", "description": "Spoken language (default: chinese)" },
+                    "instruct": { "type": "string", "description": "Optional emotion/style instruction for CustomVoice presets" },
+                    "temperature": { "type": "number" },
+                    "top_p": { "type": "number" },
+                    "top_k": { "type": "integer" },
+                    "repetition_penalty": { "type": "number" },
+                    "verify_asr": { "type": "boolean" },
+                    "loudnorm": { "type": "boolean" },
+                    "list_voices": { "type": "boolean" },
+                    "out_path": { "type": "string" }
                 }
             }
         }),
         json!({
-            "name": "mira_image",
-            "description": "Generate or edit an image using the configured compute routing. Supports character profiles (unique face anchor + hard constraints), explicit pose_reference_path isolation (<Picture 2>), and multi-reference editing.",
+            "name": "mira_transcribe",
+            "description": "Transcribe a local audio or video file via Qwen3-ASR (plain text and SRT subtitles).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["file_path"],
+                "properties": {
+                    "file_path": { "type": "string", "description": "Local path to audio or video file" },
+                    "language": { "type": "string", "description": "Language hint (default: Chinese)" },
+                    "srt": { "type": "boolean", "description": "Write SRT subtitles when out_path is provided" },
+                    "out_path": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_generate_image",
+            "description": "Generate or edit an image using configured compute routing. Supports character profiles, pose_reference_path isolation, and multi-reference editing.",
             "inputSchema": {
                 "type": "object",
                 "required": ["prompt"],
                 "properties": {
                     "prompt": { "type": "string" },
-                    "node": { "type": "string", "description": "Target node (omit to use configured routing; explicitly request Colab to wake it)" },
+                    "node": { "type": "string" },
                     "model": { "type": "string" },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
-                    "steps": { "type": "integer", "description": "Diffusion steps (keep default 6 for minimax-h3-image; higher steps degrade sharpness)" },
+                    "steps": { "type": "integer" },
                     "guidance": { "type": "number" },
                     "seed": { "type": "integer" },
                     "negative_prompt": { "type": "string" },
-                    "character": { "type": "string", "description": "Character ID (in ~/.local/share/mira/characters/) or local directory path; injects unique face anchor (<Picture 1>) and hard constraints" },
-                    "pose_reference_path": { "type": "string", "description": "Optional pose/composition reference image (<Picture 2>); borrows ONLY pose/framing and ignores faces" },
+                    "character": { "type": "string" },
+                    "pose_reference_path": { "type": "string" },
                     "reference_paths": { "type": "array", "items": { "type": "string" } },
                     "encoder": { "type": "string" },
                     "strength": { "type": "number" },
                     "lora": { "type": "string" },
                     "lora_scale": { "type": "number" },
-                    "out_path": { "type": "string", "description": "Optional destination path to save the output image" },
+                    "out_path": { "type": "string" },
                     "wait": { "type": "boolean", "description": "Wait for job completion via SSE (default: true)" }
                 }
             }
         }),
         json!({
-            "name": "mira_characters",
-            "description": "Manage local character profiles (single high-res face anchor + quantitative hard constraints) and generate 1024x1024 head anchors (two-pass consistency workflow).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["list", "show", "save", "anchor", "delete"],
-                        "description": "Operation to perform (default: list)"
-                    },
-                    "target": { "type": "string", "description": "Character ID or local project directory path (required for show/save/anchor/delete)" },
-                    "name": { "type": "string", "description": "Display name (for save)" },
-                    "face_path": { "type": "string", "description": "Primary face anchor image path (>=768px short edge recommended, for save)" },
-                    "constraints": { "type": "array", "items": { "type": "string" }, "description": "Quantitative hard constraints (for save)" },
-                    "clear_constraints": { "type": "boolean", "description": "Clear previous constraints before adding new ones (for save)" },
-                    "negative": { "type": "string", "description": "Default negative prompt (for save)" },
-                    "voice": { "type": "string", "description": "Linked voice ID (for save)" },
-                    "force": { "type": "boolean", "description": "Allow saving face anchor with short edge < 768px (for save)" },
-                    "from_path": { "type": "string", "description": "Source photo path to generate 1024x1024 face anchor from (for anchor)" },
-                    "crop": { "type": "string", "description": "Optional pre-crop for anchor: none (default), upper, or x,y,w,h" },
-                    "prompt": { "type": "string", "description": "Optional extra prompt guidance (for anchor)" },
-                    "apply": { "type": "boolean", "description": "Lock generated 1024x1024 portrait as character face anchor (default: false preview)" },
-                    "node": { "type": "string", "description": "Optional compute node override (for anchor)" },
-                    "model": { "type": "string", "description": "Optional image model override (for anchor)" },
-                    "seed": { "type": "integer", "description": "Optional seed (for anchor)" },
-                    "encoder": { "type": "string", "description": "Optional WSL encoder override (for anchor)" },
-                    "out_path": { "type": "string", "description": "Optional output path for preview image (for anchor)" }
-                }
-            }
-        }),
-        json!({
-            "name": "mira_video",
-            "description": "Generate a video using the configured compute routing, with native audio on supported models. Supports I2V, Ref2V, character profiles, and --from-last-frame continuation.",
+            "name": "mira_generate_video",
+            "description": "Generate a video with native audio on supported models. Supports I2V, Ref2V, character profiles, and from_last_frame continuation.",
             "inputSchema": {
                 "type": "object",
                 "required": ["prompt"],
@@ -487,10 +419,10 @@ pub fn tool_definitions() -> Vec<Value> {
                     "guidance": { "type": "number" },
                     "seed": { "type": "integer" },
                     "negative_prompt": { "type": "string" },
-                    "character": { "type": "string", "description": "Optional character ID or local directory path (prepends face anchor and hard constraints)" },
+                    "character": { "type": "string" },
                     "reference_paths": { "type": "array", "items": { "type": "string" } },
-                    "from_last_frame": { "type": "string", "description": "Path to video whose last frame becomes the opening frame" },
-                    "ref_audio_path": { "type": "string", "description": "Optional WAV voice anchor for Ref2V" },
+                    "from_last_frame": { "type": "string" },
+                    "ref_audio_path": { "type": "string" },
                     "encoder": { "type": "string" },
                     "lora": { "type": "string" },
                     "lora_scale": { "type": "number" },
@@ -500,7 +432,7 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "mira_music",
+            "name": "mira_generate_music",
             "description": "Generate music locally on Apple Silicon MLX (MiniMax-Music3) with optional FLAC/MP3/M4A/WAV export.",
             "inputSchema": {
                 "type": "object",
@@ -519,44 +451,191 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "mira_tts",
-            "description": "Synthesize speech locally via Qwen3-TTS (supports multi-style cloned voices, CustomVoice instruct, prosody controls, and ASR verification) or list available voices and styles.",
+            "name": "mira_job_status",
+            "description": "Manage asynchronous Mira jobs: list active/recent jobs, inspect status/artifacts, wait via SSE, cancel, retry remote fetch, or save primary artifact.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "text": { "type": "string", "description": "Text to synthesize (required unless list_voices=true)" },
-                    "voice": { "type": "string", "description": "Voice ID or preset (default: Vivian)" },
-                    "style": { "type": "string", "description": "Optional style ID for multi-style cloned voices (e.g. natural, warm, enthusiastic)" },
-                    "language": { "type": "string", "description": "Spoken language (default: chinese)" },
-                    "instruct": { "type": "string", "description": "Optional emotion/style instruction for CustomVoice presets" },
-                    "temperature": { "type": "number", "description": "Optional sampling temperature override" },
-                    "top_p": { "type": "number", "description": "Optional nucleus sampling top_p override" },
-                    "top_k": { "type": "integer", "description": "Optional top_k sampling override" },
-                    "repetition_penalty": { "type": "number", "description": "Optional repetition penalty override" },
-                    "verify_asr": { "type": "boolean" },
-                    "loudnorm": { "type": "boolean" },
-                    "list_voices": { "type": "boolean" },
-                    "out_path": { "type": "string" }
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "get", "wait", "cancel", "fetch", "save_artifact"],
+                        "description": "Operation to perform (default: list)"
+                    },
+                    "job_id": { "type": "string" },
+                    "modality": { "type": "string" },
+                    "limit": { "type": "integer" },
+                    "output_path": { "type": "string" },
+                    "format": { "type": "string", "enum": ["flac", "mp3", "m4a", "wav"] }
                 }
             }
         }),
         json!({
-            "name": "mira_asr",
-            "description": "Transcribe a local audio or video file via Qwen3-ASR (plain text and SRT subtitles).",
+            "name": "mira_memory_release",
+            "description": "Release unified memory from a loaded local Splash model (or all loaded unpinned models when model_id is omitted).",
             "inputSchema": {
                 "type": "object",
-                "required": ["file_path"],
                 "properties": {
-                    "file_path": { "type": "string", "description": "Local path to audio or video file" },
-                    "language": { "type": "string", "description": "Language hint (default: Chinese)" },
-                    "srt": { "type": "boolean", "description": "Write SRT subtitles when out_path is provided" },
+                    "model_id": { "type": "string", "description": "Optional specific local model ID to release; omit to release all loaded unpinned models" }
+                }
+            }
+        }),
+    ];
+
+    if admin {
+        tools.extend(admin_tool_definitions());
+    }
+    tools
+}
+
+fn admin_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "mira_model_import",
+            "description": "Import existing local model weights (GGUF file or MLX/Splash directory) in-place without copying.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "node": { "type": "string" },
+                    "name": { "type": "string" },
+                    "modality": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_model_delete_plan",
+            "description": "Preview a safe two-phase model deletion plan and obtain a plan_token without deleting files.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "node": { "type": "string" },
+                    "delete_files": { "type": "boolean" },
+                    "permanent": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_model_delete",
+            "description": "Execute a previewed model deletion using plan_token from mira_model_delete_plan and confirm=true.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["id", "plan_token", "confirm"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "plan_token": { "type": "string" },
+                    "confirm": { "type": "boolean" },
+                    "node": { "type": "string" },
+                    "delete_files": { "type": "boolean" },
+                    "permanent": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_model_download_preview",
+            "description": "Preview repository files, target directory, free disk space, license, and custom-code flags before downloading.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["repo_or_url"],
+                "properties": {
+                    "repo_or_url": { "type": "string" },
+                    "node": { "type": "string" },
+                    "revision": { "type": "string" },
+                    "source": { "type": "string" },
+                    "modality": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_model_test",
+            "description": "Run an end-to-end evaluation suite (quick, scenario, or standard) against a model on its node.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["model_id"],
+                "properties": {
+                    "model_id": { "type": "string" },
+                    "node": { "type": "string" },
+                    "suite": { "type": "string", "enum": ["quick", "scenario", "standard"] },
+                    "scenarios": { "type": "array", "items": { "type": "string" } },
+                    "reasoning_effort": { "type": "string" },
+                    "allow_cloud_wake": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_eval_results",
+            "description": "Inspect model evaluation runs or compare runs/models side-by-side.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "model_id": { "type": "string" },
+                    "limit": { "type": "integer" },
+                    "compare_run_ids": { "type": "array", "items": { "type": "string" } },
+                    "compare_model_ids": { "type": "array", "items": { "type": "string" } },
+                    "node": { "type": "string" },
+                    "suite": { "type": "string", "enum": ["quick", "standard"] }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_nodes",
+            "description": "List configured Mira compute nodes or probe a specific node's hardware readiness.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "probe"] },
+                    "node_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_enhance",
+            "description": "Enhance an image or video generation prompt using a warm local Splash LLM.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["prompt"],
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "modality": { "type": "string", "enum": ["image", "video"] },
+                    "target_model": { "type": "string" },
+                    "chat_model": { "type": "string" },
+                    "language": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "mira_characters",
+            "description": "Manage local character profiles and generate 1024x1024 head face anchors.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "show", "save", "anchor", "delete"] },
+                    "target": { "type": "string" },
+                    "name": { "type": "string" },
+                    "face_path": { "type": "string" },
+                    "constraints": { "type": "array", "items": { "type": "string" } },
+                    "clear_constraints": { "type": "boolean" },
+                    "negative": { "type": "string" },
+                    "voice": { "type": "string" },
+                    "force": { "type": "boolean" },
+                    "from_path": { "type": "string" },
+                    "crop": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "apply": { "type": "boolean" },
+                    "node": { "type": "string" },
+                    "model": { "type": "string" },
+                    "seed": { "type": "integer" },
+                    "encoder": { "type": "string" },
                     "out_path": { "type": "string" }
                 }
             }
         }),
         json!({
             "name": "mira_colab_control",
-            "description": "Control the elastic Colab GPU gateway and remote VLM lifecycle. Only wake Colab when explicitly requested by the user.",
+            "description": "Control the elastic Colab GPU gateway and remote VLM lifecycle. Only wake Colab when explicitly requested.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
@@ -574,56 +653,56 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "mira_run_workflow",
-            "description": "Execute a PEP 723 Python workflow script on the ephemeral WSL CUDA runner and stream until completion.",
+            "description": "Execute a PEP 723 Python workflow script on the ephemeral WSL CUDA runner.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "script": { "type": "string", "description": "Inline Python script source (provide either script or script_path)" },
-                    "script_path": { "type": "string", "description": "Local path to Python script" },
-                    "node": { "type": "string", "description": "Optional remote_ssh node ID (default: active WSL/SSH node)" },
-                    "name": { "type": "string", "description": "Workflow script filename (default: workflow.py)" },
+                    "script": { "type": "string" },
+                    "script_path": { "type": "string" },
+                    "node": { "type": "string" },
+                    "name": { "type": "string" },
                     "args": { "type": "array", "items": { "type": "string" } },
                     "input_paths": { "type": "array", "items": { "type": "string" } },
                     "timeout_secs": { "type": "integer" },
-                    "wait": { "type": "boolean", "description": "Wait for workflow completion via SSE (default: true)" }
-                }
-            }
-        }),
-        json!({
-            "name": "mira_jobs",
-            "description": "Manage asynchronous Mira jobs submitted with wait=false: list active/recent jobs, inspect status/artifacts, wait for completion via SSE, cancel an active job, retry remote artifact fetch (fetch_failed recovery), or save a completed job's primary artifact locally.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["list", "get", "wait", "cancel", "fetch", "save_artifact"],
-                        "description": "Operation to perform (default: list)"
-                    },
-                    "job_id": { "type": "string", "description": "Job ID (required for get, wait, cancel, fetch, save_artifact)" },
-                    "modality": { "type": "string", "description": "Optional modality filter for list (e.g. image, video, music, workflow)" },
-                    "limit": { "type": "integer", "description": "Maximum number of history jobs to return for list (default: 20)" },
-                    "output_path": { "type": "string", "description": "Local destination path to save the primary artifact (optional for wait/fetch, required for save_artifact)" },
-                    "format": { "type": "string", "enum": ["flac", "mp3", "m4a", "wav"], "description": "Optional audio export format when saving with output_path" }
+                    "wait": { "type": "boolean" }
                 }
             }
         }),
     ]
 }
 
-fn is_known_tool(name: &str) -> bool {
+fn is_daily_driver_tool(name: &str) -> bool {
     matches!(
         name,
         "mira_status"
             | "mira_models"
-            | "mira_model_import"
+            | "mira_chat"
+            | "mira_speak"
+            | "mira_transcribe"
+            | "mira_generate_image"
+            | "mira_generate_video"
+            | "mira_generate_music"
+            | "mira_job_status"
+            | "mira_memory_release"
+    )
+}
+
+fn is_tool_allowed(name: &str, admin: bool) -> bool {
+    if is_daily_driver_tool(name) {
+        return true;
+    }
+    if !admin {
+        return false;
+    }
+    matches!(
+        name,
+        "mira_model_import"
             | "mira_model_delete_plan"
             | "mira_model_delete"
             | "mira_model_download_preview"
             | "mira_model_test"
             | "mira_eval_results"
             | "mira_nodes"
-            | "mira_chat"
             | "mira_enhance"
             | "mira_image"
             | "mira_characters"
@@ -856,29 +935,82 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
         }
         "mira_chat" => {
             let prompt = req_str(args, "prompt")?.to_string();
-            let model = opt_str(args, "model");
-            let system = opt_str(args, "system");
-            let image = opt_str(args, "image_path").map(PathBuf::from);
-            let temperature = args
-                .get("temperature")
-                .and_then(|v| v.as_f64())
-                .map(|v| v as f32);
-            let max_tokens = args
-                .get("max_tokens")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32);
-            let reasoning_effort = opt_str(args, "reasoning_effort");
-            execute_chat(
-                client,
-                prompt,
-                model,
-                system,
-                image,
-                temperature,
-                max_tokens,
-                reasoning_effort,
-            )
-            .await
+            let mut images: Vec<PathBuf> = opt_str_list(args, "image_paths")
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+            if let Some(single_img) = opt_str(args, "image_path") {
+                images.push(PathBuf::from(single_img));
+            }
+            let response_format = build_response_format(
+                opt_str(args, "json_schema").as_deref(),
+                opt_bool(args, "json_object", false),
+            )?;
+            let opts = ChatRequestOptions {
+                model: opt_str(args, "model"),
+                system: opt_str(args, "system"),
+                images,
+                video: opt_str(args, "video_path").map(PathBuf::from),
+                response_format,
+                history_messages: Vec::new(),
+                session_id: opt_str(args, "session_id"),
+                temperature: args
+                    .get("temperature")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v as f32),
+                max_tokens: args
+                    .get("max_tokens")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32),
+                reasoning_effort: opt_str(args, "reasoning_effort"),
+            };
+            execute_chat_with_options(client, prompt, &opts).await
+        }
+        "mira_memory_release" => {
+            if let Some(model_id) = opt_str(args, "model_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                let res = client
+                    .post_json(
+                        &format!("/api/models/{model_id}/release"),
+                        None,
+                        Duration::from_secs(30),
+                    )
+                    .await?;
+                return Ok(json!({
+                    "ok": true,
+                    "released": [model_id],
+                    "detail": res,
+                }));
+            }
+            let models_resp = client
+                .get_json("/api/models", Duration::from_secs(10))
+                .await?;
+            let mut released = Vec::new();
+            if let Some(list) = models_resp.get("models").and_then(|v| v.as_array()) {
+                for m in list {
+                    let state = m.get("state").and_then(|v| v.as_str()).unwrap_or("");
+                    let pinned = m.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if state == "loaded"
+                        && !pinned
+                        && let Some(id) = m.get("model_id").and_then(|v| v.as_str())
+                    {
+                        let _ = client
+                            .post_json(
+                                &format!("/api/models/{id}/release"),
+                                None,
+                                Duration::from_secs(30),
+                            )
+                            .await;
+                        released.push(id.to_string());
+                    }
+                }
+            }
+            Ok(json!({
+                "ok": true,
+                "released": released,
+            }))
         }
         "mira_enhance" => {
             let prompt = req_str(args, "prompt")?.to_string();
@@ -893,7 +1025,7 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
             )
             .await
         }
-        "mira_image" => {
+        "mira_generate_image" | "mira_image" => {
             let prompt = req_str(args, "prompt")?.to_string();
             let refs: Vec<PathBuf> = opt_str_list(args, "reference_paths")
                 .into_iter()
@@ -1030,7 +1162,7 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                 .into()),
             }
         }
-        "mira_video" => {
+        "mira_generate_video" | "mira_video" => {
             let prompt = req_str(args, "prompt")?;
             let refs: Vec<PathBuf> = opt_str_list(args, "reference_paths")
                 .into_iter()
@@ -1099,7 +1231,7 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
             }
             Ok(result)
         }
-        "mira_music" => {
+        "mira_generate_music" | "mira_music" => {
             let prompt = req_str(args, "prompt")?;
             let mut body = json!({
                 "prompt": prompt,
@@ -1137,7 +1269,7 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
             )
             .await
         }
-        "mira_tts" => {
+        "mira_speak" | "mira_tts" => {
             if opt_bool(args, "list_voices", false) {
                 return client
                     .get_json("/api/voices", Duration::from_secs(15))
@@ -1195,7 +1327,7 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
             }
             Ok(data)
         }
-        "mira_asr" => {
+        "mira_transcribe" | "mira_asr" => {
             let file_path = PathBuf::from(req_str(args, "file_path")?);
             let language = opt_str(args, "language").unwrap_or_else(|| "Chinese".to_string());
             let bytes = fs::read(&file_path)
@@ -1357,7 +1489,7 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
             }
             Ok(job)
         }
-        "mira_jobs" => {
+        "mira_job_status" | "mira_jobs" => {
             let action = opt_str(args, "action")
                 .unwrap_or_else(|| "list".to_string())
                 .trim()
@@ -1549,43 +1681,36 @@ mod tests {
         assert_eq!(responses[1]["id"], 2);
         assert_eq!(responses[1]["result"], json!({}));
 
-        // 3. tools/list has all 20 tools
+        // 3. tools/list defaults to the 10 lean daily-driver tools
         assert_eq!(responses[2]["id"], 3);
         let tools = responses[2]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 20);
+        assert_eq!(tools.len(), 10);
         let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
             "mira_status",
             "mira_models",
-            "mira_model_import",
-            "mira_model_delete_plan",
-            "mira_model_delete",
-            "mira_model_download_preview",
-            "mira_model_test",
-            "mira_eval_results",
-            "mira_nodes",
             "mira_chat",
-            "mira_enhance",
-            "mira_image",
-            "mira_characters",
-            "mira_video",
-            "mira_music",
-            "mira_tts",
-            "mira_asr",
-            "mira_colab_control",
-            "mira_run_workflow",
-            "mira_jobs",
+            "mira_speak",
+            "mira_transcribe",
+            "mira_generate_image",
+            "mira_generate_video",
+            "mira_generate_music",
+            "mira_job_status",
+            "mira_memory_release",
         ] {
             assert!(tool_names.contains(&expected), "missing tool {expected}");
         }
+        assert!(!tool_names.contains(&"mira_model_delete"));
+        assert!(!tool_names.contains(&"mira_colab_control"));
 
-        // 4. mira_status tool call
+        // 4. mira_status tool call returns compact JSON (no pretty newlines/spaces)
         assert_eq!(responses[3]["id"], 4);
         assert_eq!(responses[3]["result"]["isError"], false);
         let status_text = responses[3]["result"]["content"][0]["text"]
             .as_str()
             .unwrap();
-        assert!(status_text.contains("\"version\": \"0.1.0\""));
+        assert!(status_text.contains("\"version\":\"0.1.0\""));
+        assert!(!status_text.contains('\n'));
 
         // 5. mira_models filtered by node
         assert_eq!(responses[4]["id"], 5);
@@ -1637,7 +1762,9 @@ mod tests {
 
         let reader = BufReader::new(Cursor::new(framed.into_bytes()));
         let mut out_buf = Vec::new();
-        serve_mcp_io(reader, &mut out_buf, &client).await.unwrap();
+        serve_mcp_io_with_options(reader, &mut out_buf, &client, true)
+            .await
+            .unwrap();
 
         let mut resp_reader = BufReader::new(Cursor::new(out_buf));
         let (f1, p1) = read_mcp_message(&mut resp_reader).await.unwrap().unwrap();
@@ -1655,8 +1782,50 @@ mod tests {
             v2["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("\"state\": \"stopped\"")
+                .contains("\"state\":\"stopped\"")
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_admin_flag_gates_admin_tools_and_exposes_memory_release() {
+        let (base_url, server) = spawn_mock_mira().await;
+        let client = DaemonClient::new(base_url, "test-key".into(), MiraConfig::default()).unwrap();
+
+        // Lean mode rejects admin tool calls
+        let denied = handle_jsonrpc_message_with_options(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "mira_model_delete", "arguments": {} }
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(denied["error"]["code"], -32602);
+
+        // Admin mode exposes lean + admin tools
+        let admin_list = handle_jsonrpc_message_with_options(
+            &client,
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            true,
+        )
+        .await
+        .unwrap();
+        let names: Vec<&str> = admin_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"mira_memory_release"));
+        assert!(names.contains(&"mira_model_delete"));
+        assert!(names.contains(&"mira_colab_control"));
+        assert!(names.len() >= 21);
 
         server.abort();
     }
@@ -1933,7 +2102,7 @@ mod tests {
         .unwrap();
         assert_eq!(list_resp["result"]["isError"], false);
         let list_text = list_resp["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(list_text.contains("\"echo_limit\": \"7\""));
+        assert!(list_text.contains("\"echo_limit\":\"7\""));
         assert!(list_text.contains("\"vid-1\""));
 
         // 2) get
@@ -1956,7 +2125,7 @@ mod tests {
             get_resp["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("\"status\": \"succeeded\"")
+                .contains("\"status\":\"succeeded\"")
         );
 
         // 3) cancel
@@ -1979,7 +2148,7 @@ mod tests {
             cancel_resp["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("\"cancelled\": true")
+                .contains("\"cancelled\":true")
         );
 
         // 4) fetch + output_path
@@ -2109,7 +2278,7 @@ mod tests {
         // Schema advertises style & instruct & prosody controls
         let tts_def = tool_definitions()
             .into_iter()
-            .find(|t| t["name"] == "mira_tts")
+            .find(|t| t["name"] == "mira_speak")
             .unwrap();
         let props = tts_def["inputSchema"]["properties"].as_object().unwrap();
         assert!(props.contains_key("style"));

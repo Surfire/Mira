@@ -106,6 +106,47 @@ function toggleMobileNav() {
   else openMobileNav();
 }
 
+const VIEW_SWR_TTL_MS = 15000;
+let modelsFetchedAt = 0;
+let modelsDirty = true;
+const galleryFetchedAt = { image: 0, video: 0, music: 0 };
+const galleryDirty = { image: true, video: true, music: true };
+
+function invalidateViewCaches(modality = null) {
+  modelsDirty = true;
+  if (modality && Object.prototype.hasOwnProperty.call(galleryDirty, modality)) {
+    galleryDirty[modality] = true;
+  } else {
+    galleryDirty.image = true;
+    galleryDirty.video = true;
+    galleryDirty.music = true;
+  }
+}
+
+function refreshModelsViewInBackground() {
+  modelsFetchedAt = Date.now();
+  modelsDirty = false;
+  void Promise.allSettled([
+    refreshNodes(),
+    refreshModels(),
+    refreshCatalog(false),
+    refreshWorkflows(),
+  ]);
+}
+
+function refreshGalleryWithCache(modality) {
+  if (Object.prototype.hasOwnProperty.call(galleryFetchedAt, modality)) {
+    galleryFetchedAt[modality] = Date.now();
+    galleryDirty[modality] = false;
+  }
+  return refreshGallery(modality);
+}
+
+function markOverviewDirtyWithInvalidation() {
+  invalidateViewCaches();
+  return markOverviewDirty();
+}
+
 function switchView(name) {
   if (!VIEWS.includes(name)) return;
   state.activeView = name;
@@ -115,19 +156,21 @@ function switchView(name) {
   syncMobileTopbarTitle();
   closeMobileNav();
 
+  const now = Date.now();
   if (name === "overview") {
     if (state.overviewDirty) refreshOverview(true);
   } else if (name === "models") {
-    refreshNodes();
-    refreshModels();
-    refreshCatalog(false);
-    refreshWorkflows();
+    if (modelsDirty || now - modelsFetchedAt >= VIEW_SWR_TTL_MS) {
+      refreshModelsViewInBackground();
+    }
   } else if (name === "voice" && state.voices.length === 0) {
     refreshVoices();
   } else if (name === "image" || name === "video" || name === "music") {
     if (!state.nodes.length) refreshNodes();
     if (!state.catalogLoaded) refreshCatalog(false);
-    refreshGallery(name);
+    if (galleryDirty[name] || now - (galleryFetchedAt[name] || 0) >= VIEW_SWR_TTL_MS) {
+      void refreshGalleryWithCache(name);
+    }
     if (name === "image" || name === "video") syncStudioCapabilities();
   }
 }
@@ -322,10 +365,17 @@ Object.assign(hooks, {
   switchView,
   setTheme,
   refreshOverview,
-  markOverviewDirty,
-  refreshGallery,
-  refreshModels,
-  refreshCatalog,
+  markOverviewDirty: markOverviewDirtyWithInvalidation,
+  refreshGallery: refreshGalleryWithCache,
+  refreshModels: (...args) => {
+    modelsFetchedAt = Date.now();
+    modelsDirty = false;
+    return refreshModels(...args);
+  },
+  refreshCatalog: (...args) => {
+    modelsFetchedAt = Date.now();
+    return refreshCatalog(...args);
+  },
   refreshV1Models,
   refreshNodes,
   refreshWorkflows,
@@ -563,6 +613,7 @@ function bindShellEvents() {
     }
     const delBtn = e.target.closest("button[data-del-job]");
     if (delBtn) {
+      invalidateViewCaches(delBtn.dataset.delMod || null);
       softDeleteJobAsset(delBtn.dataset.delJob, delBtn.dataset.delMod || null);
     }
   });

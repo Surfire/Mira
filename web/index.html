@@ -1153,7 +1153,9 @@
               <div class="node-foot" data-i18n="nodes.section_sub">统一管理本机 Apple Silicon、远端 SSH GPU 与弹性云端 Colab 网关。</div>
             </div>
             <div class="inline-actions">
+              <button type="button" class="btn-soft" id="btn-copy-openai-config" data-i18n="nodes.copy_client_config">复制 Lumen / OpenAI 配置</button>
               <button type="button" class="btn-soft" id="btn-refresh-nodes" data-i18n="action.refresh">刷新</button>
+              <button type="button" class="btn-soft" id="btn-add-cloud-provider" data-i18n="nodes.add_cloud">+ 添加云端服务商</button>
               <button type="button" class="btn-cta" id="btn-add-node" data-i18n="nodes.add">+ 添加算力节点</button>
             </div>
           </div>
@@ -1184,12 +1186,18 @@
                   <span data-i18n="catalog.filter_colab">云端 Colab</span>
                   <span class="filter-count" id="catalog-count-colab">0</span>
                 </button>
+                <button type="button" class="chip" role="tab" aria-selected="false" data-catalog-filter="cloud">
+                  <span data-i18n="catalog.filter_cloud">云端 API</span>
+                  <span class="filter-count" id="catalog-count-cloud">0</span>
+                </button>
               </div>
               <div class="inline-actions">
                 <button type="button" class="btn-soft hidden" id="btn-compare-selected" data-i18n="catalog.compare_selected">对比已选模型</button>
+                <button type="button" class="btn-soft" id="btn-catalog-copy-openai" data-i18n="nodes.copy_client_config">复制 Lumen / OpenAI 配置</button>
                 <button type="button" class="btn-soft hidden" id="btn-catalog-refresh-wsl" disabled data-i18n="catalog.refresh_wsl">刷新 WSL 缓存</button>
                 <button type="button" class="btn-soft hidden" id="btn-colab-prepare" disabled data-i18n="catalog.sync_gdrive">同步 GDrive 权重</button>
                 <button type="button" class="btn-soft hidden" id="btn-refresh-models" data-i18n="action.refresh">刷新</button>
+                <button type="button" class="btn-soft" id="btn-catalog-add-cloud" data-i18n="nodes.add_cloud">+ 添加云端服务商</button>
                 <button type="button" class="btn-cta" id="btn-add-model" data-i18n="catalog.add_model">+ 添加新模型</button>
               </div>
             </div>
@@ -1484,6 +1492,14 @@ print("GPU:", gpu)
             <div class="node-type-title" data-i18n="nodes.wizard.colab_title">弹性云端 Colab 网关</div>
             <div class="node-type-desc" data-i18n="nodes.wizard.colab_desc">接入本机运行的 Colab 18788 Gate 服务，自动按 G4 → H100 → A100 调度云端算力。</div>
           </button>
+          <button type="button" class="node-type-card" data-node-kind="openai_provider" style="grid-column: 1 / -1">
+            <div class="node-type-top">
+              <span class="node-kicker">CLOUD PROVIDER · OPENAI API</span>
+              <span class="pill pill-amber">OpenAI · DeepSeek · Gemini · OpenRouter</span>
+            </div>
+            <div class="node-type-title" data-i18n="nodes.wizard.cloud_title">OpenAI 兼容云端服务商</div>
+            <div class="node-type-desc" data-i18n="nodes.wizard.cloud_desc">内置 OpenAI、DeepSeek、Google AI Studio、OpenRouter 与自定义端点；密钥独立存于本机 0600 secrets.json，与本地模型统一单端口调度。</div>
+          </button>
         </div>
         <div class="composer-bar" style="margin-top:4px">
           <span></span>
@@ -1493,6 +1509,17 @@ print("GPU:", gpu)
 
       <!-- Step 2: Essential Fields + Advanced Details + Live Probe -->
       <form id="node-step-2" class="stack hidden" novalidate>
+        <div class="mini-field hidden" id="node-cloud-presets-wrap">
+          <label data-i18n="nodes.cloud.preset_label">服务商预设</label>
+          <div class="preset-row" id="node-cloud-presets">
+            <button type="button" class="chip active" data-cloud-preset="openai">OpenAI</button>
+            <button type="button" class="chip" data-cloud-preset="deepseek">DeepSeek</button>
+            <button type="button" class="chip" data-cloud-preset="gemini">Google AI Studio</button>
+            <button type="button" class="chip" data-cloud-preset="openrouter">OpenRouter</button>
+            <button type="button" class="chip" data-cloud-preset="custom" data-i18n="nodes.cloud.preset_custom">自定义端点</button>
+          </div>
+        </div>
+
         <div class="node-form-grid">
           <div class="mini-field">
             <div class="node-foot-row">
@@ -1537,6 +1564,27 @@ print("GPU:", gpu)
           </div>
         </div>
 
+        <div class="colab-config-box hidden" id="node-cloud-config">
+          <div class="stack" style="gap:10px">
+            <div class="mini-field">
+              <div class="node-foot-row">
+                <label for="node-api-key" data-i18n="nodes.cloud.api_key_label">API 密钥 (仅存于本机 0600 secrets.json)</label>
+                <span class="mono-pill hidden" id="node-api-key-badge"></span>
+              </div>
+              <input id="node-api-key" type="password" autocomplete="new-password" spellcheck="false" class="mono-input" data-i18n-placeholder="nodes.cloud.api_key_placeholder" placeholder="粘贴服务商 API Key（不会写入 mira.toml）" />
+              <label class="check-pill hidden" id="node-clear-key-wrap" style="align-self:flex-start;margin-top:4px">
+                <input type="checkbox" id="node-clear-api-key" />
+                <span data-i18n="nodes.cloud.clear_key">清除已保存密钥</span>
+              </label>
+            </div>
+            <div class="mini-field">
+              <label for="node-cloud-models" data-i18n="nodes.cloud.models_label">模型白名单 / 手动模型 ID（可选，逗号分隔）</label>
+              <input id="node-cloud-models" type="text" class="mono-input" data-i18n-placeholder="nodes.cloud.models_placeholder" placeholder="留空使用探测到的全部模型，或手动填写如 deepseek-chat, deepseek-reasoner" />
+              <div class="node-foot" data-i18n="nodes.cloud.models_hint">调用时统一使用 &lt;节点ID&gt;/&lt;模型ID&gt;（本地请求绝不会静默回退到付费云端）。</div>
+            </div>
+          </div>
+        </div>
+
         <label class="check-pill">
           <input type="checkbox" id="node-enabled" checked />
           <span data-i18n="nodes.wizard.enabled">启用此节点</span>
@@ -1561,15 +1609,15 @@ print("GPU:", gpu)
               <label for="node-cache-max-gb" data-i18n="nodes.wizard.cache_max_gb">缓存上限 (GB)</label>
               <input id="node-cache-max-gb" type="number" min="0" step="5" placeholder="80" />
             </div>
-            <div class="mini-field wide">
+            <div class="mini-field wide" id="node-field-hf-endpoint">
               <label for="node-hf-endpoint" data-i18n="nodes.wizard.hf_endpoint">HF 镜像源 (可选)</label>
               <input id="node-hf-endpoint" type="text" placeholder="https://hf-mirror.com" />
             </div>
-            <div class="mini-field">
+            <div class="mini-field" id="node-field-default-img">
               <label for="node-default-img" data-i18n="nodes.wizard.default_image">默认生图模型</label>
               <input id="node-default-img" type="text" placeholder="Tongyi-MAI/Z-Image-Turbo" />
             </div>
-            <div class="mini-field">
+            <div class="mini-field" id="node-field-default-vid">
               <label for="node-default-vid" data-i18n="nodes.wizard.default_video">默认生视频模型</label>
               <input id="node-default-vid" type="text" placeholder="Wan-AI/Wan2.2-TI2V-5B-Diffusers" />
             </div>
