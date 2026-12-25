@@ -86,7 +86,7 @@ def run_smoke(base_url: str, api_key: str, timeout: float) -> None:
     status, _ = c.req("GET", "/health")
     assert status == 200, f"GET /health -> {status}"
 
-    status, ver = c.req_json("GET", "/api/version")
+    status, ver = c.req_json("GET", "/api/version", auth=True)
     assert status == 200 and ver.get("version") and ver.get("web_hash"), f"/api/version -> {status} {ver}"
     print(f"[ok] /health & /api/version -> v{ver['version']} (web_hash={ver['web_hash']})")
 
