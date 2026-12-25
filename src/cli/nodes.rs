@@ -15,9 +15,9 @@ pub const EMBEDDED_SKILL_MD: &str = include_str!("../../skills/mira/SKILL.md");
 pub enum SkillAction {
     /// Print the embedded Mira SKILL.md to stdout
     Show,
-    /// Install Mira SKILL.md into agent skill directories (Pi, Agents, Claude, Codex)
+    /// Install Mira SKILL.md into agent skill directories (Pi, Agents, Claude, Codex, Antigravity)
     Install {
-        /// Target agent directory: auto, pi, agents, claude, codex, or all
+        /// Target agent directory: auto, pi, agents, claude, codex, antigravity, or all
         #[arg(long, default_value = "auto")]
         target: String,
     },
@@ -1527,7 +1527,7 @@ pub fn run_skill(ctx: &CliContext, action: Option<SkillAction>) -> Result<()> {
             let targets = resolve_skill_targets(&target)?;
             if targets.is_empty() {
                 return Err(CliError::Usage(
-                    "no agent skill directories detected; pass --target pi|agents|claude|codex|all"
+                    "no agent skill directories detected; pass --target pi|agents|claude|codex|antigravity|all"
                         .to_string(),
                 )
                 .into());
@@ -1561,6 +1561,11 @@ fn resolve_skill_targets(target: &str) -> Result<Vec<PathBuf>> {
         ("agents", "~/.agents", "~/.agents/skills/mira"),
         ("claude", "~/.claude", "~/.claude/skills/mira"),
         ("codex", "~/.codex", "~/.codex/skills/mira"),
+        (
+            "antigravity",
+            "~/.gemini/config",
+            "~/.gemini/config/skills/mira",
+        ),
     ];
     match target.trim().to_ascii_lowercase().as_str() {
         "auto" => {
@@ -1585,7 +1590,7 @@ fn resolve_skill_targets(target: &str) -> Result<Vec<PathBuf>> {
             .map(|(_, _, dest)| vec![expand_tilde(dest)])
             .ok_or_else(|| {
                 CliError::Usage(format!(
-                    "unsupported skill target '{other}'; expected auto, pi, agents, claude, codex, or all"
+                    "unsupported skill target '{other}'; expected auto, pi, agents, claude, codex, antigravity, or all"
                 ))
                 .into()
             }),
@@ -1607,6 +1612,19 @@ mod tests {
 
         let missing = serde_json::json!({ "name": "c" });
         assert_eq!(cache_entry_size_gb(&missing), 0.0);
+    }
+
+    #[test]
+    fn skill_targets_include_antigravity() {
+        let agy = resolve_skill_targets("antigravity").unwrap();
+        assert_eq!(agy.len(), 1);
+        assert!(agy[0].ends_with(".gemini/config/skills/mira"));
+
+        let all = resolve_skill_targets("all").unwrap();
+        assert!(
+            all.iter()
+                .any(|p| p.ends_with(".gemini/config/skills/mira"))
+        );
     }
 
     #[test]
@@ -2014,6 +2032,7 @@ mod tests {
             host_override: Some("127.0.0.1".into()),
             port_override: Some(addr.port()),
             json: false,
+            no_autostart: true,
         };
         let delete = |delete_files, plan_token, yes| {
             Some(ModelsAction::Delete {

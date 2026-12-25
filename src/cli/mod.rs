@@ -18,7 +18,7 @@ use mira::diagnose::{
 use mira::gateway;
 
 use self::char::CharAction;
-use self::chat::{ChatArgs, EnhanceArgs};
+use self::chat::{BatchArgs, ChatArgs, EnhanceArgs};
 use self::client::{CliContext, CliError};
 use self::daemon::DaemonAction;
 use self::media::{AsrArgs, ImageArgs, JobsAction, MusicArgs, RunArgs, TtsArgs, VideoArgs};
@@ -46,6 +46,10 @@ pub struct Cli {
     /// Override Mira gateway port (for serve and client commands)
     #[arg(long, global = true)]
     pub port: Option<u16>,
+
+    /// Disable automatic loopback gateway wake-up when daemon is unreachable
+    #[arg(long = "no-autostart", global = true)]
+    pub no_autostart: bool,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -81,7 +85,11 @@ pub enum Commands {
         action: DaemonAction,
     },
     /// Run Mira's native stdio Model Context Protocol (MCP 2024-11-05) JSON-RPC server
-    Mcp,
+    Mcp {
+        /// Expose advanced catalog, evaluation, character, workflow, and Colab admin tools
+        #[arg(long)]
+        admin: bool,
+    },
     /// Emit lightweight shell completion script for zsh, bash, or fish
     Completions {
         /// Target shell
@@ -140,9 +148,11 @@ pub enum Commands {
     Tts(TtsArgs),
     /// Transcribe an audio or video file locally via Qwen3-ASR
     Asr(AsrArgs),
-    /// Send a prompt (and optional image) to Mira's local Splash or Colab remote LLM/VLM
+    /// Send a prompt (and optional images/video/files) to Mira's local Splash or Colab remote LLM/VLM
     Chat(ChatArgs),
-    /// Inspect or install the Mira Agent Skill for Pi, Claude, Codex, and Agents
+    /// Dispatch a JSONL batch of prompts concurrently with shared prefix KV prefill
+    Batch(BatchArgs),
+    /// Inspect or install the Mira Agent Skill for Pi, Claude, Codex, Antigravity, and Agents
     Skill {
         #[command(subcommand)]
         action: Option<SkillAction>,
@@ -155,6 +165,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         host_override: cli.host,
         port_override: cli.port,
         json: cli.json,
+        no_autostart: cli.no_autostart,
     };
 
     match cli.command {
@@ -169,7 +180,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             print!("{}", render_init_config(&api_key));
         }
         Commands::Daemon { action } => daemon::run_daemon(&ctx, action).await?,
-        Commands::Mcp => mcp::run_mcp_stdio(&ctx).await?,
+        Commands::Mcp { admin } => mcp::run_mcp_stdio(&ctx, admin).await?,
         Commands::Completions { shell } => {
             print!("{}", render_completions(shell));
         }
@@ -189,6 +200,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Commands::Tts(args) => media::run_tts(&ctx, args).await?,
         Commands::Asr(args) => media::run_asr(&ctx, args).await?,
         Commands::Chat(args) => chat::run_chat(&ctx, args).await?,
+        Commands::Batch(args) => chat::run_batch(&ctx, args).await?,
         Commands::Skill { action } => nodes::run_skill(&ctx, action)?,
     }
 
@@ -313,7 +325,8 @@ _mira() {
     'music:Generate music locally on Apple Silicon MLX'
     'tts:Synthesize speech locally via Qwen3-TTS'
     'asr:Transcribe audio or video locally via Qwen3-ASR'
-    'chat:Send a prompt or image to local/remote LLM/VLM'
+    'chat:Send a prompt, images, video, or files to local/remote LLM/VLM'
+    'batch:Dispatch a JSONL batch of prompts concurrently with shared prefix KV prefill'
     'skill:Inspect or install the Mira Agent Skill'
   )
   daemon_cmds=('install:Install and start LaunchAgent' 'uninstall:Stop and remove LaunchAgent' 'status:Show LaunchAgent and health status' 'logs:Show or follow daemon logs')
@@ -359,7 +372,7 @@ _mira() {
         skill) _describe -t skill_cmds 'skill subcommands' skill_cmds ;;
         completions) _values 'shell' $shells ;;
         diagnose) _arguments '--fix[Auto-repair config, storage, and workers]' '--network[Extended remote node probe timeout]' '--json[Output JSON]' ;;
-        tts) _arguments '--voice[Voice ID or preset]:voice:' '--style[Style ID for cloned voice]:style:' '--language[Spoken language]:lang:' '--instruct[Emotion/style instruction for CustomVoice]:text:' '--temperature[Sampling temperature]:num:' '--verify-asr[Verify via Qwen3-ASR]' '--no-loudnorm[Disable EBU R128 loudnorm]' '--list-voices[List available voices and styles]' '-o[Output WAV path]:file:_files' '--out[Output WAV path]:file:_files' ;;
+        tts) _arguments '--voice[Voice ID or preset]:voice:' '--style[Style ID for cloned voice]:style:' '--language[Spoken language]:lang:' '--instruct[Emotion/style instruction for CustomVoice]:text:' '--temperature[Sampling temperature]:num:' '--verify-asr[Verify via Qwen3-ASR]' '--no-loudnorm[Disable EBU R128 loudnorm]' '--list-voices[List available voices and styles]' '--play[Play synthesized audio on macOS]' '-o[Output WAV path]:file:_files' '--out[Output WAV path]:file:_files' ;;
         *) _files ;;
       esac
       ;;
@@ -378,8 +391,8 @@ _mira_completions() {
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   cmd="${COMP_WORDS[1]}"
 
-  local global_flags="--config --json --host --port --help --version"
-  local commands="serve status diagnose init-config daemon mcp completions run jobs cache update nodes models gpu-share colab enhance image char video music tts asr chat skill"
+  local global_flags="--config --json --host --port --no-autostart --help --version"
+  local commands="serve status diagnose init-config daemon mcp completions run jobs cache update nodes models gpu-share colab enhance image char video music tts asr chat batch skill"
 
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${commands} ${global_flags}" -- "${cur}") )
@@ -417,7 +430,7 @@ _mira_completions() {
       COMPREPLY=( $(compgen -W "--fix --network ${global_flags}" -- "${cur}") )
       ;;
     tts)
-      COMPREPLY=( $(compgen -W "--voice --style --language --instruct --temperature --verify-asr --no-loudnorm --list-voices --out -o ${global_flags}" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "--voice --style --language --instruct --temperature --verify-asr --no-loudnorm --list-voices --play --out -o ${global_flags}" -- "${cur}") )
       ;;
     completions)
       COMPREPLY=( $(compgen -W "zsh bash fish" -- "${cur}") )
@@ -433,7 +446,7 @@ complete -o default -F _mira_completions mira
 
 const FISH_COMPLETIONS: &str = r#"# Mira CLI fish completions — add via: mira completions fish | source
 
-set -l mira_cmds serve status diagnose init-config daemon mcp completions run jobs cache update nodes models gpu-share colab enhance image char video music tts asr chat skill
+set -l mira_cmds serve status diagnose init-config daemon mcp completions run jobs cache update nodes models gpu-share colab enhance image char video music tts asr chat batch skill
 
 complete -c mira -l config -r -d 'Path to mira.toml'
 complete -c mira -l json -d 'Output machine-readable JSON'
@@ -462,7 +475,8 @@ complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a video -d 'Ge
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a music -d 'Generate music on Apple Silicon MLX'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a tts -d 'Synthesize speech via Qwen3-TTS'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a asr -d 'Transcribe audio/video via Qwen3-ASR'
-complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a chat -d 'Chat or vision prompt to LLM/VLM'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a chat -d 'Chat or multimodal prompt to LLM/VLM'
+complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a batch -d 'Concurrent JSONL batch inference'
 complete -c mira -n "not __fish_seen_subcommand_from $mira_cmds" -a skill -d 'Inspect or install Mira SKILL.md'
 
 complete -c mira -n "__fish_seen_subcommand_from daemon" -a "install uninstall status logs"
@@ -543,7 +557,10 @@ mod tests {
         ));
 
         let c8 = Cli::try_parse_from(["mira", "mcp"]).unwrap();
-        assert!(matches!(c8.command, Commands::Mcp));
+        assert!(matches!(c8.command, Commands::Mcp { admin: false }));
+
+        let c8_admin = Cli::try_parse_from(["mira", "mcp", "--admin"]).unwrap();
+        assert!(matches!(c8_admin.command, Commands::Mcp { admin: true }));
 
         let c9 = Cli::try_parse_from([
             "mira", "char", "anchor", "alice", "--from", "raw.jpg", "--crop", "upper", "--apply",
@@ -709,6 +726,78 @@ mod tests {
             CompletionShell::Fish,
         ] {
             assert!(render_completions(shell).contains("gpu-share"));
+            assert!(render_completions(shell).contains("batch"));
+        }
+    }
+
+    #[test]
+    fn parses_v040_chat_batch_tts_play_and_no_autostart_flags() {
+        let chat = Cli::try_parse_from([
+            "mira",
+            "--no-autostart",
+            "chat",
+            "--image",
+            "a.png",
+            "--image",
+            "b.png",
+            "--video",
+            "clip.mp4",
+            "-f",
+            "src/lib.rs",
+            "--json-object",
+            "-c",
+            "--session",
+            "s1",
+            "audit",
+        ])
+        .unwrap();
+        assert!(chat.no_autostart);
+        match chat.command {
+            Commands::Chat(args) => {
+                assert_eq!(
+                    args.images,
+                    vec![PathBuf::from("a.png"), PathBuf::from("b.png")]
+                );
+                assert_eq!(args.video, Some(PathBuf::from("clip.mp4")));
+                assert_eq!(args.files, vec![PathBuf::from("src/lib.rs")]);
+                assert!(args.json_object);
+                assert!(args.continue_session);
+                assert_eq!(args.session.as_deref(), Some("s1"));
+                assert_eq!(args.prompt, vec!["audit".to_string()]);
+            }
+            other => panic!("expected Chat, got {other:?}"),
+        }
+
+        let batch = Cli::try_parse_from([
+            "mira",
+            "batch",
+            "--input",
+            "prompts.jsonl",
+            "--system",
+            "be terse",
+            "-j",
+            "4",
+            "--json-schema",
+            "{}",
+        ])
+        .unwrap();
+        match batch.command {
+            Commands::Batch(args) => {
+                assert_eq!(args.input, Some(PathBuf::from("prompts.jsonl")));
+                assert_eq!(args.system.as_deref(), Some("be terse"));
+                assert_eq!(args.concurrency, 4);
+                assert_eq!(args.json_schema.as_deref(), Some("{}"));
+            }
+            other => panic!("expected Batch, got {other:?}"),
+        }
+
+        let tts = Cli::try_parse_from(["mira", "tts", "--play", "hello"]).unwrap();
+        match tts.command {
+            Commands::Tts(args) => {
+                assert!(args.play);
+                assert_eq!(args.text, vec!["hello".to_string()]);
+            }
+            other => panic!("expected Tts, got {other:?}"),
         }
     }
 }

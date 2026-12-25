@@ -30,7 +30,7 @@ Studio 对话可读取网关 SQLite 账本中已有的会话。侧栏支持搜�
 
 ## Native MCP Server (`mira mcp`), Daemon & Diagnostics
 
-- **Native stdio MCP (2024-11-05, 20 multimodal tools)**: Exposes `mira_status`, `mira_models`, `mira_model_import`, `mira_model_delete_plan`, `mira_model_delete`, `mira_model_download_preview`, `mira_model_test`, `mira_eval_results`, `mira_nodes`, `mira_chat`, `mira_enhance`, `mira_image`, `mira_characters`, `mira_video`, `mira_music`, `mira_tts`, `mira_asr`, `mira_colab_control`, `mira_run_workflow`, and `mira_jobs` directly to Claude Desktop, Cursor, Codex, or Antigravity:
+- **Native stdio MCP (2024-11-05, lean 10 daily-driver tools by default + `--admin` for full catalog/eval/Colab tools)**: Default `mira mcp` exposes compact-JSON `mira_status`, `mira_models`, `mira_chat` (multi-`image_paths`, `video_path`, `json_schema`/`json_object`), `mira_speak`, `mira_transcribe`, `mira_generate_image`, `mira_generate_video`, `mira_generate_music`, `mira_job_status`, and `mira_memory_release` directly to Claude Desktop, Cursor, Codex, or Antigravity (pass `mira mcp --admin` for catalog/eval/delete/character/workflow/Colab tools):
   ```json
   {
     "mcpServers": {
@@ -75,10 +75,14 @@ mira gpu-share                                           # Show observed Splash 
 mira gpu-share 75                                        # Set the 75% target (100=Full, 50=Quiet)
 mira tts --list-voices
 
-# 2. Text / Vision Chat & Stdin Piping (Local Apple Silicon Splash by default; Colab only if explicitly requested)
+# 2. Text / Vision / Video Chat, File & Stdin Piping, Structured JSON, Sessions & Batch (Local Apple Silicon Splash by default; auto-wakes loopback gateway unless --no-autostart or MIRA_NO_AUTOSTART=1)
 mira chat "用三句话总结量子纠缠"
-echo "用一句话总结这段日志" | mira chat -
-mira chat --image ./screenshot.png "描述这张截图里的布局问题"
+git diff | mira chat -f src/lib.rs "audit this diff"
+mira chat --image ./before.png --image ./after.png "对比两张截图的布局差异"
+mira chat --video ./clip.mp4 "总结这段视频的关键动作"
+mira chat --json-schema ./schema.json "提取结构化字段"
+mira chat --session sprint-review "总结本次评审" && mira chat -c "补充风险项"
+cat prompts.jsonl | mira batch --system "你是严谨的代码审计员" -j 8 --json-object > out.jsonl
 
 # 3. Image Generation & High-Fidelity Multi-Reference Editing (WSL wsl/minimax-h3-image, 6 steps)
 mira image --node wsl_cuda --model wsl/minimax-h3-image "warm editorial ceramic vase in morning sunlight" --out ./vase.png
@@ -107,8 +111,8 @@ mira video --node wsl_cuda "misty mountain valley at sunrise, slow aerial dolly"
 mira music "warm lo-fi acoustic guitar, gentle rain, cozy evening" --instrumental --duration 30 --out ./lofi.flac
 mira music "粤语民谣，温柔女声，夜晚开车回家" --lyrics-file ./lyrics.txt --duration 60 --out ./song.flac
 
-# 6. Multi-Style Voice Cloning TTS (Qwen3-TTS + Qwen3-ASR verification) & Audio/Video ASR
-mira tts "欢迎使用 Mira 本地多模态算力中枢" --voice Vivian --instruct "温柔沉稳" --verify-asr --out ./hello.wav
+# 6. Multi-Style Voice Cloning TTS (Qwen3-TTS + Qwen3-ASR verification + macOS --play) & Audio/Video ASR
+mira tts "欢迎使用 Mira 本地多模态算力中枢" --voice Vivian --instruct "温柔沉稳" --verify-asr --play --out ./hello.wav
 mira tts "今天的状态非常棒！" --voice my_clone --style enthusiastic --temperature 0.85 --verify-asr --out ./line.wav
 mira asr ./meeting.mp3 --language Chinese --out ./transcript.txt
 mira asr ./clip.mp4 --srt --out ./clip.srt
@@ -120,7 +124,7 @@ mira jobs fetch <job_id> --out ./result.mp4              # Recover remote artifa
 mira jobs cancel <job_id>                                # Cancel running/queued job & release GPU VRAM
 mira enhance "雨夜东京街头" --modality video --target-model wsl/minimax-h3-video
 mira run --node wsl [--input ./src.png] ./my_cuda_script.py  # Custom PEP 723 CUDA pipeline
-mira skill install --target auto                         # Install this SKILL.md into Pi/Agents/Claude/Codex
+mira skill install --target auto                         # Install this SKILL.md into Pi/Agents/Claude/Codex/Antigravity
 # Only when the user explicitly requests Colab:
 # mira image "..." --node colab --model colab/minimax-h3-image --out ./h3.png
 # mira video "..." --node colab --model colab/minimax-h3-video --out ./rain.mp4
@@ -170,15 +174,16 @@ mira serve                                              # Start the configured g
 mira --json status                                       # Live multi-node telemetry + model residency
 mira diagnose [--fix] [--network] [--json]               # Toolchain, API key, daemon, node readiness & self-healing
 mira daemon [install [--bin PATH]|uninstall|status|logs [-f]]         # Manage macOS LaunchAgent (local.mira.gateway)
-mira mcp                                                 # Native stdio MCP JSON-RPC 2.0 server (20 multimodal tools)
+mira mcp [--admin]                                       # Native stdio MCP JSON-RPC 2.0 server (10 lean tools; --admin for full catalog/eval/Colab tools)
 mira completions <zsh|bash|fish>                         # Lightweight shell completions
-mira chat ["<prompt>"|-] [--model ...] [--image FILE] [--reasoning-effort low|medium|high|xhigh|none] # Local Splash or Colab LLM/VLM chat (supports piped stdin)
+mira chat ["<prompt>"|-] [--image FILE]... [--video FILE] [-f FILE]... [--json-schema JSON|FILE|--json-object] [-c|--session ID] # Local Splash or Colab multimodal LLM/VLM chat (auto-uses /v1/vision/cache <=8MiB)
+mira batch [--input FILE] [--system TEXT] [--json-schema JSON|FILE] [-j 8] # Concurrent JSONL batch inference with shared /v1/chat/prefill warmup
 mira gpu-share [50..100] [--json]                        # Show observed Splash share or set the target
 mira char [list|show|save|anchor|delete]                 # Manage local character profiles & 1024x1024 head anchors
 mira image "<prompt>" [--char ID] [--pose-ref FILE] [-o OUT] # Generate or edit an image (SSE progress stream)
 mira video "<prompt>" [--char ID] [--ref FILE] [-o OUT]  # Generate T2V or I2V video (SSE progress stream)
 mira music "<style>" [--lyrics ...] [-o OUT.flac]        # Local MiniMax-Music3 MLX + FLAC/MP3/M4A/WAV export
-mira tts ["<text>"|-] [--voice ...] [--style ...] [-o OUT]   # Local Qwen3-TTS voice cloning + ASR verification
+mira tts ["<text>"|-] [--voice ...] [--style ...] [--play] [-o OUT] # Local Qwen3-TTS voice cloning + ASR verification (+ macOS afplay)
 mira asr <file> [--srt] [-o OUT]                         # Local Qwen3-ASR audio/video transcription
 mira jobs [list|get|wait|cancel|fetch]                   # Manage async media/workflow jobs & recover artifacts
 mira nodes [list|probe <id>]                             # List or probe compute nodes
@@ -187,6 +192,6 @@ mira colab [status|wake|stop|vlm <action>|prepare]       # Elastic Colab GPU, VL
 mira enhance ["<prompt>"|-] [--modality image|video]     # Enrich image/video prompts via warm local LLM
 mira run --node wsl [--input FILE] my_pipeline.py        # Run PEP 723 CUDA workflow with live SSE logs
 mira cache [--prune] [--json]                            # Inspect or prune remote SSH/WSL LRU cache
-mira skill [show|install --target auto|pi|agents|claude|codex|all]    # Print or install Mira SKILL.md for agents
+mira skill [show|install --target auto|pi|agents|claude|codex|antigravity|all] # Print or install Mira SKILL.md for agents
 mira update [--json]                                     # Check GitHub Releases for a newer Mira version
 ```

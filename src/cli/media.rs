@@ -200,6 +200,9 @@ pub struct TtsArgs {
     /// List available cloned and preset voices instead of synthesizing
     #[arg(long)]
     pub list_voices: bool,
+    /// Play synthesized audio immediately after generation (macOS via /usr/bin/afplay)
+    #[arg(long)]
+    pub play: bool,
     /// Copy generated WAV to this local path
     #[arg(long, short = 'o')]
     pub out: Option<PathBuf>,
@@ -804,6 +807,35 @@ pub fn build_tts_request_body(args: &TtsArgs, input_text: String) -> serde_json:
     body
 }
 
+fn play_audio_file(path: &str) -> Result<()> {
+    if path.trim().is_empty() || !Path::new(path).is_file() {
+        return Err(CliError::General(format!(
+            "cannot play audio: output file not found at '{path}'"
+        ))
+        .into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/afplay")
+            .arg(path)
+            .status()
+            .context("failed to execute /usr/bin/afplay")?;
+        if !status.success() {
+            return Err(
+                CliError::General(format!("/usr/bin/afplay exited with status {status}")).into(),
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        eprintln!(
+            "[mira] --play is only supported on macOS via /usr/bin/afplay; audio saved at {path}"
+        );
+        Ok(())
+    }
+}
+
 pub async fn run_tts(ctx: &CliContext, args: TtsArgs) -> Result<()> {
     let client = DaemonClient::from_context(ctx)?;
     if args.list_voices {
@@ -858,6 +890,9 @@ pub async fn run_tts(ctx: &CliContext, args: TtsArgs) -> Result<()> {
             );
         }
         println!("{final_path}");
+    }
+    if args.play {
+        play_audio_file(&final_path)?;
     }
     Ok(())
 }
@@ -1475,6 +1510,7 @@ mod tests {
             verify_asr: true,
             no_loudnorm: false,
             list_voices: false,
+            play: false,
             out: None,
         };
         let body = build_tts_request_body(&args, "你好世界".into());
