@@ -124,6 +124,32 @@ impl SecretsStore {
         Self::load(Self::path_for_config(config_path))
     }
 
+    pub fn empty(path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            cache: Arc::new(RwLock::new(HashMap::new())),
+            write_lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    /// Load secrets for `config_path`; if `secrets.json` is malformed or unreadable,
+    /// log a warning (without exposing content) and start with an empty secrets cache
+    /// so local inference boot is never blocked by cloud config corruption.
+    pub fn load_or_empty_for_config(config_path: &Path) -> Arc<Self> {
+        let path = Self::path_for_config(config_path);
+        match Self::load(path.clone()) {
+            Ok(store) => store,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to load secrets.json; starting with empty cloud secrets cache"
+                );
+                Self::empty(path)
+            }
+        }
+    }
+
     pub fn load(path: PathBuf) -> Result<Arc<Self>> {
         let mut map = HashMap::new();
         if path.exists() {
@@ -344,6 +370,12 @@ mod tests {
         assert_eq!(reloaded.get("deepseek"), None);
         let after_rm = SecretsStore::load_for_config(&cfg_a).unwrap();
         assert_eq!(after_rm.get("deepseek"), None);
+
+        // Malformed secrets.json degrades gracefully in load_or_empty_for_config without crashing boot
+        fs::write(dir_a.join("secrets.json"), "{ invalid json").unwrap();
+        assert!(SecretsStore::load_for_config(&cfg_a).is_err());
+        let degraded = SecretsStore::load_or_empty_for_config(&cfg_a);
+        assert_eq!(degraded.get("deepseek"), None);
 
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);

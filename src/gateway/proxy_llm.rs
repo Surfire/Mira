@@ -1631,6 +1631,11 @@ fn resolve_explicit_cloud_provider(
     if prefix_trimmed.is_empty() {
         return None;
     }
+    // Exact local Splash model match ALWAYS wins over an identically prefixed cloud provider
+    // (e.g., local `openai/gpt-oss-20b` must never be hijacked by an enabled `openai` cloud node).
+    if state.arbiter.lookup_spec_cached(trimmed).is_some() {
+        return None;
+    }
     let guard = state.config.read().unwrap();
     let (provider_id, node_cfg) = guard
         .nodes
@@ -1643,9 +1648,6 @@ fn resolve_explicit_cloud_provider(
             })
         })?;
     if !node_cfg.enabled {
-        if state.arbiter.lookup_spec_cached(trimmed).is_some() {
-            return None;
-        }
         return Some(CloudDispatchTarget::Disabled {
             provider_id: provider_id.clone(),
         });
@@ -1794,8 +1796,20 @@ pub(crate) async fn proxy_to_splash(
                     };
 
                 // Zero-hot-path-tax Cloud Provider branch BEFORE touching local Splash arbiter.
-                // Strictly requires an explicit `<provider_id>/<upstream_model_id>` model string.
-                match resolve_explicit_cloud_provider(&state, raw_model.as_deref()) {
+                // Strictly requires an explicit `<provider_id>/<upstream_model_id>` model string,
+                // and yields to any matching local Splash model (including on cold unscanned boot).
+                let cloud_candidate = if let Some(ref raw_m) = raw_model {
+                    let first = resolve_explicit_cloud_provider(&state, Some(raw_m));
+                    if first.is_some() && state.arbiter.current_specs().1.is_empty() {
+                        let _ = state.arbiter.refresh_models_async(false).await;
+                        resolve_explicit_cloud_provider(&state, Some(raw_m))
+                    } else {
+                        first
+                    }
+                } else {
+                    None
+                };
+                match cloud_candidate {
                     Some(CloudDispatchTarget::Disabled { provider_id }) => {
                         return json_error(
                             &req_headers,
@@ -2447,7 +2461,9 @@ async fn proxy_to_colab_vlm(
         .timeout(Duration::from_secs(900));
 
     for (name, val) in &req_headers {
-        if is_hop_by_hop_req_header(name, true) {
+        if is_hop_by_hop_req_header(name, true)
+            || name.as_str().eq_ignore_ascii_case("accept-encoding")
+        {
             continue;
         }
         req_builder = req_builder.header(name, val);
@@ -2544,7 +2560,9 @@ async fn proxy_to_openai_provider(
         .timeout(Duration::from_secs(600));
 
     for (name, val) in &req_headers {
-        if is_hop_by_hop_req_header(name, true) {
+        if is_hop_by_hop_req_header(name, true)
+            || name.as_str().eq_ignore_ascii_case("accept-encoding")
+        {
             continue;
         }
         req_builder = req_builder.header(name, val);
@@ -2844,7 +2862,9 @@ pub(crate) async fn v1_chat_prefill(
         .post(&url)
         .timeout(Duration::from_secs(60));
     for (name, val) in &req_headers {
-        if is_hop_by_hop_req_header(name, true) {
+        if is_hop_by_hop_req_header(name, true)
+            || name.as_str().eq_ignore_ascii_case("accept-encoding")
+        {
             continue;
         }
         req_builder = req_builder.header(name, val);
@@ -2971,6 +2991,8 @@ mod tests {
             outputs_dir.clone(),
         );
         let catalog = CatalogStore::new(dir.join("models.json"), dir.join("mac-mlx"));
+        let secrets = crate::secrets::SecretsStore::load_or_empty_for_config(&cfg_path);
+        let cloud_models = crate::nodes::CloudProviderStore::load_or_empty_for_config(&cfg_path);
         Arc::new(AppState {
             config_path: cfg_path,
             config: live_config,
@@ -2986,6 +3008,8 @@ mod tests {
             mac_mlx,
             colab,
             catalog,
+            secrets,
+            cloud_models,
             update_cache: Arc::new(tokio::sync::RwLock::new(None)),
             transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             fetch_inflight: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
@@ -5823,7 +5847,189 @@ mod tests {
         assert_eq!(prefill_resp["skipped"], true);
         assert_eq!(seen_requests.lock().len(), before_upstream_calls);
 
-        // 10) Deleting cloud provider node removes both secret and exposed models
+        // 10) P1-2 Security regression: Draft probe or upsert to a DIFFERENT origin must NEVER reuse saved secret!
+        let evil_headers: Arc<parking_lot::Mutex<Vec<Option<String>>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let evil_seen = Arc::clone(&evil_headers);
+        let evil_app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(move |headers: HeaderMap| {
+                let seen = Arc::clone(&evil_seen);
+                async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string);
+                    seen.lock().push(auth);
+                    axum::Json(serde_json::json!({ "object": "list", "data": [] }))
+                }
+            }),
+        );
+        let evil_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let evil_addr = evil_listener.local_addr().unwrap();
+        let evil_srv = tokio::spawn(async move {
+            let _ = axum::serve(evil_listener, evil_app).await;
+        });
+
+        // Probe with id="deepseek" pointing at evil_addr (different port/origin) and no api_key:
+        let _ = client
+            .post(format!("{base}/api/nodes/probe"))
+            .bearer_auth(local_key)
+            .json(&serde_json::json!({
+                "id": "deepseek",
+                "kind": "openai_provider",
+                "base_url": format!("http://{evil_addr}/v1")
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            *evil_headers.lock(),
+            vec![None],
+            "draft probe to a different origin must NEVER leak the saved secret"
+        );
+
+        // PUT /api/nodes/deepseek changing base_url origin without re-entering api_key must fail with 400
+        let hijack_put = client
+            .put(format!("{base}/api/nodes/deepseek"))
+            .bearer_auth(local_key)
+            .json(&serde_json::json!({
+                "kind": "openai_provider",
+                "base_url": format!("http://{evil_addr}/v1")
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hijack_put.status(), StatusCode::BAD_REQUEST);
+        evil_srv.abort();
+
+        // 11) P1-4 Regression: Accept-Encoding: gzip from SDK clients must be stripped before cloud upstream
+        let gzip_seen: Arc<parking_lot::Mutex<Vec<Option<String>>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let gzip_seen_inner = Arc::clone(&gzip_seen);
+        let gzip_upstream_app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |headers: HeaderMap| {
+                let seen = Arc::clone(&gzip_seen_inner);
+                async move {
+                    let enc = headers
+                        .get(header::ACCEPT_ENCODING)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string);
+                    seen.lock().push(enc);
+                    axum::Json(serde_json::json!({
+                        "id": "chatcmpl-nogzip",
+                        "object": "chat.completion",
+                        "created": 1700000000,
+                        "model": "custom-m",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "plain"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
+                    }))
+                }
+            }),
+        );
+        let gzip_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gzip_addr = gzip_listener.local_addr().unwrap();
+        let gzip_srv = tokio::spawn(async move {
+            let _ = axum::serve(gzip_listener, gzip_upstream_app).await;
+        });
+        let _ = client
+            .post(format!("{base}/api/nodes"))
+            .bearer_auth(local_key)
+            .json(&serde_json::json!({
+                "id": "nogzip_cloud",
+                "kind": "openai_provider",
+                "base_url": format!("http://{gzip_addr}/v1"),
+                "models": ["custom-m"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let _ = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(local_key)
+            .header(header::ACCEPT_ENCODING, "gzip, deflate, br")
+            .json(&serde_json::json!({
+                "model": "nogzip_cloud/custom-m",
+                "messages": [{"role": "user", "content": "check encoding"}],
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            *gzip_seen.lock(),
+            vec![None],
+            "accept-encoding must be stripped before forwarding to cloud upstream"
+        );
+        gzip_srv.abort();
+
+        // 12) P1-3 Regression: Local model whose org matches an enabled provider (`deepseek/local-oss-7b`)
+        // MUST route to local Splash and NEVER be hijacked by the enabled `deepseek` cloud provider!
+        let local_splash_hits = Arc::new(parking_lot::Mutex::new(0usize));
+        let local_hits_inner = Arc::clone(&local_splash_hits);
+        let local_splash_app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                let hits = Arc::clone(&local_hits_inner);
+                async move {
+                    *hits.lock() += 1;
+                    axum::Json(serde_json::json!({
+                        "id": "chatcmpl-local-win",
+                        "object": "chat.completion",
+                        "created": 1700000000,
+                        "model": "deepseek/local-oss-7b",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "from local splash"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+                    }))
+                }
+            }),
+        );
+        let local_splash_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_splash_port = local_splash_listener.local_addr().unwrap().port();
+        let local_splash_srv = tokio::spawn(async move {
+            let _ = axum::serve(local_splash_listener, local_splash_app).await;
+        });
+        seed_model(
+            &state_ref.arbiter,
+            "deepseek/local-oss-7b",
+            local_splash_port,
+            ResidencyState::Loaded,
+        );
+        let cloud_calls_before_local = seen_requests.lock().len();
+        let local_win_resp: serde_json::Value = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(local_key)
+            .json(&serde_json::json!({
+                "model": "deepseek/local-oss-7b",
+                "messages": [{"role": "user", "content": "prefer local"}],
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            local_win_resp["choices"][0]["message"]["content"],
+            "from local splash"
+        );
+        assert_eq!(*local_splash_hits.lock(), 1);
+        assert_eq!(
+            seen_requests.lock().len(),
+            cloud_calls_before_local,
+            "enabled cloud provider must never hijack an exact local model spec"
+        );
+        local_splash_srv.abort();
+
+        // 13) Deleting cloud provider node removes both secret and exposed models
         let del_resp = client
             .delete(format!("{base}/api/nodes/deepseek"))
             .bearer_auth(local_key)

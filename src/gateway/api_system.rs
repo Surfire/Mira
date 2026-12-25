@@ -92,7 +92,7 @@ pub(crate) async fn well_known_mira_handler(
     } else {
         8003
     });
-    let (_, local_ids) = state.arbiter.refresh_models_async(false).await;
+    let (_, local_ids) = state.arbiter.current_specs();
     let cloud_providers = crate::nodes::enabled_openai_provider_nodes(&cfg_snap).len();
     json_with_cors(
         &headers,

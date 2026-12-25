@@ -939,6 +939,15 @@ function buildModelRowCells(m, splashById) {
     <td data-col-actions><div class="inline-actions">${primaryActions.join("")}${moreMenu}</div></td>`;
 }
 
+function hashRowCells(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return `${str.length.toString(36)}_${(h >>> 0).toString(16).padStart(8, "0")}`;
+}
+
 /**
  * Render #models-tbody. When `patchOnly: true` and rows already exist for the Models tab,
  * patch rows in-place by `data-mid` instead of wiping the entire table DOM.
@@ -1016,9 +1025,10 @@ export function renderModelsTable({ patchOnly = false } = {}) {
         const tr = existingRows.get(evalKey(m.node, m.id));
         if (!tr) continue;
         const nextHtml = buildModelRowCells(m, splashById);
-        if (tr.dataset.rowHash !== nextHtml) {
+        const nextHash = hashRowCells(nextHtml);
+        if (tr.dataset.rowHash !== nextHash) {
           tr.innerHTML = nextHtml;
-          tr.dataset.rowHash = nextHtml;
+          tr.dataset.rowHash = nextHash;
         }
       }
       syncCompareSelectedButton();
@@ -1029,7 +1039,7 @@ export function renderModelsTable({ patchOnly = false } = {}) {
   tbody.innerHTML = visible
     .map((m) => {
       const cells = buildModelRowCells(m, splashById);
-      return `<tr data-mid="${escapeAttr(m.id)}" data-node="${escapeAttr(m.node || "mac_local")}" data-row-hash="${escapeAttr(cells)}">${cells}</tr>`;
+      return `<tr data-mid="${escapeAttr(m.id)}" data-node="${escapeAttr(m.node || "mac_local")}" data-row-hash="${hashRowCells(cells)}">${cells}</tr>`;
     })
     .join("");
   syncCompareSelectedButton();

@@ -486,17 +486,40 @@ impl CloudProviderStore {
         Self::load(Self::path_for_config(config_path))
     }
 
+    pub fn load_or_empty_for_config(config_path: &Path) -> Arc<Self> {
+        let path = Self::path_for_config(config_path);
+        match Self::load(path.clone()) {
+            Ok(store) => store,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to load cloud_models.json; starting with empty cloud catalog"
+                );
+                Arc::new(Self {
+                    path,
+                    cache: Arc::new(RwLock::new(HashMap::new())),
+                    write_lock: Arc::new(Mutex::new(())),
+                })
+            }
+        }
+    }
+
     pub fn load(path: PathBuf) -> Result<Arc<Self>> {
         let mut map = HashMap::new();
-        if path.exists()
-            && let Ok(raw) = fs::read_to_string(&path)
-            && !raw.trim().is_empty()
-            && let Ok(parsed) = serde_json::from_str::<CloudModelsFileV1>(&raw)
-        {
-            for (k, meta) in parsed.providers {
-                let id = k.trim().to_ascii_lowercase();
-                if !id.is_empty() {
-                    map.insert(id, meta);
+        if path.exists() {
+            let raw = fs::read_to_string(&path).with_context(|| {
+                format!("failed to read cloud_models.json at {}", path.display())
+            })?;
+            if !raw.trim().is_empty() {
+                let parsed: CloudModelsFileV1 = serde_json::from_str(&raw).with_context(|| {
+                    format!("failed to parse cloud_models.json at {}", path.display())
+                })?;
+                for (k, meta) in parsed.providers {
+                    let id = k.trim().to_ascii_lowercase();
+                    if !id.is_empty() {
+                        map.insert(id, meta);
+                    }
                 }
             }
         }

@@ -27,6 +27,18 @@ pub(crate) struct CacheQuery {
     prune: Option<bool>,
 }
 
+pub(crate) fn same_url_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (reqwest::Url::parse(a.trim()), reqwest::Url::parse(b.trim())) else {
+        return false;
+    };
+    let (Some(ha), Some(hb)) = (ua.host_str(), ub.host_str()) else {
+        return false;
+    };
+    ua.scheme().eq_ignore_ascii_case(ub.scheme())
+        && ha.eq_ignore_ascii_case(hb)
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
 // --- Compute Nodes CRUD & Probe Endpoints (/api/nodes*) ---
 
 pub(crate) async fn api_list_nodes(
@@ -111,6 +123,7 @@ async fn upsert_node_inner(
         .or(req.id.as_deref())
         .map(|s| s.trim().to_ascii_lowercase());
     let existing = lookup_id.as_deref().and_then(|k| next_cfg.nodes.get(k));
+    let existing_base_url = existing.and_then(|e| e.base_url.clone());
 
     let (id, node) = match nodes::normalize_upsert(path_id.as_deref(), req, existing) {
         Ok(pair) => pair,
@@ -118,6 +131,20 @@ async fn upsert_node_inner(
     };
 
     let is_cloud = node.kind == KIND_OPENAI_PROVIDER;
+    if is_cloud
+        && validated_secret.is_none()
+        && !clear_api_key
+        && state.secrets().status(&id).0
+        && let (Some(old_url), Some(new_url)) =
+            (existing_base_url.as_deref(), node.base_url.as_deref())
+        && !same_url_origin(old_url, new_url)
+    {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            "base_url origin changed; please re-enter api_key or set clear_api_key: true",
+        );
+    }
     let norm_manual = match models_raw {
         Some(list) if is_cloud => {
             match nodes::normalize_provider_model_list(&id, node.base_url.as_deref(), list) {
@@ -382,7 +409,23 @@ pub(crate) async fn api_probe_draft_node(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
-        .or_else(|| req.id.as_deref().and_then(|id| state.secrets().get(id)));
+        .or_else(|| {
+            let id = req.id.as_deref()?.trim().to_ascii_lowercase();
+            let target_url = resolved_base_url.as_deref()?;
+            let saved_url = {
+                let guard = state.config.read().unwrap();
+                let saved = guard.nodes.get(&id)?;
+                if nodes::canonical_node_kind(&saved.kind) != Some(KIND_OPENAI_PROVIDER) {
+                    return None;
+                }
+                saved.base_url.clone()?
+            };
+            if same_url_origin(&saved_url, target_url) {
+                state.secrets().get(&id)
+            } else {
+                None
+            }
+        });
     let draft = NodeConfig {
         enabled: true,
         kind: kind_raw.to_string(),

@@ -11,7 +11,8 @@ use mira::gateway::{AppState, InteractivePriorityGate, VisionByteCache, build_ro
 use mira::jobs::JobRegistry;
 use mira::ledger::{JobRecord, Ledger, RemoteFetchHandle};
 use mira::mac_mlx::MacMlxRunner;
-use mira::nodes;
+use mira::nodes::{self, CloudProviderStore};
+use mira::secrets::SecretsStore;
 use mira::telemetry::TelemetryHub;
 use mira::voice::VoiceManager;
 use mira::wsl::WslRunner;
@@ -204,6 +205,8 @@ fn make_contract_state(dir: &Path, cfg: MiraConfig, cfg_path: PathBuf) -> Arc<Ap
         outputs_dir.clone(),
     );
     let catalog = CatalogStore::new(dir.join("models.json"), dir.join("mac-mlx"));
+    let secrets = SecretsStore::load_or_empty_for_config(&cfg_path);
+    let cloud_models = CloudProviderStore::load_or_empty_for_config(&cfg_path);
     Arc::new(AppState {
         config_path: cfg_path,
         config: live_config,
@@ -219,6 +222,8 @@ fn make_contract_state(dir: &Path, cfg: MiraConfig, cfg_path: PathBuf) -> Arc<Ap
         mac_mlx,
         colab,
         catalog,
+        secrets,
+        cloud_models,
         update_cache: Arc::new(tokio::sync::RwLock::new(None)),
         transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),

@@ -16,7 +16,7 @@ pub(crate) mod vision_cache;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::DefaultBodyLimit;
@@ -74,15 +74,14 @@ pub struct AppState {
     pub mac_mlx: Arc<MacMlxRunner>,
     pub colab: Arc<ColabClient>,
     pub catalog: Arc<CatalogStore>,
+    pub secrets: Arc<SecretsStore>,
+    pub cloud_models: Arc<CloudProviderStore>,
     pub update_cache: Arc<tokio::sync::RwLock<Option<(Instant, UpdateCheckResult)>>>,
     pub transcode_locks: TranscodeLockMap,
     pub fetch_inflight: Arc<parking_lot::Mutex<HashSet<String>>>,
     pub vision_cache: Arc<vision_cache::VisionByteCache>,
     pub priority_gate: Arc<priority_gate::InteractivePriorityGate>,
 }
-
-type CloudStoresEntry = (Arc<SecretsStore>, Arc<CloudProviderStore>);
-type CloudStoresRegistry = parking_lot::RwLock<HashMap<String, CloudStoresEntry>>;
 
 impl AppState {
     pub fn new_session_token() -> String {
@@ -97,66 +96,14 @@ impl AppState {
         self.config.read().unwrap().server.api_key.clone()
     }
 
-    fn cloud_stores_registry() -> &'static CloudStoresRegistry {
-        static REGISTRY: OnceLock<CloudStoresRegistry> = OnceLock::new();
-        REGISTRY.get_or_init(|| parking_lot::RwLock::new(HashMap::new()))
-    }
-
-    pub fn warm_cloud_stores(&self) -> anyhow::Result<()> {
-        let reg = Self::cloud_stores_registry();
-        if reg.read().contains_key(&self.session_token) {
-            return Ok(());
-        }
-        let secrets = SecretsStore::load_for_config(&self.config_path)?;
-        let providers = CloudProviderStore::load_for_config(&self.config_path)?;
-        reg.write()
-            .entry(self.session_token.clone())
-            .or_insert((secrets, providers));
-        Ok(())
-    }
-
     #[inline]
     pub fn secrets(&self) -> Arc<SecretsStore> {
-        let reg = Self::cloud_stores_registry();
-        if let Some((s, _)) = reg.read().get(&self.session_token) {
-            return Arc::clone(s);
-        }
-        let secrets = SecretsStore::load_for_config(&self.config_path).unwrap_or_else(|_| {
-            SecretsStore::load(self.config_path.with_file_name("secrets.json"))
-                .expect("in-memory secrets fallback")
-        });
-        let providers =
-            CloudProviderStore::load_for_config(&self.config_path).unwrap_or_else(|_| {
-                CloudProviderStore::load(self.config_path.with_file_name("cloud_models.json"))
-                    .expect("in-memory cloud_models fallback")
-            });
-        let mut guard = reg.write();
-        let (s, _) = guard
-            .entry(self.session_token.clone())
-            .or_insert((secrets, providers));
-        Arc::clone(s)
+        Arc::clone(&self.secrets)
     }
 
     #[inline]
     pub fn cloud_providers(&self) -> Arc<CloudProviderStore> {
-        let reg = Self::cloud_stores_registry();
-        if let Some((_, cp)) = reg.read().get(&self.session_token) {
-            return Arc::clone(cp);
-        }
-        let secrets = SecretsStore::load_for_config(&self.config_path).unwrap_or_else(|_| {
-            SecretsStore::load(self.config_path.with_file_name("secrets.json"))
-                .expect("in-memory secrets fallback")
-        });
-        let providers =
-            CloudProviderStore::load_for_config(&self.config_path).unwrap_or_else(|_| {
-                CloudProviderStore::load(self.config_path.with_file_name("cloud_models.json"))
-                    .expect("in-memory cloud_models fallback")
-            });
-        let mut guard = reg.write();
-        let (_, cp) = guard
-            .entry(self.session_token.clone())
-            .or_insert((secrets, providers));
-        Arc::clone(cp)
+        Arc::clone(&self.cloud_models)
     }
 
     pub async fn persist_pinned_models_serialized(
@@ -556,6 +503,8 @@ pub async fn run_server(mut cfg: MiraConfig, config_path: PathBuf) -> anyhow::Re
         });
     }
 
+    let secrets = SecretsStore::load_or_empty_for_config(&config_path);
+    let cloud_models = CloudProviderStore::load_or_empty_for_config(&config_path);
     let state = Arc::new(AppState {
         config_path,
         config: live_config,
@@ -571,16 +520,18 @@ pub async fn run_server(mut cfg: MiraConfig, config_path: PathBuf) -> anyhow::Re
         mac_mlx: Arc::clone(&mac_mlx),
         colab,
         catalog,
+        secrets,
+        cloud_models,
         update_cache: Arc::new(tokio::sync::RwLock::new(None)),
         transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
         vision_cache: Arc::new(vision_cache::VisionByteCache::default()),
         priority_gate: Arc::new(priority_gate::InteractivePriorityGate::new()),
     });
-    state.warm_cloud_stores()?;
 
     #[cfg(target_os = "macos")]
-    let mut bonjour_guard = spawn_bonjour_advertisement(bound_port, !cfg.server.api_key.is_empty());
+    let mut bonjour_guard =
+        spawn_bonjour_advertisement(&cfg.server.host, bound_port, !cfg.server.api_key.is_empty());
 
     let stop_subscriptions = CancellationToken::new();
     let app = build_router_with_shutdown(state, stop_subscriptions.clone());
@@ -613,6 +564,16 @@ pub async fn run_server(mut cfg: MiraConfig, config_path: PathBuf) -> anyhow::Re
     Ok(())
 }
 
+pub(crate) fn is_loopback_bind_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 #[cfg(target_os = "macos")]
 struct BonjourGuard {
     child: Option<tokio::process::Child>,
@@ -629,9 +590,10 @@ impl BonjourGuard {
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_bonjour_advertisement(port: u16, auth_required: bool) -> BonjourGuard {
+fn spawn_bonjour_advertisement(host: &str, port: u16, auth_required: bool) -> BonjourGuard {
     if cfg!(test)
         || port == 0
+        || is_loopback_bind_host(host)
         || std::env::var("MIRA_NO_BONJOUR")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
@@ -800,6 +762,8 @@ mod tests {
             ),
         };
         let catalog = CatalogStore::new(dir.join("models.json"), dir.join("mac-mlx"));
+        let secrets = SecretsStore::load_or_empty_for_config(&cfg_path);
+        let cloud_models = CloudProviderStore::load_or_empty_for_config(&cfg_path);
         Arc::new(AppState {
             config_path: cfg_path,
             config: live_config,
@@ -815,12 +779,26 @@ mod tests {
             mac_mlx,
             colab,
             catalog,
+            secrets,
+            cloud_models,
             update_cache: Arc::new(tokio::sync::RwLock::new(None)),
             transcode_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             fetch_inflight: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             vision_cache: Arc::new(vision_cache::VisionByteCache::default()),
             priority_gate: Arc::new(priority_gate::InteractivePriorityGate::new()),
         })
+    }
+
+    #[test]
+    fn bonjour_skips_loopback_bind_hosts() {
+        assert!(super::is_loopback_bind_host("127.0.0.1"));
+        assert!(super::is_loopback_bind_host("127.0.0.2"));
+        assert!(super::is_loopback_bind_host("localhost"));
+        assert!(super::is_loopback_bind_host("::1"));
+        assert!(super::is_loopback_bind_host("[::1]"));
+        assert!(super::is_loopback_bind_host(""));
+        assert!(!super::is_loopback_bind_host("0.0.0.0"));
+        assert!(!super::is_loopback_bind_host("::"));
     }
 
     #[test]
