@@ -61,17 +61,17 @@ fn detect_host_ram_bytes_and_apple_silicon() -> (u64, bool) {
 }
 
 /// On >=64 GiB Apple Silicon hosts, keep voice checkpoints warm (`idle_unload_secs = 0`)
-/// unless the user explicitly configured a shorter non-default idle TTL (< 600s).
+/// ONLY when `idle_unload` is unset or equals the default `10m` (600s) — never overriding
+/// an explicit user setting (whether shorter like `3m` or longer like `20m`).
 pub(crate) fn effective_voice_idle_unload_secs(
     raw_idle_unload: &str,
     host_ram_bytes: u64,
     is_apple_silicon: bool,
 ) -> u64 {
-    let parsed = parse_duration_secs(raw_idle_unload, DEFAULT_VOICE_IDLE_UNLOAD_SECS);
-    if is_apple_silicon
-        && host_ram_bytes >= HIGH_MEM_VOICE_RESIDENCY_BYTES
-        && parsed >= DEFAULT_VOICE_IDLE_UNLOAD_SECS
-    {
+    let trimmed = raw_idle_unload.trim();
+    let parsed = parse_duration_secs(trimmed, DEFAULT_VOICE_IDLE_UNLOAD_SECS);
+    let is_unset_or_default = trimmed.is_empty() || parsed == DEFAULT_VOICE_IDLE_UNLOAD_SECS;
+    if is_apple_silicon && host_ram_bytes >= HIGH_MEM_VOICE_RESIDENCY_BYTES && is_unset_or_default {
         0
     } else {
         parsed
@@ -1838,20 +1838,31 @@ impl VoiceManager {
             }
         }
 
-        let resp = self
+        // Bound ONLY time-to-headers (120s for cold model load + first chunk); never set a total
+        // reqwest body timeout on `RequestBuilder` so long (>180s) Read-Aloud streams never cut off!
+        let send_fut = self
             .http
             .post(format!("http://127.0.0.1:{tts_port}/synthesize_stream"))
             .json(&payload)
-            .timeout(Duration::from_secs(180))
-            .send()
+            .send();
+        let resp = tokio::time::timeout(Duration::from_secs(120), send_fut)
             .await
+            .map_err(|_| {
+                VoiceOpError::Internal(
+                    "timed out waiting for TTS streaming worker response headers".to_string(),
+                )
+            })?
             .map_err(|e| {
                 VoiceOpError::Internal(format!("TTS streaming worker request failed: {e}"))
             })?;
 
         let status = resp.status();
         if !status.is_success() {
-            let body_txt = resp.text().await.unwrap_or_default();
+            let body_txt = tokio::time::timeout(Duration::from_secs(10), resp.text())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
             let err_msg = serde_json::from_str::<serde_json::Value>(&body_txt)
                 .ok()
                 .and_then(|v| {
@@ -5058,13 +5069,17 @@ mod tests {
     }
 
     #[test]
-    fn effective_voice_idle_unload_secs_keeps_64gib_apple_silicon_warm_and_honors_shorter_ttl() {
+    fn effective_voice_idle_unload_secs_keeps_64gib_apple_silicon_warm_and_honors_explicit_ttls() {
         let gib = 1024_u64 * 1024 * 1024;
-        // >= 64 GiB Apple Silicon: default 10m (or longer) -> 0 (warm residency)
+        // >= 64 GiB Apple Silicon: unset or default 10m (600s) -> 0 (warm residency)
         assert_eq!(effective_voice_idle_unload_secs("10m", 64 * gib, true), 0);
-        assert_eq!(effective_voice_idle_unload_secs("20m", 128 * gib, true), 0);
+        assert_eq!(effective_voice_idle_unload_secs("600s", 128 * gib, true), 0);
         assert_eq!(effective_voice_idle_unload_secs("", 64 * gib, true), 0);
-        // Shorter explicit non-default TTLs are honored
+        // Any explicit non-default TTL (both longer like 20m and shorter like 3m) is honored!
+        assert_eq!(
+            effective_voice_idle_unload_secs("20m", 128 * gib, true),
+            1200
+        );
         assert_eq!(effective_voice_idle_unload_secs("3m", 128 * gib, true), 180);
         assert_eq!(effective_voice_idle_unload_secs("45s", 64 * gib, true), 45);
         assert_eq!(effective_voice_idle_unload_secs("0s", 64 * gib, true), 0);

@@ -64,7 +64,6 @@ MAX_JSON_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB
 MAX_TRACKED_SESSIONS = 1024
 PARTIAL_SLIDING_WINDOW_SECS = 10.0
 MAX_PARTIAL_SAMPLES_16K = 160_000  # Bounded 10.0s @ 16 kHz sliding tail window
-DEFAULT_IDLE_UNLOAD_SECS = 600
 HIGH_MEM_THRESHOLD_BYTES = 64 * 1024 * 1024 * 1024  # 64 GiB
 
 _SHERPA_ALIASES = frozenset({"sherpa-onnx", "sherpa", "sensevoice", "sense-voice"})
@@ -135,38 +134,6 @@ def _detect_total_memory_bytes() -> int:
         except Exception:
             pass
     return 0
-
-
-def _is_apple_silicon() -> bool:
-    return platform.system() == "Darwin" and platform.machine().lower() in (
-        "arm64",
-        "aarch64",
-    )
-
-
-def resolve_effective_idle_unload_secs(
-    idle_unload_secs: int,
-    *,
-    total_mem_bytes: int | None = None,
-    is_apple_silicon: bool | None = None,
-) -> int:
-    """Keep warm voice residency on >=64 GiB Apple Silicon unless a shorter non-default TTL was set."""
-    configured = max(0, int(idle_unload_secs))
-    mem = (
-        _detect_total_memory_bytes()
-        if total_mem_bytes is None
-        else max(0, int(total_mem_bytes))
-    )
-    apple_si = (
-        _is_apple_silicon() if is_apple_silicon is None else bool(is_apple_silicon)
-    )
-    if (
-        apple_si
-        and mem >= HIGH_MEM_THRESHOLD_BYTES
-        and configured >= DEFAULT_IDLE_UNLOAD_SECS
-    ):
-        return 0
-    return configured
 
 
 def _normalize_language(raw: str) -> str | None:
@@ -699,7 +666,6 @@ class AsrRuntime:
         sherpa_module: Any = None,
         max_tracked_sessions: int = MAX_TRACKED_SESSIONS,
         total_mem_bytes: int | None = None,
-        is_apple_silicon: bool | None = None,
     ) -> None:
         self.model_path = model_path
         self._total_mem_bytes = (
@@ -707,17 +673,8 @@ class AsrRuntime:
             if total_mem_bytes is None
             else max(0, int(total_mem_bytes))
         )
-        self._is_apple_silicon = (
-            _is_apple_silicon()
-            if is_apple_silicon is None
-            else bool(is_apple_silicon)
-        )
-        self.configured_idle_unload_secs = max(0, int(idle_unload_secs))
-        self.idle_unload_secs = resolve_effective_idle_unload_secs(
-            self.configured_idle_unload_secs,
-            total_mem_bytes=self._total_mem_bytes,
-            is_apple_silicon=self._is_apple_silicon,
-        )
+        # Honor `--idle-unload-secs` directly from the Rust control plane (single source of truth).
+        self.idle_unload_secs = max(0, int(idle_unload_secs))
         self.requested_streaming_backend = _normalize_streaming_backend_choice(
             streaming_backend
         )

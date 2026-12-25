@@ -51,7 +51,6 @@ except ImportError:  # pragma: no cover
 
 STREAM_SAMPLE_RATE = 24000
 STREAM_WAV_UNKNOWN_SIZE = 0xFFFFFFFF
-DEFAULT_IDLE_UNLOAD_SECS = 600
 HIGH_MEM_THRESHOLD_BYTES = 64 * 1024 * 1024 * 1024  # 64 GiB
 DEFAULT_STREAMING_INTERVAL_SECS = 0.24  # 3 codec frames @ 12.5 Hz = 240ms chunks
 DEFAULT_MOSS_FIRST_CHUNK_FRAMES = 3
@@ -79,38 +78,6 @@ def _detect_total_memory_bytes() -> int:
         except Exception:
             pass
     return 0
-
-
-def _is_apple_silicon() -> bool:
-    return platform.system() == "Darwin" and platform.machine().lower() in (
-        "arm64",
-        "aarch64",
-    )
-
-
-def resolve_effective_idle_unload_secs(
-    idle_unload_secs: int,
-    *,
-    total_mem_bytes: int | None = None,
-    is_apple_silicon: bool | None = None,
-) -> int:
-    """Keep warm voice residency on >=64 GiB Apple Silicon unless a shorter non-default TTL was set."""
-    configured = max(0, int(idle_unload_secs))
-    mem = (
-        _detect_total_memory_bytes()
-        if total_mem_bytes is None
-        else max(0, int(total_mem_bytes))
-    )
-    apple_si = (
-        _is_apple_silicon() if is_apple_silicon is None else bool(is_apple_silicon)
-    )
-    if (
-        apple_si
-        and mem >= HIGH_MEM_THRESHOLD_BYTES
-        and configured >= DEFAULT_IDLE_UNLOAD_SECS
-    ):
-        return 0
-    return configured
 
 
 def build_streaming_wav_header(
@@ -342,7 +309,6 @@ class TtsRuntime:
         moss_default_ref_audio: str = "",
         idle_check_interval: float | None = None,
         total_mem_bytes: int | None = None,
-        is_apple_silicon: bool | None = None,
         max_loaded_models: int | None = None,
     ) -> None:
         self.clone_model_dir = clone_model_dir
@@ -354,17 +320,8 @@ class TtsRuntime:
             if total_mem_bytes is None
             else max(0, int(total_mem_bytes))
         )
-        self._is_apple_silicon = (
-            _is_apple_silicon()
-            if is_apple_silicon is None
-            else bool(is_apple_silicon)
-        )
-        self.configured_idle_unload_secs = max(0, int(idle_unload_secs))
-        self.idle_unload_secs = resolve_effective_idle_unload_secs(
-            self.configured_idle_unload_secs,
-            total_mem_bytes=self._total_mem_bytes,
-            is_apple_silicon=self._is_apple_silicon,
-        )
+        # Honor `--idle-unload-secs` directly from the Rust control plane (single source of truth).
+        self.idle_unload_secs = max(0, int(idle_unload_secs))
         self.max_loaded_models = (
             max(1, int(max_loaded_models))
             if max_loaded_models is not None

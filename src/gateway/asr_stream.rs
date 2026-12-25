@@ -283,15 +283,8 @@ impl StablePrefixTracker {
             return tail_text.to_string();
         }
 
-        let tail_head_end = tail_text
-            .char_indices()
-            .nth(36)
-            .map(|(idx, _)| idx)
-            .unwrap_or(tail_text.len());
-        let tail_head = &tail_text[..tail_head_end];
-
         let committed_chars: Vec<(usize, char)> = self.committed.char_indices().collect();
-        let search_start = committed_chars.len().saturating_sub(48);
+        let search_start = committed_chars.len().saturating_sub(160);
         for &(c_off, _) in &committed_chars[search_start..] {
             let anchor = &self.committed[c_off..];
             let anchor_chars = anchor.chars().count();
@@ -300,7 +293,7 @@ impl StablePrefixTracker {
             if anchor_chars < min_len {
                 break;
             }
-            if let Some(t_off) = tail_head.find(anchor) {
+            if let Some(t_off) = tail_text.find(anchor) {
                 let mut stitched =
                     String::with_capacity(c_off + tail_text.len().saturating_sub(t_off));
                 stitched.push_str(&self.committed[..c_off]);
@@ -988,17 +981,20 @@ async fn process_inbound_message(
         Message::Binary(data) => {
             let subframes_pcm = rt.vad.peek_complete_subframes_pcm(&data);
             let silero_decisions = if !subframes_pcm.is_empty() {
-                let reset_remote = std::mem::replace(&mut rt.vad_needs_remote_reset, false);
-                state
+                let res = state
                     .voice
                     .classify_asr_vad_subframes(
                         &rt.session_id,
                         &subframes_pcm,
                         cfg.sample_rate,
                         cfg.silence_end_ms,
-                        reset_remote,
+                        rt.vad_needs_remote_reset,
                     )
-                    .await
+                    .await;
+                if res.is_some() {
+                    rt.vad_needs_remote_reset = false;
+                }
+                res
             } else {
                 None
             };
@@ -2603,6 +2599,47 @@ mod tests {
         );
         let next_prefix = tracker.update(&stitched).to_string();
         assert!(next_prefix.starts_with("今天我们深入讨论实时语音架构与双层推理"));
+
+        // Regression (P1-4): committed text ending at tail char 45 (> 36 chars into tail_text)
+        // must match cleanly across the entire tail_text without duplicating the 10s overlap!
+        let slid_prefix = "第一阶段开场白已经滑出窗口，";
+        let overlap_45 = "这是紧随其后的一段恰好四十五个汉字长度的连续口述内容用于严格验证长听写滑动窗口不会重复拼接";
+        assert_eq!(overlap_45.chars().count(), 45);
+        let new_suffix = "，并且继续追加新的句子。";
+
+        let mut long_tracker = StablePrefixTracker::new();
+        let committed_target = format!("{slid_prefix}{overlap_45}");
+        long_tracker.update(&committed_target);
+        long_tracker.update(&format!("{committed_target}，"));
+        assert_eq!(long_tracker.committed(), committed_target);
+
+        let tail_ending_at_45 = format!("{overlap_45}{new_suffix}");
+        assert_eq!(
+            long_tracker.reconcile_sliding_window_text(&tail_ending_at_45),
+            format!("{slid_prefix}{overlap_45}{new_suffix}")
+        );
+
+        // Even when the first 39 chars of tail_text were acoustically revised so only chars 39..45
+        // ("不会重复拼接", ending at tail char 45) match committed, stitching still avoids duplication.
+        let revised_39 =
+            "这是紧随其后的一段恰好45个汉字长度的连续口述内容用于严格验证长听写滑动窗口里";
+        assert_eq!(revised_39.chars().count(), 39);
+        let noisy_tail_ending_at_45 = format!("{revised_39}不会重复拼接{new_suffix}");
+        assert_eq!(
+            noisy_tail_ending_at_45
+                .chars()
+                .take(45)
+                .collect::<String>()
+                .chars()
+                .count(),
+            45
+        );
+        let expected_prefix_before_6 =
+            &committed_target[..committed_target.len() - "不会重复拼接".len()];
+        assert_eq!(
+            long_tracker.reconcile_sliding_window_text(&noisy_tail_ending_at_45),
+            format!("{expected_prefix_before_6}不会重复拼接{new_suffix}")
+        );
     }
 
     #[tokio::test]

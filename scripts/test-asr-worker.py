@@ -778,7 +778,6 @@ class AsrWorkerPhaseBAndCancelTests(unittest.TestCase):
                     streaming_model_dir=str(sv_dir),
                     sherpa_module=fake_sherpa,
                     total_mem_bytes=128 * 1024**3,
-                    is_apple_silicon=True,
                 )
                 harness = _LiveServerHarness(rt)
                 try:
@@ -964,34 +963,8 @@ class AsrWorkerPhaseBAndCancelTests(unittest.TestCase):
                 finally:
                     rt_mlx_only.shutdown()
 
-    def test_silero_vad_endpoint_and_64gib_smart_residency(self) -> None:
-        # 1. Verify 64 GiB+ Apple Silicon smart idle residency resolution
-        self.assertEqual(
-            asr_worker.resolve_effective_idle_unload_secs(
-                600, total_mem_bytes=64 * 1024**3, is_apple_silicon=True
-            ),
-            0,
-        )
-        self.assertEqual(
-            asr_worker.resolve_effective_idle_unload_secs(
-                180, total_mem_bytes=128 * 1024**3, is_apple_silicon=True
-            ),
-            180,
-        )
-        self.assertEqual(
-            asr_worker.resolve_effective_idle_unload_secs(
-                600, total_mem_bytes=32 * 1024**3, is_apple_silicon=True
-            ),
-            600,
-        )
-        self.assertEqual(
-            asr_worker.resolve_effective_idle_unload_secs(
-                600, total_mem_bytes=128 * 1024**3, is_apple_silicon=False
-            ),
-            600,
-        )
-
-        # 2. Silero VAD detection alongside SenseVoice + automatic fallback
+    def test_silero_vad_endpoint_and_rust_driven_idle_residency(self) -> None:
+        # Silero VAD detection alongside SenseVoice + honoring `--idle-unload-secs` directly from Rust
         fake_sherpa = _FakeSherpaModule()
         with tempfile.TemporaryDirectory() as tmp:
             sv_dir = self._make_sensevoice_dir(Path(tmp))
@@ -999,12 +972,11 @@ class AsrWorkerPhaseBAndCancelTests(unittest.TestCase):
             with mock.patch.object(asr_worker, "load_model", return_value=_FakeMlxModel()):
                 rt = asr_worker.AsrRuntime(
                     model_path="mock-qwen3-asr",
-                    idle_unload_secs=600,
+                    idle_unload_secs=0,
                     streaming_backend="auto",
                     streaming_model_dir=str(sv_dir),
                     sherpa_module=fake_sherpa,
                     total_mem_bytes=64 * 1024**3,
-                    is_apple_silicon=True,
                 )
                 harness = _LiveServerHarness(rt)
                 try:
@@ -1026,6 +998,18 @@ class AsrWorkerPhaseBAndCancelTests(unittest.TestCase):
                     self.assertEqual(v["frames"], [False, True, True])
                 finally:
                     harness.close()
+
+                # Explicit `--idle-unload-secs 1200` (e.g. `20m` passed from Rust) is honored verbatim
+                rt_explicit = asr_worker.AsrRuntime(
+                    model_path="mock-qwen3-asr",
+                    idle_unload_secs=1200,
+                    streaming_backend="qwen3-asr",
+                    total_mem_bytes=128 * 1024**3,
+                )
+                try:
+                    self.assertEqual(rt_explicit.idle_unload_secs, 1200)
+                finally:
+                    rt_explicit.shutdown()
 
 
 class TtsWorkerStreamingAndResidencyTests(unittest.TestCase):
@@ -1119,9 +1103,8 @@ class TtsWorkerStreamingAndResidencyTests(unittest.TestCase):
                 rt = tts_worker.TtsRuntime(
                     clone_model_dir="",
                     custom_voice_model_dir=str(custom_dir),
-                    idle_unload_secs=600,
+                    idle_unload_secs=0,
                     total_mem_bytes=64 * 1024**3,
-                    is_apple_silicon=True,
                 )
                 self.assertEqual(rt.idle_unload_secs, 0)
                 server = tts_worker.ThreadingHTTPServer(
@@ -1262,9 +1245,8 @@ class TtsWorkerStreamingAndResidencyTests(unittest.TestCase):
                     clone_model_dir=str(clone_dir),
                     custom_voice_model_dir=str(custom_dir),
                     moss_model_dir=str(moss_dir),
-                    idle_unload_secs=600,
+                    idle_unload_secs=0,
                     total_mem_bytes=64 * 1024**3,
-                    is_apple_silicon=True,
                 )
                 try:
                     self.assertEqual(rt.max_loaded_models, 2)
