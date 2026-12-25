@@ -7,6 +7,7 @@ SCRATCH_DIR="$ROOT/target/swift-macos"
 WIDGET_BUILD_DIR="$ROOT/target/xcode-widgets"
 WIDGET_PROJECT="$PKG_DIR/MiraWidgets.xcodeproj"
 WIDGET_ENTITLEMENTS="$PKG_DIR/Sources/MiraWidgets/MiraWidgets.entitlements"
+APP_ENTITLEMENTS="$PKG_DIR/MiraApp.entitlements"
 DIST_DIR="$ROOT/dist"
 APP_NAME="Mira.app"
 APP_DIR="${MIRA_BUILD_APP_DIR:-$DIST_DIR/$APP_NAME}"
@@ -235,11 +236,18 @@ PLIST
 plutil -lint "$APP_DIR/Contents/Info.plist" >/dev/null
 
 CODESIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
+APP_CODESIGN_ARGS=("${CODESIGN_ARGS[@]}")
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
   CODESIGN_ARGS+=(--options runtime --timestamp)
   if [[ -n "$SIGN_KEYCHAIN" ]]; then
     CODESIGN_ARGS+=(--keychain "$SIGN_KEYCHAIN")
   fi
+  if [[ ! -f "$APP_ENTITLEMENTS" ]]; then
+    echo "error: missing app entitlements at $APP_ENTITLEMENTS" >&2
+    exit 1
+  fi
+  plutil -lint "$APP_ENTITLEMENTS" >/dev/null
+  APP_CODESIGN_ARGS=("${CODESIGN_ARGS[@]}" --entitlements "$APP_ENTITLEMENTS")
 fi
 
 echo "==> Codesigning $APP_DIR (identity=${SIGN_IDENTITY}, inside-out)..."
@@ -247,7 +255,7 @@ if [[ -x "$APP_DIR/Contents/Helpers/mira" ]]; then
   codesign "${CODESIGN_ARGS[@]}" "$APP_DIR/Contents/Helpers/mira"
 fi
 codesign "${CODESIGN_ARGS[@]}" --entitlements "$WIDGET_ENTITLEMENTS" "$APP_DIR/Contents/PlugIns/MiraWidgets.appex"
-codesign "${CODESIGN_ARGS[@]}" "$APP_DIR"
+codesign "${APP_CODESIGN_ARGS[@]}" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
 echo "==> Built: $APP_DIR"
