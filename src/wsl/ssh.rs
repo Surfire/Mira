@@ -229,6 +229,78 @@ pub(crate) async fn stream_remote_artifacts(
     Ok(())
 }
 
+/// Build an in-memory POSIX ustar tar archive for batching multiple small workflow files
+/// (`workflow.py`, `job_payload.json`, input files) into a single SSH upload round trip.
+pub(crate) fn build_in_memory_tar(files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+    let mut archive = Vec::new();
+    for &(name, data) in files {
+        let name_bytes = name.as_bytes();
+        if name_bytes.is_empty() || name_bytes.len() > 100 {
+            return Err(anyhow!(
+                "tar entry name '{name}' exceeds 100-byte ustar limit"
+            ));
+        }
+        let mut header = [0u8; 512];
+        header[..name_bytes.len()].copy_from_slice(name_bytes);
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size_oct = format!("{:011o}\0", data.len());
+        header[124..136].copy_from_slice(size_oct.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+
+        let checksum: u32 = header.iter().map(|&b| b as u32).sum();
+        let cksum_str = format!("{checksum:06o}\0 ");
+        header[148..156].copy_from_slice(cksum_str.as_bytes());
+
+        archive.extend_from_slice(&header);
+        archive.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            archive.resize(archive.len() + (512 - rem), 0);
+        }
+    }
+    // Two 512-byte zero blocks terminate the tar stream.
+    archive.resize(archive.len() + 1024, 0);
+    Ok(archive)
+}
+
+/// Upload a batch of files into `remote_dir` (ensuring `remote_out` exists) over a single SSH command.
+pub(crate) async fn upload_files_batch(
+    host: &str,
+    remote_dir: &str,
+    remote_out: &str,
+    files: &[(&str, &[u8])],
+) -> Result<()> {
+    let tar_bytes = build_in_memory_tar(files)?;
+    let cmd = format!(
+        "mkdir -p {} && tar -C {} -xf -",
+        shell_quote(remote_out),
+        shell_quote(remote_dir)
+    );
+    let mut ssh = ssh_command(host, 8, &cmd)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to spawn ssh batch upload")?;
+    if let Some(mut stdin) = ssh.stdin.take() {
+        stdin.write_all(&tar_bytes).await?;
+        stdin.shutdown().await?;
+    }
+    let out = ssh.wait_with_output().await?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "batch upload failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_df_avail_gb(stdout: &str) -> Option<u64> {
     stdout.lines().rev().find_map(|line| {
         let digits: String = line.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -263,6 +335,17 @@ pub fn shell_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\"'\"'"))
 }
 
+const MAX_REMOTE_FILENAME_TAR_SAFE: usize = 96;
+
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
 pub(crate) fn sanitize_remote_filename(raw: &str) -> Result<String> {
     let base = PathBuf::from(raw.trim())
         .file_name()
@@ -285,7 +368,22 @@ pub(crate) fn sanitize_remote_filename(raw: &str) -> Result<String> {
             "workflow input filename '{raw}' contains forbidden characters"
         ));
     }
-    Ok(base)
+    if base.len() <= MAX_REMOTE_FILENAME_TAR_SAFE {
+        return Ok(base);
+    }
+
+    // Cap at 96 bytes (within ustar's 100-byte entry name limit) while preserving
+    // the file extension and adding a short deterministic hash to avoid collisions.
+    let hash_suffix = format!("_{:08x}", fnv1a_32(base.as_bytes()));
+    let (stem, ext_with_dot) = match base.rfind('.') {
+        Some(dot) if dot > 0 && base.len() - dot <= 16 => (&base[..dot], &base[dot..]),
+        _ => (base.as_str(), ""),
+    };
+    let max_stem = MAX_REMOTE_FILENAME_TAR_SAFE
+        .saturating_sub(hash_suffix.len())
+        .saturating_sub(ext_with_dot.len());
+    let truncated_stem = &stem[..stem.len().min(max_stem)];
+    Ok(format!("{truncated_stem}{hash_suffix}{ext_with_dot}"))
 }
 
 pub(crate) fn resolve_sandboxed_input_path(
@@ -448,5 +546,59 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_in_memory_tar_produces_extractable_ustar_archive() {
+        let root = std::env::temp_dir().join(format!("mira-tar-batch-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let script = b"print('hello world')\n";
+        let payload = b"{\"task\":\"image\",\"steps\":6}";
+        let archive =
+            build_in_memory_tar(&[("workflow.py", script), ("job_payload.json", payload)]).unwrap();
+        assert_eq!(archive.len() % 512, 0);
+        assert_eq!(&archive[257..263], b"ustar\0");
+
+        let mut child = std::process::Command::new("tar")
+            .args(["-C", &root.to_string_lossy(), "-xf", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            child.stdin.as_mut().unwrap().write_all(&archive).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "tar extract failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read(root.join("workflow.py")).unwrap(), script);
+        assert_eq!(fs::read(root.join("job_payload.json")).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_remote_filename_caps_120_byte_name_preserving_extension_for_ustar() {
+        let long_a = format!("{}.png", "a".repeat(116));
+        let long_b = format!("{}b.png", "a".repeat(115));
+        assert_eq!(long_a.len(), 120);
+        assert_eq!(long_b.len(), 120);
+
+        let safe_a = sanitize_remote_filename(&long_a).unwrap();
+        let safe_b = sanitize_remote_filename(&long_b).unwrap();
+        assert!(safe_a.len() <= MAX_REMOTE_FILENAME_TAR_SAFE);
+        assert!(safe_b.len() <= MAX_REMOTE_FILENAME_TAR_SAFE);
+        assert!(safe_a.ends_with(".png"));
+        assert!(safe_b.ends_with(".png"));
+        assert_ne!(safe_a, safe_b);
+
+        let archive = build_in_memory_tar(&[(&safe_a, b"png-bytes")]).unwrap();
+        assert_eq!(archive.len() % 512, 0);
+        assert_eq!(&archive[257..263], b"ustar\0");
     }
 }

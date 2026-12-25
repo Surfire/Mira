@@ -1,6 +1,7 @@
+use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -9,6 +10,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
@@ -22,6 +24,104 @@ pub(crate) struct ArtifactQuery {
 }
 
 const MAX_REF_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_GALLERY_CACHE_ENTRIES: usize = 4096;
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedGalleryMeta {
+    pub outputs_dir: PathBuf,
+    pub primary_file: Option<String>,
+    pub metadata: serde_json::Value,
+    pub has_ref: bool,
+}
+
+pub(crate) struct GalleryMetaCache {
+    entries: parking_lot::RwLock<HashMap<String, CachedGalleryMeta>>,
+}
+
+impl GalleryMetaCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: parking_lot::RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn get_or_resolve(
+        &self,
+        outputs_dir: &StdPath,
+        job: &crate::ledger::JobRecord,
+    ) -> CachedGalleryMeta {
+        if job.status == "succeeded"
+            && let Some(cached) = self.entries.read().get(&job.id)
+            && cached.outputs_dir == outputs_dir
+        {
+            return cached.clone();
+        }
+
+        let resolved = resolve_job_artifact_readonly(outputs_dir, job);
+        let dir = outputs_dir.join(&job.id);
+        let metadata: serde_json::Value = if resolved.primary_filename.is_some() {
+            std::fs::read_to_string(dir.join("metadata.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::Value::Null
+        };
+        let has_ref = resolved.primary_filename.is_some() && dir.join("ref.png").is_file();
+        let entry = CachedGalleryMeta {
+            outputs_dir: outputs_dir.to_path_buf(),
+            primary_file: resolved.primary_filename,
+            metadata,
+            has_ref,
+        };
+
+        if job.status == "succeeded" {
+            let mut map = self.entries.write();
+            if map.len() >= MAX_GALLERY_CACHE_ENTRIES && !map.contains_key(&job.id) {
+                map.clear();
+            }
+            map.insert(job.id.clone(), entry.clone());
+        }
+        entry
+    }
+
+    pub(crate) fn invalidate(&self, job_id: &str) {
+        self.entries.write().remove(job_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.read().len()
+    }
+}
+
+fn global_gallery_meta_cache() -> &'static GalleryMetaCache {
+    static CACHE: OnceLock<GalleryMetaCache> = OnceLock::new();
+    CACHE.get_or_init(GalleryMetaCache::new)
+}
+
+pub(crate) fn cached_gallery_meta(
+    outputs_dir: &StdPath,
+    job: &crate::ledger::JobRecord,
+) -> CachedGalleryMeta {
+    global_gallery_meta_cache().get_or_resolve(outputs_dir, job)
+}
+
+pub(crate) fn invalidate_gallery_meta_cache(job_id: &str) {
+    global_gallery_meta_cache().invalidate(job_id);
+}
+
+type ThumbFlightMap = parking_lot::Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>;
+
+fn thumb_flight_locks() -> &'static ThumbFlightMap {
+    static LOCKS: OnceLock<ThumbFlightMap> = OnceLock::new();
+    LOCKS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+fn thumb_pregen_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(2)))
+}
 
 fn is_truthy_param(raw: Option<&str>) -> bool {
     raw.map(str::trim)
@@ -150,9 +250,8 @@ async fn generate_video_thumb(canon_src: &StdPath, tmp: &StdPath) -> Result<(), 
 }
 
 /// Lazily generate and cache a dot-prefixed `.thumb-{safe_stem}.jpg` thumbnail inside `job_dir`,
-/// protected by singleflight lock in `AppState::transcode_locks`.
+/// protected by shared singleflight lock across HTTP thumbnail requests and post-job pre-generation.
 async fn ensure_artifact_thumbnail(
-    state: &AppState,
     job_id: &str,
     filename: &str,
     canon_src: &StdPath,
@@ -176,11 +275,11 @@ async fn ensure_artifact_thumbnail(
     }
 
     let lock = {
-        let mut locks = state.transcode_locks.lock();
+        let mut locks = thumb_flight_locks().lock();
         locks.retain(|_, v| Arc::strong_count(v) > 1);
         Arc::clone(
             locks
-                .entry((job_id.to_string(), filename.to_string(), "thumb"))
+                .entry((job_id.to_string(), filename.to_string()))
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
     };
@@ -209,6 +308,45 @@ async fn ensure_artifact_thumbnail(
         }
     }
     Ok(cached)
+}
+
+/// Asynchronously pre-generate `.thumb-{stem}.jpg` after a media job succeeds so subsequent
+/// `GET /api/gallery` views avoid on-demand `sips`/`ffmpeg` storms.
+pub(crate) fn spawn_pregenerate_thumbnail_from_url(
+    outputs_dir: PathBuf,
+    job_id: String,
+    primary_url: Option<&str>,
+) {
+    let Some(raw) = primary_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let filename = artifact_basename(raw).to_string();
+    if !is_safe_path_segment(&job_id)
+        || !is_safe_path_segment(&filename)
+        || !is_thumbnailable_media_filename(&filename)
+    {
+        return;
+    }
+    let sem = Arc::clone(thumb_pregen_semaphore());
+    tokio::spawn(async move {
+        let Ok(_permit) = sem.acquire_owned().await else {
+            return;
+        };
+        let job_dir = outputs_dir.join(&job_id);
+        let src_path = job_dir.join(&filename);
+        let Ok(canon_src) = tokio::fs::canonicalize(&src_path).await else {
+            return;
+        };
+        if let Err(err) = ensure_artifact_thumbnail(&job_id, &filename, &canon_src, &job_dir).await
+        {
+            tracing::debug!(
+                job_id = %job_id,
+                filename = %filename,
+                error = %err,
+                "background thumbnail pre-generation skipped"
+            );
+        }
+    });
 }
 
 enum ByteRangeParse {
@@ -499,7 +637,7 @@ pub(crate) async fn api_serve_artifact(
     }
 
     if is_truthy_param(q.thumb.as_deref()) {
-        match ensure_artifact_thumbnail(&state, &job_id, &filename, &canon_src, &job_dir).await {
+        match ensure_artifact_thumbnail(&job_id, &filename, &canon_src, &job_dir).await {
             Ok(thumb_path) => {
                 let mut resp = serve_file_streaming(
                     &thumb_path,
@@ -1265,5 +1403,81 @@ pub(crate) fn resolve_job_artifact_readonly(
         artifact_path: job.artifact_path.clone(),
         primary_filename: None,
         artifact_missing,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_job(id: &str, modality: &str, status: &str) -> crate::ledger::JobRecord {
+        crate::ledger::JobRecord {
+            id: id.to_string(),
+            modality: modality.to_string(),
+            node: "wsl_cuda".to_string(),
+            model: "Tongyi-MAI/Z-Image-Turbo".to_string(),
+            status: status.to_string(),
+            created_at: "2026-04-01T00:00:00Z".to_string(),
+            finished_at: Some("2026-04-01T00:00:05Z".to_string()),
+            duration_ms: Some(5000),
+            ttft_ms: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            tok_per_sec: None,
+            rtf: None,
+            peak_vram_mb: None,
+            avg_power_w: None,
+            gpu_seconds: None,
+            estimated_cu: None,
+            artifact_path: Some(format!("/api/artifacts/{id}/output.png")),
+            summary: None,
+            error: None,
+            delivery_state: None,
+            remote_handle: None,
+            request_mode: None,
+            queue_load_ms: None,
+            first_visible_ms: None,
+            output_chars: None,
+        }
+    }
+
+    #[test]
+    fn gallery_meta_cache_caches_resolved_fields_and_invalidates_cleanly() {
+        let root = std::env::temp_dir().join(format!("mira-gal-cache-{}", Uuid::new_v4()));
+        let job_dir = root.join("img-cache-1");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        std::fs::write(job_dir.join("output.png"), b"\x89PNG\r\n\x1a\nvalid-png").unwrap();
+        std::fs::write(job_dir.join("ref.png"), b"\x89PNG\r\n\x1a\nref-png").unwrap();
+        std::fs::write(
+            job_dir.join("metadata.json"),
+            r#"{"prompt":"sunset lighthouse","width":1024,"height":1024}"#,
+        )
+        .unwrap();
+
+        let cache = GalleryMetaCache::new();
+        let job = sample_job("img-cache-1", "image", "succeeded");
+
+        let first = cache.get_or_resolve(&root, &job);
+        assert_eq!(first.primary_file.as_deref(), Some("output.png"));
+        assert!(first.has_ref);
+        assert_eq!(first.metadata["prompt"], "sunset lighthouse");
+        assert_eq!(cache.len(), 1);
+
+        // Mutate metadata.json on disk without invalidating: cache hit must serve cached value.
+        std::fs::write(
+            job_dir.join("metadata.json"),
+            r#"{"prompt":"updated prompt","width":1024,"height":1024}"#,
+        )
+        .unwrap();
+        let hit = cache.get_or_resolve(&root, &job);
+        assert_eq!(hit.metadata["prompt"], "sunset lighthouse");
+
+        // After invalidation, cache refreshes from disk.
+        cache.invalidate("img-cache-1");
+        assert_eq!(cache.len(), 0);
+        let refreshed = cache.get_or_resolve(&root, &job);
+        assert_eq!(refreshed.metadata["prompt"], "updated prompt");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

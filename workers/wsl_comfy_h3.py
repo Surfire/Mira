@@ -154,7 +154,30 @@ def has_sage_attention() -> bool:
     return has_sage
 
 
-def stop_diffusers_warm_worker() -> None:
+def release_diffusers_vram() -> bool:
+    """Soft-release VRAM held by warm diffusers worker (:18091) via POST /unload.
+    Keeps the Python/CUDA runtime warm at ~0 VRAM until idle_ttl self-exit,
+    only falling back to process shutdown/kill if soft release fails or times out."""
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{WARM_DIFFUSERS_PORT}/unload",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            if 200 <= resp.status < 300:
+                resp.read()
+                print("[mira-wsl-h3] soft-unloaded diffusers VRAM on :18091 (kept warm)", flush=True)
+                return True
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, ConnectionRefusedError):
+            return True
+    except Exception:
+        pass
+
+    # Fallback: hard shutdown / SIGTERM only when soft /unload failed or timed out
     try:
         req = urllib.request.Request(
             f"http://127.0.0.1:{WARM_DIFFUSERS_PORT}/shutdown",
@@ -175,10 +198,15 @@ def stop_diffusers_warm_worker() -> None:
         except Exception:
             pass
         pgid_file.unlink(missing_ok=True)
+    return False
+
+
+stop_diffusers_warm_worker = release_diffusers_vram
 
 
 def ensure_comfy_server(idle_ttl_secs: int) -> None:
     if comfy_alive():
+        release_diffusers_vram()
         touch_last_used()
         print("[mira-wsl-h3] ComfyUI-GGUF server already warm on :18189", flush=True)
         return
@@ -190,7 +218,7 @@ def ensure_comfy_server(idle_ttl_secs: int) -> None:
         )
 
     emit_progress(2, 100, 2.0, "freeing existing WSL VRAM")
-    stop_diffusers_warm_worker()
+    release_diffusers_vram()
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     touch_last_used()
@@ -213,6 +241,8 @@ def ensure_comfy_server(idle_ttl_secs: int) -> None:
         "--lowvram",
         "--reserve-vram",
         "1.2",
+        "--preview-method",
+        "auto",
         "--disable-auto-launch",
         "--dont-print-server",
     ]
@@ -313,13 +343,25 @@ def decode_b64_payload(raw: str) -> bytes:
     return base64.b64decode(s)
 
 
-def upload_reference_image(image_bytes: bytes, filename: str = "mira_ref.png") -> str:
+def dedup_ref_filename(image_bytes: bytes) -> str:
+    return f"{hashlib.sha256(image_bytes).hexdigest()}.png"
+
+
+def upload_reference_image(image_bytes: bytes, filename: str | None = None) -> str:
+    target_name = filename or dedup_ref_filename(image_bytes)
+    cached_input = COMFY_DIR / "input" / target_name
+    try:
+        if cached_input.is_file() and len(image_bytes) > 0 and cached_input.stat().st_size == len(image_bytes):
+            return target_name
+    except OSError:
+        pass
+
     boundary = f"----MiraRef{uuid.uuid4().hex}"
-    mime = mimetypes.guess_type(filename)[0] or "image/png"
+    mime = mimetypes.guess_type(target_name)[0] or "image/png"
     body = bytearray()
     body.extend(f"--{boundary}\r\n".encode())
     body.extend(
-        f'Content-Disposition: form-data; name="image"; filename="{filename}"\r\n'
+        f'Content-Disposition: form-data; name="image"; filename="{target_name}"\r\n'
         f"Content-Type: {mime}\r\n\r\n".encode()
     )
     body.extend(image_bytes)
@@ -973,16 +1015,66 @@ def build_video_graph(
     return graph, "92", meta, node_labels
 
 
+def _sniff_preview_mime(img_bytes: bytes, fmt_hint: int | None = None) -> str | None:
+    if len(img_bytes) >= 3 and img_bytes[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if len(img_bytes) >= 8 and img_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if len(img_bytes) >= 12 and img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    if fmt_hint == 1:
+        return "image/jpeg"
+    if fmt_hint == 2:
+        return "image/png"
+    return None
+
+
+def extract_comfy_binary_preview(data: bytes, max_bytes: int = 262_144) -> str | None:
+    """Decode ComfyUI binary WebSocket preview frame into a data URL.
+
+    ComfyUI binary protocol:
+    - event_type == 1 (PREVIEW_IMAGE): [type:u32be, format:u32be, img_bytes...]
+      where format 1 = JPEG, 2 = PNG.
+    - event_type == 4 (PREVIEW_IMAGE_WITH_METADATA): [type:u32be, meta_len:u32be, meta_json, img_bytes...].
+    """
+    if not data or len(data) <= 8:
+        return None
+    try:
+        event_type, second = struct.unpack(">II", data[:8])
+        if event_type == 1:
+            img_bytes = data[8:]
+            fmt_hint = second
+        elif event_type == 4:
+            meta_len = second
+            offset = 8 + meta_len
+            if offset >= len(data):
+                return None
+            img_bytes = data[offset:]
+            fmt_hint = None
+        else:
+            return None
+        if not img_bytes or len(img_bytes) > max_bytes:
+            return None
+        mime = _sniff_preview_mime(img_bytes, fmt_hint)
+        if not mime:
+            return None
+        return f"data:{mime};base64,{base64.b64encode(img_bytes).decode('ascii')}"
+    except Exception:
+        return None
+
+
 class ComfyWsProgressWatcher:
-    """Zero-dependency stdlib RFC 6455 WebSocket listener for live ComfyUI stage & step updates."""
+    """Zero-dependency stdlib RFC 6455 WebSocket listener for live ComfyUI stage, step, and preview updates."""
 
     def __init__(self, client_id: str, node_labels: dict[str, str]):
         self.client_id = client_id
         self.node_labels = node_labels
         self.prompt_id: str | None = None
         self.stop_event = threading.Event()
+        self.done_event = threading.Event()
         self.has_live_event = False
         self.last_phase = ""
+        self.last_preview_ts = 0.0
         self.sock: socket.socket | None = None
         self.thread: threading.Thread | None = None
         self._rx_buf = bytearray()
@@ -1031,6 +1123,19 @@ class ComfyWsProgressWatcher:
             payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
         return fin, opcode, payload
 
+    def _handle_binary(self, payload: bytes) -> None:
+        try:
+            now = time.monotonic()
+            if (now - self.last_preview_ts) < 0.4:
+                return
+            data_url = extract_comfy_binary_preview(payload)
+            if data_url:
+                self.last_preview_ts = now
+                self.has_live_event = True
+                print(f"MIRA_PREVIEW {data_url}", flush=True)
+        except Exception:
+            pass
+
     def _run(self) -> None:
         try:
             sock = socket.create_connection(("127.0.0.1", COMFY_PORT), timeout=5.0)
@@ -1059,6 +1164,7 @@ class ComfyWsProgressWatcher:
                 self._rx_buf.extend(leftover)
             sock.settimeout(2.0)
 
+            frag_opcode: int | None = None
             frag_buf: bytearray | None = None
             while not self.stop_event.is_set():
                 try:
@@ -1081,23 +1187,33 @@ class ComfyWsProgressWatcher:
                     continue
                 if opcode == 0xA:  # pong (control frame; keep frag_buf intact)
                     continue
-                if opcode == 0x1:  # text frame (single or start of fragmented text message)
+                if opcode in (0x1, 0x2):  # text or binary frame
                     if fin:
+                        frag_opcode = None
                         frag_buf = None
+                        msg_opcode = opcode
                         msg_bytes = data
                     else:
+                        frag_opcode = opcode
                         frag_buf = bytearray(data)
                         continue
                 elif opcode == 0x0:  # continuation frame
-                    if frag_buf is None:
+                    if frag_buf is None or frag_opcode is None:
                         continue
                     frag_buf.extend(data)
                     if not fin:
                         continue
+                    msg_opcode = frag_opcode
                     msg_bytes = bytes(frag_buf)
+                    frag_opcode = None
                     frag_buf = None
-                else:  # binary or unknown data frame
+                else:  # unknown opcode
+                    frag_opcode = None
                     frag_buf = None
+                    continue
+
+                if msg_opcode == 0x2:
+                    self._handle_binary(msg_bytes)
                     continue
                 try:
                     msg = json.loads(msg_bytes.decode("utf-8", errors="replace"))
@@ -1116,6 +1232,7 @@ class ComfyWsProgressWatcher:
         if mtype == "executing":
             node = d.get("node")
             if node is None:
+                self.done_event.set()
                 return
             label = self.node_labels.get(str(node))
             if label and label != self.last_phase:
@@ -1127,6 +1244,8 @@ class ComfyWsProgressWatcher:
                     else (90.0 if "decoding" in label or "muxing" in label else (96.0 if "saving" in label else 30.0))
                 )
                 emit_progress(int(pct), 100, pct, label)
+        elif mtype in ("execution_success", "execution_error", "execution_interrupted"):
+            self.done_event.set()
         elif mtype == "progress":
             val = int(d.get("value") or 0)
             mx = max(1, int(d.get("max") or 1))
@@ -1218,12 +1337,10 @@ def main() -> int:
     ref_dims: list[tuple[int, int] | None] = []
     if raw_refs:
         emit_progress(12, 100, 12.0, f"uploading {len(raw_refs)} reference image(s)")
-        for idx, b64_img in enumerate(raw_refs[:9], start=1):
+        for b64_img in raw_refs[:9]:
             img_bytes = decode_b64_payload(b64_img)
             ref_dims.append(inspect_image_dimensions(img_bytes))
-            remote_refs.append(
-                upload_reference_image(img_bytes, f"mira_ref_{idx}_{uuid.uuid4().hex[:8]}.png")
-            )
+            remote_refs.append(upload_reference_image(img_bytes))
 
     remote_ref_audio: str | None = None
     b64_audio = str(payload.get("input_audio_base64") or "").strip()
@@ -1296,7 +1413,10 @@ def main() -> int:
                 elapsed = time.time() - started
                 est_pct = min(90.0, 22.0 + (elapsed / (120.0 if task == "video" else 25.0)) * 65.0)
                 emit_progress(int(est_pct), 100, est_pct, f"running ({int(elapsed)}s)")
-            time.sleep(1.0)
+            if ws_watcher.done_event.is_set():
+                time.sleep(0.05)
+            else:
+                ws_watcher.done_event.wait(timeout=1.0)
     finally:
         ws_watcher.stop()
 

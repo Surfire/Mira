@@ -55,10 +55,102 @@ pub struct DownloadProgressUpdate {
 pub struct JobEvent {
     pub job_id: String,
     pub ts: String,
-    pub kind: String, // status | log | telemetry | artifact | done | error
+    pub kind: String, // status | log | telemetry | preview | artifact | done | error
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
+}
+
+const MAX_PREVIEW_DATA_URL_BYTES: usize = 512 * 1024;
+
+impl JobEvent {
+    /// Construct an ephemeral live latent preview event (`kind = "preview"`).
+    /// Never stored in job logs or persisted to SQLite `mira.db`.
+    pub fn preview(
+        job_id: impl Into<String>,
+        data_url: String,
+        step: Option<u32>,
+        total: Option<u32>,
+    ) -> Self {
+        let message = match (step, total) {
+            (Some(s), Some(t)) if t > 0 => format!("step {s}/{t}"),
+            (Some(s), _) => format!("step {s}"),
+            _ => "preview".to_string(),
+        };
+        let mut data = serde_json::json!({ "data_url": data_url });
+        if let Some(s) = step {
+            data["step"] = serde_json::json!(s);
+        }
+        if let Some(t) = total {
+            data["total"] = serde_json::json!(t);
+        }
+        Self {
+            job_id: job_id.into(),
+            ts: Utc::now().to_rfc3339(),
+            kind: "preview".to_string(),
+            message,
+            data: Some(data),
+        }
+    }
+}
+
+fn is_valid_preview_data_url(url: &str) -> bool {
+    if url.len() > MAX_PREVIEW_DATA_URL_BYTES {
+        return false;
+    }
+    let payload = url
+        .strip_prefix("data:image/jpeg;base64,")
+        .or_else(|| url.strip_prefix("data:image/png;base64,"))
+        .or_else(|| url.strip_prefix("data:image/webp;base64,"));
+    let Some(b64) = payload else {
+        return false;
+    };
+    if b64.is_empty() {
+        return false;
+    }
+    let trimmed_pad = b64.trim_end_matches('=');
+    let pad_len = b64.len() - trimmed_pad.len();
+    if pad_len > 2 || trimmed_pad.is_empty() {
+        return false;
+    }
+    trimmed_pad
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+}
+
+/// Parse a worker stdout `MIRA_PREVIEW ...` line into `(data_url, step, total)`.
+/// Accepts both `MIRA_PREVIEW data:image/(jpeg|png|webp);base64,...` and JSON
+/// `MIRA_PREVIEW {"data_url":"data:image/jpeg;base64,...","step":2,"total":8}`.
+pub fn parse_mira_preview_line(
+    line: &str,
+    fallback_step: Option<u32>,
+    fallback_total: Option<u32>,
+) -> Option<(String, Option<u32>, Option<u32>)> {
+    let rest = line.strip_prefix("MIRA_PREVIEW ")?.trim();
+    if rest.is_empty() || rest.len() > MAX_PREVIEW_DATA_URL_BYTES {
+        return None;
+    }
+    if is_valid_preview_data_url(rest) {
+        return Some((rest.to_string(), fallback_step, fallback_total));
+    }
+    if rest.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(rest)
+        && let Some(url) = val.get("data_url").and_then(|v| v.as_str()).map(str::trim)
+        && is_valid_preview_data_url(url)
+    {
+        let step = val
+            .get("step")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .or(fallback_step);
+        let total = val
+            .get("total")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u32)
+            .or(fallback_total);
+        return Some((url.to_string(), step, total));
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -494,6 +586,28 @@ impl JobRegistry {
         }
     }
 
+    /// Emit an ephemeral live latent preview event to active SSE subscribers.
+    /// Never stored in the log ring buffer or persisted to SQLite.
+    pub fn emit_preview(
+        &self,
+        job_id: &str,
+        data_url: String,
+        step: Option<u32>,
+        total: Option<u32>,
+    ) -> bool {
+        let map = self.jobs.read();
+        if let Some(entry) = map.get(job_id)
+            && !is_terminal_status(&entry.info.status)
+            && entry.tx.receiver_count() > 0
+        {
+            let _ = entry
+                .tx
+                .send(JobEvent::preview(job_id, data_url, step, total));
+            return true;
+        }
+        false
+    }
+
     pub fn finish_job(
         &self,
         job_id: &str,
@@ -639,6 +753,7 @@ impl JobRegistry {
             entry.info.artifacts = effective_artifacts;
             entry.info.error = effective_error;
         }
+        crate::gateway::artifacts::invalidate_gallery_meta_cache(job_id);
         true
     }
 
@@ -696,6 +811,7 @@ impl JobRegistry {
             entry.info.artifacts = artifacts;
             entry.info.error = error;
         }
+        crate::gateway::artifacts::invalidate_gallery_meta_cache(job_id);
         true
     }
 
@@ -793,6 +909,7 @@ impl JobRegistry {
     }
 
     pub fn remove(&self, job_id: &str) -> bool {
+        crate::gateway::artifacts::invalidate_gallery_meta_cache(job_id);
         self.jobs.write().remove(job_id).is_some()
     }
 
@@ -1370,5 +1487,91 @@ mod tests {
         assert!(*cancel_rx.borrow());
         assert!(!reg.get("dl-001").unwrap().paused);
         assert_eq!(reg.get("dl-001").unwrap().status, "cancelling");
+    }
+
+    #[tokio::test]
+    async fn mira_preview_parsing_and_ephemeral_sse_event_never_touches_logs() {
+        let sample = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+        let parsed =
+            parse_mira_preview_line(&format!("MIRA_PREVIEW {sample}"), Some(2), Some(8)).unwrap();
+        assert_eq!(parsed.0, sample);
+        assert_eq!(parsed.1, Some(2));
+        assert_eq!(parsed.2, Some(8));
+
+        let parsed_json = parse_mira_preview_line(
+            &format!(
+                "MIRA_PREVIEW {}",
+                serde_json::json!({ "data_url": sample, "step": 4, "total": 8 })
+            ),
+            Some(1),
+            Some(8),
+        )
+        .unwrap();
+        assert_eq!(parsed_json.0, sample);
+        assert_eq!(parsed_json.1, Some(4));
+        assert_eq!(parsed_json.2, Some(8));
+
+        assert!(
+            parse_mira_preview_line("MIRA_PREVIEW https://evil.test/x.jpg", None, None).is_none()
+        );
+        assert!(
+            parse_mira_preview_line(
+                "MIRA_PREVIEW data:image/svg+xml;base64,PHN2Zz48c2NyaXB0Lz48L3N2Zz4=",
+                None,
+                None
+            )
+            .is_none(),
+            "SVG data URLs must be rejected"
+        );
+        assert!(
+            parse_mira_preview_line(
+                "MIRA_PREVIEW data:image/jpeg;base64,not valid<script>",
+                None,
+                None
+            )
+            .is_none(),
+            "invalid base64 characters must be rejected"
+        );
+        assert!(
+            parse_mira_preview_line("MIRA_PREVIEW data:image/png;base64,", None, None).is_none()
+        );
+        assert!(
+            parse_mira_preview_line(
+                "MIRA_PREVIEW data:image/png;base64,iVBORw0KGgo=",
+                None,
+                None
+            )
+            .is_some()
+        );
+        assert!(
+            parse_mira_preview_line("MIRA_PREVIEW data:image/webp;base64,UklGRg==", None, None)
+                .is_some()
+        );
+        assert!(parse_mira_preview_line("MIRA_PROGRESS {}", None, None).is_none());
+
+        let reg = JobRegistry::new();
+        let _cancel_rx = reg.create_job(
+            "img-prev".into(),
+            "image".into(),
+            "wsl_cuda".into(),
+            "z-image".into(),
+        );
+        let mut ev_rx = reg.subscribe("img-prev").unwrap();
+        assert!(reg.emit_preview("img-prev", sample.to_string(), Some(2), Some(8)));
+
+        let ev = ev_rx.recv().await.unwrap();
+        assert_eq!(ev.kind, "preview");
+        assert_eq!(ev.job_id, "img-prev");
+        let data = ev.data.unwrap();
+        assert_eq!(data["data_url"], sample);
+        assert_eq!(data["step"], 2);
+        assert_eq!(data["total"], 8);
+
+        // Preview must remain strictly ephemeral (never appended to job logs).
+        assert!(reg.get("img-prev").unwrap().logs.is_empty());
+
+        // After terminal status, emit_preview is a no-op.
+        reg.finish_job("img-prev", "succeeded", vec![], None);
+        assert!(!reg.emit_preview("img-prev", sample.to_string(), Some(8), Some(8)));
     }
 }

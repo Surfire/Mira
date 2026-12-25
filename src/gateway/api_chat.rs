@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::body::Bytes;
+use axum::extract::{FromRequest, Multipart, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::doc_extract::{ExtractError, MAX_UPLOAD_BYTES, decode_base64_bounded, extract_document};
 use crate::ledger::{ChatSessionMetaPatch, ChatSessionRecord, validate_safe_job_id};
 
 use super::auth::{json_error, json_with_cors};
@@ -75,6 +77,161 @@ pub(crate) struct ChatSessionPatchRequest {
 pub(crate) struct ChatDeleteQuery {
     #[serde(default)]
     expected_updated_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ChatExtractJsonRequest {
+    pub filename: String,
+    pub content_base64: String,
+}
+
+fn doc_extract_error_response(headers: &HeaderMap, err: ExtractError) -> Response {
+    let (status, code) = match &err {
+        ExtractError::PayloadTooLarge { .. } => {
+            (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
+        }
+        ExtractError::ZipBomb(_) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "decompression_limit_exceeded",
+        ),
+        ExtractError::PdfNoTextLayer { .. } => {
+            (StatusCode::UNPROCESSABLE_ENTITY, "pdf_no_text_layer")
+        }
+        ExtractError::UnsupportedFormat(_) | ExtractError::BinaryFileRejected(_) => (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_document_format",
+        ),
+        ExtractError::InvalidBase64
+        | ExtractError::CorruptArchive(_)
+        | ExtractError::CorruptPdf(_) => (StatusCode::BAD_REQUEST, "invalid_document"),
+    };
+    MiraError::from_status(status, err.to_string())
+        .with_code(code)
+        .into_response_with_cors(headers)
+}
+
+pub(crate) async fn api_extract_chat_document(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> Response {
+    let headers = req.headers().clone();
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let (filename, raw_bytes) = if content_type.starts_with("multipart/form-data") {
+        let Ok(mut multipart) = Multipart::from_request(req, &state).await else {
+            return json_error(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "invalid multipart upload",
+            );
+        };
+        let mut uploaded_bytes: Option<Vec<u8>> = None;
+        let mut filename = "document.txt".to_string();
+        let mut override_name: Option<String> = None;
+
+        loop {
+            let field = match multipart.next_field().await {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(err) => return json_error(&headers, err.status(), err.body_text()),
+            };
+            match field.name().unwrap_or("") {
+                "file" => {
+                    if let Some(fname) = field.file_name()
+                        && !fname.trim().is_empty()
+                    {
+                        filename = fname.to_string();
+                    }
+                    let mut buf = Vec::new();
+                    let mut f = field;
+                    loop {
+                        match f.chunk().await {
+                            Ok(Some(chunk)) => {
+                                if buf.len().saturating_add(chunk.len()) > MAX_UPLOAD_BYTES {
+                                    return doc_extract_error_response(
+                                        &headers,
+                                        ExtractError::PayloadTooLarge {
+                                            max_bytes: MAX_UPLOAD_BYTES,
+                                        },
+                                    );
+                                }
+                                buf.extend_from_slice(&chunk);
+                            }
+                            Ok(None) => break,
+                            Err(err) => return json_error(&headers, err.status(), err.body_text()),
+                        }
+                    }
+                    uploaded_bytes = Some(buf);
+                }
+                "filename" => {
+                    if let Ok(txt) = field.text().await
+                        && !txt.trim().is_empty()
+                    {
+                        override_name = Some(txt.trim().to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(ov) = override_name {
+            filename = ov;
+        }
+        let Some(bytes) = uploaded_bytes else {
+            return json_error(
+                &headers,
+                StatusCode::BAD_REQUEST,
+                "missing multipart field 'file'",
+            );
+        };
+        (filename, bytes)
+    } else {
+        let Ok(body_bytes) = Bytes::from_request(req, &state).await else {
+            return doc_extract_error_response(
+                &headers,
+                ExtractError::PayloadTooLarge {
+                    max_bytes: MAX_UPLOAD_BYTES,
+                },
+            );
+        };
+        let parsed: ChatExtractJsonRequest = match serde_json::from_slice(&body_bytes) {
+            Ok(p) => p,
+            Err(_) => {
+                return json_error(
+                    &headers,
+                    StatusCode::BAD_REQUEST,
+                    "expected multipart 'file' or JSON {filename, content_base64}",
+                );
+            }
+        };
+        let decoded = match decode_base64_bounded(&parsed.content_base64, MAX_UPLOAD_BYTES) {
+            Ok(b) => b,
+            Err(err) => return doc_extract_error_response(&headers, err),
+        };
+        (parsed.filename, decoded)
+    };
+
+    let extracted =
+        tokio::task::spawn_blocking(move || extract_document(&filename, &raw_bytes)).await;
+    match extracted {
+        Ok(Ok(doc)) => match serde_json::to_value(doc) {
+            Ok(val) => session_json(&headers, val),
+            Err(_) => json_error(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to serialize extracted document",
+            ),
+        },
+        Ok(Err(err)) => doc_extract_error_response(&headers, err),
+        Err(_) => json_error(
+            &headers,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "document extraction task panicked",
+        ),
+    }
 }
 
 fn truncate_chars(raw: &str, max_chars: usize) -> String {
@@ -500,6 +657,63 @@ mod tests {
             client.get(&url).bearer_auth(key).send().await?.status(),
             StatusCode::NOT_FOUND
         );
+
+        // Verify POST /api/chat/extract (auth guard + JSON base64 + full-text ?q= search)
+        let extract_url = base.replace("/api/chat/sessions", "/api/chat/extract");
+        assert_eq!(
+            client
+                .post(&extract_url)
+                .json(&json!({"filename":"hello.md","content_base64":"SGVsbG8gTWlyYSAjMzk="}))
+                .send()
+                .await?
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let extracted: Value = client
+            .post(&extract_url)
+            .bearer_auth(key)
+            .json(&json!({"filename":"hello.md","content_base64":"SGVsbG8gTWlyYSAjMzk="}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(extracted["filename"], "hello.md");
+        assert_eq!(extracted["format"], "markdown");
+        assert_eq!(extracted["text"], "Hello Mira #39");
+        assert_eq!(extracted["truncated"], false);
+        assert_eq!(extracted["char_count"], 14);
+
+        // Full-text session search via GET /api/chat/sessions?q=
+        client
+            .put(&url)
+            .bearer_auth(key)
+            .json(&json!({
+                "title": "Design Review",
+                "turns": [
+                    {"role": "user", "text": "Audit sandboxed srcdoc iframe isolation"},
+                    {"role": "assistant", "text": "Verified opaque origin."}
+                ]
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+        let search_res: Value = client
+            .get(format!("{base}?q=srcdoc"))
+            .bearer_auth(key)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(search_res["sessions"].as_array().unwrap().len(), 1);
+        assert!(
+            search_res["sessions"][0]["preview"]
+                .as_str()
+                .unwrap_or("")
+                .contains("srcdoc")
+        );
+
         srv.abort();
         std::fs::remove_dir_all(&dir)?;
         Ok(())

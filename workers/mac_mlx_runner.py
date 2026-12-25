@@ -449,6 +449,196 @@ for raw in sys.stdin:
         print("MIRA_SUB_ERR " + str(exc).replace("\n", " "), flush=True)
 """
 
+_H3_IMAGE_WARM_SUBWORKER = r"""
+import gc, inspect, json, os, subprocess, sys, time
+from pathlib import Path
+try:
+    import mlx.core as mx
+except Exception:
+    mx = None
+
+def _clear():
+    gc.collect()
+    if mx is None:
+        return
+    if hasattr(mx, "clear_cache"):
+        mx.clear_cache()
+    elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
+        mx.metal.clear_cache()
+
+def _load_h3_image_pipe(model_name: str):
+    PipelineCls = None
+    resolve_fn = None
+    for mod_path in (
+        "minimax_h3_mlx.pipeline",
+        "minimax_h3_mlx",
+        "minimax_h3_image_mlx.pipeline",
+        "minimax_h3_image_mlx",
+    ):
+        try:
+            m = __import__(mod_path, fromlist=["Pipeline", "MiniMaxH3Pipeline", "MiniMaxH3ImagePipeline"])
+            for attr in ("Pipeline", "MiniMaxH3Pipeline", "MiniMaxH3ImagePipeline"):
+                if hasattr(m, attr):
+                    PipelineCls = getattr(m, attr)
+                    break
+            if PipelineCls is not None:
+                break
+        except Exception:
+            continue
+    for mod_path in (
+        "minimax_h3_mlx.weights",
+        "minimax_h3_mlx",
+        "minimax_h3_image_mlx.weights",
+        "minimax_h3_image_mlx",
+    ):
+        try:
+            m = __import__(mod_path, fromlist=["resolve", "resolve_weights"])
+            for attr in ("resolve", "resolve_weights"):
+                if hasattr(m, attr) and callable(getattr(m, attr)):
+                    resolve_fn = getattr(m, attr)
+                    break
+            if resolve_fn is not None:
+                break
+        except Exception:
+            continue
+    if PipelineCls is None:
+        raise NotImplementedError("minimax-h3-image-mlx Pipeline API unavailable")
+    weights = resolve_fn(model_name) if resolve_fn is not None else model_name
+    if hasattr(PipelineCls, "from_pretrained"):
+        return PipelineCls.from_pretrained(weights)
+    sig = inspect.signature(PipelineCls.__init__)
+    params = list(sig.parameters.keys())
+    kw = {}
+    if "stream" in sig.parameters:
+        kw["stream"] = False
+    if len(params) >= 2:
+        return PipelineCls(weights, **kw)
+    return PipelineCls(**kw)
+
+def _invoke_h3_pipe(pipe, prompt: str, width: int, height: int, steps: int, eff_seed: int):
+    fn = getattr(pipe, "generate", None) or getattr(pipe, "generate_image", None) or pipe
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    kw = {}
+    if "width" in params:
+        kw["width"] = width
+    if "height" in params:
+        kw["height"] = height
+    if "size" in params and "width" not in params:
+        kw["size"] = (width, height)
+    if "seed" in params:
+        kw["seed"] = eff_seed
+    if "steps" in params:
+        kw["steps"] = steps
+    elif "num_inference_steps" in params:
+        kw["num_inference_steps"] = steps
+    if "prompt" in params:
+        return fn(prompt=prompt, **kw)
+    return fn(prompt, **kw)
+
+cached_key = None
+cached_pipe = None
+
+print("MIRA_SUB_READY", flush=True)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+        cmd = req.get("cmd", "run")
+        if cmd == "unload":
+            cached_pipe = None
+            cached_key = None
+            _clear()
+            print("MIRA_SUB_DONE {}", flush=True)
+            continue
+
+        model_name = str(req["model"])
+        raw_model = str(req.get("raw_model") or model_name)
+        prompt = str(req["prompt"])
+        width = int(req.get("width", 1024))
+        height = int(req.get("height", 1024))
+        steps = int(req.get("steps", 6))
+        seed = int(req.get("seed", -1))
+        eff_seed = seed if seed >= 0 else int(time.time() * 1000) % (2**31 - 1)
+        out_png_path = Path(str(req["out_png"]))
+        tmp_png_path = out_png_path.parent / f".tmp-{out_png_path.name}"
+        tmp_png = str(tmp_png_path)
+        cli_bin = str(req.get("cli_bin") or (Path(sys.executable).parent / "minimax-h3-mlx"))
+
+        used_inproc = False
+        load_sec = 0.0
+        warm_hit = False
+        t_gen = time.monotonic()
+        try:
+            t_load = time.monotonic()
+            if cached_pipe is not None and cached_key == model_name:
+                warm_hit = True
+                print(f"[mac-mlx] WARM HIT: reusing resident MiniMax-H3-Image pipeline ({raw_model}, 0.0s load)", flush=True)
+            else:
+                if cached_pipe is not None:
+                    cached_pipe = None
+                    cached_key = None
+                    _clear()
+                print(f"[mac-mlx] loading MiniMax-H3-Image weights into Apple Silicon unified memory...", flush=True)
+                cached_pipe = _load_h3_image_pipe(model_name)
+                cached_key = model_name
+                load_sec = round(time.monotonic() - t_load, 2)
+                print(f"[mac-mlx] MiniMax-H3-Image pipeline loaded in {load_sec}s", flush=True)
+
+            t_gen = time.monotonic()
+            result = _invoke_h3_pipe(cached_pipe, prompt, width, height, steps, eff_seed)
+            img = getattr(result, "image", None)
+            if img is None and getattr(result, "images", None):
+                img = result.images[0]
+            if img is None:
+                img = result
+            if hasattr(img, "save"):
+                save_sig = inspect.signature(img.save)
+                if "path" in save_sig.parameters:
+                    img.save(path=tmp_png)
+                else:
+                    img.save(tmp_png)
+            else:
+                raise NotImplementedError("unexpected MiniMax-H3-Image output object")
+            os.replace(tmp_png_path, out_png_path)
+            used_inproc = True
+        except Exception as inproc_exc:
+            tmp_png_path.unlink(missing_ok=True)
+            print(f"[mac-mlx] MiniMax-H3-Image in-memory cache fallback to CLI ({inproc_exc})", flush=True)
+            cached_pipe = None
+            cached_key = None
+            _clear()
+            cli_cmd = [
+                cli_bin,
+                prompt,
+                "--size",
+                f"{width}x{height}",
+                "--weights",
+                raw_model,
+                "-o",
+                tmp_png,
+            ]
+            if seed >= 0:
+                cli_cmd.extend(["--seed", str(seed)])
+            t_gen = time.monotonic()
+            try:
+                subprocess.run(cli_cmd, check=True)
+                os.replace(tmp_png_path, out_png_path)
+            except Exception:
+                tmp_png_path.unlink(missing_ok=True)
+                raise
+
+        gen_sec = round(time.monotonic() - t_gen, 2)
+        print(
+            "MIRA_SUB_DONE " + json.dumps({"load_sec": load_sec, "gen_sec": gen_sec, "warm_hit": warm_hit and used_inproc, "seed": eff_seed}),
+            flush=True,
+        )
+    except Exception as exc:
+        print("MIRA_SUB_ERR " + str(exc).replace("\n", " "), flush=True)
+"""
+
 
 class PersistentVenvWorker:
     """Manages a persistent JSON-line worker process inside an isolated modality venv."""
@@ -817,36 +1007,86 @@ class WarmMacMlxEngine:
 
         is_h3_image = "minimax-h3" in lower or "h3-image" in lower
         if is_h3_image:
-            # Release any other warm worker so unified memory stays clean
-            if self._subworker is not None:
-                self._unload_locked()
             py_bin = ensure_isolated_venv(
                 "minimax-h3-image-mlx",
                 ["git+https://github.com/felix-ab/minimax-h3-image-mlx"],
                 emit,
             )
+            model_path = resolve_weights(model, emit)
             emit_progress(25, 100, f"generating with {model} on Apple Silicon MLX", emit)
             cli_bin = py_bin.parent / "minimax-h3-mlx"
-            tmp_png = out_dir / f".tmp-{out_png.name}"
-            cmd = [
-                str(cli_bin),
-                prompt,
-                "--size",
-                f"{width}x{height}",
-                "--weights",
-                model,
-                "-o",
-                str(tmp_png),
-            ]
-            if seed >= 0:
-                cmd.extend(["--seed", str(seed)])
-            try:
-                _run_subprocess_streaming(cmd, emit)
-                os.replace(tmp_png, out_png)
-            except Exception:
-                tmp_png.unlink(missing_ok=True)
-                raise
-            gen_sec = round(time.monotonic() - t0, 2)
+            if self.idle_ttl > 0:
+                try:
+                    worker = self._ensure_subworker_locked(
+                        "minimax-h3-image-mlx", py_bin, _H3_IMAGE_WARM_SUBWORKER
+                    )
+                    res = worker.call(
+                        {
+                            "cmd": "run",
+                            "model": model_path,
+                            "raw_model": model,
+                            "prompt": prompt,
+                            "width": width,
+                            "height": height,
+                            "steps": steps,
+                            "seed": seed,
+                            "out_png": str(out_png),
+                            "cli_bin": str(cli_bin),
+                        },
+                        emit,
+                    )
+                    load_sec = float(res.get("load_sec", 0.0))
+                    gen_sec = float(res.get("gen_sec", round(time.monotonic() - t0, 2)))
+                    warm_hit = bool(res.get("warm_hit", False))
+                    eff_seed = int(res.get("seed", seed))
+                    self._loaded_task = "image"
+                    self._loaded_model = model
+                except Exception as exc:
+                    emit(f"[mac-mlx] warm MiniMax-H3-Image subworker fallback to CLI ({exc})")
+                    self._unload_locked()
+                    tmp_png = out_dir / f".tmp-{out_png.name}"
+                    cmd = [
+                        str(cli_bin),
+                        prompt,
+                        "--size",
+                        f"{width}x{height}",
+                        "--weights",
+                        model,
+                        "-o",
+                        str(tmp_png),
+                    ]
+                    if seed >= 0:
+                        cmd.extend(["--seed", str(seed)])
+                    try:
+                        _run_subprocess_streaming(cmd, emit)
+                        os.replace(tmp_png, out_png)
+                    except Exception:
+                        tmp_png.unlink(missing_ok=True)
+                        raise
+                    gen_sec = round(time.monotonic() - t0, 2)
+            else:
+                if self._subworker is not None:
+                    self._unload_locked()
+                tmp_png = out_dir / f".tmp-{out_png.name}"
+                cmd = [
+                    str(cli_bin),
+                    prompt,
+                    "--size",
+                    f"{width}x{height}",
+                    "--weights",
+                    model,
+                    "-o",
+                    str(tmp_png),
+                ]
+                if seed >= 0:
+                    cmd.extend(["--seed", str(seed)])
+                try:
+                    _run_subprocess_streaming(cmd, emit)
+                    os.replace(tmp_png, out_png)
+                except Exception:
+                    tmp_png.unlink(missing_ok=True)
+                    raise
+                gen_sec = round(time.monotonic() - t0, 2)
         else:
             py_bin = ensure_isolated_venv("mflux", ["mflux>=0.10.0"], emit)
             emit_progress(25, 100, f"generating with mflux ({model})", emit)

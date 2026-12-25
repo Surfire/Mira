@@ -212,6 +212,11 @@ fn build_router_with_shutdown(
         .route("/eval/runs", get(api_eval::api_eval_runs))
         .route("/eval/runs/{id}", get(api_eval::api_eval_get_run))
         .route("/eval/compare", post(api_eval::api_eval_compare))
+        .route(
+            "/chat/extract",
+            post(api_chat::api_extract_chat_document)
+                .layer(DefaultBodyLimit::max(30 * 1024 * 1024)),
+        )
         .route("/chat/sessions", get(api_chat::api_list_chat_sessions))
         .route(
             "/chat/sessions/import",
@@ -386,6 +391,7 @@ fn build_router_with_shutdown(
 
     Router::new()
         .route("/", get(web::serve_index))
+        .route("/artifact-sandbox", get(web::serve_artifact_sandbox))
         .route("/assets/{*path}", get(web::serve_asset))
         .route("/health", get(api_system::health_handler))
         .route(

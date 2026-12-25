@@ -38,7 +38,9 @@ import argparse
 import base64
 import gc
 import inspect
+import io
 import json
+import math
 import os
 import threading
 import time
@@ -51,6 +53,135 @@ import torch
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
+
+# Zero-weight linear latent-to-RGB projection matrices (4-ch SD/SDXL & 16-ch Flux/Z-Image/Wan).
+_LATENT_RGB_FACTORS_4 = (
+    (0.298, 0.207, 0.208),
+    (0.187, 0.286, 0.173),
+    (-0.158, 0.189, 0.264),
+    (-0.184, -0.271, -0.473),
+)
+
+_LATENT_RGB_FACTORS_16 = (
+    (-0.0346, 0.0244, 0.0681),
+    (0.0034, 0.0210, 0.0687),
+    (0.0275, -0.0668, -0.0433),
+    (-0.0174, 0.0160, 0.0617),
+    (0.0859, 0.0721, 0.0329),
+    (0.0004, 0.0383, 0.0115),
+    (0.0405, 0.0861, 0.0915),
+    (-0.0236, -0.0185, -0.0259),
+    (-0.0245, 0.0250, 0.1180),
+    (0.1008, 0.0755, -0.0421),
+    (-0.0515, 0.0201, 0.0011),
+    (0.0428, -0.0012, -0.0036),
+    (0.0817, 0.0765, 0.0749),
+    (-0.1264, -0.0522, -0.1102),
+    (-0.0280, -0.0881, -0.0499),
+    (-0.1262, -0.0982, -0.0778),
+)
+
+
+def encode_latent_preview_data_url(
+    latents: Any,
+    width: int = 0,
+    height: int = 0,
+    max_edge: int = 256,
+    max_bytes: int = 10_000,
+) -> str | None:
+    """Convert a diffusion latent tensor into a tiny (<10KB, <=256px) JPEG data URL.
+    Strictly best-effort: never raises so preview errors can never fail generation."""
+    try:
+        if latents is None:
+            return None
+        import numpy as np
+        from PIL import Image
+
+        arr = latents.detach().float().cpu().numpy() if hasattr(latents, "detach") else np.asarray(latents, dtype=np.float32)
+        if arr.ndim == 5:
+            # (B, C, T, H, W) -> first frame (C, H, W)
+            arr = arr[0, :, 0, :, :]
+        elif arr.ndim == 4:
+            # (B, C, H, W) -> (C, H, W)
+            arr = arr[0]
+        elif arr.ndim == 3:
+            # Could be (C, H, W) or packed sequence (B, Seq, C)
+            if arr.shape[0] <= 32 and arr.shape[1] >= 8 and arr.shape[2] >= 8:
+                pass  # already (C, H, W)
+            else:
+                seq_arr = arr[0]  # (Seq, C)
+                seq_len, ch = seq_arr.shape
+                if seq_len <= 0 or ch <= 0:
+                    return None
+                if width > 0 and height > 0:
+                    ratio = float(width) / float(height)
+                    w_lat = max(1, int(round(math.sqrt(seq_len * ratio))))
+                    h_lat = max(1, seq_len // w_lat)
+                    if w_lat * h_lat != seq_len:
+                        side = int(math.isqrt(seq_len))
+                        w_lat, h_lat = side, side
+                else:
+                    side = int(math.isqrt(seq_len))
+                    w_lat, h_lat = side, side
+                if w_lat * h_lat == 0:
+                    return None
+                arr = seq_arr[: w_lat * h_lat].reshape(h_lat, w_lat, ch).transpose(2, 0, 1)
+        else:
+            return None
+
+        if arr.ndim != 3 or arr.shape[1] < 2 or arr.shape[2] < 2:
+            return None
+
+        ch = arr.shape[0]
+        if ch == 16:
+            factors = np.asarray(_LATENT_RGB_FACTORS_16, dtype=np.float32)
+            rgb = np.einsum("chw,cd->hwd", arr, factors)
+        elif ch == 4:
+            factors = np.asarray(_LATENT_RGB_FACTORS_4, dtype=np.float32)
+            rgb = np.einsum("chw,cd->hwd", arr, factors)
+        elif ch >= 3:
+            rgb = arr[:3].transpose(1, 2, 0)
+        else:
+            rgb = np.repeat(arr[:1].transpose(1, 2, 0), 3, axis=2)
+
+        rgb = np.nan_to_num(rgb, nan=0.0, posinf=1.0, neginf=-1.0)
+        lo, hi = np.percentile(rgb, (2.0, 98.0))
+        span = float(hi - lo)
+        if span < 1e-5:
+            lo = float(rgb.min())
+            hi = float(rgb.max())
+            span = float(hi - lo)
+        if span < 1e-5:
+            rgb_u8 = np.full(rgb.shape, 128, dtype=np.uint8)
+        else:
+            norm = np.clip((rgb - lo) / span, 0.0, 1.0)
+            rgb_u8 = (norm * 255.0).astype(np.uint8)
+
+        img = Image.fromarray(rgb_u8, mode="RGB")
+        # Gently resize to <= max_edge while preserving aspect ratio
+        if max(img.width, img.height) > max_edge:
+            img.thumbnail((max_edge, max_edge), Image.Resampling.BILINEAR)
+        elif max(img.width, img.height) < 128:
+            scale = min(2.0, float(max_edge) / float(max(img.width, img.height)))
+            img = img.resize(
+                (max(1, int(round(img.width * scale))), max(1, int(round(img.height * scale)))),
+                Image.Resampling.BILINEAR,
+            )
+
+        for quality, edge in ((68, max_edge), (48, min(max_edge, 192)), (36, 128)):
+            cur = img
+            if max(cur.width, cur.height) > edge:
+                cur = img.copy()
+                cur.thumbnail((edge, edge), Image.Resampling.BILINEAR)
+            buf = io.BytesIO()
+            cur.save(buf, format="JPEG", quality=quality, optimize=True)
+            jpeg_bytes = buf.getvalue()
+            if len(jpeg_bytes) <= max_bytes or quality == 36:
+                b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+                return f"data:image/jpeg;base64,{b64}"
+        return None
+    except Exception:
+        return None
 
 WAN_DEFAULT_NEGATIVE_PROMPT = (
     "Bright tones, overexposed, static, blurred details, subtitles, style, artwork, "
@@ -471,8 +602,20 @@ class WarmCudaEngine:
                 seed = seed_raw if seed_raw >= 0 else int(time.time() * 1000) % (2**31 - 1)
                 generator = torch.Generator(device="cpu").manual_seed(seed)
 
+                last_preview_ts = [0.0]
+
                 def step_cb(_p: Any, step_index: int, _t: Any, cb_kwargs: dict[str, Any]) -> dict[str, Any]:
                     emit_progress(step_index + 1, steps, f"step {step_index + 1}/{steps}", emit)
+                    try:
+                        now = time.monotonic()
+                        if (step_index == 0 or (step_index + 1) % 2 == 0) and (now - last_preview_ts[0]) >= 0.4:
+                            latents = cb_kwargs.get("latents")
+                            data_url = encode_latent_preview_data_url(latents, width=width, height=height)
+                            if data_url:
+                                last_preview_ts[0] = now
+                                emit(f"MIRA_PREVIEW {data_url}")
+                    except Exception:
+                        pass
                     return cb_kwargs
 
                 sig = inspect.signature(pipe.__call__)
@@ -501,6 +644,8 @@ class WarmCudaEngine:
                         kwargs["strength"] = max(0.05, min(1.0, strength))
                 if "callback_on_step_end" in sig.parameters:
                     kwargs["callback_on_step_end"] = step_cb
+                    if "callback_on_step_end_tensor_inputs" in sig.parameters:
+                        kwargs["callback_on_step_end_tensor_inputs"] = ["latents"]
 
                 emit_progress(0, steps, f"generating ({steps} steps)", emit)
                 t_gen = time.monotonic()

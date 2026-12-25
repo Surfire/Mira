@@ -38,10 +38,11 @@ import wave
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKER_PATH = REPO_ROOT / "workers" / "asr_worker.py"
+TTS_WORKER_PATH = REPO_ROOT / "workers" / "tts_worker.py"
 
 
-def _load_asr_worker_module() -> types.ModuleType:
-    spec = importlib.util.spec_from_file_location("asr_worker_under_test", WORKER_PATH)
+def _load_worker_module(name: str, path: Path) -> types.ModuleType:
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
@@ -49,7 +50,8 @@ def _load_asr_worker_module() -> types.ModuleType:
     return mod
 
 
-asr_worker = _load_asr_worker_module()
+asr_worker = _load_worker_module("asr_worker_under_test", WORKER_PATH)
+tts_worker = _load_worker_module("tts_worker_under_test", TTS_WORKER_PATH)
 
 
 def _make_pcm16le(duration_ms: int = 100, sample_rate: int = 16000) -> bytes:
@@ -70,11 +72,13 @@ class _FakeSherpaStream:
     def __init__(self, text: str) -> None:
         self.accepted_sr: int | None = None
         self.accepted_samples: int = 0
+        self.accepted_waveform: object = None
         self.result = types.SimpleNamespace(text=text)
 
     def accept_waveform(self, sample_rate: int, samples: object) -> None:
         self.accepted_sr = sample_rate
         self.accepted_samples = len(samples)  # type: ignore[arg-type]
+        self.accepted_waveform = samples
 
 
 class _FakeSherpaModule:
@@ -82,22 +86,31 @@ class _FakeSherpaModule:
         self,
         decode_fn: object | None = None,
         fail_on_load: bool = False,
+        fail_on_vad_load: bool = False,
     ) -> None:
         self.load_calls = 0
         self.decode_calls = 0
         self.decode_threads: list[str] = []
+        self.load_kwargs_history: list[dict[str, object]] = []
         self.last_load_kwargs: dict[str, object] = {}
+        self.accepted_sample_counts: list[int] = []
+        self.accepted_waveforms: list[object] = []
+        self.vad_init_calls = 0
         self._decode_fn = decode_fn
         self._fail_on_load = fail_on_load
+        self._fail_on_vad_load = fail_on_vad_load
         outer = self
 
         class OfflineRecognizer:
             @staticmethod
             def from_sense_voice(**kwargs: object) -> object:
                 outer.load_calls += 1
-                outer.last_load_kwargs = dict(kwargs)
+                kw = dict(kwargs)
+                outer.last_load_kwargs = kw
+                outer.load_kwargs_history.append(kw)
                 if outer._fail_on_load:
                     raise RuntimeError("corrupt sensevoice onnx header")
+                lang_tag = str(kw.get("language", ""))
 
                 class _Rec:
                     def create_stream(self) -> _FakeSherpaStream:
@@ -106,21 +119,78 @@ class _FakeSherpaModule:
                     def decode_stream(self, stream: _FakeSherpaStream) -> None:
                         outer.decode_calls += 1
                         outer.decode_threads.append(threading.current_thread().name)
+                        outer.accepted_sample_counts.append(stream.accepted_samples)
+                        outer.accepted_waveforms.append(stream.accepted_waveform)
                         if callable(outer._decode_fn):
                             text = str(outer._decode_fn(outer.decode_calls))
                         else:
-                            text = f"sherpa-ok-{outer.decode_calls}"
+                            text = f"sherpa-{lang_tag or 'empty'}-{outer.decode_calls}"
                         stream.result = types.SimpleNamespace(text=text)
 
                 return _Rec()
 
+        class SileroVadModelConfig:
+            def __init__(self) -> None:
+                self.model = ""
+                self.threshold = 0.5
+                self.min_silence_duration = 0.5
+                self.min_speech_duration = 0.25
+                self.window_size = 512
+                self.max_speech_duration = 20.0
+
+        class VadModelConfig:
+            def __init__(self) -> None:
+                self.silero_vad = SileroVadModelConfig()
+                self.sample_rate = 16000
+                self.num_threads = 1
+                self.provider = "cpu"
+                self.debug = False
+
+        class VoiceActivityDetector:
+            def __init__(
+                self, config: VadModelConfig, buffer_size_in_seconds: float = 60.0
+            ) -> None:
+                outer.vad_init_calls += 1
+                if outer._fail_on_vad_load:
+                    raise RuntimeError("corrupt silero vad onnx")
+                self.config = config
+                self.buffer_size = buffer_size_in_seconds
+                self._speech = False
+                self._segments: list[object] = []
+
+            def accept_waveform(self, samples: object) -> None:
+                arr = samples
+                peak = max((abs(float(x)) for x in arr), default=0.0)  # type: ignore[union-attr]
+                was_speech = self._speech
+                self._speech = peak > 0.02
+                if was_speech and not self._speech:
+                    self._segments.append(object())
+
+            def is_speech_detected(self) -> bool:
+                return self._speech
+
+            def empty(self) -> bool:
+                return len(self._segments) == 0
+
+            def pop(self) -> None:
+                if self._segments:
+                    self._segments.pop(0)
+
+            def reset(self) -> None:
+                self._speech = False
+                self._segments.clear()
+
         self.OfflineRecognizer = OfflineRecognizer
+        self.VadModelConfig = VadModelConfig
+        self.VoiceActivityDetector = VoiceActivityDetector
 
 
 class _FakeMlxModel:
     def __init__(self, generate_fn: object | None = None) -> None:
         self.calls = 0
         self.threads: list[str] = []
+        self.audio_lengths: list[int] = []
+        self.languages: list[str | None] = []
         self._generate_fn = generate_fn
 
     def generate(
@@ -131,6 +201,9 @@ class _FakeMlxModel:
     ) -> object:
         self.calls += 1
         self.threads.append(threading.current_thread().name)
+        self.languages.append(language)
+        if hasattr(audio, "__len__") and not isinstance(audio, str):
+            self.audio_lengths.append(len(audio))  # type: ignore[arg-type]
         if callable(self._generate_fn):
             return self._generate_fn(audio, language, stream, self.calls)
         label = f"mlx-ok-{self.calls}"
@@ -437,15 +510,19 @@ class AsrWorkerPhaseBAndCancelTests(unittest.TestCase):
                     self.assertTrue(dropped.wait(timeout=1.0), "disconnect did not remove the queued future")
                     self.assertTrue(queued_futures["sess-drop"].cancelled())
 
-                    # Release blocker: ONLY blocker (#1), sess-b gen=1 (#2), and sess-c req_seq=2 (#3) may decode!
+                    # Release blocker: ONLY blocker (#1) and sess-c req_seq=2 (#2) decode on Sherpa CPU,
+                    # while sess-b gen=1 partial=false automatically upgrades to Tier-2 Qwen3-ASR on MLX!
                     release_blocker.set()
                     t1.join(timeout=2.0)
                     tb_new.join(timeout=2.0)
                     tc_new.join(timeout=2.0)
 
-                    self.assertEqual(fake_sherpa.decode_calls, 3, f"tags={executed_tags}")
+                    self.assertEqual(fake_sherpa.decode_calls, 2, f"tags={executed_tags}")
+                    self.assertEqual(mlx_model.calls, 1)
                     self.assertTrue(newer_gen_res["resp"][1]["ok"])  # type: ignore[index]
+                    self.assertEqual(newer_gen_res["resp"][1]["backend"], "qwen3-asr")  # type: ignore[index]
                     self.assertTrue(newer_seq_res["resp"][1]["ok"])  # type: ignore[index]
+                    self.assertEqual(newer_seq_res["resp"][1]["backend"], "sherpa-onnx")  # type: ignore[index]
                 finally:
                     release_blocker.set()
                     harness.close()
@@ -676,13 +753,576 @@ class AsrWorkerPhaseBAndCancelTests(unittest.TestCase):
                     self.assertEqual(rt_broken.status()["streaming_backend"], "sherpa-onnx")
                     buf_broken = io.StringIO()
                     with mock.patch("sys.stdout", buf_broken):
-                        res_fallback = rt_broken.transcribe_pcm(pcm, model="auto")
+                        res_fallback = rt_broken.transcribe_pcm(
+                            pcm, partial=True, model="auto"
+                        )
                     self.assertIn("warning:", buf_broken.getvalue())
                     self.assertTrue(res_fallback["ok"])
                     self.assertEqual(res_fallback["backend"], "qwen3-asr")
                     self.assertEqual(rt_broken.status()["streaming_backend"], "qwen3-asr")
                 finally:
                     rt_broken.shutdown()
+
+    def test_sherpa_honors_per_request_language_and_caches_recognizers(self) -> None:
+        fake_sherpa = _FakeSherpaModule()
+        mlx_model = _FakeMlxModel()
+        pcm = _make_pcm16le(120)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sv_dir = self._make_sensevoice_dir(Path(tmp))
+            with mock.patch.object(asr_worker, "load_model", return_value=mlx_model):
+                rt = asr_worker.AsrRuntime(
+                    model_path="mock-qwen3-asr",
+                    idle_unload_secs=0,
+                    streaming_backend="auto",
+                    streaming_model_dir=str(sv_dir),
+                    sherpa_module=fake_sherpa,
+                    total_mem_bytes=128 * 1024**3,
+                )
+                harness = _LiveServerHarness(rt)
+                try:
+                    cases = [
+                        ("zh-CN", "zh"),
+                        ("zh", "zh"),  # cached hit -> no extra load
+                        ("en-US", "en"),
+                        ("Japanese", "ja"),
+                        ("ko-KR", "ko"),
+                        ("yue", "yue"),
+                        ("auto", "auto"),
+                    ]
+                    for raw_lang, expected_code in cases:
+                        st, js = harness.request(
+                            "POST",
+                            f"/transcribe_pcm?language={raw_lang}&partial=true&model=auto",
+                            body=pcm,
+                        )
+                        self.assertEqual(st, 200)
+                        self.assertTrue(js["ok"])
+                        self.assertEqual(js["backend"], "sherpa-onnx")
+                        self.assertTrue(
+                            str(js["text"]).startswith(f"sherpa-{expected_code}-"),
+                            f"raw_lang={raw_lang} -> got {js['text']!r}",
+                        )
+
+                    loaded_langs = [
+                        kw["language"] for kw in fake_sherpa.load_kwargs_history
+                    ]
+                    self.assertEqual(
+                        loaded_langs,
+                        ["zh", "en", "ja", "ko", "yue", "auto"],
+                        "must honor per-request normalized language without hardcoding empty string",
+                    )
+
+                    st_u, _ = harness.request("POST", "/unload")
+                    self.assertEqual(st_u, 200)
+                    self.assertIs(rt.status()["streaming_loaded"], False)
+                finally:
+                    harness.close()
+
+    def test_two_tier_partial_vs_final_routing_and_mlx_fallback_to_sensevoice(self) -> None:
+        fake_sherpa = _FakeSherpaModule(decode_fn=lambda idx: f"fast-partial-gold-{idx}")
+        mlx_model = _FakeMlxModel(
+            generate_fn=lambda _a, lang, _s, idx: types.SimpleNamespace(
+                text=f"flagship-final-code-{lang}-{idx}", segments=[]
+            )
+        )
+        pcm = _make_pcm16le(300)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sv_dir = self._make_sensevoice_dir(Path(tmp))
+
+            # 1. Normal Two-Tier: partial=true -> SenseVoice CPU; partial=false -> Qwen3-ASR Metal
+            with mock.patch.object(asr_worker, "load_model", return_value=mlx_model):
+                rt = asr_worker.AsrRuntime(
+                    model_path="mock-qwen3-asr-1.7b",
+                    idle_unload_secs=0,
+                    streaming_backend="auto",
+                    streaming_model_dir=str(sv_dir),
+                    sherpa_module=fake_sherpa,
+                )
+                harness = _LiveServerHarness(rt)
+                try:
+                    st_p, js_p = harness.request(
+                        "POST",
+                        "/transcribe_pcm?language=en&partial=true&model=auto",
+                        body=pcm,
+                    )
+                    self.assertEqual(st_p, 200)
+                    self.assertEqual(js_p["backend"], "sherpa-onnx")
+                    self.assertEqual(js_p["text"], "fast-partial-gold-1")
+                    self.assertEqual(mlx_model.calls, 0)
+
+                    st_f, js_f = harness.request(
+                        "POST",
+                        "/transcribe_pcm?language=en&partial=false&model=auto",
+                        body=pcm,
+                    )
+                    self.assertEqual(st_f, 200)
+                    self.assertEqual(js_f["backend"], "qwen3-asr")
+                    self.assertEqual(js_f["text"], "flagship-final-code-English-1")
+                    self.assertEqual(mlx_model.calls, 1)
+                finally:
+                    harness.close()
+
+            # 2. Fallback when MLX Qwen3-ASR is unavailable (load_model=None) or fails to load
+            with mock.patch.object(asr_worker, "load_model", None):
+                rt_no_mlx = asr_worker.AsrRuntime(
+                    model_path="",
+                    idle_unload_secs=0,
+                    streaming_backend="auto",
+                    streaming_model_dir=str(sv_dir),
+                    sherpa_module=fake_sherpa,
+                )
+                try:
+                    res_final = rt_no_mlx.transcribe_pcm(
+                        pcm, language="zh", partial=False, model="auto"
+                    )
+                    self.assertTrue(res_final["ok"])
+                    self.assertEqual(res_final["backend"], "sherpa-onnx")
+                finally:
+                    rt_no_mlx.shutdown()
+
+            with mock.patch.object(
+                asr_worker,
+                "load_model",
+                side_effect=RuntimeError("missing qwen3-asr weights"),
+            ):
+                rt_broken_mlx = asr_worker.AsrRuntime(
+                    model_path="broken-qwen3-asr",
+                    idle_unload_secs=0,
+                    streaming_backend="auto",
+                    streaming_model_dir=str(sv_dir),
+                    sherpa_module=fake_sherpa,
+                )
+                try:
+                    buf = io.StringIO()
+                    with mock.patch("sys.stdout", buf):
+                        res_fb = rt_broken_mlx.transcribe_pcm(
+                            pcm, language="en", partial=False, model="auto"
+                        )
+                    self.assertIn("falling back to Phase B sherpa-onnx", buf.getvalue())
+                    self.assertTrue(res_fb["ok"])
+                    self.assertEqual(res_fb["backend"], "sherpa-onnx")
+                finally:
+                    rt_broken_mlx.shutdown()
+
+    def test_bounded_10s_sliding_partial_window_for_sherpa_and_qwen3_asr(self) -> None:
+        fake_sherpa = _FakeSherpaModule()
+        mlx_model = _FakeMlxModel()
+
+        # Build 25 seconds @ 16kHz (400,000 samples): first 15s = amplitude 1000, last 10s = amplitude 8000
+        head_15s = struct.pack(f"<{16000 * 15}h", *([1000] * (16000 * 15)))
+        tail_10s = struct.pack(f"<{16000 * 10}h", *([8000] * (16000 * 10)))
+        pcm_25s = head_15s + tail_10s
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sv_dir = self._make_sensevoice_dir(Path(tmp))
+            with mock.patch.object(asr_worker, "load_model", return_value=mlx_model):
+                rt = asr_worker.AsrRuntime(
+                    model_path="mock-qwen3-asr",
+                    idle_unload_secs=0,
+                    streaming_backend="auto",
+                    streaming_model_dir=str(sv_dir),
+                    sherpa_module=fake_sherpa,
+                )
+                try:
+                    # 1. Tier-1 Sherpa partial=True gets strictly <= 160,000 tail samples
+                    res_p = rt.transcribe_pcm(
+                        pcm_25s, sample_rate=16000, partial=True, model="auto"
+                    )
+                    self.assertTrue(res_p["ok"])
+                    self.assertEqual(res_p["backend"], "sherpa-onnx")
+                    self.assertEqual(res_p["audio_ms"], 25000)
+                    self.assertEqual(fake_sherpa.accepted_sample_counts[-1], 160_000)
+                    wf = fake_sherpa.accepted_waveforms[-1]
+                    self.assertAlmostEqual(float(wf[0]), 8000.0 / 32768.0, places=3)  # type: ignore[index]
+
+                    # 2. Tier-2 Qwen3-ASR partial=False gets full 400,000 samples (25.0s)
+                    res_f = rt.transcribe_pcm(
+                        pcm_25s, sample_rate=16000, partial=False, model="auto"
+                    )
+                    self.assertTrue(res_f["ok"])
+                    self.assertEqual(res_f["backend"], "qwen3-asr")
+                    self.assertEqual(mlx_model.audio_lengths[-1], 400_000)
+                finally:
+                    rt.shutdown()
+
+                # 3. When Sherpa is unconfigured, Qwen3-ASR partial=True is ALSO bounded to <= 160,000 samples
+                rt_mlx_only = asr_worker.AsrRuntime(
+                    model_path="mock-qwen3-asr",
+                    idle_unload_secs=0,
+                    streaming_backend="qwen3-asr",
+                )
+                try:
+                    res_mp = rt_mlx_only.transcribe_pcm(
+                        pcm_25s, sample_rate=16000, partial=True, model="auto"
+                    )
+                    self.assertTrue(res_mp["ok"])
+                    self.assertEqual(res_mp["backend"], "qwen3-asr")
+                    self.assertEqual(mlx_model.audio_lengths[-1], 160_000)
+                finally:
+                    rt_mlx_only.shutdown()
+
+    def test_silero_vad_endpoint_and_rust_driven_idle_residency(self) -> None:
+        # Silero VAD detection alongside SenseVoice + honoring `--idle-unload-secs` directly from Rust
+        fake_sherpa = _FakeSherpaModule()
+        with tempfile.TemporaryDirectory() as tmp:
+            sv_dir = self._make_sensevoice_dir(Path(tmp))
+            (sv_dir / "silero_vad.onnx").write_bytes(b"FAKE-SILERO-VAD")
+            with mock.patch.object(asr_worker, "load_model", return_value=_FakeMlxModel()):
+                rt = asr_worker.AsrRuntime(
+                    model_path="mock-qwen3-asr",
+                    idle_unload_secs=0,
+                    streaming_backend="auto",
+                    streaming_model_dir=str(sv_dir),
+                    sherpa_module=fake_sherpa,
+                    total_mem_bytes=64 * 1024**3,
+                )
+                harness = _LiveServerHarness(rt)
+                try:
+                    st_h, h = harness.request("GET", "/health")
+                    self.assertEqual(st_h, 200)
+                    self.assertEqual(h["idle_unload_secs"], 0)
+                    self.assertEqual(h["vad_backend"], "silero-vad")
+
+                    # 20ms silence (0) + 40ms speech (6000) -> [False, True, True]
+                    silence_20ms = struct.pack("<320h", *([0] * 320))
+                    speech_40ms = struct.pack("<640h", *([6000] * 640))
+                    st_v, v = harness.request(
+                        "POST",
+                        "/vad?session_id=vad-s1&sample_rate=16000&silence_end_ms=400",
+                        body=silence_20ms + speech_40ms,
+                    )
+                    self.assertEqual(st_v, 200)
+                    self.assertEqual(v["backend"], "silero-vad")
+                    self.assertEqual(v["frames"], [False, True, True])
+                finally:
+                    harness.close()
+
+                # Explicit `--idle-unload-secs 1200` (e.g. `20m` passed from Rust) is honored verbatim
+                rt_explicit = asr_worker.AsrRuntime(
+                    model_path="mock-qwen3-asr",
+                    idle_unload_secs=1200,
+                    streaming_backend="qwen3-asr",
+                    total_mem_bytes=128 * 1024**3,
+                )
+                try:
+                    self.assertEqual(rt_explicit.idle_unload_secs, 1200)
+                finally:
+                    rt_explicit.shutdown()
+
+
+class TtsWorkerStreamingAndResidencyTests(unittest.TestCase):
+    def test_sentence_splitting_preserves_decimals_versions_quotes_and_clauses(self) -> None:
+        raw = (
+            "Welcome to Mira v0.5.0! First-chunk latency is 0.25s. "
+            "今天天气真好！他说：“太棒了！”\n下一行测试？"
+        )
+        parts = tts_worker.split_tts_sentences(raw)
+        self.assertEqual(
+            parts,
+            [
+                "Welcome to Mira v0.5.0!",
+                "First-chunk latency is 0.25s.",
+                "今天天气真好！",
+                "他说：“太棒了！”",
+                "下一行测试？",
+            ],
+        )
+        long_clause = ("这是一段没有句号的超长从句内容用于验证逗号与分号切分，" * 5).strip("，")
+        split_clauses = tts_worker.split_tts_sentences(long_clause)
+        self.assertGreater(len(split_clauses), 1)
+        self.assertTrue(all(len(c) <= 120 for c in split_clauses))
+
+    def test_streaming_wav_header_sentence_pipelining_moss_stream_and_peak_safe_gain(self) -> None:
+        hdr = tts_worker.build_streaming_wav_header()
+        self.assertEqual(len(hdr), 44)
+        (
+            riff,
+            riff_size,
+            wave_tag,
+            fmt_tag,
+            fmt_len,
+            fmt_code,
+            channels,
+            sample_rate,
+            byte_rate,
+            block_align,
+            bits,
+            data_tag,
+            data_size,
+        ) = struct.unpack("<4sI4s4sIHHIIHH4sI", hdr)
+        self.assertEqual(riff, b"RIFF")
+        self.assertEqual(riff_size, 0xFFFFFFFF)
+        self.assertEqual(wave_tag, b"WAVE")
+        self.assertEqual(fmt_tag, b"fmt ")
+        self.assertEqual(fmt_len, 16)
+        self.assertEqual(fmt_code, 1)
+        self.assertEqual(channels, 1)
+        self.assertEqual(sample_rate, 24000)
+        self.assertEqual(byte_rate, 48000)
+        self.assertEqual(block_align, 2)
+        self.assertEqual(bits, 16)
+        self.assertEqual(data_tag, b"data")
+        self.assertEqual(data_size, 0xFFFFFFFF)
+
+        # Live loopback HTTP streaming test: verify Sentence 1 streams over TCP while Sentence 2 blocks!
+        s1_emitted = threading.Event()
+        allow_s2 = threading.Event()
+        seen_calls: list[tuple[str, bool]] = []
+
+        class _FakeStreamingModel:
+            sample_rate = 24000
+
+            def generate_custom_voice(
+                self,
+                text: str,
+                speaker: str = "Vivian",
+                stream: bool = False,
+                streaming_interval: float = 2.0,
+                **_kwargs: object,
+            ) -> Iterator[object]:
+                seen_calls.append((text, stream))
+                self.sample_rate = 24000
+                assert stream is True
+                assert streaming_interval <= 0.30
+                if "第二句" in text:
+                    allow_s2.wait(timeout=3.0)
+                # Deliberately include a 1.8x hot transient spike to verify peak-safe gain clamping!
+                arr = [0.2] * 1200 + [1.8, -1.8] + [0.2] * 1198
+                yield types.SimpleNamespace(audio=arr, sample_rate=24000)
+                if "第一句" in text:
+                    s1_emitted.set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_dir = Path(tmp) / "custom-model"
+            custom_dir.mkdir()
+            with mock.patch.object(
+                tts_worker, "load_model", return_value=_FakeStreamingModel()
+            ):
+                rt = tts_worker.TtsRuntime(
+                    clone_model_dir="",
+                    custom_voice_model_dir=str(custom_dir),
+                    idle_unload_secs=0,
+                    total_mem_bytes=64 * 1024**3,
+                )
+                self.assertEqual(rt.idle_unload_secs, 0)
+                server = tts_worker.ThreadingHTTPServer(
+                    ("127.0.0.1", 0), tts_worker.make_handler(rt)
+                )
+                server.daemon_threads = True
+                port = int(server.server_address[1])
+                th = threading.Thread(target=server.serve_forever, daemon=True)
+                th.start()
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                    body = json.dumps(
+                        {
+                            "text": "第一句立即流式输出。第二句后台流水线生成！",
+                            "mode": "custom",
+                            "speaker": "Vivian",
+                            "loudnorm": True,
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    conn.request(
+                        "POST",
+                        "/synthesize_stream",
+                        body=body,
+                        headers={"Content-Type": "application/json"},
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.getheader("Content-Type"), "audio/wav")
+
+                    # Read 44-byte WAV header + Sentence 1 PCM BEFORE releasing Sentence 2!
+                    first_bytes = resp.read(44 + 4800)
+                    self.assertEqual(len(first_bytes), 44 + 4800)
+                    self.assertEqual(first_bytes[:4], b"RIFF")
+                    self.assertEqual(
+                        struct.unpack("<I", first_bytes[4:8])[0], 0xFFFFFFFF
+                    )
+                    self.assertEqual(
+                        struct.unpack("<I", first_bytes[40:44])[0], 0xFFFFFFFF
+                    )
+
+                    # Release Sentence 2 and drain rest of stream
+                    allow_s2.set()
+                    rest_bytes = resp.read()
+                    conn.close()
+
+                    full_pcm = first_bytes[44:] + rest_bytes
+                    self.assertEqual(len(full_pcm), 2 * 2400 * 2)  # 2 sentences * 2400 samples * 2 bytes
+                    samples = struct.unpack(f"<{len(full_pcm) // 2}h", full_pcm)
+                    max_abs = max(abs(s) for s in samples)
+                    # Peak-safe ceiling (~0.891 * 32767 = ~29203) guarantees zero hard-clipping even on 1.8x spikes!
+                    self.assertLess(max_abs, 30500)
+                    self.assertGreater(max_abs, 10000)
+                    self.assertEqual(
+                        seen_calls,
+                        [
+                            ("第一句立即流式输出。", True),
+                            ("第二句后台流水线生成！", True),
+                        ],
+                    )
+                finally:
+                    allow_s2.set()
+                    server.shutdown()
+                    server.server_close()
+                    th.join(timeout=2.0)
+                    rt.shutdown()
+
+    def test_two_model_residency_moss_stream_48k_resample_and_ref_cache_survival(self) -> None:
+        moss_encode_calls = 0
+        moss_stream_flags: list[bool] = []
+
+        class _FakeCloneModel:
+            sample_rate = 24000
+
+            def __init__(self) -> None:
+                self._icl_cache: dict[object, object] = {}
+
+            def generate(
+                self,
+                text: str,
+                ref_audio: object = None,
+                ref_text: str = "",
+                stream: bool = False,
+                **_kwargs: object,
+            ) -> Iterator[object]:
+                self._icl_cache[(ref_text, "fp")] = ("cached_codes", "cached_ids")
+                yield types.SimpleNamespace(audio=[0.15] * 480, sample_rate=24000)
+
+        class _FakeMossModel:
+            sample_rate = 48000
+            config = types.SimpleNamespace(model_type="moss_tts")
+
+            def encode_reference_audio(self, _path: str) -> object:
+                nonlocal moss_encode_calls
+                moss_encode_calls += 1
+                return types.SimpleNamespace(shape=(1, 8, 50))
+
+            def generate(
+                self,
+                text: str,
+                prompt_audio_codes: object = None,
+                stream: bool = False,
+                **_kwargs: object,
+            ) -> Iterator[object]:
+                moss_stream_flags.append(stream)
+                assert prompt_audio_codes is not None
+                # Emit odd-length 48kHz chunks (481 + 479 = 960 @ 48kHz -> 480 samples @ 24kHz)
+                yield types.SimpleNamespace(audio=[0.25] * 481, sample_rate=48000)
+                yield types.SimpleNamespace(audio=[0.25] * 479, sample_rate=48000)
+
+        class _FakeCustomModel:
+            sample_rate = 24000
+
+            def generate_custom_voice(
+                self, text: str, speaker: str = "Vivian", **_kwargs: object
+            ) -> Iterator[object]:
+                yield types.SimpleNamespace(audio=[0.18] * 480, sample_rate=24000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clone_dir = root / "clone"
+            moss_dir = root / "moss"
+            custom_dir = root / "custom"
+            for d in (clone_dir, moss_dir, custom_dir):
+                d.mkdir()
+            ref_wav = root / "ref.wav"
+            _write_tiny_wav(ref_wav, sample_rate=24000)
+
+            def _fake_load(model_path: str) -> object:
+                if model_path == str(clone_dir):
+                    return _FakeCloneModel()
+                if model_path == str(moss_dir):
+                    return _FakeMossModel()
+                return _FakeCustomModel()
+
+            with mock.patch.object(tts_worker, "load_model", side_effect=_fake_load):
+                rt = tts_worker.TtsRuntime(
+                    clone_model_dir=str(clone_dir),
+                    custom_voice_model_dir=str(custom_dir),
+                    moss_model_dir=str(moss_dir),
+                    idle_unload_secs=0,
+                    total_mem_bytes=64 * 1024**3,
+                )
+                try:
+                    self.assertEqual(rt.max_loaded_models, 2)
+
+                    # 1. Stream clone -> loads clone, populates _qwen_icl_cache
+                    b_clone = b"".join(
+                        rt.synthesize_stream(
+                            {
+                                "text": "克隆测试。",
+                                "mode": "clone",
+                                "ref_audio": str(ref_wav),
+                                "ref_text": "参考文本",
+                            }
+                        )
+                    )
+                    self.assertEqual(len(b_clone), 44 + 480 * 2)
+
+                    # 2. Stream moss -> loads moss with stream=True, holds BOTH clone & moss in RAM!
+                    b_moss = b"".join(
+                        rt.synthesize_stream(
+                            {
+                                "text": "MOSS流式测试。",
+                                "mode": "moss",
+                                "ref_audio": str(ref_wav),
+                            }
+                        )
+                    )
+                    # 960 samples @ 48kHz resampled cleanly to 480 samples @ 24kHz = 960 bytes PCM
+                    self.assertEqual(len(b_moss), 44 + 480 * 2)
+                    self.assertEqual(moss_stream_flags, [True])
+                    self.assertEqual(moss_encode_calls, 1)
+                    self.assertEqual(set(rt.status()["loaded_modes"]), {"clone", "moss"})
+
+                    # 3. Switch to 3rd mode custom -> evicts LRU clone, keeps moss, AND preserves BOTH ref caches!
+                    b_custom = b"".join(
+                        rt.synthesize_stream(
+                            {"text": "内置音色。", "mode": "custom", "speaker": "Vivian"}
+                        )
+                    )
+                    self.assertEqual(len(b_custom), 44 + 480 * 2)
+                    self.assertEqual(set(rt.status()["loaded_modes"]), {"moss", "custom"})
+                    self.assertEqual(len(rt._moss_ref_cache), 1)
+                    self.assertEqual(len(rt._qwen_icl_cache), 1)
+
+                    # Re-run moss -> hits surviving _moss_ref_cache (zero re-encode!)
+                    _ = b"".join(
+                        rt.synthesize_stream(
+                            {
+                                "text": "再次使用MOSS。",
+                                "mode": "moss",
+                                "ref_audio": str(ref_wav),
+                            }
+                        )
+                    )
+                    self.assertEqual(moss_encode_calls, 1)
+
+                    # Re-load clone -> restores _qwen_icl_cache onto freshly loaded clone model!
+                    _ = b"".join(
+                        rt.synthesize_stream(
+                            {
+                                "text": "再次克隆。",
+                                "mode": "clone",
+                                "ref_audio": str(ref_wav),
+                                "ref_text": "参考文本",
+                            }
+                        )
+                    )
+                    self.assertIn(("参考文本", "fp"), rt._models["clone"]._icl_cache)
+
+                    # Explicit unload clears all models & prompt caches
+                    rt.unload()
+                    self.assertEqual(rt.status()["loaded_modes"], [])
+                    self.assertEqual(len(rt._moss_ref_cache), 0)
+                    self.assertEqual(len(rt._qwen_icl_cache), 0)
+                finally:
+                    rt.shutdown()
 
 
 if __name__ == "__main__":

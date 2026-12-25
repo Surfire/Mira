@@ -5,6 +5,7 @@ pub mod colab;
 pub mod config;
 pub mod diagnose;
 pub mod discovery;
+pub mod doc_extract;
 pub mod downloader;
 pub mod eval;
 pub mod gateway;

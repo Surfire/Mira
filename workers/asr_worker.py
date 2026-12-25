@@ -23,6 +23,8 @@ import gc
 import inspect
 import json
 import math
+import os
+import platform
 import select
 import shutil
 import signal
@@ -60,6 +62,9 @@ except ImportError:  # pragma: no cover
 MAX_PCM_BODY_BYTES = 6 * 1024 * 1024  # 6 MiB (60s @ 48 kHz mono PCM16LE = 5.49 MiB)
 MAX_JSON_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB
 MAX_TRACKED_SESSIONS = 1024
+PARTIAL_SLIDING_WINDOW_SECS = 10.0
+MAX_PARTIAL_SAMPLES_16K = 160_000  # Bounded 10.0s @ 16 kHz sliding tail window
+HIGH_MEM_THRESHOLD_BYTES = 64 * 1024 * 1024 * 1024  # 64 GiB
 
 _SHERPA_ALIASES = frozenset({"sherpa-onnx", "sherpa", "sensevoice", "sense-voice"})
 _MLX_ALIASES = frozenset({"qwen3-asr", "mlx"})
@@ -81,7 +86,54 @@ _LANGUAGE_ALIASES: dict[str, str] = {
     "ko": "Korean",
     "ko-kr": "Korean",
     "korean": "Korean",
+    "yue": "Cantonese",
+    "zh-hk": "Cantonese",
+    "zh-yue": "Cantonese",
+    "cantonese": "Cantonese",
 }
+
+_SHERPA_SENSEVOICE_LANG_MAP: dict[str, str] = {
+    "auto": "auto",
+    "zh": "zh",
+    "zh-cn": "zh",
+    "zh-hans": "zh",
+    "zh-tw": "zh",
+    "zh-hant": "zh",
+    "chinese": "zh",
+    "en": "en",
+    "en-us": "en",
+    "en-gb": "en",
+    "english": "en",
+    "ja": "ja",
+    "ja-jp": "ja",
+    "japanese": "ja",
+    "ko": "ko",
+    "ko-kr": "ko",
+    "korean": "ko",
+    "yue": "yue",
+    "zh-hk": "yue",
+    "zh-yue": "yue",
+    "cantonese": "yue",
+}
+
+
+def _detect_total_memory_bytes() -> int:
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        phys_pages = int(os.sysconf("SC_PHYS_PAGES"))
+        if page_size > 0 and phys_pages > 0:
+            return page_size * phys_pages
+    except (AttributeError, OSError, ValueError):
+        pass
+    if platform.system() == "Darwin":
+        try:
+            out = subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "hw.memsize"], timeout=1.0
+            )
+            return max(0, int(out.decode("utf-8").strip()))
+        except Exception:
+            pass
+    return 0
 
 
 def _normalize_language(raw: str) -> str | None:
@@ -92,6 +144,16 @@ def _normalize_language(raw: str) -> str | None:
     if key == "auto":
         return None
     return _LANGUAGE_ALIASES.get(key, stripped)
+
+
+def _normalize_sherpa_sensevoice_language(raw: str | None) -> str:
+    """Map normalized or raw language strings cleanly to Sherpa SenseVoice (`zh`/`en`/`ja`/`ko`/`yue`/`auto`)."""
+    if raw is None:
+        return "auto"
+    key = raw.strip().lower().replace("_", "-")
+    if not key:
+        return "auto"
+    return _SHERPA_SENSEVOICE_LANG_MAP.get(key, "auto")
 
 
 def _normalize_streaming_backend_choice(raw: str) -> str:
@@ -299,11 +361,141 @@ def _detect_sense_voice_files(model_dir: Path) -> tuple[Path, Path] | None:
     return None
 
 
+def _detect_silero_vad_file(model_dir: Path) -> Path | None:
+    """Detect an optional Silero VAD ONNX file placed alongside SenseVoice."""
+    if not model_dir.is_dir():
+        return None
+    search_dirs = (model_dir, model_dir / "vad")
+    candidate_names = (
+        "silero_vad.onnx",
+        "silero_vad.int8.onnx",
+        "silero-vad.onnx",
+    )
+    for directory in search_dirs:
+        if not directory.is_dir():
+            continue
+        for name in candidate_names:
+            cand = directory / name
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+    return None
+
+
+class SileroVadBackend:
+    """Per-session Sherpa-ONNX Silero VAD classifier with automatic EnergyVad fallback."""
+
+    def __init__(
+        self,
+        vad_onnx_path: Path,
+        sherpa_module: Any = None,
+        max_sessions: int = MAX_TRACKED_SESSIONS,
+    ) -> None:
+        self.vad_onnx_path = vad_onnx_path
+        self._sherpa_mod = (
+            sherpa_module if sherpa_module is not None else _default_sherpa_onnx
+        )
+        self._max_sessions = max(1, int(max_sessions))
+        self._lock = threading.Lock()
+        self._sessions: OrderedDict[str, tuple[int, Any]] = OrderedDict()
+
+    @classmethod
+    def is_supported_by_module(cls, sherpa_module: Any) -> bool:
+        return (
+            sherpa_module is not None
+            and hasattr(sherpa_module, "VadModelConfig")
+            and hasattr(sherpa_module, "VoiceActivityDetector")
+        )
+
+    def _create_detector(self, silence_end_ms: int) -> Any:
+        if not self.is_supported_by_module(self._sherpa_mod):
+            raise RuntimeError("sherpa_onnx VadModelConfig/VoiceActivityDetector unavailable")
+        cfg = self._sherpa_mod.VadModelConfig()
+        cfg.sample_rate = 16000
+        cfg.num_threads = 1
+        cfg.provider = "cpu"
+        cfg.silero_vad.model = str(self.vad_onnx_path)
+        cfg.silero_vad.threshold = 0.45
+        cfg.silero_vad.min_speech_duration = 0.06
+        cfg.silero_vad.min_silence_duration = max(
+            0.20, min(3.0, float(silence_end_ms) / 1000.0)
+        )
+        cfg.silero_vad.window_size = 512
+        cfg.silero_vad.max_speech_duration = 60.0
+        return self._sherpa_mod.VoiceActivityDetector(
+            cfg, buffer_size_in_seconds=60.0
+        )
+
+    def remove_session(self, session_id: str) -> None:
+        sid = (session_id or "").strip()
+        if not sid:
+            return
+        with self._lock:
+            self._sessions.pop(sid, None)
+
+    def clear_all(self) -> None:
+        with self._lock:
+            self._sessions.clear()
+
+    def classify_pcm_frames(
+        self,
+        session_id: str,
+        pcm_bytes: bytes,
+        sample_rate: int = 16000,
+        silence_end_ms: int = 650,
+        reset: bool = False,
+    ) -> list[bool]:
+        sid = (session_id or "").strip() or "_stateless"
+        clamped_silence = max(200, min(3000, int(silence_end_ms)))
+        usable_len = len(pcm_bytes) & ~1
+        frame_samples = max(1, (sample_rate * 20) // 1000)
+        frame_bytes = frame_samples * 2
+
+        with self._lock:
+            entry = self._sessions.get(sid)
+            if entry is None or entry[0] != clamped_silence:
+                detector = self._create_detector(clamped_silence)
+                self._sessions[sid] = (clamped_silence, detector)
+            else:
+                detector = entry[1]
+                if reset and hasattr(detector, "reset"):
+                    detector.reset()
+            self._sessions.move_to_end(sid)
+            while len(self._sessions) > self._max_sessions:
+                self._sessions.popitem(last=False)
+
+            if usable_len < frame_bytes:
+                return []
+
+            num_frames = usable_len // frame_bytes
+            audio_16k, _ = _pcm16le_to_float32_16k(
+                pcm_bytes[: num_frames * frame_bytes], sample_rate
+            )
+            samples_per_20ms_16k = 320
+            decisions: list[bool] = []
+            for idx in range(num_frames):
+                start = idx * samples_per_20ms_16k
+                end = min(audio_16k.size, start + samples_per_20ms_16k)
+                sub = (
+                    audio_16k[start:end]
+                    if end > start
+                    else np.zeros(samples_per_20ms_16k, dtype=np.float32)
+                )
+                detector.accept_waveform(sub)
+                active = bool(detector.is_speech_detected())
+                while not bool(detector.empty()):
+                    active = True
+                    detector.pop()
+                decisions.append(active)
+            return decisions
+
+
 class SherpaSenseVoiceBackend:
     """Lazy-loaded Sherpa-ONNX SenseVoice-Small CPU/CoreML streaming backend.
 
     Runs strictly on a dedicated single-thread CPU executor (`_cpu_executor`) so
     streaming ASR never contends with Metal GPU / MLX / Splash VLM inference.
+    Caches per-language recognizers (`zh`/`en`/`ja`/`ko`/`yue`/`auto`) so per-request
+    `language` is always honored.
     """
 
     def __init__(
@@ -315,6 +507,7 @@ class SherpaSenseVoiceBackend:
         provider: str = "cpu",
         idle_unload_secs: int = 600,
         sherpa_module: Any = None,
+        max_cached_languages: int = 4,
     ) -> None:
         self.model_dir = model_dir
         self.onnx_path = onnx_path
@@ -322,11 +515,12 @@ class SherpaSenseVoiceBackend:
         self.num_threads = max(1, min(16, int(num_threads)))
         self.provider = _normalize_streaming_provider(provider)
         self.idle_unload_secs = max(0, int(idle_unload_secs))
+        self._max_cached_languages = max(1, int(max_cached_languages))
         self._sherpa_mod = (
             sherpa_module if sherpa_module is not None else _default_sherpa_onnx
         )
         self._lock = threading.Lock()
-        self._recognizer: Any = None
+        self._recognizers: OrderedDict[str, Any] = OrderedDict()
         self._loaded = False
         self._in_flight = 0
         self._last_used = time.monotonic()
@@ -350,47 +544,57 @@ class SherpaSenseVoiceBackend:
                 and (time.monotonic() - self._last_used) >= self.idle_unload_secs
             )
 
-    def _get_recognizer_locked(self) -> Any:
-        if self._recognizer is None:
-            if self._sherpa_mod is None:
-                raise RuntimeError("sherpa_onnx is not installed")
-            t0 = time.monotonic()
-            print(
-                f"[asr-worker] loading Phase B sherpa-onnx SenseVoice {self.onnx_path} "
-                f"(provider={self.provider}, threads={self.num_threads})",
-                flush=True,
-            )
-            self._recognizer = self._sherpa_mod.OfflineRecognizer.from_sense_voice(
-                model=str(self.onnx_path),
-                tokens=str(self.tokens_path),
-                num_threads=self.num_threads,
-                sample_rate=16000,
-                feature_dim=80,
-                decoding_method="greedy_search",
-                debug=False,
-                provider=self.provider,
-                language="",
-                use_itn=True,
-            )
-            with self._lock:
-                self._loaded = True
-            print(
-                f"[asr-worker] loaded Phase B sherpa-onnx in {time.monotonic() - t0:.2f}s",
-                flush=True,
-            )
-        return self._recognizer
+    def _get_recognizer_locked(self, sherpa_lang: str) -> Any:
+        lang_code = _normalize_sherpa_sensevoice_language(sherpa_lang)
+        cached = self._recognizers.get(lang_code)
+        if cached is not None:
+            self._recognizers.move_to_end(lang_code)
+            return cached
+
+        if self._sherpa_mod is None:
+            raise RuntimeError("sherpa_onnx is not installed")
+        while len(self._recognizers) >= self._max_cached_languages:
+            self._recognizers.popitem(last=False)
+
+        t0 = time.monotonic()
+        print(
+            f"[asr-worker] loading Phase B sherpa-onnx SenseVoice {self.onnx_path} "
+            f"(provider={self.provider}, threads={self.num_threads}, language={lang_code})",
+            flush=True,
+        )
+        rec = self._sherpa_mod.OfflineRecognizer.from_sense_voice(
+            model=str(self.onnx_path),
+            tokens=str(self.tokens_path),
+            num_threads=self.num_threads,
+            sample_rate=16000,
+            feature_dim=80,
+            decoding_method="greedy_search",
+            debug=False,
+            provider=self.provider,
+            language=lang_code,
+            use_itn=True,
+        )
+        self._recognizers[lang_code] = rec
+        with self._lock:
+            self._loaded = True
+        print(
+            f"[asr-worker] loaded Phase B sherpa-onnx (language={lang_code}) "
+            f"in {time.monotonic() - t0:.2f}s",
+            flush=True,
+        )
+        return rec
 
     def unload_on_executor(self) -> None:
-        if self._recognizer is None:
+        if not self._recognizers:
             return
-        self._recognizer = None
+        self._recognizers.clear()
         with self._lock:
             self._loaded = False
         gc.collect()
         print("[asr-worker] unloaded Phase B sherpa-onnx SenseVoice model", flush=True)
 
     def idle_unload_if_expired_on_executor(self) -> None:
-        if self._recognizer is None or self.idle_unload_secs <= 0:
+        if not self._recognizers or self.idle_unload_secs <= 0:
             return
         with self._lock:
             expired = (
@@ -403,18 +607,19 @@ class SherpaSenseVoiceBackend:
     def transcribe_on_executor(
         self,
         audio_np: np.ndarray,
-        _norm_lang: str | None,
+        norm_lang: str | None,
         _partial: bool,
         cancel_ctx: _RequestCancelCtx | None = None,
         runtime: AsrRuntime | None = None,
     ) -> tuple[str, float]:
         if cancel_ctx is not None and runtime is not None and cancel_ctx.should_abort(runtime):
             raise _CancelledDecode()
+        sherpa_lang = _normalize_sherpa_sensevoice_language(norm_lang)
         with self._lock:
             self._in_flight += 1
             self._last_used = time.monotonic()
         try:
-            rec = self._get_recognizer_locked()
+            rec = self._get_recognizer_locked(sherpa_lang)
             if (
                 cancel_ctx is not None
                 and runtime is not None
@@ -460,9 +665,16 @@ class AsrRuntime:
         streaming_provider: str = "cpu",
         sherpa_module: Any = None,
         max_tracked_sessions: int = MAX_TRACKED_SESSIONS,
+        total_mem_bytes: int | None = None,
     ) -> None:
         self.model_path = model_path
-        self.idle_unload_secs = max(0, idle_unload_secs)
+        self._total_mem_bytes = (
+            _detect_total_memory_bytes()
+            if total_mem_bytes is None
+            else max(0, int(total_mem_bytes))
+        )
+        # Honor `--idle-unload-secs` directly from the Rust control plane (single source of truth).
+        self.idle_unload_secs = max(0, int(idle_unload_secs))
         self.requested_streaming_backend = _normalize_streaming_backend_choice(
             streaming_backend
         )
@@ -486,6 +698,7 @@ class AsrRuntime:
 
         self._model: Any = None
         self._loaded = False
+        self._mlx_disabled = False
         self._last_used = time.monotonic()
         self._in_flight = 0
 
@@ -497,6 +710,7 @@ class AsrRuntime:
             str, Callable[[np.ndarray, str | None, bool], tuple[str, float]]
         ] = {}
         self._sherpa_backend: SherpaSenseVoiceBackend | None = None
+        self._silero_vad: SileroVadBackend | None = None
         self._active_streaming_backend = "qwen3-asr"
         self._configure_phase_b_backend(
             streaming_model_dir=streaming_model_dir,
@@ -564,6 +778,7 @@ class AsrRuntime:
             return
 
         onnx_path, tokens_path = detected
+        max_cached_langs = 4 if self._total_mem_bytes >= HIGH_MEM_THRESHOLD_BYTES else 2
         self._sherpa_backend = SherpaSenseVoiceBackend(
             model_dir=expanded_dir,
             onnx_path=onnx_path,
@@ -572,11 +787,84 @@ class AsrRuntime:
             provider=self.streaming_provider,
             idle_unload_secs=self.idle_unload_secs,
             sherpa_module=mod,
+            max_cached_languages=max_cached_langs,
         )
         self._active_streaming_backend = "sherpa-onnx"
         for alias in _SHERPA_ALIASES:
             self._streaming_backends[alias] = self._invoke_sherpa_registered
 
+        vad_onnx = _detect_silero_vad_file(expanded_dir)
+        if vad_onnx is not None and SileroVadBackend.is_supported_by_module(mod):
+            self._silero_vad = SileroVadBackend(
+                vad_onnx_path=vad_onnx,
+                sherpa_module=mod,
+                max_sessions=self._max_tracked_sessions,
+            )
+            print(
+                f"[asr-worker] detected Silero VAD alongside SenseVoice: {vad_onnx}",
+                flush=True,
+            )
+
+    def _is_mlx_configured_and_available(self) -> bool:
+        return (
+            bool(self.model_path and self.model_path.strip())
+            and (load_model is not None)
+            and not self._mlx_disabled
+        )
+
+    def _disable_mlx_on_load_error(self, exc: BaseException) -> None:
+        with self._state_lock:
+            self._mlx_disabled = True
+        print(
+            f"[asr-worker] warning: Phase A Qwen3-ASR failed to load ({exc}); "
+            "falling back to Phase B sherpa-onnx",
+            flush=True,
+        )
+
+    def classify_vad(
+        self,
+        pcm_bytes: bytes,
+        sample_rate: int = 16000,
+        session_id: str | None = None,
+        silence_end_ms: int = 650,
+        reset: bool = False,
+    ) -> dict[str, Any]:
+        with self._state_lock:
+            vad = self._silero_vad
+        if vad is None:
+            return {
+                "ok": True,
+                "backend": "energy",
+                "fallback": True,
+                "frames": [],
+            }
+        try:
+            frames = vad.classify_pcm_frames(
+                session_id=session_id or "",
+                pcm_bytes=pcm_bytes,
+                sample_rate=sample_rate,
+                silence_end_ms=silence_end_ms,
+                reset=reset,
+            )
+            return {
+                "ok": True,
+                "backend": "silero-vad",
+                "frames": frames,
+            }
+        except Exception as exc:
+            with self._state_lock:
+                self._silero_vad = None
+            print(
+                f"[asr-worker] warning: Silero VAD failed ({exc}); "
+                "falling back to EnergyVad",
+                flush=True,
+            )
+            return {
+                "ok": True,
+                "backend": "energy",
+                "fallback": True,
+                "frames": [],
+            }
     def _disable_phase_b_on_load_error(self, exc: BaseException) -> None:
         with self._state_lock:
             if self._sherpa_backend is None and self._active_streaming_backend == "qwen3-asr":
@@ -634,7 +922,10 @@ class AsrRuntime:
                     ctx.gen is None or ctx.gen < target_gen
                 ):
                     ctx.mark_aborted()
-            return target_gen
+        vad = self._silero_vad
+        if vad is not None and min_valid_gen is not None and min_valid_gen >= (2**62):
+            vad.remove_session(sid)
+        return target_gen
 
     def _record_and_check_stale(
         self,
@@ -754,6 +1045,9 @@ class AsrRuntime:
         sherpa = self._sherpa_backend
         if sherpa is not None:
             self._cpu_executor.submit(sherpa.unload_on_executor).result()
+        vad = self._silero_vad
+        if vad is not None:
+            vad.clear_all()
 
     def shutdown(self) -> None:
         self._stop_event.set()
@@ -762,6 +1056,9 @@ class AsrRuntime:
         with self._cancel_lock:
             for ctx in list(self._active_contexts):
                 ctx.mark_aborted()
+        vad = self._silero_vad
+        if vad is not None:
+            vad.clear_all()
         try:
             self._mlx_executor.submit(self._unload_locked).result(timeout=10.0)
         except Exception:
@@ -781,6 +1078,7 @@ class AsrRuntime:
             mlx_last = self._last_used
             streaming_backend = self._active_streaming_backend
             sherpa = self._sherpa_backend
+            vad_backend = "silero-vad" if self._silero_vad is not None else "energy"
         if streaming_backend == "sherpa-onnx" and sherpa is not None:
             streaming_loaded = sherpa.is_loaded
             last_used = max(mlx_last, sherpa.last_used)
@@ -791,8 +1089,15 @@ class AsrRuntime:
             "status": "ok",
             "loaded": mlx_loaded,
             "idle_secs": round(max(0.0, time.monotonic() - last_used), 1),
+            "idle_unload_secs": self.idle_unload_secs,
             "streaming_backend": streaming_backend,
             "streaming_loaded": streaming_loaded,
+            "two_tier_final_backend": (
+                "qwen3-asr"
+                if self._is_mlx_configured_and_available()
+                else streaming_backend
+            ),
+            "vad_backend": vad_backend,
         }
 
     def _get_model_locked(self) -> Any:
@@ -966,7 +1271,7 @@ class AsrRuntime:
                 self._last_used = time.monotonic()
 
     def _resolve_pcm_route(
-        self, model_key: str
+        self, model_key: str, partial: bool
     ) -> tuple[
         str,
         SherpaSenseVoiceBackend | None,
@@ -976,9 +1281,22 @@ class AsrRuntime:
             sherpa = self._sherpa_backend
             active_default = self._active_streaming_backend
             custom_map = dict(self._streaming_backends)
+        mlx_avail = self._is_mlx_configured_and_available()
 
         if not model_key or model_key == "auto":
-            if active_default == "sherpa-onnx" and sherpa is not None:
+            if partial:
+                if active_default == "sherpa-onnx" and sherpa is not None:
+                    return "sherpa-onnx", sherpa, None
+                if mlx_avail:
+                    return "qwen3-asr", None, None
+                if sherpa is not None:
+                    return "sherpa-onnx", sherpa, None
+                return "qwen3-asr", None, None
+            # Two-Tier finalization (`partial=False`): automatically upgrade to Qwen3-ASR-1.7B
+            # on Metal when configured & available, gracefully falling back to SenseVoice otherwise.
+            if mlx_avail:
+                return "qwen3-asr", None, None
+            if sherpa is not None:
                 return "sherpa-onnx", sherpa, None
             return "qwen3-asr", None, None
 
@@ -993,6 +1311,10 @@ class AsrRuntime:
         if model_key in _SHERPA_ALIASES and sherpa is not None:
             return "sherpa-onnx", sherpa, None
 
+        if mlx_avail:
+            return "qwen3-asr", None, None
+        if sherpa is not None:
+            return "sherpa-onnx", sherpa, None
         return "qwen3-asr", None, None
 
     def _await_future_with_cancel(
@@ -1023,8 +1345,12 @@ class AsrRuntime:
         req_seq: int | None = None,
         client_sock: socket.socket | None = None,
     ) -> dict[str, Any]:
+        if sample_rate <= 0:
+            raise ValueError(f"sample_rate must be positive, got {sample_rate}")
         model_key = (model or "").strip().lower()
-        backend_label, sherpa, custom_fn = self._resolve_pcm_route(model_key)
+        backend_label, sherpa, custom_fn = self._resolve_pcm_route(
+            model_key, partial=partial
+        )
 
         if self._record_and_check_stale(session_id, gen, req_seq, partial):
             return {
@@ -1041,7 +1367,34 @@ class AsrRuntime:
                 "backend": backend_label,
             }
 
-        audio_np, audio_sec = _pcm16le_to_float32_16k(pcm_bytes, sample_rate)
+        usable_len = len(pcm_bytes) & ~1
+        if usable_len <= 0:
+            return {
+                "ok": True,
+                "text": "",
+                "asr_ms": 0,
+                "audio_ms": 0,
+                "backend": backend_label,
+            }
+
+        total_audio_sec = float(usable_len // 2) / float(sample_rate)
+        if partial:
+            # Bound partial decode to a 10-second sliding tail window (<= 160,000 samples @ 16kHz)
+            # for both Sherpa SenseVoice and Qwen3-ASR to eliminate O(N^2) lag on long utterances.
+            max_window_samples = max(
+                1, int(round(PARTIAL_SLIDING_WINDOW_SECS * float(sample_rate)))
+            )
+            max_window_bytes = max_window_samples * 2
+            if usable_len > max_window_bytes:
+                pcm_slice = pcm_bytes[usable_len - max_window_bytes : usable_len]
+            else:
+                pcm_slice = pcm_bytes[:usable_len]
+            audio_np, _ = _pcm16le_to_float32_16k(pcm_slice, sample_rate)
+            if audio_np.size > MAX_PARTIAL_SAMPLES_16K:
+                audio_np = audio_np[-MAX_PARTIAL_SAMPLES_16K:]
+        else:
+            audio_np, _ = _pcm16le_to_float32_16k(pcm_bytes[:usable_len], sample_rate)
+
         if audio_np.size == 0:
             return {
                 "ok": True,
@@ -1088,7 +1441,7 @@ class AsrRuntime:
                 except _CancelledDecode:
                     raise
                 except Exception as exc:
-                    if sherpa.is_loaded:
+                    if sherpa.is_loaded or not self._is_mlx_configured_and_available():
                         raise
                     # Graceful runtime fallback if Phase B fails to load on first call
                     self._disable_phase_b_on_load_error(exc)
@@ -1104,13 +1457,43 @@ class AsrRuntime:
                 fut_mlx = self._mlx_executor.submit(
                     self._transcribe_pcm_mlx, audio_np, norm_lang, cancel_ctx
                 )
-                text, elapsed_sec = self._await_future_with_cancel(fut_mlx, cancel_ctx)
+                try:
+                    text, elapsed_sec = self._await_future_with_cancel(
+                        fut_mlx, cancel_ctx
+                    )
+                except _CancelledDecode:
+                    raise
+                except Exception as exc:
+                    with self._state_lock:
+                        mlx_was_loaded = self._loaded
+                        fallback_sherpa = self._sherpa_backend
+                    if (
+                        mlx_was_loaded
+                        or fallback_sherpa is None
+                        or model_key in _MLX_ALIASES
+                    ):
+                        raise
+                    # Graceful Two-Tier fallback to SenseVoice if Qwen3-ASR fails to load!
+                    self._disable_mlx_on_load_error(exc)
+                    backend_label = "sherpa-onnx"
+                    cancel_ctx.event.clear()
+                    fut_cpu = self._cpu_executor.submit(
+                        fallback_sherpa.transcribe_on_executor,
+                        audio_np,
+                        norm_lang,
+                        partial,
+                        cancel_ctx,
+                        self,
+                    )
+                    text, elapsed_sec = self._await_future_with_cancel(
+                        fut_cpu, cancel_ctx
+                    )
 
             return {
                 "ok": True,
                 "text": text,
                 "asr_ms": int(elapsed_sec * 1000),
-                "audio_ms": int(audio_sec * 1000),
+                "audio_ms": int(total_audio_sec * 1000),
                 "backend": backend_label,
             }
         except _CancelledDecode:
@@ -1183,7 +1566,7 @@ def make_handler(runtime: AsrRuntime) -> type[BaseHTTPRequestHandler]:
 
             max_body = (
                 MAX_PCM_BODY_BYTES
-                if route == "/transcribe_pcm"
+                if route in ("/transcribe_pcm", "/vad")
                 else MAX_JSON_BODY_BYTES
             )
             if length > max_body:
@@ -1264,6 +1647,52 @@ def make_handler(runtime: AsrRuntime) -> type[BaseHTTPRequestHandler]:
                 elif route == "/transcribe":
                     req = json.loads((raw_body or b"{}").decode("utf-8"))
                     res = runtime.transcribe(req)
+                    self._send(200, res)
+                elif route == "/vad":
+                    qs = parse_qs(parsed.query, keep_blank_values=True)
+                    sr_raw = qs.get("sample_rate", ["16000"])[0]
+                    try:
+                        sample_rate = int(sr_raw)
+                    except ValueError:
+                        self._send(
+                            400,
+                            {
+                                "ok": False,
+                                "error": f"invalid sample_rate: {sr_raw!r}",
+                            },
+                        )
+                        return
+                    if not (8000 <= sample_rate <= 48000):
+                        self._send(
+                            400,
+                            {
+                                "ok": False,
+                                "error": f"sample_rate {sample_rate} out of range 8000..=48000",
+                            },
+                        )
+                        return
+                    sil_raw = qs.get("silence_end_ms", ["650"])[0]
+                    try:
+                        silence_end_ms = int(sil_raw)
+                    except ValueError:
+                        self._send(
+                            400,
+                            {
+                                "ok": False,
+                                "error": f"invalid silence_end_ms: {sil_raw!r}",
+                            },
+                        )
+                        return
+                    session_id_opt = (qs.get("session_id", [""])[0] or "").strip() or None
+                    reset_raw = qs.get("reset", ["false"])[0].strip().lower()
+                    reset_flag = reset_raw in ("1", "true", "yes")
+                    res = runtime.classify_vad(
+                        raw_body,
+                        sample_rate=sample_rate,
+                        session_id=session_id_opt,
+                        silence_end_ms=silence_end_ms,
+                        reset=reset_flag,
+                    )
                     self._send(200, res)
                 elif route == "/transcribe_pcm":
                     qs = parse_qs(parsed.query, keep_blank_values=True)

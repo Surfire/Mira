@@ -4,6 +4,17 @@
 
 ---
 
+## v0.5.0
+
+- **69.6ms 实时流式 TTS + 双层精准实时 ASR + 语音常驻**：`workers/tts_worker.py` 新增 `POST /synthesize_stream`（24 kHz 流式 WAV 帧、分句接力、零前瞻峰值限幅、克隆声纹缓存）并接入 `POST /v1/audio/speech`（`stream: true` 零落盘透传，M5 Max 实测首块音频 **69.6ms**）；`workers/asr_worker.py` 与 `src/gateway/asr_stream.rs` 升级为双层接力听写——`partial=true` 走 CPU SenseVoice 10s 滑窗（**56ms**，真正透传语种），`partial=false` 停顿定稿自动升级 `Qwen3-ASR-1.7B`（**284ms**，彻底根治中英混杂误识别与长语音 $O(N^2)$ 卡顿），支持 Silero-VAD，64 GiB+ Mac 默认语音常驻（单点收口于 Rust 且尊重用户显式 TTL）。
+- **1 秒实时草图预览 + WSL 软切显存 + Mac H3 常驻 + 图库索引分页**：Diffusers 线性 latent→RGB 与 ComfyUI 二进制 WS 预览帧通过临时 `MIRA_PREVIEW`（严格白名单 `jpeg`/`png`/`webp` 且不落盘 SQLite）经既有 SSE 实时渲染；ComfyUI 改为 WS `executing(node=None)` 即时取图并按 SHA-256 去重参考图；Diffusers ↔ ComfyUI 切换改用软释放显存（`:18091/unload` + `:18189/free` + `/system_stats` 轮询）保留进程热态，显式 `unload_before` 保持全量硬清理；Mac `MiniMax-H3-Image-8bit` 接入 `PersistentVenvWorker` 常驻子进程；图库新增 `GalleryMetaCache`、完成时异步缩略图预生成以及 `offset`/`q`/`modality=all` 分页搜索。
+- **万能对话页 + 纯 Rust 文档提取（#39）+ 隔离沙箱 Artifacts + `⌘K` 全文搜**：新增零外部依赖纯 Rust `src/doc_extract.rs` 与 `POST /api/chat/extract`（支持 PDF / DOCX / XLSX / PPTX / CSV / 代码提取与流式防解压炸弹预算护栏）；新增独立隔离 CSP 宿主页 `GET /artifact-sandbox`（`sandbox allow-scripts; default-src 'none'` + `nonce` 握手）支持 HTML/JS/SVG/Mermaid 真交互预览；对话框放开全文件拖放（文档提取 + 音频自动转写）、内联实时麦克风听写、回复流式朗读、对话内 `/image` `/music` 进度卡片、消息悬停编辑分叉（`‹ 1/2 ›`）与 `⌘K` 全文搜索历史对话正文及图库。
+- **Sub-250ms streaming TTS, two-tier speculative ASR & warm voice residency**: Added chunked `POST /synthesize_stream` (24 kHz streaming WAV, sentence pipelining, causal peak-safe gain, persistent clone prompt caches) wired into `POST /v1/audio/speech` (`stream: true`, measured **69.6ms** first PCM chunk on M5 Max); upgraded live WS ASR to two-tier SenseVoice CPU 10s sliding partials (**56ms**, honoring per-request language) + `Qwen3-ASR-1.7B` Metal final calibration (**284ms**), plus Silero-VAD support and Rust-centralized 64 GiB+ warm residency.
+- **1s live latent previews, WSL soft VRAM switch, warm Mac H3 & paginated gallery**: Streamed bounded `MIRA_PREVIEW` (`jpeg`/`png`/`webp` only, ephemeral SSE, never stored in SQLite) from Diffusers and ComfyUI; added instant ComfyUI completion wakeup + SHA-256 reference dedup; replaced mutual `SIGKILL` in Diffusers↔ComfyUI handoffs with soft VRAM release + `/system_stats` polling (keeping full teardown for explicit `unload_before`); added warm `PersistentVenvWorker` for Mac `MiniMax-H3-Image-8bit`; added `GalleryMetaCache`, commit-time async thumbnails, and `offset`/`q`/`modality=all` gallery pagination.
+- **Universal Chat Studio, pure-Rust document extraction (#39), sandboxed Artifacts & full-text `⌘K`**: Added zero-new-crate pure-Rust `POST /api/chat/extract` (PDF/DOCX/XLSX/PPTX/CSV/code with strict per-cell/stream amplification budgets); added isolated CSP `GET /artifact-sandbox` host with nonce handshake for interactive HTML/JS/SVG/Mermaid previews; unlocked all-file drag-drop, inline WS mic dictation, streaming Read-Aloud, inline `/image`/`/music` SSE job cards, user turn edit-and-branch (`‹ 1/2 ›`), and full-text SQLite `turns_json` + gallery `⌘K` search.
+
+---
+
 ## v0.4.0
 
 - **本地推理引擎解封印与签名权限修补**：网关绑定后在后台自动预热 `pinned_models`（停机时通过 `CancellationToken` 干净取消）并保护常驻模型免遭闲置驱逐；Splash 1.9.1 持久化前缀缓存自动扩容至 `--max-cache-disk 64G`（剩余磁盘 `>= 150 GiB`）与 `--cache-history-spacing 4K`；`Muse-Glimmer-1.5-30B` 自动启用原生 `--kv-format q4_gs32_zpf16`；完整本地模型默认加 `--offline` + `HF_HUB_OFFLINE=1`；大内存默认并发通道由 `8` 回调至 `4` 消除冷启校准耗时；补齐 `MiraApp.entitlements` Hardened Runtime 麦克风权限。
