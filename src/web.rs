@@ -12,7 +12,26 @@ use sha2::{Digest, Sha256};
 use crate::gateway::{AppState, SESSION_COOKIE_NAME, is_loopback_host};
 
 const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
+const ARTIFACT_SANDBOX_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; object-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'";
 const STATIC_CACHE_CONTROL: &str = "public, max-age=0, must-revalidate";
+
+const ARTIFACT_SANDBOX_HTML: &str = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Mira Artifact Sandbox</title></head>
+<body>
+<script>
+window.addEventListener("message", function onArtifact(ev) {
+  var d = ev && ev.data;
+  if (!d || d.type !== "mira-artifact-render" || typeof d.html !== "string") return;
+  window.removeEventListener("message", onArtifact);
+  document.open();
+  document.write(d.html);
+  document.close();
+});
+parent.postMessage({ type: "mira-artifact-ready" }, "*");
+</script>
+</body>
+</html>"#;
 
 #[derive(Embed)]
 #[folder = "web/"]
@@ -159,6 +178,32 @@ pub async fn serve_index(State(state): State<Arc<AppState>>, req_headers: Header
     resp
 }
 
+pub async fn serve_artifact_sandbox() -> Response {
+    let mut resp = Response::new(Body::from(Bytes::from_static(
+        ARTIFACT_SANDBOX_HTML.as_bytes(),
+    )));
+    *resp.status_mut() = StatusCode::OK;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(ARTIFACT_SANDBOX_CSP),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
 pub async fn serve_asset(Path(path): Path<String>, req_headers: HeaderMap) -> Response {
     let clean = path.trim_start_matches('/');
     if clean.is_empty() || clean.contains("..") {
@@ -289,6 +334,30 @@ mod tests {
         assert!(
             h1.chars()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+    }
+
+    #[tokio::test]
+    async fn artifact_sandbox_enforces_isolated_script_csp_and_no_cookie() {
+        let resp = serve_artifact_sandbox().await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let csp = resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .expect("sandbox CSP must be present");
+        assert!(csp.contains("sandbox allow-scripts"));
+        assert!(csp.contains("default-src 'none'"));
+        assert!(csp.contains("script-src 'unsafe-inline'"));
+        assert!(csp.contains("connect-src 'none'"));
+        assert!(csp.contains("frame-ancestors 'self'"));
+        assert!(!csp.contains("allow-same-origin"));
+        assert!(!resp.headers().contains_key(header::SET_COOKIE));
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("mira-artifact-render")
         );
     }
 }

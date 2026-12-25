@@ -26,7 +26,11 @@ const MAX_CONTEXT_MESSAGES = 48;
 const MAX_HISTORY_IMAGES = 2;
 const MAX_THUMB_CHARS = 160_000;
 const MAX_DOC_UPLOAD_BYTES = 20 * 1024 * 1024;
-const MAX_PERSISTED_ATTACHMENT_CHARS = 380_000;
+const MAX_PERSISTED_ATTACHMENT_CHARS = 64_000;
+const MAX_CLIENT_SESSION_BYTES = 6 * 1024 * 1024;
+const MAX_LLM_ACTIVE_DOC_CHARS = 48_000;
+const MAX_LLM_HISTORY_DOC_CHARS = 8_000;
+const MAX_LLM_TOTAL_DOC_CHARS = 64_000;
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif|heic|heif)$/i;
 const AUDIO_EXT_RE = /\.(wav|mp3|m4a|ogg|opus|flac|aac)$/i;
@@ -51,7 +55,9 @@ let attachedDocs = []; // [{ id, filename, format, text, truncated, char_count, 
 let pendingDocExtracts = []; // [{ id, filename }]
 
 // Sandboxed Artifacts Drawer state
-let currentArtifact = null; // { kind: "html"|"svg"|"mermaid", rawCode: string, downloadPayload: string, ext: string, mime: string }
+let currentArtifact = null; // { kind: "html"|"svg"|"mermaid", rawCode: string, renderHtml: string, downloadPayload: string, ext: string, mime: string }
+let artifactRenderNonce = 0;
+let artifactDeliveredNonce = 0;
 
 // Slash command popover state
 let slashFiltered = [];
@@ -651,35 +657,60 @@ function buildSandboxedSrcdoc(kind, rawCode) {
   };
 }
 
+function deliverArtifactToSandboxFrame() {
+  const frame = $("chat-artifact-frame");
+  if (!frame?.contentWindow || !currentArtifact) return;
+  if (artifactDeliveredNonce === currentArtifact.nonce) return;
+  artifactDeliveredNonce = currentArtifact.nonce;
+  frame.contentWindow.postMessage(
+    { type: "mira-artifact-render", html: currentArtifact.renderHtml },
+    "*"
+  );
+}
+
 function openArtifactPreview(kind, rawCode) {
   const drawer = $("chat-artifact-drawer");
   const frame = $("chat-artifact-frame");
   if (!drawer || !frame) return;
 
-  // Enforce strict opaque origin isolation before assigning srcdoc
+  // Enforce strict opaque origin isolation via dedicated /artifact-sandbox CSP host
+  frame.removeAttribute("srcdoc");
   frame.setAttribute("sandbox", "allow-scripts");
   frame.setAttribute("referrerpolicy", "no-referrer");
 
   const built = buildSandboxedSrcdoc(kind, rawCode);
+  const nonce = ++artifactRenderNonce;
   currentArtifact = {
+    nonce,
     kind,
     rawCode,
+    renderHtml: built.srcdoc,
     downloadPayload: built.downloadPayload,
     ext: built.ext,
     mime: built.mime,
   };
 
   if ($("chat-artifact-kind")) $("chat-artifact-kind").textContent = kind.toUpperCase();
-  frame.srcdoc = built.srcdoc;
   drawer.classList.remove("hidden");
   $("chat-workspace")?.classList.add("is-artifact-open");
+
+  frame.onload = () => {
+    if (currentArtifact?.nonce === nonce) {
+      deliverArtifactToSandboxFrame();
+    }
+  };
+  frame.src = `/artifact-sandbox?r=${nonce}`;
 }
 
 function closeArtifactPreview() {
   const drawer = $("chat-artifact-drawer");
   const frame = $("chat-artifact-frame");
   if (drawer) drawer.classList.add("hidden");
-  if (frame) frame.srcdoc = "";
+  if (frame) {
+    frame.onload = null;
+    frame.removeAttribute("srcdoc");
+    frame.src = "about:blank";
+  }
   $("chat-workspace")?.classList.remove("is-artifact-open");
   currentArtifact = null;
 }
@@ -738,9 +769,19 @@ function compactComparePayload(compare) {
   };
 }
 
-function compactDocAttachment(att) {
+function compactDocAttachment(att, { metaOnly = false } = {}) {
   if (!att || typeof att !== "object") return null;
   const rawContent = String(att.content ?? att.text ?? "");
+  if (metaOnly) {
+    return {
+      filename: String(att.filename || "document.txt").slice(0, 240),
+      format: String(att.format || "text").slice(0, 32),
+      char_count: Number(att.char_count) || rawContent.length,
+      page_or_sheet_count:
+        typeof att.page_or_sheet_count === "number" ? att.page_or_sheet_count : null,
+      truncated: Boolean(att.truncated || rawContent.length > 0),
+    };
+  }
   return {
     filename: String(att.filename || "document.txt").slice(0, 240),
     format: String(att.format || "text").slice(0, 32),
@@ -763,13 +804,14 @@ function compactMediaCard(mc) {
     progressPct: typeof mc.progressPct === "number" ? mc.progressPct : null,
     stepText: mc.stepText ? String(mc.stepText).slice(0, 240) : "",
     mediaUrl: mc.mediaUrl ? String(mc.mediaUrl) : null,
-    thumbUrl: mc.thumbUrl ? String(mc.thumbUrl) : null,
+    thumbUrl:
+      mc.thumbUrl && !String(mc.thumbUrl).startsWith("data:") ? String(mc.thumbUrl) : null,
     error: mc.error ? String(mc.error).slice(0, 400) : null,
   };
 }
 
-function compactTurnForApi(turn, depth = 0) {
-  const rawThumb = turn.thumb ? String(turn.thumb) : null;
+function compactTurnForApi(turn, depth = 0, { inBranchArchive = false } = {}) {
+  const rawThumb = !inBranchArchive && turn.thumb ? String(turn.thumb) : null;
   const safeThumb =
     rawThumb?.startsWith("data:image/") && rawThumb.length <= MAX_THUMB_CHARS ? rawThumb : null;
   const out = {
@@ -781,7 +823,9 @@ function compactTurnForApi(turn, depth = 0) {
     reasoning: turn.reasoning ? String(turn.reasoning) : null,
   };
   if (Array.isArray(turn.attachments) && turn.attachments.length > 0) {
-    out.attachments = turn.attachments.map(compactDocAttachment).filter(Boolean);
+    out.attachments = turn.attachments
+      .map((a) => compactDocAttachment(a, { metaOnly: inBranchArchive }))
+      .filter(Boolean);
   }
   if (turn.mediaCard) {
     out.mediaCard = compactMediaCard(turn.mediaCard);
@@ -789,37 +833,83 @@ function compactTurnForApi(turn, depth = 0) {
   if (turn.error) Object.assign(out, chatErrorFields(turn));
   if (turn.compare) out.compare = compactComparePayload(turn.compare);
 
-  if (depth < 4 && Array.isArray(turn.branches) && turn.branches.length > 1) {
+  if (depth < 3 && Array.isArray(turn.branches) && turn.branches.length > 1) {
     const activeIdx = Math.max(
       0,
       Math.min(Number(turn.activeBranch) || 0, turn.branches.length - 1)
     );
     out.activeBranch = activeIdx;
-    out.branches = turn.branches.map((br) => {
-      const uThumb = br?.user?.thumb ? String(br.user.thumb) : null;
+    out.branches = turn.branches.map((br, idx) => {
+      const isInactive = inBranchArchive || idx !== activeIdx;
+      const uThumb = !isInactive && br?.user?.thumb ? String(br.user.thumb) : null;
       return {
         user: {
           text: String(br?.user?.text || ""),
           thumb:
             uThumb?.startsWith("data:image/") && uThumb.length <= MAX_THUMB_CHARS ? uThumb : null,
           attachments: Array.isArray(br?.user?.attachments)
-            ? br.user.attachments.map(compactDocAttachment).filter(Boolean)
+            ? br.user.attachments
+                .map((a) => compactDocAttachment(a, { metaOnly: true }))
+                .filter(Boolean)
             : undefined,
         },
-        tail: Array.isArray(br?.tail)
-          ? br.tail
-              .filter((tItem) => !tItem?.failedDraft)
-              .map((tItem) => compactTurnForApi(tItem, depth + 1))
-          : [],
+        // Active branch tail is already stored in top-level `turns`; only inactive branches store stripped tails
+        tail:
+          idx === activeIdx && !inBranchArchive
+            ? []
+            : Array.isArray(br?.tail)
+              ? br.tail
+                  .filter((tItem) => !tItem?.failedDraft)
+                  .map((tItem) =>
+                    compactTurnForApi(tItem, depth + 1, { inBranchArchive: true })
+                  )
+              : [],
       };
     });
   }
   return out;
 }
 
+function enforceSessionPayloadBudget(turns) {
+  let encoded = JSON.stringify(turns);
+  if (encoded.length <= MAX_CLIENT_SESSION_BYTES) return turns;
+
+  // 1. Strip older persisted attachment contents first (keep latest 2 turns intact)
+  for (let i = 0; i < Math.max(0, turns.length - 2); i++) {
+    if (Array.isArray(turns[i].attachments)) {
+      for (const att of turns[i].attachments) {
+        delete att.content;
+        att.truncated = true;
+      }
+    }
+  }
+  encoded = JSON.stringify(turns);
+  if (encoded.length <= MAX_CLIENT_SESSION_BYTES) return turns;
+
+  // 2. Drop older image thumbnails if session is still huge
+  for (let i = 0; i < Math.max(0, turns.length - 2); i++) {
+    if (turns[i].thumb) {
+      turns[i].thumb = null;
+      encoded = JSON.stringify(turns);
+      if (encoded.length <= MAX_CLIENT_SESSION_BYTES) return turns;
+    }
+  }
+
+  // 3. Drop inactive branch history archives on oldest turns as last resort
+  for (let i = 0; i < turns.length; i++) {
+    if (turns[i].branches) {
+      delete turns[i].branches;
+      delete turns[i].activeBranch;
+      encoded = JSON.stringify(turns);
+      if (encoded.length <= MAX_CLIENT_SESSION_BYTES) return turns;
+    }
+  }
+  return turns;
+}
+
 function syncActiveBranchSnapshots(turns) {
   if (!Array.isArray(turns)) return;
-  for (let i = 0; i < turns.length; i++) {
+  for (let i = turns.length - 1; i >= 0; i--) {
     const turn = turns[i];
     if (turn?.role === "user" && Array.isArray(turn.branches) && turn.branches.length > 1) {
       const idx = Math.max(0, Math.min(Number(turn.activeBranch) || 0, turn.branches.length - 1));
@@ -908,7 +998,9 @@ async function saveSession(session, patch = null, replacement = null) {
         model_id: session.model_id,
         compare_model_id: session.compare_model_id,
         pinned: session.pinned,
-        turns: sourceTurns.filter((turn) => !turn.failedDraft).map((tItem) => compactTurnForApi(tItem)),
+        turns: enforceSessionPayloadBudget(
+          sourceTurns.filter((turn) => !turn.failedDraft).map((tItem) => compactTurnForApi(tItem))
+        ),
         created_at_ms: session.created_at_ms,
       };
   session._saving = true;
@@ -1524,18 +1616,44 @@ function expandPersonaPromptText(rawText) {
   return cmd?.expand ? cmd.expand(m[2]) : txt;
 }
 
-function composeTurnTextForLlm(rawText, attachments) {
+function sanitizeAttachmentFramingBody(rawBody, maxChars) {
+  let body = String(rawBody ?? "");
+  // Escape closing `</attachment>` tags so untrusted doc contents cannot break prompt framing
+  body = body.replace(/<\/attachment\s*>/gi, "<\\/attachment>");
+  if (maxChars > 0 && body.length > maxChars) {
+    body = `${body.slice(0, maxChars)}\n[... attachment excerpt truncated for context budget ...]`;
+  }
+  return body;
+}
+
+function composeTurnTextForLlm(
+  rawText,
+  attachments,
+  { perDocCap = MAX_LLM_ACTIVE_DOC_CHARS, budgetState = null } = {}
+) {
   const expanded = expandPersonaPromptText(rawText);
   if (!Array.isArray(attachments) || attachments.length === 0) {
     return expanded;
   }
-  const xmlBlocks = attachments.map((att) => {
+  const xmlBlocks = [];
+  for (const att of attachments) {
     const safeName = String(att.filename || "document.txt")
       .replace(/["<>]/g, "_")
       .slice(0, 200);
-    const body = String(att.content ?? att.text ?? "");
-    return `<attachment filename="${safeName}">\n${body}\n</attachment>`;
-  });
+    const rawContent = String(att.content ?? att.text ?? "");
+    const allowed = budgetState
+      ? Math.min(perDocCap, Math.max(0, budgetState.remaining))
+      : perDocCap;
+    if (!rawContent || allowed === 0) {
+      xmlBlocks.push(`<attachment filename="${safeName}" status="omitted_from_older_context" />`);
+      continue;
+    }
+    const safeBody = sanitizeAttachmentFramingBody(rawContent, allowed);
+    if (budgetState) {
+      budgetState.remaining = Math.max(0, budgetState.remaining - safeBody.length);
+    }
+    xmlBlocks.push(`<attachment filename="${safeName}">\n${safeBody}\n</attachment>`);
+  }
   const question =
     expanded.trim() || t("chat.analyze_attached_doc", "请阅读并分析所附文档的核心内容。");
   return `${xmlBlocks.join("\n\n")}\n\n${question}`;
@@ -1544,13 +1662,20 @@ function composeTurnTextForLlm(rawText, attachments) {
 export function buildHistoryMessagesFromTurns(turns) {
   const list = Array.isArray(turns) ? turns : [];
   let imgCount = 0;
+  let userTurnSeen = 0;
+  const docBudget = { remaining: MAX_LLM_TOTAL_DOC_CHARS };
   const result = [];
   for (let i = list.length - 1; i >= 0; i--) {
     const turn = list[i];
     if (turn.failedDraft || turn.mediaCard) continue;
     if (turn.role === "user") {
+      const perDocCap = userTurnSeen === 0 ? MAX_LLM_ACTIVE_DOC_CHARS : MAX_LLM_HISTORY_DOC_CHARS;
+      userTurnSeen += 1;
       const imgUrl = turn.fullImage || turn.thumb;
-      const fullText = composeTurnTextForLlm(turn.text, turn.attachments);
+      const fullText = composeTurnTextForLlm(turn.text, turn.attachments, {
+        perDocCap,
+        budgetState: docBudget,
+      });
       if (imgUrl && imgCount < MAX_HISTORY_IMAGES) {
         imgCount += 1;
         result.unshift({
@@ -2864,13 +2989,27 @@ async function toggleSpeakAssistantTurn(btn) {
   if (!speechInput) return;
 
   stopActiveTts();
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  // Create and resume AudioContext synchronously inside user click gesture for Safari/WKWebView
+  let prewarmedAudioCtx = null;
+  if (AudioCtx) {
+    try {
+      prewarmedAudioCtx = new AudioCtx();
+      if (prewarmedAudioCtx.state === "suspended") {
+        void prewarmedAudioCtx.resume().catch(() => {});
+      }
+    } catch {
+      prewarmedAudioCtx = null;
+    }
+  }
+
   const abortCtrl = new AbortController();
   const ctxState = {
     btn,
     abortCtrl,
     audio: null,
     objectUrl: null,
-    audioCtx: null,
+    audioCtx: prewarmedAudioCtx,
   };
   activeTts = ctxState;
   btn.classList.add("is-speaking");
@@ -2895,8 +3034,7 @@ async function toggleSpeakAssistantTurn(btn) {
     });
     if (!resp.ok) throw await responseError(resp);
 
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (resp.body && AudioCtx) {
+    if (resp.body && prewarmedAudioCtx) {
       const reader = resp.body.getReader();
       let headerBuf = new Uint8Array(0);
       let wavSpec = null;
@@ -2960,8 +3098,7 @@ async function toggleSpeakAssistantTurn(btn) {
             ) {
               wavSpec = parsed;
               allChunks = [];
-              audioCtx = new AudioCtx();
-              ctxState.audioCtx = audioCtx;
+              audioCtx = prewarmedAudioCtx;
               if (audioCtx.state === "suspended") await audioCtx.resume().catch(() => {});
               nextPlayTime = audioCtx.currentTime + 0.02;
               leftover = schedulePcmSlice(headerBuf.subarray(parsed.dataOffset));
@@ -3850,7 +3987,14 @@ export function bindChatEvents() {
     applySlashCommandSelection(Number(item.dataset.slashIdx));
   });
 
-  // Sandboxed Artifacts Drawer controls
+  // Sandboxed Artifacts Drawer controls + postMessage ready handshake
+  window.addEventListener("message", (ev) => {
+    const frame = $("chat-artifact-frame");
+    if (!frame || ev.source !== frame.contentWindow) return;
+    if (ev.data?.type === "mira-artifact-ready") {
+      deliverArtifactToSandboxFrame();
+    }
+  });
   $("btn-artifact-close")?.addEventListener("click", closeArtifactPreview);
   $("btn-artifact-copy")?.addEventListener("click", async () => {
     if (!currentArtifact) return;

@@ -391,6 +391,7 @@ fn build_router_with_shutdown(
 
     Router::new()
         .route("/", get(web::serve_index))
+        .route("/artifact-sandbox", get(web::serve_artifact_sandbox))
         .route("/assets/{*path}", get(web::serve_asset))
         .route("/health", get(api_system::health_handler))
         .route(

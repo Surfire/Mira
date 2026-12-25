@@ -10,6 +10,10 @@ pub const MAX_SINGLE_ENTRY_INFLATE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_TOTAL_ARCHIVE_INFLATE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_EXTRACTED_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
+const TEXT_ACCUM_BUDGET_BYTES: usize = MAX_EXTRACTED_TEXT_BYTES + 512;
+const MAX_CMAP_TARGET_CHARS: usize = 32;
+const MAX_CMAP_ENTRIES: usize = 65_536;
+const MAX_FAILED_PDF_INFLATES: usize = 8;
 const TRUNCATION_NOTICE: &str = "\n\n[... Document truncated at 2 MiB extraction limit ...]";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -529,87 +533,100 @@ impl HuffmanTree {
 }
 
 pub fn inflate_raw(input: &[u8], max_output: usize) -> Result<Vec<u8>, ExtractError> {
+    let mut produced = 0usize;
+    inflate_raw_accounting(input, max_output, &mut produced)
+}
+
+fn inflate_raw_accounting(
+    input: &[u8],
+    max_output: usize,
+    bytes_produced: &mut usize,
+) -> Result<Vec<u8>, ExtractError> {
     let mut reader = BitReader::new(input);
     let mut out = Vec::with_capacity(input.len().saturating_mul(2).min(max_output.min(64 * 1024)));
 
-    loop {
-        let bfinal = reader.read_bits(1)?;
-        let btype = reader.read_bits(2)?;
-        match btype {
-            0 => {
-                let len = reader.read_u16_aligned()?;
-                let nlen = reader.read_u16_aligned()?;
-                if len != !nlen {
-                    return Err(ExtractError::CorruptArchive(
-                        "stored block LEN/NLEN mismatch".to_string(),
-                    ));
-                }
-                reader.copy_stored_bytes(len as usize, &mut out, max_output)?;
-            }
-            1 | 2 => {
-                let (lit_tree, dist_tree) = if btype == 1 {
-                    (HuffmanTree::fixed_lit_len()?, HuffmanTree::fixed_dist()?)
-                } else {
-                    decode_dynamic_trees(&mut reader)?
-                };
-                loop {
-                    let sym = lit_tree.decode(&mut reader)?;
-                    if sym < 256 {
-                        if out.len() >= max_output {
-                            return Err(ExtractError::ZipBomb(format!(
-                                "inflated stream exceeds {} MiB entry limit",
-                                max_output / (1024 * 1024)
-                            )));
-                        }
-                        out.push(sym as u8);
-                    } else if sym == 256 {
-                        break;
-                    } else if (257..=285).contains(&sym) {
-                        let l_idx = (sym - 257) as usize;
-                        let length = (LEN_BASE[l_idx] as usize)
-                            + (reader.read_bits(LEN_EXTRA[l_idx])? as usize);
-                        let d_sym = dist_tree.decode(&mut reader)? as usize;
-                        if d_sym >= 30 {
-                            return Err(ExtractError::CorruptArchive(
-                                "invalid DEFLATE distance symbol >= 30".to_string(),
-                            ));
-                        }
-                        let distance = (DIST_BASE[d_sym] as usize)
-                            + (reader.read_bits(DIST_EXTRA[d_sym])? as usize);
-                        if distance == 0 || distance > out.len() {
-                            return Err(ExtractError::CorruptArchive(
-                                "DEFLATE LZ77 distance out of window bounds".to_string(),
-                            ));
-                        }
-                        if out.len().saturating_add(length) > max_output {
-                            return Err(ExtractError::ZipBomb(format!(
-                                "inflated stream exceeds {} MiB entry limit",
-                                max_output / (1024 * 1024)
-                            )));
-                        }
-                        for _ in 0..length {
-                            let b = out[out.len() - distance];
-                            out.push(b);
-                        }
-                    } else {
+    let res = (|| -> Result<(), ExtractError> {
+        loop {
+            let bfinal = reader.read_bits(1)?;
+            let btype = reader.read_bits(2)?;
+            match btype {
+                0 => {
+                    let len = reader.read_u16_aligned()?;
+                    let nlen = reader.read_u16_aligned()?;
+                    if len != !nlen {
                         return Err(ExtractError::CorruptArchive(
-                            "reserved DEFLATE literal/length symbol".to_string(),
+                            "stored block LEN/NLEN mismatch".to_string(),
                         ));
                     }
+                    reader.copy_stored_bytes(len as usize, &mut out, max_output)?;
+                }
+                1 | 2 => {
+                    let (lit_tree, dist_tree) = if btype == 1 {
+                        (HuffmanTree::fixed_lit_len()?, HuffmanTree::fixed_dist()?)
+                    } else {
+                        decode_dynamic_trees(&mut reader)?
+                    };
+                    loop {
+                        let sym = lit_tree.decode(&mut reader)?;
+                        if sym < 256 {
+                            if out.len() >= max_output {
+                                return Err(ExtractError::ZipBomb(format!(
+                                    "inflated stream exceeds {} MiB entry limit",
+                                    max_output / (1024 * 1024)
+                                )));
+                            }
+                            out.push(sym as u8);
+                        } else if sym == 256 {
+                            break;
+                        } else if (257..=285).contains(&sym) {
+                            let l_idx = (sym - 257) as usize;
+                            let length = (LEN_BASE[l_idx] as usize)
+                                + (reader.read_bits(LEN_EXTRA[l_idx])? as usize);
+                            let d_sym = dist_tree.decode(&mut reader)? as usize;
+                            if d_sym >= 30 {
+                                return Err(ExtractError::CorruptArchive(
+                                    "invalid DEFLATE distance symbol >= 30".to_string(),
+                                ));
+                            }
+                            let distance = (DIST_BASE[d_sym] as usize)
+                                + (reader.read_bits(DIST_EXTRA[d_sym])? as usize);
+                            if distance == 0 || distance > out.len() {
+                                return Err(ExtractError::CorruptArchive(
+                                    "DEFLATE LZ77 distance out of window bounds".to_string(),
+                                ));
+                            }
+                            if out.len().saturating_add(length) > max_output {
+                                return Err(ExtractError::ZipBomb(format!(
+                                    "inflated stream exceeds {} MiB entry limit",
+                                    max_output / (1024 * 1024)
+                                )));
+                            }
+                            for _ in 0..length {
+                                let b = out[out.len() - distance];
+                                out.push(b);
+                            }
+                        } else {
+                            return Err(ExtractError::CorruptArchive(
+                                "reserved DEFLATE literal/length symbol".to_string(),
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(ExtractError::CorruptArchive(
+                        "invalid DEFLATE block type 3".to_string(),
+                    ));
                 }
             }
-            _ => {
-                return Err(ExtractError::CorruptArchive(
-                    "invalid DEFLATE block type 3".to_string(),
-                ));
+            if bfinal == 1 {
+                break;
             }
         }
-        if bfinal == 1 {
-            break;
-        }
-    }
+        Ok(())
+    })();
 
-    Ok(out)
+    *bytes_produced = out.len();
+    res.map(|()| out)
 }
 
 fn decode_dynamic_trees(
@@ -690,6 +707,15 @@ fn decode_dynamic_trees(
 }
 
 pub fn inflate_zlib(input: &[u8], max_output: usize) -> Result<Vec<u8>, ExtractError> {
+    let mut produced = 0usize;
+    inflate_zlib_accounting(input, max_output, &mut produced)
+}
+
+fn inflate_zlib_accounting(
+    input: &[u8],
+    max_output: usize,
+    bytes_produced: &mut usize,
+) -> Result<Vec<u8>, ExtractError> {
     if input.len() >= 2 {
         let cmf = input[0];
         let flg = input[1];
@@ -702,10 +728,10 @@ pub fn inflate_zlib(input: &[u8], max_output: usize) -> Result<Vec<u8>, ExtractE
                     "zlib preset dictionary not supported".to_string(),
                 ));
             }
-            return inflate_raw(&input[2..], max_output);
+            return inflate_raw_accounting(&input[2..], max_output, bytes_produced);
         }
     }
-    inflate_raw(input, max_output)
+    inflate_raw_accounting(input, max_output, bytes_produced)
 }
 
 // ============================================================================
@@ -717,7 +743,6 @@ struct ZipEntryMeta {
     name: String,
     method: u16,
     comp_size: usize,
-    uncomp_size: usize,
     local_header_offset: usize,
 }
 
@@ -833,7 +858,6 @@ impl<'a> ZipArchive<'a> {
                 name: raw_name.replace('\\', "/"),
                 method,
                 comp_size,
-                uncomp_size,
                 local_header_offset,
             });
             cursor = next_cursor;
@@ -907,9 +931,6 @@ impl<'a> ZipArchive<'a> {
             }
         };
 
-        if raw_bytes.len() > meta.uncomp_size.saturating_add(64) && meta.uncomp_size > 0 {
-            // Even when central directory lies about smaller size, cap already bounded it.
-        }
         self.total_inflated = self.total_inflated.saturating_add(raw_bytes.len());
         let text = String::from_utf8(raw_bytes)
             .map_err(|_| ExtractError::CorruptArchive(format!("non-UTF-8 XML inside '{name}'")))?;
@@ -991,8 +1012,12 @@ fn extract_openxml(
                         .unwrap_or_else(|| format!("Sheet {}", idx + 1));
                     out.push_str(&format!("## Sheet: {label}\n"));
                 }
-                out.push_str(&parse_xlsx_worksheet(&xml, &shared));
-                if out.len() > MAX_EXTRACTED_TEXT_BYTES + 256 {
+                let remaining = TEXT_ACCUM_BUDGET_BYTES.saturating_sub(out.len());
+                if remaining == 0 {
+                    break;
+                }
+                out.push_str(&parse_xlsx_worksheet(&xml, &shared, remaining));
+                if out.len() >= TEXT_ACCUM_BUDGET_BYTES {
                     break;
                 }
             }
@@ -1015,13 +1040,17 @@ fn extract_openxml(
                 let Some(xml) = zip.read_entry_utf8(path)? else {
                     continue;
                 };
-                let slide_txt = parse_pptx_slide(&xml);
+                let remaining = TEXT_ACCUM_BUDGET_BYTES.saturating_sub(out.len());
+                if remaining == 0 {
+                    break;
+                }
+                let slide_txt = parse_pptx_slide(&xml, remaining);
                 if idx > 0 {
                     out.push_str("\n\n");
                 }
                 out.push_str(&format!("--- Slide {} ---\n", idx + 1));
                 out.push_str(slide_txt.trim());
-                if out.len() > MAX_EXTRACTED_TEXT_BYTES + 256 {
+                if out.len() >= TEXT_ACCUM_BUDGET_BYTES {
                     break;
                 }
             }
@@ -1101,8 +1130,10 @@ fn parse_docx_xml(xml: &str) -> (String, usize) {
     while cursor < bytes.len() {
         if let Some(rel_lt) = xml[cursor..].find('<') {
             let lt = cursor + rel_lt;
-            if in_wt && lt > cursor {
-                out.push_str(&decode_xml_entities(&xml[cursor..lt]));
+            if in_wt && lt > cursor && out.len() < TEXT_ACCUM_BUDGET_BYTES {
+                let decoded = decode_xml_entities(&xml[cursor..lt]);
+                let rem = TEXT_ACCUM_BUDGET_BYTES.saturating_sub(out.len());
+                out.push_str(slice_utf8_prefix(&decoded, rem));
             }
             let Some(rel_gt) = xml[lt + 1..].find('>') else {
                 break;
@@ -1247,10 +1278,22 @@ fn parse_col_index(cell_ref: &str) -> Option<usize> {
     col.checked_sub(1)
 }
 
-fn parse_xlsx_worksheet(xml: &str, shared: &[String]) -> String {
+fn slice_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn parse_xlsx_worksheet(xml: &str, shared: &[String], max_bytes: usize) -> String {
     let mut out = String::new();
     let mut in_row = false;
     let mut row_cells: Vec<String> = Vec::new();
+    let mut row_bytes = 0usize;
     let mut cell_type = String::new();
     let mut cell_col: Option<usize> = None;
     let mut cell_val = String::new();
@@ -1258,9 +1301,14 @@ fn parse_xlsx_worksheet(xml: &str, shared: &[String]) -> String {
     let mut cursor = 0usize;
 
     while let Some(rel_lt) = xml[cursor..].find('<') {
+        if out.len() >= max_bytes {
+            break;
+        }
         let lt = cursor + rel_lt;
-        if in_val && lt > cursor {
-            cell_val.push_str(&decode_xml_entities(&xml[cursor..lt]));
+        if in_val && lt > cursor && cell_val.len() < max_bytes {
+            let decoded = decode_xml_entities(&xml[cursor..lt]);
+            let rem = max_bytes.saturating_sub(cell_val.len());
+            cell_val.push_str(slice_utf8_prefix(&decoded, rem));
         }
         let Some(rel_gt) = xml[lt + 1..].find('>') else {
             break;
@@ -1278,12 +1326,15 @@ fn parse_xlsx_worksheet(xml: &str, shared: &[String]) -> String {
             "row" | "x:row" if !self_closing => {
                 in_row = true;
                 row_cells.clear();
+                row_bytes = 0;
             }
             "/row" | "/x:row" => {
                 if in_row && row_cells.iter().any(|c| !c.is_empty()) {
                     out.push_str(&row_cells.join("\t"));
                     out.push('\n');
                 }
+                row_cells.clear();
+                row_bytes = 0;
                 in_row = false;
             }
             "c" | "x:c" if in_row => {
@@ -1299,33 +1350,55 @@ fn parse_xlsx_worksheet(xml: &str, shared: &[String]) -> String {
                 }
             }
             "/c" | "/x:c" if in_row => {
-                let resolved = match cell_type.as_str() {
-                    "s" => cell_val
+                let budget_left = max_bytes.saturating_sub(out.len().saturating_add(row_bytes));
+                if budget_left == 0 {
+                    if row_cells.iter().any(|c| !c.is_empty()) {
+                        out.push_str(&row_cells.join("\t"));
+                        out.push('\n');
+                    }
+                    break;
+                }
+                let borrowed_shared: Option<&str> = if cell_type == "s" {
+                    cell_val
                         .trim()
                         .parse::<usize>()
                         .ok()
-                        .and_then(|idx| shared.get(idx).cloned())
-                        .unwrap_or_default(),
-                    "b" => {
-                        if cell_val.trim() == "1" {
-                            "TRUE".to_string()
-                        } else {
-                            "FALSE".to_string()
-                        }
-                    }
-                    _ => std::mem::take(&mut cell_val),
+                        .and_then(|idx| shared.get(idx).map(String::as_str))
+                } else {
+                    None
                 };
-                let clean_cell = resolved.replace(['\t', '\r', '\n'], " ");
+                let owned_val;
+                let raw_cell: &str = if cell_type == "s" {
+                    borrowed_shared.unwrap_or("")
+                } else if cell_type == "b" {
+                    if cell_val.trim() == "1" {
+                        "TRUE"
+                    } else {
+                        "FALSE"
+                    }
+                } else {
+                    owned_val = std::mem::take(&mut cell_val);
+                    &owned_val
+                };
+                let clamped = slice_utf8_prefix(raw_cell, budget_left);
+                let clean_cell = clamped.replace(['\t', '\r', '\n'], " ");
                 let target_idx = cell_col.unwrap_or(row_cells.len()).min(256);
                 while row_cells.len() < target_idx {
                     row_cells.push(String::new());
+                    row_bytes = row_bytes.saturating_add(1);
                 }
+                row_bytes = row_bytes.saturating_add(clean_cell.len() + 1);
                 if target_idx < row_cells.len() {
                     row_cells[target_idx] = clean_cell;
                 } else {
                     row_cells.push(clean_cell);
                 }
                 in_val = false;
+                if out.len().saturating_add(row_bytes) >= max_bytes {
+                    out.push_str(&row_cells.join("\t"));
+                    out.push('\n');
+                    break;
+                }
             }
             "v" | "x:v" | "t" | "x:t" if in_row && !self_closing => {
                 in_val = true;
@@ -1341,15 +1414,20 @@ fn parse_xlsx_worksheet(xml: &str, shared: &[String]) -> String {
     out
 }
 
-fn parse_pptx_slide(xml: &str) -> String {
+fn parse_pptx_slide(xml: &str, max_bytes: usize) -> String {
     let mut out = String::new();
     let mut in_at = false;
     let mut cursor = 0usize;
 
     while let Some(rel_lt) = xml[cursor..].find('<') {
+        if out.len() >= max_bytes {
+            break;
+        }
         let lt = cursor + rel_lt;
         if in_at && lt > cursor {
-            out.push_str(&decode_xml_entities(&xml[cursor..lt]));
+            let decoded = decode_xml_entities(&xml[cursor..lt]);
+            let rem = max_bytes.saturating_sub(out.len());
+            out.push_str(slice_utf8_prefix(&decoded, rem));
         }
         let Some(rel_gt) = xml[lt + 1..].find('>') else {
             break;
@@ -1405,21 +1483,27 @@ fn extract_pdf(filename: &str, bytes: &[u8]) -> Result<ExtractedDocument, Extrac
         {
             continue;
         }
-        let chunk = extract_pdf_content_stream_text(s, &cmap);
+        let remaining = TEXT_ACCUM_BUDGET_BYTES.saturating_sub(text.len());
+        if remaining == 0 {
+            break;
+        }
+        let chunk = extract_pdf_content_stream_text(s, &cmap, remaining);
         let trimmed = chunk.trim();
         if !trimmed.is_empty() {
             if !text.is_empty() {
                 text.push_str("\n\n");
             }
-            text.push_str(trimmed);
-            if text.len() > MAX_EXTRACTED_TEXT_BYTES + 256 {
+            let rem = TEXT_ACCUM_BUDGET_BYTES.saturating_sub(text.len());
+            text.push_str(slice_utf8_prefix(trimmed, rem));
+            if text.len() >= TEXT_ACCUM_BUDGET_BYTES {
                 break;
             }
         }
     }
 
-    #[cfg(all(target_os = "macos", not(test)))]
-    if text.trim().is_empty()
+    #[cfg(target_os = "macos")]
+    if !cfg!(test)
+        && text.trim().is_empty()
         && let Some(fallback) = try_macos_mdimport_pdf_text(bytes)
     {
         text = fallback;
@@ -1467,6 +1551,7 @@ fn count_pdf_pages(bytes: &[u8]) -> usize {
 fn collect_pdf_decompressed_streams(bytes: &[u8]) -> Result<Vec<Vec<u8>>, ExtractError> {
     let mut out = Vec::new();
     let mut total_inflated = 0usize;
+    let mut failed_inflates = 0usize;
     let mut cursor = 0usize;
 
     while let Some(rel) = find_subslice(&bytes[cursor..], b"stream") {
@@ -1533,14 +1618,20 @@ fn collect_pdf_decompressed_streams(bytes: &[u8]) -> Result<Vec<Vec<u8>>, Extrac
         }
 
         if is_flate {
-            match inflate_zlib(raw_stream, cap) {
+            let mut produced = 0usize;
+            match inflate_zlib_accounting(raw_stream, cap, &mut produced) {
                 Ok(decoded) => {
                     total_inflated = total_inflated.saturating_add(decoded.len());
                     out.push(decoded);
                 }
                 Err(err @ ExtractError::ZipBomb(_)) => return Err(err),
                 Err(_) => {
-                    // Tolerate unsupported predictor/objstm sub-streams if other text streams succeed
+                    // Charge bytes produced before failure against the archive inflate budget
+                    total_inflated = total_inflated.saturating_add(produced.max(raw_stream.len()));
+                    failed_inflates += 1;
+                    if failed_inflates >= MAX_FAILED_PDF_INFLATES {
+                        break;
+                    }
                 }
             }
         } else if find_subslice(dict_body, b"/Filter").is_none() {
@@ -1569,6 +1660,9 @@ fn parse_pdf_tounicode_cmap(data: &[u8], cmap: &mut HashMap<u32, String>) {
     // Parse `beginbfchar ... endbfchar`
     let mut rest = text.as_ref();
     while let Some(pos) = rest.find("beginbfchar") {
+        if cmap.len() >= MAX_CMAP_ENTRIES {
+            break;
+        }
         let after = &rest[pos + 11..];
         let Some(end) = after.find("endbfchar") else {
             break;
@@ -1576,10 +1670,14 @@ fn parse_pdf_tounicode_cmap(data: &[u8], cmap: &mut HashMap<u32, String>) {
         let block = &after[..end];
         let hex_tokens = collect_angle_hex_tokens(block);
         for pair in hex_tokens.chunks_exact(2) {
+            if cmap.len() >= MAX_CMAP_ENTRIES {
+                break;
+            }
             if let Ok(code) = u32::from_str_radix(&pair[0], 16)
                 && let Some(target) = decode_utf16be_hex_str(&pair[1])
             {
-                cmap.insert(code, target);
+                let capped: String = target.chars().take(MAX_CMAP_TARGET_CHARS).collect();
+                cmap.insert(code, capped);
             }
         }
         rest = &after[end + 9..];
@@ -1588,12 +1686,18 @@ fn parse_pdf_tounicode_cmap(data: &[u8], cmap: &mut HashMap<u32, String>) {
     // Parse `beginbfrange ... endbfrange` (simple `<start> <end> <dstStart>` form)
     let mut rest = text.as_ref();
     while let Some(pos) = rest.find("beginbfrange") {
+        if cmap.len() >= MAX_CMAP_ENTRIES {
+            break;
+        }
         let after = &rest[pos + 12..];
         let Some(end) = after.find("endbfrange") else {
             break;
         };
         let block = &after[..end];
         for line in block.lines() {
+            if cmap.len() >= MAX_CMAP_ENTRIES {
+                break;
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.contains('[') {
                 continue;
@@ -1607,6 +1711,9 @@ fn parse_pdf_tounicode_cmap(data: &[u8], cmap: &mut HashMap<u32, String>) {
                 )
             {
                 for offset in 0..=(hi.saturating_sub(lo)).min(512) {
+                    if cmap.len() >= MAX_CMAP_ENTRIES {
+                        break;
+                    }
                     if let Some(ch) = char::from_u32(dst.saturating_add(offset)) {
                         cmap.insert(lo + offset, ch.to_string());
                     }
@@ -1688,14 +1795,33 @@ enum PdfToken {
     Op(String),
 }
 
-fn decode_pdf_bytes_to_string(raw: &[u8], cmap: &HashMap<u32, String>, is_hex: bool) -> String {
+fn decode_pdf_bytes_to_string(
+    raw: &[u8],
+    cmap: &HashMap<u32, String>,
+    is_hex: bool,
+    budget: &mut usize,
+) -> String {
+    if *budget == 0 || raw.is_empty() {
+        return String::new();
+    }
+    let finish = |mut s: String, rem: &mut usize| -> String {
+        if s.len() > *rem {
+            let cut = slice_utf8_prefix(&s, *rem).len();
+            s.truncate(cut);
+        }
+        *rem = rem.saturating_sub(s.len());
+        s
+    };
+
     if raw.starts_with(&[0xFE, 0xFF]) && raw.len() >= 4 {
+        let max_units = (*budget).saturating_add(4);
         let units: Vec<u16> = raw[2..]
             .chunks_exact(2)
+            .take(max_units)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         if let Ok(s) = String::from_utf16(&units) {
-            return s;
+            return finish(s, budget);
         }
     }
 
@@ -1707,13 +1833,16 @@ fn decode_pdf_bytes_to_string(raw: &[u8], cmap: &HashMap<u32, String>, is_hex: b
                 let code = u16::from_be_bytes([pair[0], pair[1]]) as u32;
                 if let Some(ch) = cmap.get(&code) {
                     mapped.push_str(ch);
+                    if mapped.len() >= *budget {
+                        break;
+                    }
                 } else {
                     all_hit = false;
                     break;
                 }
             }
             if all_hit && !mapped.is_empty() {
-                return mapped;
+                return finish(mapped, budget);
             }
         }
         let mut single_mapped = String::new();
@@ -1725,22 +1854,28 @@ fn decode_pdf_bytes_to_string(raw: &[u8], cmap: &HashMap<u32, String>, is_hex: b
             } else {
                 single_mapped.push(b as char);
             }
+            if single_mapped.len() >= *budget {
+                break;
+            }
         }
         if hits > 0 {
-            return single_mapped;
+            return finish(single_mapped, budget);
         }
     }
 
-    if let Ok(s) = std::str::from_utf8(raw) {
-        return s.to_string();
+    let capped_raw = &raw[..raw.len().min(*budget)];
+    if let Ok(s) = std::str::from_utf8(capped_raw) {
+        return finish(s.to_string(), budget);
     }
-    raw.iter().map(|&b| b as char).collect()
+    let latin: String = capped_raw.iter().map(|&b| b as char).collect();
+    finish(latin, budget)
 }
 
 fn parse_pdf_literal_string(
     data: &[u8],
     start: usize,
     cmap: &HashMap<u32, String>,
+    budget: &mut usize,
 ) -> (String, usize) {
     let mut raw = Vec::new();
     let mut depth = 1usize;
@@ -1823,12 +1958,17 @@ fn parse_pdf_literal_string(
             }
         }
     }
-    (decode_pdf_bytes_to_string(&raw, cmap, false), i)
+    (decode_pdf_bytes_to_string(&raw, cmap, false, budget), i)
 }
 
-fn tokenize_pdf_stream(data: &[u8], cmap: &HashMap<u32, String>) -> Vec<PdfToken> {
+fn tokenize_pdf_stream(
+    data: &[u8],
+    cmap: &HashMap<u32, String>,
+    max_bytes: usize,
+) -> Vec<PdfToken> {
     let mut tokens = Vec::new();
     let mut array_stack: Option<Vec<PdfToken>> = None;
+    let mut string_budget = max_bytes.saturating_add(4096);
     let mut i = 0usize;
 
     let push_tok = |tok: PdfToken, arr: &mut Option<Vec<PdfToken>>, out: &mut Vec<PdfToken>| {
@@ -1852,7 +1992,7 @@ fn tokenize_pdf_stream(data: &[u8], cmap: &HashMap<u32, String>) -> Vec<PdfToken
             continue;
         }
         if b == b'(' {
-            let (s, next) = parse_pdf_literal_string(data, i, cmap);
+            let (s, next) = parse_pdf_literal_string(data, i, cmap, &mut string_budget);
             push_tok(PdfToken::Str(s), &mut array_stack, &mut tokens);
             i = next;
             continue;
@@ -1867,9 +2007,11 @@ fn tokenize_pdf_stream(data: &[u8], cmap: &HashMap<u32, String>) -> Vec<PdfToken
             while end_hex < data.len() && data[end_hex] != b'>' {
                 end_hex += 1;
             }
-            let hex_str = String::from_utf8_lossy(&data[start_hex..end_hex]);
+            let hex_slice = &data[start_hex
+                ..end_hex.min(start_hex.saturating_add(string_budget.saturating_mul(4).max(64)))];
+            let hex_str = String::from_utf8_lossy(hex_slice);
             let raw = decode_hex_bytes(&hex_str);
-            let s = decode_pdf_bytes_to_string(&raw, cmap, true);
+            let s = decode_pdf_bytes_to_string(&raw, cmap, true, &mut string_budget);
             push_tok(PdfToken::Str(s), &mut array_stack, &mut tokens);
             i = (end_hex + 1).min(data.len());
             continue;
@@ -1915,6 +2057,9 @@ fn tokenize_pdf_stream(data: &[u8], cmap: &HashMap<u32, String>) -> Vec<PdfToken
                 &mut array_stack,
                 &mut tokens,
             );
+            if string_budget == 0 && array_stack.is_none() {
+                break;
+            }
         }
     }
 
@@ -1930,13 +2075,27 @@ fn is_pdf_delim(b: u8) -> bool {
         )
 }
 
-fn extract_pdf_content_stream_text(data: &[u8], cmap: &HashMap<u32, String>) -> String {
-    let tokens = tokenize_pdf_stream(data, cmap);
+fn extract_pdf_content_stream_text(
+    data: &[u8],
+    cmap: &HashMap<u32, String>,
+    max_bytes: usize,
+) -> String {
+    let tokens = tokenize_pdf_stream(data, cmap, max_bytes);
     let mut out = String::new();
     let mut operands: Vec<PdfToken> = Vec::new();
     let mut last_tm_y: Option<f64> = None;
 
+    let push_bounded = |dst: &mut String, piece: &str| {
+        let rem = max_bytes.saturating_sub(dst.len());
+        if rem > 0 {
+            dst.push_str(slice_utf8_prefix(piece, rem));
+        }
+    };
+
     for tok in tokens {
+        if out.len() >= max_bytes {
+            break;
+        }
         match tok {
             PdfToken::Op(op) => {
                 match op.as_str() {
@@ -1948,14 +2107,17 @@ fn extract_pdf_content_stream_text(data: &[u8], cmap: &HashMap<u32, String>) -> 
                     }
                     "Tj" => {
                         if let Some(PdfToken::Str(s)) = operands.pop() {
-                            out.push_str(&s);
+                            push_bounded(&mut out, &s);
                         }
                     }
                     "TJ" => {
                         if let Some(PdfToken::Array(items)) = operands.pop() {
                             for item in items {
+                                if out.len() >= max_bytes {
+                                    break;
+                                }
                                 match item {
-                                    PdfToken::Str(s) => out.push_str(&s),
+                                    PdfToken::Str(s) => push_bounded(&mut out, &s),
                                     PdfToken::Num(kern)
                                         if kern < -120.0
                                             && !out.ends_with(' ')
@@ -1973,7 +2135,7 @@ fn extract_pdf_content_stream_text(data: &[u8], cmap: &HashMap<u32, String>) -> 
                             out.push('\n');
                         }
                         if let Some(PdfToken::Str(s)) = operands.pop() {
-                            out.push_str(&s);
+                            push_bounded(&mut out, &s);
                         }
                     }
                     "\"" => {
@@ -1981,7 +2143,7 @@ fn extract_pdf_content_stream_text(data: &[u8], cmap: &HashMap<u32, String>) -> 
                             out.push('\n');
                         }
                         if let Some(PdfToken::Str(s)) = operands.pop() {
-                            out.push_str(&s);
+                            push_bounded(&mut out, &s);
                         }
                     }
                     "T*" if !out.is_empty() && !out.ends_with('\n') => {
@@ -2030,35 +2192,70 @@ fn extract_pdf_content_stream_text(data: &[u8], cmap: &HashMap<u32, String>) -> 
     out
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
-fn try_macos_mdimport_pdf_text(bytes: &[u8]) -> Option<String> {
-    use std::process::Command;
+#[cfg(target_os = "macos")]
+fn run_command_with_timeout(
+    program: &Path,
+    args: &[&str],
+    target_file: &Path,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
 
-    if !Path::new("/usr/bin/mdimport").is_file() {
-        return None;
-    }
-    let tmp_path = std::env::temp_dir().join(format!("mira-pdf-{}.pdf", uuid::Uuid::new_v4()));
-    if std::fs::write(&tmp_path, bytes).is_err() {
-        return None;
-    }
-    struct TempGuard(std::path::PathBuf);
-    impl Drop for TempGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+    let mut child = Command::new(program)
+        .args(args)
+        .arg(target_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    let mut out_pipe = child.stdout.take()?;
+    let mut err_pipe = child.stderr.take()?;
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut out_pipe).take(4 * 1024 * 1024).read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut err_pipe).take(4 * 1024 * 1024).read_to_end(&mut buf);
+        buf
+    });
+
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
     }
-    let _guard = TempGuard(tmp_path.clone());
 
-    let output = Command::new("/usr/bin/mdimport")
-        .args(["-t", "-d3"])
-        .arg(&tmp_path)
-        .output()
-        .ok()?;
-    let combined = format!(
+    let stdout = out_reader.join().ok()?;
+    let stderr = err_reader.join().ok()?;
+    Some(format!(
         "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn parse_mdimport_text_content(combined: &str) -> Option<String> {
     let marker = "kMDItemTextContent = \"";
     let start = combined.find(marker)? + marker.len();
     let tail = &combined[start..];
@@ -2074,6 +2271,33 @@ fn try_macos_mdimport_pdf_text(bytes: &[u8]) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn try_macos_mdimport_pdf_text(bytes: &[u8]) -> Option<String> {
+    let bin = Path::new("/usr/bin/mdimport");
+    if !bin.is_file() {
+        return None;
+    }
+    let tmp_path = std::env::temp_dir().join(format!("mira-pdf-{}.pdf", uuid::Uuid::new_v4()));
+    if std::fs::write(&tmp_path, bytes).is_err() {
+        return None;
+    }
+    struct TempGuard(std::path::PathBuf);
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = TempGuard(tmp_path.clone());
+
+    let combined = run_command_with_timeout(
+        bin,
+        &["-t", "-d3"],
+        &tmp_path,
+        std::time::Duration::from_secs(5),
+    )?;
+    parse_mdimport_text_content(&combined)
 }
 
 #[cfg(test)]
@@ -2726,5 +2950,90 @@ mod tests {
         let err = extract_document("scan.pdf", scanned_pdf).unwrap_err();
         assert_eq!(err, ExtractError::PdfNoTextLayer { page_count: 1 });
         assert!(err.to_string().contains("VLM"));
+    }
+
+    #[test]
+    fn xlsx_shared_strings_amplification_bomb_is_bounded_at_2_mib() {
+        // 1 MiB shared string referenced 20,000 times (~20 GiB logical expansion!)
+        let giant_str = "A".repeat(1024 * 1024);
+        let shared_xml = format!(r#"<?xml version="1.0"?><sst><si><t>{giant_str}</t></si></sst>"#);
+        let mut sheet_xml = String::from(r#"<?xml version="1.0"?><worksheet><sheetData>"#);
+        for r in 1..=20_000 {
+            sheet_xml.push_str(&format!(
+                r#"<row r="{r}"><c r="A{r}" t="s"><v>0</v></c></row>"#
+            ));
+        }
+        sheet_xml.push_str("</sheetData></worksheet>");
+
+        let xlsx_bytes = build_synthetic_zip(&[
+            (
+                "xl/sharedStrings.xml",
+                8,
+                deflate_stored(shared_xml.as_bytes()),
+                shared_xml.len(),
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                8,
+                deflate_stored(sheet_xml.as_bytes()),
+                sheet_xml.len(),
+            ),
+        ]);
+
+        let doc = extract_document("amp_bomb.xlsx", &xlsx_bytes).unwrap();
+        assert_eq!(doc.format, "xlsx");
+        assert!(doc.truncated);
+        assert!(doc.text.len() <= MAX_EXTRACTED_TEXT_BYTES);
+    }
+
+    #[test]
+    fn pdf_tounicode_cmap_amplification_bomb_is_bounded() {
+        // CMap mapping single byte <01> to 4,096 UTF-16BE 'X' chars (must cap target at 32 chars)
+        // plus content stream repeating <01> 120,000 times (~480 MiB uncapped, >3.8 MiB even at 32x)
+        let huge_utf16_hex = "0058".repeat(4096);
+        let cmap_stream = format!(
+            "/CIDInit /ProcSet findresource begin\n1 beginbfchar\n<01> <{huge_utf16_hex}>\nendbfchar\nend"
+        );
+        let repeated_hex = "01".repeat(120_000);
+        let content_stream = format!("BT /F1 12 Tf <{repeated_hex}> Tj ET");
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n");
+        pdf.extend_from_slice(
+            format!("2 0 obj << /Length {} >>\nstream\n", cmap_stream.len()).as_bytes(),
+        );
+        pdf.extend_from_slice(cmap_stream.as_bytes());
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(
+            format!("3 0 obj << /Length {} >>\nstream\n", content_stream.len()).as_bytes(),
+        );
+        pdf.extend_from_slice(content_stream.as_bytes());
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+        let doc = extract_document("cmap_bomb.pdf", &pdf).unwrap();
+        assert_eq!(doc.format, "pdf");
+        assert!(doc.truncated);
+        assert!(doc.text.len() <= MAX_EXTRACTED_TEXT_BYTES);
+        assert!(doc.text.starts_with(&"X".repeat(32)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_mdimport_parser_and_command_timeout_work() {
+        let sample = "Attributes: {\n    kMDItemTextContent = \"Hello\\nSpotlight PDF\";\n}\n";
+        assert_eq!(
+            parse_mdimport_text_content(sample).as_deref(),
+            Some("Hello\nSpotlight PDF")
+        );
+        // Verify timeout kills hung child cleanly without blocking forever
+        let started = std::time::Instant::now();
+        let res = run_command_with_timeout(
+            Path::new("/bin/sleep"),
+            &[],
+            Path::new("5"),
+            std::time::Duration::from_millis(60),
+        );
+        assert!(res.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }

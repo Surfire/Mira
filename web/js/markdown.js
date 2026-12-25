@@ -63,27 +63,20 @@ export function sanitizeMarkdownLinkUrl(rawEscapedUrl) {
 }
 
 /**
- * Strictly allow ONLY loopback `/api/artifacts/...` or `https://...` URLs for Markdown images.
+ * Strictly allow ONLY clean loopback `/api/artifacts/<job_id>/<filename>` URLs for Markdown images.
+ * Rejects `%` (e.g. `%2e%2e`), `..`, backslashes, and all external `http(s):`/`data:`/`javascript:` URLs.
  */
 export function sanitizeMarkdownImageUrl(rawEscapedUrl) {
   const clean = unescapeHtmlEntities(rawEscapedUrl).trim();
-  if (!clean || /[\u0000-\u0020\u007f]/.test(clean)) return "";
+  if (!clean || /[\u0000-\u0020\u007f%]/.test(clean)) return "";
   if (
     clean.startsWith("/api/artifacts/") &&
     !clean.startsWith("//") &&
     !clean.includes("..") &&
     !clean.includes("\\") &&
-    /^\/api\/artifacts\/[A-Za-z0-9._/%-]+(?:\?[A-Za-z0-9=&_%.-]+)?$/.test(clean)
+    /^\/api\/artifacts\/[A-Za-z0-9_-]+\/[A-Za-z0-9._-]+(?:\?(?:thumb=1|format=[a-z0-9]+))?$/.test(clean)
   ) {
     return clean;
-  }
-  try {
-    const parsed = new URL(clean);
-    if (parsed.protocol === "https:") {
-      return parsed.href;
-    }
-  } catch {
-    return "";
   }
   return "";
 }
@@ -990,11 +983,21 @@ function splitMarkdownBlocksWithOffset(rawText) {
   return { rawText: src, stableBlocks, tail, tailStartRawOffset };
 }
 
+/**
+ * Split streaming Markdown into sealed prefix blocks (closed paragraphs / lists / tables / fenced code blocks)
+ * plus the active unclosed tail block, so streaming only re-parses and mutates the tail.
+ */
 export function splitMarkdownBlocks(rawText) {
   const { stableBlocks, tail } = splitMarkdownBlocksWithOffset(rawText);
   return { stableBlocks, tail };
 }
 
+/**
+ * Append-only incremental tail splitter:
+ * When `fullText` strictly extends `prevState.rawText` without splitting a `\r\n` boundary,
+ * only the unstable tail slice is re-scanned. Falls back cleanly to a full split on any
+ * non-append edit or CRLF boundary split, guaranteeing 100% parity with `splitMarkdownBlocks`.
+ */
 export function splitMarkdownIncremental(prevState, fullText) {
   const nextRaw = String(fullText ?? "");
   if (
@@ -1023,6 +1026,13 @@ export function splitMarkdownIncremental(prevState, fullText) {
   return splitMarkdownBlocksWithOffset(nextRaw);
 }
 
+/**
+ * Incremental DOM renderer for streaming Markdown:
+ * - Frozen completed blocks are appended once into `.md-stream-stable` and never rebuilt,
+ *   preserving user text selection and one-click code copy during generation.
+ * - Uses `splitMarkdownIncremental` so long streams stay O(tail) per flush.
+ * - Only the active trailing block in `.md-stream-tail` is re-rendered per flush.
+ */
 export function createMarkdownStreamRenderer(container) {
   let stableWrap = null;
   let tailWrap = null;
