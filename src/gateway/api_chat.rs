@@ -37,6 +37,7 @@ pub(crate) struct ChatSessionUpsertRequest {
     #[serde(default)]
     pub pinned: bool,
     pub turns: Vec<Value>,
+    #[serde(default)]
     pub expected_updated_at_ms: Option<i64>,
     #[serde(default)]
     pub created_at_ms: Option<i64>,
@@ -58,7 +59,8 @@ pub(crate) struct ChatSessionImportRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ChatSessionPatchRequest {
-    pub expected_updated_at_ms: i64,
+    #[serde(default)]
+    pub expected_updated_at_ms: Option<i64>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -69,9 +71,10 @@ pub(crate) struct ChatSessionPatchRequest {
     pub compare_model_id: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(crate) struct ChatDeleteQuery {
-    expected_updated_at_ms: i64,
+    #[serde(default)]
+    expected_updated_at_ms: Option<i64>,
 }
 
 fn truncate_chars(raw: &str, max_chars: usize) -> String {
@@ -92,15 +95,21 @@ fn session_error(headers: &HeaderMap) -> Response {
         .into_response_with_cors(headers)
 }
 
-fn write_response(headers: &HeaderMap, result: anyhow::Result<bool>, data: Value) -> Response {
+fn write_response(
+    headers: &HeaderMap,
+    result: anyhow::Result<bool>,
+    conditional: bool,
+    data: Value,
+) -> Response {
     match result {
         Ok(true) => session_json(headers, data),
-        Ok(false) => MiraError::from_status(
+        Ok(false) if conditional => MiraError::from_status(
             StatusCode::CONFLICT,
             "Session changed or was deleted. Reopen it before saving.",
         )
         .with_code("chat_session_conflict")
         .into_response_with_cors(headers),
+        Ok(false) => json_error(headers, StatusCode::NOT_FOUND, "chat session not found"),
         Err(_) => session_error(headers),
     }
 }
@@ -237,6 +246,7 @@ pub(crate) async fn api_upsert_chat_session(
     write_response(
         &headers,
         state.ledger.save_chat_session(rec, expected).await,
+        expected.is_some(),
         data,
     )
 }
@@ -250,7 +260,8 @@ pub(crate) async fn api_patch_chat_session(
     if !validate_safe_job_id(&id) {
         return json_error(&headers, StatusCode::BAD_REQUEST, "invalid session id");
     }
-    let updated = next_version(req.expected_updated_at_ms);
+    let conditional = req.expected_updated_at_ms.is_some();
+    let updated = next_version(req.expected_updated_at_ms.unwrap_or_default());
     let patch = ChatSessionMetaPatch {
         title: req.title.map(|t| truncate_chars(&t, MAX_TITLE_CHARS)),
         pinned: req.pinned,
@@ -262,6 +273,7 @@ pub(crate) async fn api_patch_chat_session(
     write_response(
         &headers,
         state.ledger.patch_chat_session_meta(id, patch).await,
+        conditional,
         json!({ "ok": true, "session": {"updated_at_ms": updated} }),
     )
 }
@@ -275,12 +287,11 @@ pub(crate) async fn api_delete_chat_session(
     if !validate_safe_job_id(&id) {
         return json_error(&headers, StatusCode::BAD_REQUEST, "invalid session id");
     }
+    let expected = query.expected_updated_at_ms;
     write_response(
         &headers,
-        state
-            .ledger
-            .delete_chat_session(id, query.expected_updated_at_ms)
-            .await,
+        state.ledger.delete_chat_session(id, expected).await,
+        expected.is_some(),
         json!({ "ok": true, "deleted": true }),
     )
 }
@@ -407,9 +418,9 @@ mod tests {
             .await?;
         let version = patched["session"]["updated_at_ms"].as_i64().unwrap();
         assert!(version > 1000);
+        // Optional expected_updated_at_ms still rejects stale writes with 409 Conflict.
         let stale = json!({"turns":[],"expected_updated_at_ms":1000});
         for write in [
-            client.put(&url).json(&json!({"turns":[]})),
             client.put(&url).json(&stale),
             client.patch(&url).json(&patch),
             client.delete(format!("{url}?expected_updated_at_ms=1000")),
@@ -430,7 +441,8 @@ mod tests {
         assert_eq!(detail["session"]["turns"], json!([turn]));
         assert_eq!(detail["session"]["pinned"], true);
 
-        let write = json!({"expected_updated_at_ms":version, "turns":[turn,{"role":"assistant","text":"Hi"}]});
+        // Omitting expected_updated_at_ms performs clean last-write-wins PUT, PATCH, and DELETE.
+        let write = json!({"title":"Updated","turns":[turn,{"role":"assistant","text":"Hi"}]});
         let saved: Value = client
             .put(&url)
             .bearer_auth(key)
@@ -441,14 +453,38 @@ mod tests {
             .json()
             .await?;
         let latest = saved["session"]["updated_at_ms"].as_i64().unwrap();
-        assert!(latest > version);
+        assert!(latest >= version);
         assert_eq!(saved["session"]["turn_count"], 2);
+        let repatched: Value = client
+            .patch(&url)
+            .bearer_auth(key)
+            .json(&json!({"title":"Renamed"}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert!(repatched["session"]["updated_at_ms"].as_i64().unwrap() >= latest);
         client
-            .delete(format!("{url}?expected_updated_at_ms={latest}"))
+            .delete(&url)
             .bearer_auth(key)
             .send()
             .await?
             .error_for_status()?;
+        assert_eq!(
+            client.delete(&url).bearer_auth(key).send().await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .patch(&url)
+                .bearer_auth(key)
+                .json(&json!({"pinned":false}))
+                .send()
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
         let late = json!({"expected_updated_at_ms": latest, "turns":[turn]});
         assert_eq!(
             client

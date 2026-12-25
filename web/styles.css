@@ -4061,8 +4061,7 @@ html.mira-macos-app .page-head .kicker {
 /* --- Mobile Topbar, Global Task Pill & Drawer, Overview Onboarding, Studio Capabilities & Video Poster --- */
 .mobile-topbar,
 .mobile-drawer-close,
-.sidebar-backdrop,
-.chat-mobile-more-btn {
+.sidebar-backdrop {
   display: none;
 }
 
@@ -4367,15 +4366,6 @@ html.mira-macos-app .page-head .kicker {
   background: var(--cta-bg);
   border-color: var(--amber);
   transform: scale(1.06);
-}
-
-.chat-controls-bar,
-.chat-primary-controls,
-.chat-secondary-controls {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
 }
 
 .msg.is-streaming .msg-handoff-group { display: none; }
