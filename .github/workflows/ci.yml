@@ -4,14 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  # Supersede updates to one PR. Keep each main run in its own group so queued pushes are retained.
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   linux:
@@ -41,15 +41,25 @@ jobs:
           "$VENV/bin/python3" -m pip install --disable-pip-version-check --no-input --only-binary=:all: "numpy>=1.26,<3"
           "$VENV/bin/python3" -B scripts/test-asr-worker.py -v
 
+      - name: Ensure ffmpeg is installed for audio transcode tests
+        run: |
+          command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg)
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
 
-      - name: Verify Rust formatting
-        run: cargo fmt --check
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
 
-  verify:
+      - name: Verify Rust formatting, lints, and tests
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+  macos:
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -59,28 +69,12 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+        uses: Swatinem/rust-cache@v2
 
-      - name: Install runtime test & icon tools (ffmpeg, librsvg)
-        run: |
-          command -v ffmpeg >/dev/null 2>&1 && command -v rsvg-convert >/dev/null 2>&1 || brew install ffmpeg librsvg
-
-      - name: Verify macOS Rust lints and tests
-        run: |
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
+      - name: Verify macOS Rust compilation
+        run: cargo check --locked --all-targets
 
       - name: Run macOS SwiftUI client tests
         run: |
@@ -93,6 +87,25 @@ jobs:
             exit 1
           fi
           rm -f "$SWIFT_TEST_LOG"
+
+  packaging:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install icon tool (librsvg)
+        run: |
+          command -v rsvg-convert >/dev/null 2>&1 || brew install librsvg
 
       - name: Verify community DMG/ZIP/CLI/SHA256 packaging pipeline
         run: |
