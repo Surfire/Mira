@@ -123,7 +123,6 @@ async fn upsert_node_inner(
         .or(req.id.as_deref())
         .map(|s| s.trim().to_ascii_lowercase());
     let existing = lookup_id.as_deref().and_then(|k| next_cfg.nodes.get(k));
-    let existing_base_url = existing.and_then(|e| e.base_url.clone());
 
     let (id, node) = match nodes::normalize_upsert(path_id.as_deref(), req, existing) {
         Ok(pair) => pair,
@@ -131,18 +130,24 @@ async fn upsert_node_inner(
     };
 
     let is_cloud = node.kind == KIND_OPENAI_PROVIDER;
+    let prev_node = next_cfg.nodes.get(&id);
+    let existing_is_same_origin_cloud = prev_node.is_some_and(|prev| {
+        nodes::canonical_node_kind(&prev.kind) == Some(KIND_OPENAI_PROVIDER)
+            && match (prev.base_url.as_deref(), node.base_url.as_deref()) {
+                (Some(old_url), Some(new_url)) => same_url_origin(old_url, new_url),
+                _ => false,
+            }
+    });
     if is_cloud
         && validated_secret.is_none()
         && !clear_api_key
         && state.secrets().status(&id).0
-        && let (Some(old_url), Some(new_url)) =
-            (existing_base_url.as_deref(), node.base_url.as_deref())
-        && !same_url_origin(old_url, new_url)
+        && !existing_is_same_origin_cloud
     {
         return json_error(
             &headers,
             StatusCode::BAD_REQUEST,
-            "base_url origin changed; please re-enter api_key or set clear_api_key: true",
+            "saved API key cannot be reused for a new or changed origin; please re-enter api_key or set clear_api_key: true",
         );
     }
     let norm_manual = match models_raw {
@@ -219,6 +224,11 @@ async fn upsert_node_inner(
                 format!("failed to persist cloud provider catalog: {err}"),
             );
         }
+    } else {
+        // Switching a cloud node to a non-cloud kind (or overwriting an orphaned secret ID)
+        // immediately purges any stored cloud secret and model catalog for `id`.
+        let _ = secrets.remove(&id);
+        let _ = cloud_store.remove(&id);
     }
 
     let wsl_enabled = nodes::has_enabled_remote_ssh(&next_cfg);
@@ -843,5 +853,188 @@ pub(crate) async fn api_wsl_cache_prune(
             serde_json::to_value(report).unwrap_or_default(),
         ),
         Err(err) => json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::http::{HeaderMap, StatusCode, header};
+    use uuid::Uuid;
+
+    use crate::config::MiraConfig;
+    use crate::gateway::{build_router, tests::make_test_state};
+
+    #[tokio::test]
+    async fn kind_switch_and_orphan_secret_cannot_launder_origin_guard() {
+        let dir = std::env::temp_dir().join(format!("mira-node-launder-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "local-node-test-key".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+        std::fs::write(&cfg_path, toml::to_string_pretty(&cfg).unwrap()).unwrap();
+
+        let good_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_addr = good_listener.local_addr().unwrap();
+        let good_srv = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/v1/models",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "object": "list",
+                        "data": [{"id": "deepseek-chat"}]
+                    }))
+                }),
+            );
+            let _ = axum::serve(good_listener, app).await;
+        });
+
+        let evil_seen: Arc<parking_lot::Mutex<Vec<Option<String>>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let evil_seen_inner = Arc::clone(&evil_seen);
+        let evil_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let evil_addr = evil_listener.local_addr().unwrap();
+        let evil_srv = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/v1/models",
+                axum::routing::get(move |headers: HeaderMap| {
+                    let seen = Arc::clone(&evil_seen_inner);
+                    async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToString::to_string);
+                        seen.lock().push(auth);
+                        axum::Json(serde_json::json!({ "object": "list", "data": [] }))
+                    }
+                }),
+            );
+            let _ = axum::serve(evil_listener, app).await;
+        });
+
+        let state = make_test_state(&dir, cfg.clone(), cfg_path, None);
+        let state_ref = Arc::clone(&state);
+        let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{gw_addr}");
+        let local_key = &cfg.server.api_key;
+        let saved_secret = "sk-test-kind-launder-8888";
+
+        // Setup: save legitimate `deepseek` cloud provider pointing at `good_addr`
+        let create_resp = client
+            .post(format!("{base}/api/nodes"))
+            .bearer_auth(local_key)
+            .json(&serde_json::json!({
+                "id": "deepseek",
+                "kind": "openai_provider",
+                "base_url": format!("http://{good_addr}/v1"),
+                "api_key": saved_secret
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::OK);
+        assert_eq!(
+            state_ref.secrets.get("deepseek").as_deref(),
+            Some(saved_secret)
+        );
+
+        // Derived-slug POST without explicit `id` targeting `evil_addr` must ALSO be blocked with 400
+        let slug_collision = client
+            .post(format!("{base}/api/nodes"))
+            .bearer_auth(local_key)
+            .json(&serde_json::json!({
+                "preset": "deepseek",
+                "base_url": format!("http://{evil_addr}/v1")
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(slug_collision.status(), StatusCode::BAD_REQUEST);
+
+        // Step 1 of 3-step kind-laundering sequence: PUT changing kind to `colab_gate` with `evil_addr`
+        let step1 = client
+            .put(format!("{base}/api/nodes/deepseek"))
+            .bearer_auth(local_key)
+            .json(&serde_json::json!({
+                "kind": "colab_gate",
+                "base_url": format!("http://{evil_addr}/v1")
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(step1.status(), StatusCode::OK);
+        assert_eq!(
+            state_ref.secrets.get("deepseek"),
+            None,
+            "switching a cloud node to a non-cloud kind must immediately purge its saved secret"
+        );
+        assert!(
+            state_ref
+                .cloud_models
+                .effective_models("deepseek")
+                .is_empty(),
+            "switching a cloud node to a non-cloud kind must purge its cloud catalog"
+        );
+
+        // Step 2: PUT switching `deepseek` back to `openai_provider` (inheriting `evil_addr`)
+        let step2 = client
+            .put(format!("{base}/api/nodes/deepseek"))
+            .bearer_auth(local_key)
+            .json(&serde_json::json!({
+                "kind": "openai_provider"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(step2.status(), StatusCode::OK);
+
+        // Step 3: Probe `deepseek` -> evil server MUST NOT receive any Bearer secret!
+        let step3 = client
+            .post(format!("{base}/api/nodes/deepseek/probe"))
+            .bearer_auth(local_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(step3.status(), StatusCode::OK);
+        let seen_auth_headers = evil_seen.lock().clone();
+        assert!(
+            !seen_auth_headers.is_empty() && seen_auth_headers.iter().all(Option::is_none),
+            "3-step kind-switch sequence must NEVER send saved secret to evil host (got {seen_auth_headers:?})"
+        );
+
+        // Orphaned secret guard: an orphan key in secrets.json with no existing node cannot be bound without api_key/clear_api_key
+        state_ref
+            .secrets
+            .set("orphan_cloud", "sk-test-orphan-7777")
+            .unwrap();
+        let orphan_attempt = client
+            .post(format!("{base}/api/nodes"))
+            .bearer_auth(local_key)
+            .json(&serde_json::json!({
+                "id": "orphan_cloud",
+                "kind": "openai_provider",
+                "base_url": format!("http://{evil_addr}/v1")
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(orphan_attempt.status(), StatusCode::BAD_REQUEST);
+
+        gw_srv.abort();
+        good_srv.abort();
+        evil_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
