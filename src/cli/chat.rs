@@ -33,6 +33,9 @@ pub struct ChatArgs {
     /// Local text/code file(s) to inject into the prompt (repeatable: -f src/lib.rs)
     #[arg(long = "file", short = 'f')]
     pub files: Vec<PathBuf>,
+    /// Explicitly read piped stdin alongside positional prompt arguments (or pass `-`)
+    #[arg(long)]
+    pub stdin: bool,
     /// Structured JSON Schema (path to .json file or inline JSON string)
     #[arg(long = "json-schema")]
     pub json_schema: Option<String>,
@@ -86,7 +89,7 @@ pub struct BatchArgs {
     #[arg(long)]
     pub reasoning_effort: Option<String>,
     /// Maximum concurrent requests dispatched to /v1/chat/completions
-    #[arg(short = 'j', long, default_value_t = 8)]
+    #[arg(short = 'j', long, default_value_t = 4)]
     pub concurrency: usize,
 }
 
@@ -185,17 +188,28 @@ pub fn compose_chat_user_prompt(
     args: &[String],
     files: &[PathBuf],
     has_media: bool,
+    use_stdin: bool,
     stdin_is_tty: bool,
     read_stdin: impl FnOnce() -> Result<String>,
 ) -> Result<String> {
     let mut sections: Vec<String> = Vec::new();
-    let explicit_stdin = args.len() == 1 && args[0] == "-";
+    let has_dash_arg = args.iter().any(|a| a == "-");
+    let explicit_stdin = use_stdin || has_dash_arg;
+    let prompt_args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "-")
+        .collect();
 
-    if explicit_stdin || !stdin_is_tty {
+    // Only read stdin when explicitly requested (--stdin or `-`), or when no positional
+    // prompt arguments are provided and stdin is piped. Never block on non-tty stdin
+    // when the caller already gave a positional prompt.
+    let should_read_stdin = explicit_stdin || (prompt_args.is_empty() && !stdin_is_tty);
+    if should_read_stdin {
         let raw_stdin = read_stdin()?;
         let trimmed = raw_stdin.trim();
         if !trimmed.is_empty() {
-            if explicit_stdin || args.is_empty() {
+            if prompt_args.is_empty() {
                 sections.push(trimmed.to_string());
             } else {
                 sections.push(format!("<stdin>\n{trimmed}\n</stdin>"));
@@ -220,8 +234,8 @@ pub fn compose_chat_user_prompt(
         ));
     }
 
-    if !explicit_stdin && !args.is_empty() {
-        let prompt_text = args.join(" ");
+    if !prompt_args.is_empty() {
+        let prompt_text = prompt_args.join(" ");
         if !prompt_text.trim().is_empty() {
             sections.push(prompt_text);
         }
@@ -232,7 +246,7 @@ pub fn compose_chat_user_prompt(
             return Ok(String::new());
         }
         return Err(CliError::Usage(
-            "prompt is required (pass text, `-`, pipe via stdin, or attach --file/--image/--video)"
+            "prompt is required (pass text, `-`, `--stdin`, or attach --file/--image/--video)"
                 .to_string(),
         )
         .into());
@@ -634,8 +648,11 @@ async fn load_or_init_chat_session(
     };
 
     let path = format!("/api/chat/sessions/{target_id}");
-    match client.get_json(&path, Duration::from_secs(10)).await {
-        Ok(data) => {
+    match client
+        .get_json_optional(&path, Duration::from_secs(10))
+        .await?
+    {
+        Some(data) => {
             let sess = data.get("session").unwrap_or(&data);
             let turns = sess
                 .get("turns")
@@ -662,7 +679,7 @@ async fn load_or_init_chat_session(
                 created_at_ms: sess.get("created_at_ms").and_then(|v| v.as_i64()),
             }))
         }
-        Err(_) => Ok(Some(LoadedSession {
+        None => Ok(Some(LoadedSession {
             id: target_id,
             ..Default::default()
         })),
@@ -763,14 +780,20 @@ pub async fn execute_enhance(
 pub async fn run_chat(ctx: &CliContext, args: ChatArgs) -> Result<()> {
     let has_media = !args.images.is_empty() || args.video.is_some();
     let is_tty = std::io::stdin().is_terminal();
-    let text_prompt =
-        compose_chat_user_prompt(&args.prompt, &args.files, has_media, is_tty, || {
+    let text_prompt = compose_chat_user_prompt(
+        &args.prompt,
+        &args.files,
+        has_media,
+        args.stdin,
+        is_tty,
+        || {
             let mut buf = String::new();
             std::io::stdin()
                 .read_to_string(&mut buf)
                 .context("failed to read prompt from stdin")?;
             Ok(buf)
-        })?;
+        },
+    )?;
     let response_format = build_response_format(args.json_schema.as_deref(), args.json_object)?;
     let client = DaemonClient::from_context(ctx)?;
 
@@ -920,12 +943,13 @@ pub fn parse_batch_line(raw_line: &str, index: usize) -> Option<BatchItem> {
     })
 }
 
-async fn execute_batch_items(
+async fn execute_batch_items_streaming(
     client: &DaemonClient,
     items: Vec<BatchItem>,
     base_opts: ChatRequestOptions,
     concurrency: usize,
-) -> Vec<serde_json::Value> {
+    mut on_item: impl FnMut(serde_json::Value) -> Result<()>,
+) -> Result<()> {
     if let Some(ref sys) = base_opts.system {
         let chosen_model = base_opts
             .model
@@ -950,7 +974,7 @@ async fn execute_batch_items(
     }
 
     let limit = concurrency.max(1);
-    futures_util::stream::iter(items)
+    let mut stream = futures_util::stream::iter(items)
         .map(|item| {
             let client = client.clone();
             let mut opts = base_opts.clone();
@@ -990,9 +1014,12 @@ async fn execute_batch_items(
                 }
             }
         })
-        .buffer_unordered(limit)
-        .collect()
-        .await
+        .buffered(limit);
+
+    while let Some(row) = stream.next().await {
+        on_item(row)?;
+    }
+    Ok(())
 }
 
 pub async fn run_batch(ctx: &CliContext, args: BatchArgs) -> Result<()> {
@@ -1035,13 +1062,13 @@ pub async fn run_batch(ctx: &CliContext, args: BatchArgs) -> Result<()> {
         reasoning_effort: args.reasoning_effort,
         ..Default::default()
     };
-    let results = execute_batch_items(&client, items, base_opts, args.concurrency).await;
-
-    let mut stdout = std::io::stdout().lock();
-    for item in results {
+    let mut stdout = std::io::stdout();
+    execute_batch_items_streaming(&client, items, base_opts, args.concurrency, |item| {
         writeln!(stdout, "{}", serde_json::to_string(&item)?)?;
-    }
-    stdout.flush()?;
+        stdout.flush()?;
+        Ok(())
+    })
+    .await?;
     Ok(())
 }
 
@@ -1279,10 +1306,12 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("mira-file-{}.rs", uuid::Uuid::new_v4()));
         fs::write(&tmp, "fn main() {}\n").unwrap();
 
+        // Explicit --stdin combines piped stdin + --file + positional prompt
         let combined = compose_chat_user_prompt(
             &["audit".into(), "this".into()],
             std::slice::from_ref(&tmp),
             false,
+            true,
             false,
             || Ok("diff --git a/x b/x".into()),
         )
@@ -1291,7 +1320,93 @@ mod tests {
         assert!(combined.contains("```rs\nfn main() {}\n```"));
         assert!(combined.ends_with("audit this"));
 
+        // Non-tty stdin MUST NOT be read when positional prompt is given without --stdin or `-`
+        let positional_only =
+            compose_chat_user_prompt(&["hi".into()], &[], false, false, false, || {
+                panic!("stdin must not be read when positional prompt is given without --stdin/-")
+            })
+            .unwrap();
+        assert_eq!(positional_only, "hi");
+
+        // Dash `-` alongside positional prompt also reads stdin cleanly
+        let with_dash = compose_chat_user_prompt(
+            &["-".into(), "summarize".into()],
+            &[],
+            false,
+            false,
+            false,
+            || Ok("piped body".into()),
+        )
+        .unwrap();
+        assert_eq!(with_dash, "<stdin>\npiped body\n</stdin>\n\nsummarize");
+
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn session_load_creates_fresh_only_on_404_and_propagates_5xx_and_401() {
+        use axum::{Json, Router, http::StatusCode, routing::get};
+
+        let app = Router::new()
+            .route(
+                "/api/chat/sessions/missing",
+                get(|| async {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({ "error": "not found" })),
+                    )
+                }),
+            )
+            .route(
+                "/api/chat/sessions/server-err",
+                get(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": "db busy" })),
+                    )
+                }),
+            )
+            .route(
+                "/api/chat/sessions/unauth",
+                get(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({ "error": "bad token" })),
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = DaemonClient::new(
+            format!("http://{addr}"),
+            "test-key".into(),
+            MiraConfig::default(),
+        )
+        .unwrap();
+
+        let fresh = load_or_init_chat_session(&client, Some("missing"), false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.id, "missing");
+        assert!(fresh.turns.is_empty());
+
+        let err_500 = load_or_init_chat_session(&client, Some("server-err"), false)
+            .await
+            .unwrap_err();
+        assert!(err_500.to_string().contains("500"));
+
+        let err_401 = load_or_init_chat_session(&client, Some("unauth"), false)
+            .await
+            .unwrap_err();
+        assert!(err_401.to_string().contains("401"));
+
+        server.abort();
     }
 
     #[test]
@@ -1486,7 +1601,8 @@ mod tests {
                 model: None,
             },
         ];
-        let mut results = execute_batch_items(
+        let mut results = Vec::new();
+        execute_batch_items_streaming(
             &client,
             items,
             ChatRequestOptions {
@@ -1495,14 +1611,21 @@ mod tests {
                 ..Default::default()
             },
             4,
+            |row| {
+                results.push(row);
+                Ok(())
+            },
         )
-        .await;
-        results.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        .await
+        .unwrap();
 
         assert_eq!(prefill_count.load(Ordering::SeqCst), 1);
         assert_eq!(results.len(), 2);
+        // buffered(4) preserves exact input order
+        assert_eq!(results[0]["id"], "1");
         assert_eq!(results[0]["ok"], true);
         assert_eq!(results[0]["content"], "echo:alpha");
+        assert_eq!(results[1]["id"], "2");
         assert_eq!(results[1]["content"], "echo:beta");
 
         server.abort();

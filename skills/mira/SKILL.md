@@ -77,12 +77,12 @@ mira tts --list-voices
 
 # 2. Text / Vision / Video Chat, File & Stdin Piping, Structured JSON, Sessions & Batch (Local Apple Silicon Splash by default; auto-wakes loopback gateway unless --no-autostart or MIRA_NO_AUTOSTART=1)
 mira chat "用三句话总结量子纠缠"
-git diff | mira chat -f src/lib.rs "audit this diff"
+git diff | mira chat --stdin -f src/lib.rs "audit this diff"
 mira chat --image ./before.png --image ./after.png "对比两张截图的布局差异"
 mira chat --video ./clip.mp4 "总结这段视频的关键动作"
 mira chat --json-schema ./schema.json "提取结构化字段"
 mira chat --session sprint-review "总结本次评审" && mira chat -c "补充风险项"
-cat prompts.jsonl | mira batch --system "你是严谨的代码审计员" -j 8 --json-object > out.jsonl
+cat prompts.jsonl | mira batch --system "你是严谨的代码审计员" -j 4 --json-object > out.jsonl
 
 # 3. Image Generation & High-Fidelity Multi-Reference Editing (WSL wsl/minimax-h3-image, 6 steps)
 mira image --node wsl_cuda --model wsl/minimax-h3-image "warm editorial ceramic vase in morning sunlight" --out ./vase.png
@@ -177,7 +177,7 @@ mira daemon [install [--bin PATH]|uninstall|status|logs [-f]]         # Manage m
 mira mcp [--admin]                                       # Native stdio MCP JSON-RPC 2.0 server (10 lean tools; --admin for full catalog/eval/Colab tools)
 mira completions <zsh|bash|fish>                         # Lightweight shell completions
 mira chat ["<prompt>"|-] [--image FILE]... [--video FILE] [-f FILE]... [--json-schema JSON|FILE|--json-object] [-c|--session ID] # Local Splash or Colab multimodal LLM/VLM chat (auto-uses /v1/vision/cache <=8MiB)
-mira batch [--input FILE] [--system TEXT] [--json-schema JSON|FILE] [-j 8] # Concurrent JSONL batch inference with shared /v1/chat/prefill warmup
+mira batch [--input FILE] [--system TEXT] [--json-schema JSON|FILE] [-j 4] # Concurrent JSONL batch inference with shared /v1/chat/prefill warmup
 mira gpu-share [50..100] [--json]                        # Show observed Splash share or set the target
 mira char [list|show|save|anchor|delete]                 # Manage local character profiles & 1024x1024 head anchors
 mira image "<prompt>" [--char ID] [--pose-ref FILE] [-o OUT] # Generate or edit an image (SSE progress stream)

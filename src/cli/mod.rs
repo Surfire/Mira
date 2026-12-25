@@ -159,13 +159,29 @@ pub enum Commands {
     },
 }
 
+fn command_allows_autostart(cmd: &Commands) -> bool {
+    matches!(
+        cmd,
+        Commands::Chat(_)
+            | Commands::Batch(_)
+            | Commands::Enhance(_)
+            | Commands::Image(_)
+            | Commands::Video(_)
+            | Commands::Music(_)
+            | Commands::Tts(_)
+            | Commands::Asr(_)
+            | Commands::Run(_)
+            | Commands::Char { .. }
+    )
+}
+
 pub async fn run(cli: Cli) -> Result<()> {
     let ctx = CliContext {
         config_path: cli.config.unwrap_or_else(default_config_path),
         host_override: cli.host,
         port_override: cli.port,
         json: cli.json,
-        no_autostart: cli.no_autostart,
+        no_autostart: cli.no_autostart || !command_allows_autostart(&cli.command),
     };
 
     match cli.command {
@@ -752,7 +768,7 @@ mod tests {
         ])
         .unwrap();
         assert!(chat.no_autostart);
-        match chat.command {
+        match &chat.command {
             Commands::Chat(args) => {
                 assert_eq!(
                     args.images,
@@ -781,7 +797,7 @@ mod tests {
             "{}",
         ])
         .unwrap();
-        match batch.command {
+        match &batch.command {
             Commands::Batch(args) => {
                 assert_eq!(args.input, Some(PathBuf::from("prompts.jsonl")));
                 assert_eq!(args.system.as_deref(), Some("be terse"));
@@ -792,12 +808,30 @@ mod tests {
         }
 
         let tts = Cli::try_parse_from(["mira", "tts", "--play", "hello"]).unwrap();
-        match tts.command {
+        match &tts.command {
             Commands::Tts(args) => {
                 assert!(args.play);
                 assert_eq!(args.text, vec!["hello".to_string()]);
             }
             other => panic!("expected Tts, got {other:?}"),
         }
+
+        // Read-only/diagnostic/MCP commands are exempt from loopback auto-wake
+        assert!(!command_allows_autostart(&Commands::Status));
+        assert!(!command_allows_autostart(&Commands::Diagnose {
+            fix: false,
+            network: false
+        }));
+        assert!(!command_allows_autostart(&Commands::Jobs { action: None }));
+        assert!(!command_allows_autostart(&Commands::Nodes { action: None }));
+        assert!(!command_allows_autostart(&Commands::Models {
+            action: None
+        }));
+        assert!(!command_allows_autostart(&Commands::Mcp { admin: false }));
+
+        // Interactive/action commands allow loopback auto-wake
+        assert!(command_allows_autostart(&chat.command));
+        assert!(command_allows_autostart(&batch.command));
+        assert!(command_allows_autostart(&tts.command));
     }
 }

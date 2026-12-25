@@ -161,6 +161,7 @@ fn spawn_detached_local_serve(
     config_path: Option<&Path>,
     host_override: Option<&str>,
     port_override: Option<u16>,
+    data_dir: &str,
 ) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
@@ -175,10 +176,24 @@ fn spawn_detached_local_serve(
     if let Some(port) = port_override {
         cmd.arg("--port").arg(port.to_string());
     }
+    let logs_dir = expand_tilde(data_dir).join("logs");
+    let _ = fs::create_dir_all(&logs_dir);
+    let log_path = logs_dir.join("autostart.log");
+    let (stdout_cfg, stderr_cfg) = match fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(file) => match file.try_clone() {
+            Ok(file_err) => (Stdio::from(file), Stdio::from(file_err)),
+            Err(_) => (Stdio::from(file), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
     cmd.arg("serve")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -262,7 +277,7 @@ impl DaemonClient {
     /// If loopback auto-wake is enabled and has not been attempted yet for this client,
     /// try once to wake the local gateway and poll `/health` for up to 3s.
     pub(crate) async fn try_wake_if_unreachable(&self, err: &reqwest::Error) -> bool {
-        if !err.is_connect() || !self.autostart_enabled {
+        if cfg!(test) || !err.is_connect() || !self.autostart_enabled {
             return false;
         }
         if self.autostart_attempted.swap(true, Ordering::SeqCst) {
@@ -280,6 +295,7 @@ impl DaemonClient {
             self.config_path.as_deref(),
             self.host_override.as_deref(),
             self.port_override,
+            &self.cfg.storage.data_dir,
         ) {
             return self.poll_health_up_to(Duration::from_secs(3)).await;
         }
@@ -303,6 +319,73 @@ impl DaemonClient {
             .bearer_auth(&self.api_key)
             .timeout(timeout);
         self.send_json(req).await
+    }
+
+    /// Like `get_json`, but returns `Ok(None)` strictly on HTTP 404 Not Found,
+    /// propagating all other HTTP/auth/network errors.
+    pub async fn get_json_optional(
+        &self,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<Option<serde_json::Value>> {
+        let req = self
+            .http
+            .get(self.url(path))
+            .bearer_auth(&self.api_key)
+            .timeout(timeout);
+        let retry_req = req.try_clone();
+        let resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if let Some(cloned) = retry_req
+                    && self.try_wake_if_unreachable(&err).await
+                {
+                    cloned.send().await.map_err(|retry_err| {
+                        if retry_err.is_connect() || retry_err.is_timeout() {
+                            anyhow::Error::new(CliError::Unreachable {
+                                base: self.base_url.clone(),
+                                detail: retry_err.to_string(),
+                            })
+                        } else {
+                            anyhow::Error::new(CliError::General(format!(
+                                "request to {} failed: {retry_err}",
+                                self.base_url
+                            )))
+                        }
+                    })?
+                } else if err.is_connect() || err.is_timeout() {
+                    return Err(anyhow::Error::new(CliError::Unreachable {
+                        base: self.base_url.clone(),
+                        detail: err.to_string(),
+                    }));
+                } else {
+                    return Err(anyhow::Error::new(CliError::General(format!(
+                        "request to {} failed: {err}",
+                        self.base_url
+                    ))));
+                }
+            }
+        };
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let text = resp.text().await.unwrap_or_default();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(CliError::AuthFailed {
+                status: status.as_u16(),
+                detail: text,
+            }
+            .into());
+        }
+        if !status.is_success() {
+            return Err(CliError::General(format!("Mira API error ({status}): {text}")).into());
+        }
+        let val = serde_json::from_str(&text).map_err(|err| {
+            CliError::General(format!("invalid JSON from Mira daemon ({err}): {text}"))
+        })?;
+        Ok(Some(val))
     }
 
     pub async fn post_json(
