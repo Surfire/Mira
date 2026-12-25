@@ -44,7 +44,7 @@
   </picture>
 </p>
 
-> **Mira v0.3.3** simplifies the single-user SQLite chat session API and legacy browser history import (hiding empty-session noise and dropping conflict-copy churn), moves cross-platform Rust CI to Ubuntu to eliminate macOS runner starvation, and adds `scripts/smoke-upgrade-chat.py` for automated upgrade verification. [Changelog](CHANGELOG.md#v033)
+> **Mira v0.4.0** unleashes Splash 1.9.1 local performance (startup `pinned_models` pre-warming, `64G / 4K` persistent prefix cache, native Glimmer `q4_gs32_zpf16`), unifies local + cloud OpenAI-compatible providers (OpenAI / DeepSeek / Google AI Studio / OpenRouter) behind one `8003/v1` port with `0600` secrets & `/.well-known/mira.json` discovery, and upgrades `mira chat`/`batch`/`tts --play` alongside zero-jank Studio fixes. [Changelog](CHANGELOG.md#v040)
 
 For build reports, include the version, commit, Web digest, and local changes indicator from About Mira. [Rotate API keys](wiki/en-Getting-Started.md) · [Compare performance after a restart](wiki/en-Mac-Splash-and-Models.md)
 
@@ -265,7 +265,7 @@ cargo test --locked
 python3 -B scripts/test-asr-worker.py -v  # Requires NumPy
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
-python3 -B scripts/check-release-readiness.py --version 0.3.3
+python3 -B scripts/check-release-readiness.py --version 0.4.0
 cargo build --release --locked
 python3 -B scripts/smoke-control-plane.py --isolated --studio --bin target/release/mira  # macOS / WebKit
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos

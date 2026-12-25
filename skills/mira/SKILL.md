@@ -8,7 +8,7 @@ description: >-
 
 # Mira Agent Skill
 
-CLI and MCP reference for Mira `v0.3.3`.
+CLI and MCP reference for Mira `v0.4.0`.
 
 Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Music inference (`Splash 1.9.0 / 1.9.1` + `MLX`), ephemeral remote SSH/WSL CUDA image/video/Python workflows, and explicit-only Colab GPU & VLM routing.
 
@@ -30,7 +30,7 @@ Studio 对话可读取网关 SQLite 账本中已有的会话。侧栏支持搜�
 
 ## Native MCP Server (`mira mcp`), Daemon & Diagnostics
 
-- **Native stdio MCP (2024-11-05, lean 10 daily-driver tools by default + `--admin` for full catalog/eval/Colab tools)**: Default `mira mcp` exposes compact-JSON `mira_status`, `mira_models`, `mira_chat` (multi-`image_paths`, `video_path`, `json_schema`/`json_object`), `mira_speak`, `mira_transcribe`, `mira_generate_image`, `mira_generate_video`, `mira_generate_music`, `mira_job_status`, and `mira_memory_release` directly to Claude Desktop, Cursor, Codex, or Antigravity (pass `mira mcp --admin` for catalog/eval/delete/character/workflow/Colab tools):
+- **Native stdio MCP (2024-11-05, lean 10 daily-driver tools by default + `--admin` for all 21 tools)**: Default `mira mcp` exposes compact-JSON `mira_status`, `mira_models`, `mira_chat` (multi-`image_paths`, `video_path`, `json_schema`/`json_object`), `mira_speak`, `mira_transcribe`, `mira_generate_image`, `mira_generate_video`, `mira_generate_music`, `mira_job_status`, and `mira_memory_release` directly to Claude Desktop, Cursor, Codex, or Antigravity. Pass `mira mcp --admin` to additionally expose `mira_model_import`, `mira_model_delete_plan`, `mira_model_delete`, `mira_model_download_preview`, `mira_model_test`, `mira_eval_results`, `mira_nodes`, `mira_enhance`, `mira_characters`, `mira_colab_control`, and `mira_run_workflow`:
   ```json
   {
     "mcpServers": {

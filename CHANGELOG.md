@@ -4,6 +4,17 @@
 
 ---
 
+## v0.4.0
+
+- **本地推理引擎解封印与签名权限修补**：网关绑定后在后台自动预热 `pinned_models`（停机时通过 `CancellationToken` 干净取消）并保护常驻模型免遭闲置驱逐；Splash 1.9.1 持久化前缀缓存自动扩容至 `--max-cache-disk 64G`（剩余磁盘 `>= 150 GiB`）与 `--cache-history-spacing 4K`；`Muse-Glimmer-1.5-30B` 自动启用原生 `--kv-format q4_gs32_zpf16`；完整本地模型默认加 `--offline` + `HF_HUB_OFFLINE=1`；大内存默认并发通道由 `8` 回调至 `4` 消除冷启校准耗时；补齐 `MiraApp.entitlements` Hardened Runtime 麦克风权限。
+- **单端口本地 + 云端统一网关与零配置发现**：新增 `~/.config/mira/secrets.json`（`0600` 原子写入、origin 绑定防跨源泄露、API 仅回显掩码）；内置 **OpenAI / DeepSeek / Google AI Studio（`/v1beta/openai`）/ OpenRouter / 自定义** OpenAI 兼容预设，通过 `<provider_id>/<model_id>` 透明流式转发并记录 Token/TTFT 账本，聚合进 `/v1/models` 与 Studio 选择器，严格保证本地模型优先且绝不静默回退云端；新增零密钥 `GET /.well-known/mira.json` 发现端点、非回环绑定才启用的 macOS Bonjour `_mira._tcp` 广播，以及模型/节点页云端预设弹窗与一键复制 Lumen/OpenAI 配置。
+- **CLI 协处理器升级、精简 MCP 与前端零卡顿**：`mira chat` 支持多图 `--image`（自动走 `/v1/vision/cache`）、`--video`、多 `-f/--file`、`--json-schema`/`--json-object`、`-c/--continue` 与 `--session`；新增 `mira batch`（共享 prefill + 顺序流式 JSONL）与 `mira tts --play`；动作命令支持本机回环懒唤醒（只读命令豁免）；`mira skill install` 增加 `antigravity` 目标；`mira mcp` 默认精简为 10 个高频工具（`--admin` 开启全量）；Studio 修复流式同步读 `scrollHeight`、切页 SWR 缓存、模型表首刷 FNV-1a 行哈希及长列表 `content-visibility: auto`。
+- **Local engine unleash & macOS mic entitlement**: Added cancellable background `pinned_models` pre-warming on daemon startup and pinned alias protection in `reap_idle_models`; auto-enabled `--max-cache-disk 64G` (when `>= 150 GiB` free), `--cache-history-spacing 4K`, `Muse-Glimmer-1.5-30B` native `--kv-format q4_gs32_zpf16`, and `--offline` for complete local models on Splash 1.9.1+; lowered adaptive default concurrency lanes from `8` to `4`; added `macos/MiraApp/MiraApp.entitlements` (`com.apple.security.device.audio-input`) for Hardened Runtime builds.
+- **Single-port unified local + cloud gateway & discovery**: Added isolated `0600` `secrets.json` storage with origin-bound secret reuse protection and masked API output; added OpenAI, DeepSeek, Google AI Studio (`/v1beta/openai`), OpenRouter, and custom OpenAI-compatible presets with zero-hot-path-tax `<provider_id>/<model_id>` streaming proxy, ledger telemetry, unified `/v1/models` aggregation, exact local model precedence, and zero silent local-to-cloud fallback; added zero-secret `GET /.well-known/mira.json`, non-loopback macOS Bonjour `_mira._tcp` advertisement, and Studio Cloud Provider wizard + 1-click Lumen/OpenAI config copy.
+- **CLI coprocessor upgrades, lean MCP & zero-jank Studio**: Upgraded `mira chat` with repeatable `--image` (using `/v1/vision/cache`), `--video`, repeatable `-f/--file`, `--json-schema`/`--json-object`, and `-c/--continue`/`--session`; added `mira batch` (shared prefill + ordered streaming JSONL) and `mira tts --play`; added loopback auto-wake for action commands (exempting read-only commands); added `antigravity` to `mira skill install`; trimmed default `mira mcp` to 10 daily-driver tools (`--admin` for full catalog/eval/Colab tools); eliminated Web Studio streaming layout thrash, added tab-switch SWR caching, FNV-1a `data-row-hash`, and `content-visibility: auto`.
+
+---
+
 ## v0.3.3
 
 - **对话会话与历史导入按第一性原理简化**：`/api/chat/sessions/{id}` 的 `PUT` / `PATCH` / `DELETE` 将 `expected_updated_at_ms` 改为可选（单用户默认直接更新/删除，显式传入版本号时仍支持乐观锁校验），并合并为单条缓存 SQL；旧浏览器 `localStorage` 仅在确实存在非空且未入库的历史会话时才展示「导入本地历史」按钮，消除空会话常驻按钮噪音与多跳冲突副本分支；同时清理旧版对话顶栏遗留样式与死文案。
