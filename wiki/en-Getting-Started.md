@@ -2,7 +2,7 @@
 
 # Installation & Quick Start
 
-This guide covers **Mira v0.4.0** on Apple Silicon macOS.
+This guide covers **Mira v0.5.0** on Apple Silicon macOS.
 
 ---
 
@@ -44,7 +44,7 @@ Ideal for terminal-first workflows or headless API serving:
 ```sh
 git clone https://github.com/Surfire/Mira.git
 cd Mira
-git switch --detach v0.4.0
+git switch --detach v0.5.0
 cargo build --release --locked
 # Optional: build native SwiftUI MenuBar app & WidgetKit bundle
 MIRA_EMBED_DAEMON=1 bash scripts/build-macos-app.sh

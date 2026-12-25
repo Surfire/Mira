@@ -44,7 +44,7 @@
   </picture>
 </p>
 
-> **Mira v0.4.0** unleashes Splash 1.9.1 local performance (startup `pinned_models` pre-warming, `64G / 4K` persistent prefix cache, native Glimmer `q4_gs32_zpf16`), unifies local + cloud OpenAI-compatible providers (OpenAI / DeepSeek / Google AI Studio / OpenRouter) behind one `8003/v1` port with `0600` secrets & `/.well-known/mira.json` discovery, and upgrades `mira chat`/`batch`/`tts --play` alongside zero-jank Studio fixes. [Changelog](CHANGELOG.md#v040)
+> **Mira v0.5.0** introduces **69.6ms** streaming TTS and two-tier SenseVoice + Qwen3-ASR live dictation, **1s live latent image/video previews** with soft WSL VRAM switching and paginated gallery search, zero-dependency pure-Rust document extraction (PDF/Office/code, `#39`), isolated sandboxed interactive Artifacts, and inline Chat voice/media + full-text `⌘K` search. [Changelog](CHANGELOG.md#v050)
 
 For build reports, include the version, commit, Web digest, and local changes indicator from About Mira. [Rotate API keys](wiki/en-Getting-Started.md) · [Compare performance after a restart](wiki/en-Mac-Splash-and-Models.md)
 
@@ -265,7 +265,7 @@ cargo test --locked
 python3 -B scripts/test-asr-worker.py -v  # Requires NumPy
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
-python3 -B scripts/check-release-readiness.py --version 0.4.0
+python3 -B scripts/check-release-readiness.py --version 0.5.0
 cargo build --release --locked
 python3 -B scripts/smoke-control-plane.py --isolated --studio --bin target/release/mira  # macOS / WebKit
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos

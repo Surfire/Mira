@@ -44,7 +44,7 @@
   </picture>
 </p>
 
-> **Mira v0.4.0** 解除本地 Splash 1.9.1 冷启与长文缓存封印（开机后台预热 `pinned_models`、`64G / 4K` 持久化前缀缓存与 Glimmer 原生 `q4_gs32_zpf16`），打通单端口 `8003` 本地 + 云端（OpenAI / DeepSeek / Google AI Studio / OpenRouter）统一转发与 `/.well-known/mira.json` 零配置发现，并升级 `mira chat`/`batch`/`tts --play` 协处理器与零卡顿 Studio。[查看更新日志](CHANGELOG.md#v040)
+> **Mira v0.5.0** 带来 **69.6ms** 流式 TTS 与 SenseVoice+Qwen3-ASR 双层精准听写、生图/视频 **1 秒实时草图预览**与 WSL 软切显存、零依赖纯 Rust 文档提取（PDF/Office/代码，`#39`）、隔离沙箱交互 Artifacts 以及对话内语音/生图与 `⌘K` 全文搜索。[查看更新日志](CHANGELOG.md#v050)
 
 排查构建差异时，请记录「关于 Mira」中的版本、提交、Web 摘要和本地修改标记。[密钥轮换](wiki/zh-Getting-Started.md) · [重启后性能对比](wiki/zh-Mac-Splash-and-Models.md)
 
@@ -264,7 +264,7 @@ cargo test --locked
 python3 -B scripts/test-asr-worker.py -v  # 需要 NumPy
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
-python3 -B scripts/check-release-readiness.py --version 0.4.0
+python3 -B scripts/check-release-readiness.py --version 0.5.0
 cargo build --release --locked
 python3 -B scripts/smoke-control-plane.py --isolated --studio --bin target/release/mira  # macOS / WebKit
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos

@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/Surfire/Mira/main/docs/brand/mira-logo.svg" width="64" height="64" alt="Mira Logo">
 </p>
 
-<h1 align="center">Mira Wiki (v0.4.0)</h1>
+<h1 align="center">Mira Wiki (v0.5.0)</h1>
 
 <p align="center">
   <strong>简体中文使用文档</strong> · <strong>English Documentation</strong><br>
@@ -22,7 +22,7 @@
 
 ## 🇨🇳 简体中文文档导航
 
-**Mira v0.4.0** 带来开机常驻预热与 Splash 1.9.1 长文/Glimmer 原生加速、单端口本地+云端统一网关（`0600` 独立密文与 `/.well-known/mira.json` 发现）以及 `mira chat`/`batch` 协处理器全面升级。
+**Mira v0.5.0** 带来 69.6ms 流式 TTS、双层精准听写、1 秒生图实时预览、WSL 软切显存、纯 Rust 文档拖放提取（PDF/Office/代码）与交互沙箱 Artifacts。
 
 | 主题分类 | 文档页面 | 你将了解 |
 | :--- | :--- | :--- |
@@ -38,7 +38,7 @@
 
 ## 🇺🇸 English Documentation
 
-**Mira v0.4.0** unleashes startup pinned pre-warming and Splash 1.9.1 tuning, unifies local + cloud OpenAI-compatible providers on one `8003/v1` port with `0600` secrets & `.well-known` discovery, and upgrades `mira chat`/`batch` + lean MCP.
+**Mira v0.5.0** brings 69.6ms streaming TTS, two-tier SenseVoice + Qwen3-ASR live dictation, 1s live latent previews, WSL soft VRAM switching, pure-Rust document extraction, and sandboxed interactive Artifacts.
 
 | Category | Guide | What You Will Learn |
 | :--- | :--- | :--- |
