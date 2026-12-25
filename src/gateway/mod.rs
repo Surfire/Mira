@@ -564,6 +564,7 @@ pub async fn run_server(mut cfg: MiraConfig, config_path: PathBuf) -> anyhow::Re
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn is_loopback_bind_host(host: &str) -> bool {
     let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("localhost") {
