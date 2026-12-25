@@ -72,6 +72,8 @@ pub(crate) struct OpenAiSpeechRequest {
     speech: SpeechRequest,
     #[serde(default)]
     response_format: Option<String>,
+    #[serde(default)]
+    stream: Option<bool>,
 }
 
 #[cfg(test)]
@@ -786,6 +788,34 @@ pub(crate) async fn v1_audio_speech(
             }
         },
     };
+
+    if export_fmt == AudioExportFormat::Wav && req.stream == Some(true) {
+        return match state.voice.synthesize_speech_stream(req.speech).await {
+            Ok(stream_resp) => {
+                let content_type = stream_resp.content_type;
+                let body = axum::body::Body::from_stream(stream_resp.bytes_stream());
+                let mut resp = (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
+                        (
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static("no-store, no-transform"),
+                        ),
+                        (
+                            header::HeaderName::from_static("x-mira-tts-stream"),
+                            HeaderValue::from_static("1"),
+                        ),
+                    ],
+                    body,
+                )
+                    .into_response();
+                cors_headers(&headers, resp.headers_mut());
+                resp
+            }
+            Err(err) => voice_op_error_response(&headers, err),
+        };
+    }
 
     match state.voice.synthesize(req.speech).await {
         Ok(res) => {
