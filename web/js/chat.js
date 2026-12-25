@@ -1,8 +1,20 @@
 import { state, $, escapeHtml, escapeAttr, hooks } from "./state.js";
-import { t } from "./i18n.js";
+import { t, normalizeStatusKey } from "./i18n.js";
 import { recoveryHint } from "./errors.js";
-import { apiJson, authHeaders, apiError, responseError } from "./api.js";
-import { renderMarkdown, createMarkdownStreamRenderer } from "./markdown.js";
+import {
+  apiJson,
+  authHeaders,
+  apiError,
+  responseError,
+  safeUrl,
+  watchJobEvents,
+  isActiveJobStatus,
+} from "./api.js";
+import {
+  renderMarkdown,
+  createMarkdownStreamRenderer,
+  renderMermaidToSvg,
+} from "./markdown.js";
 import { showToast, confirmDialog } from "./modal.js";
 
 const LEGACY_SESSIONS_KEY = "mira.chatSessions.v2";
@@ -13,17 +25,91 @@ const RAIL_COLLAPSED_KEY = "mira.chatRailCollapsed";
 const MAX_CONTEXT_MESSAGES = 48;
 const MAX_HISTORY_IMAGES = 2;
 const MAX_THUMB_CHARS = 160_000;
+const MAX_DOC_UPLOAD_BYTES = 20 * 1024 * 1024;
+const MAX_PERSISTED_ATTACHMENT_CHARS = 380_000;
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif|heic|heif)$/i;
+const AUDIO_EXT_RE = /\.(wav|mp3|m4a|ogg|opus|flac|aac)$/i;
 
 let activeControllers = [];
 let autoScrollLocked = false;
 let pendingComposerFocusOnReturn = false;
 let modelPickerTarget = "A"; // "A" | "B"
 let searchQuery = "";
+let remoteSearchSessions = null;
+let sidebarSearchTimer = null;
+let sidebarSearchSeq = 0;
 let draftSession = null; // Unpersisted empty session until user sends a message
 let loadingSessions = false;
 let sessionListError = false;
 let openingSession = null;
 let editingSessionId = null;
+
+// Universal attachments state for the active composer
+let attachedImageFilename = "image.png";
+let attachedDocs = []; // [{ id, filename, format, text, truncated, char_count, page_or_sheet_count }]
+let pendingDocExtracts = []; // [{ id, filename }]
+
+// Sandboxed Artifacts Drawer state
+let currentArtifact = null; // { kind: "html"|"svg"|"mermaid", rawCode: string, downloadPayload: string, ext: string, mime: string }
+
+// Slash command popover state
+let slashFiltered = [];
+let slashActiveIdx = 0;
+
+// Inline Media job watchers keyed by jobId
+const inlineMediaWatchers = new Map();
+
+// Inline Mic Dictation state
+let activeDictation = null;
+
+// Single Shared Assistant Read-Aloud TTS player
+let activeTts = null;
+
+function getSlashCommands() {
+  return [
+    {
+      cmd: "/summarize",
+      kind: "persona",
+      desc: t("chat.slash_summarize_desc", "提炼 3 个核心要点与潜在风险"),
+      expand: (arg) =>
+        `${t("chat.starter_summarize_prompt", "请帮我提炼下面这段内容的 3 个核心要点，并指出潜在风险：\n")}${arg}`,
+    },
+    {
+      cmd: "/review",
+      kind: "persona",
+      desc: t("chat.slash_review_desc", "审查代码缺陷、边界条件与简化方案"),
+      expand: (arg) =>
+        `${t("chat.starter_code_prompt", "请审查下面这段代码，指出潜在 bug、边界条件和更简洁的改写方案：\n")}${arg}`,
+    },
+    {
+      cmd: "/translate",
+      kind: "persona",
+      desc: t("chat.slash_translate_desc", "中英双向自然专业精译"),
+      expand: (arg) =>
+        `${t("chat.starter_translate_prompt", "请将下面内容翻译成自然地道的英文/中文，保留专业术语准确性：\n")}${arg}`,
+    },
+    {
+      cmd: "/explain",
+      kind: "persona",
+      desc: t("chat.slash_explain_desc", "第一性原理深入浅出讲解"),
+      expand: (arg) =>
+        state.locale === "en-US"
+          ? `Explain the following topic clearly from first principles with a concrete example:\n${arg}`
+          : `请从第一性原理出发，结合具体示例深入浅出地讲解以下内容：\n${arg}`,
+    },
+    {
+      cmd: "/image",
+      kind: "media_image",
+      desc: t("chat.slash_image_desc", "直接在对话流中生成图片 (/image 描述)"),
+    },
+    {
+      cmd: "/music",
+      kind: "media_music",
+      desc: t("chat.slash_music_desc", "直接在对话流中生成音乐 (/music 描述)"),
+    },
+  ];
+}
 
 export function hasActiveStream() {
   return activeControllers.length > 0;
@@ -31,8 +117,14 @@ export function hasActiveStream() {
 
 // The Mac app may discard a hidden WebView when this returns false.
 export function hasPendingChatWork() {
-  return hasActiveStream() || Boolean(draftSession?._saving) ||
-    state.chatSessions.some((session) => session._saving || session._saveError);
+  return (
+    hasActiveStream() ||
+    pendingDocExtracts.length > 0 ||
+    inlineMediaWatchers.size > 0 ||
+    Boolean(activeDictation) ||
+    Boolean(draftSession?._saving) ||
+    state.chatSessions.some((session) => session._saving || session._saveError)
+  );
 }
 
 function makeSessionId() {
@@ -55,8 +147,13 @@ function hasAvailableChatModel() {
 
 // Discovery may report Colab before local models. Never infer consent to send history off-device.
 function defaultLocalChatModel(exclude = "") {
-  const local = state.chatModelEntries.filter((e) => e.group === "local" && !e.id.startsWith("colab/") && e.id !== exclude);
-  return (local.find((e) => e.isDefault) || local.find((e) => e.state === "ready") || local[0])?.id || "";
+  const local = state.chatModelEntries.filter(
+    (e) => e.group === "local" && !e.id.startsWith("colab/") && e.id !== exclude
+  );
+  return (
+    (local.find((e) => e.isDefault) || local.find((e) => e.state === "ready") || local[0])?.id ||
+    ""
+  );
 }
 
 function shortModelName(modelId) {
@@ -69,10 +166,12 @@ export function validateChatPreflight({
   requireInput = false,
   text = "",
   imageDataUrl = null,
+  docs = null,
   modelA,
   modelB,
 } = {}) {
-  if (requireInput && !String(text || "").trim() && !imageDataUrl) {
+  const docCount = Array.isArray(docs) ? docs.length : attachedDocs.length;
+  if (requireInput && !String(text || "").trim() && !imageDataUrl && docCount === 0) {
     return { ok: false, reason: "empty_input", message: "" };
   }
 
@@ -101,7 +200,10 @@ export function validateChatPreflight({
       return {
         ok: false,
         reason: "same_compare_model",
-        message: t("chat.compare_same_model", "对比模型不能与主模型相同，请选择不同的模型或切回单模型"),
+        message: t(
+          "chat.compare_same_model",
+          "对比模型不能与主模型相同，请选择不同的模型或切回单模型"
+        ),
       };
     }
     if (modelB === undefined && !getChatEntry(resolvedB)) {
@@ -219,7 +321,9 @@ function syncModelButtonsUi() {
     else if (entryA?.state === "loading") dotA.classList.add("is-loading");
   }
   if (labelA) {
-    labelA.textContent = entryA?.label || state.chatModelA ||
+    labelA.textContent =
+      entryA?.label ||
+      state.chatModelA ||
       (hasModels ? t("chat.choose_model") : t("chat.no_models_option"));
   }
 
@@ -244,11 +348,11 @@ export function syncChatModelReadiness() {
   syncChatReasoningOptions();
   const check = validateChatPreflight();
   $("chat-empty-model-notice")?.classList.toggle("hidden", check.ok);
-  if (!check.ok) {
+  if (!check.ok && $("chat-empty-model-notice-text")) {
     $("chat-empty-model-notice-text").textContent =
       state.chatModelA || hasAvailableChatModel() ? check.message : t("chat.no_model_notice");
   }
-  $("btn-chat-reasoning").disabled = check.reason === "no_model";
+  if ($("btn-chat-reasoning")) $("btn-chat-reasoning").disabled = check.reason === "no_model";
   setStreamingUi(hasActiveStream(), check.ok);
   syncWelcomeText();
 }
@@ -302,15 +406,25 @@ function renderModelPopover(target = "A") {
         entry.state === "ready" ? "is-ready" : entry.state === "loading" ? "is-loading" : "";
       const tags = [];
       if (entry.state === "ready") {
-        tags.push(`<span class="chat-cap-tag is-ready">${escapeHtml(t("chat.model_state_loaded", "已加载"))}</span>`);
+        tags.push(
+          `<span class="chat-cap-tag is-ready">${escapeHtml(t("chat.model_state_loaded", "已加载"))}</span>`
+        );
       } else if (entry.state === "loading") {
-        tags.push(`<span class="chat-cap-tag">${escapeHtml(t("chat.model_state_loading", "加载中"))}</span>`);
+        tags.push(
+          `<span class="chat-cap-tag">${escapeHtml(t("chat.model_state_loading", "加载中"))}</span>`
+        );
       } else {
-        tags.push(`<span class="chat-cap-tag">${escapeHtml(t("chat.model_state_cold", "按需加载"))}</span>`);
+        tags.push(
+          `<span class="chat-cap-tag">${escapeHtml(t("chat.model_state_cold", "按需加载"))}</span>`
+        );
       }
       if (entry.quant) tags.push(`<span class="chat-cap-tag">${escapeHtml(entry.quant)}</span>`);
-      if (entry.supportsVision) tags.push(`<span class="chat-cap-tag">${escapeHtml(t("chat.cap_vision", "视觉"))}</span>`);
-      if (entry.supportsVideo) tags.push(`<span class="chat-cap-tag">${escapeHtml(t("chat.cap_video", "视频"))}</span>`);
+      if (entry.supportsVision) {
+        tags.push(`<span class="chat-cap-tag">${escapeHtml(t("chat.cap_vision", "视觉"))}</span>`);
+      }
+      if (entry.supportsVideo) {
+        tags.push(`<span class="chat-cap-tag">${escapeHtml(t("chat.cap_video", "视频"))}</span>`);
+      }
 
       html += `<button type="button" class="chat-popover-item${isSelected ? " is-selected" : ""}" role="option" aria-selected="${isSelected ? "true" : "false"}" data-pick-model="${escapeAttr(entry.id)}"${isDisabled ? " disabled" : ""}>
         <span class="chat-model-opt-main">
@@ -338,9 +452,19 @@ function renderModelPopover(target = "A") {
   pop.innerHTML = html;
 }
 
-/* --- Popover Coordination --- */
+/* --- Popover Coordination & Slash Commands --- */
+
+function closeSlashPopover() {
+  $("chat-slash-popover")?.classList.add("hidden");
+  const btn = $("btn-chat-slash");
+  if (btn) {
+    btn.classList.remove("is-open");
+    btn.setAttribute("aria-expanded", "false");
+  }
+}
 
 function closeAllChatPopovers({ blurTrigger = false } = {}) {
+  closeSlashPopover();
   const map = [
     ["chat-model-popover", "btn-chat-model-a"],
     ["chat-model-popover", "btn-chat-model-b"],
@@ -356,6 +480,60 @@ function closeAllChatPopovers({ blurTrigger = false } = {}) {
       btn.setAttribute("aria-expanded", "false");
       if (blurTrigger && document.activeElement === btn) btn.blur();
     }
+  }
+}
+
+function renderSlashPopover(filterPrefix = "") {
+  const pop = $("chat-slash-popover");
+  if (!pop) return;
+  const cmds = getSlashCommands();
+  const norm = filterPrefix.toLowerCase();
+  slashFiltered = norm ? cmds.filter((c) => c.cmd.startsWith(norm)) : cmds;
+  if (!slashFiltered.length) {
+    closeSlashPopover();
+    return;
+  }
+  slashActiveIdx = Math.max(0, Math.min(slashActiveIdx, slashFiltered.length - 1));
+  pop.innerHTML = slashFiltered
+    .map(
+      (item, idx) =>
+        `<button type="button" class="chat-slash-item${idx === slashActiveIdx ? " is-active" : ""}" role="option" aria-selected="${idx === slashActiveIdx ? "true" : "false"}" data-slash-idx="${idx}">
+          <span class="chat-slash-cmd">${escapeHtml(item.cmd)}</span>
+          <span class="chat-slash-desc">${escapeHtml(item.desc)}</span>
+        </button>`
+    )
+    .join("");
+  pop.classList.remove("hidden");
+  const btn = $("btn-chat-slash");
+  if (btn) {
+    btn.classList.add("is-open");
+    btn.setAttribute("aria-expanded", "true");
+  }
+}
+
+function applySlashCommandSelection(idx) {
+  const item = slashFiltered[idx];
+  const input = $("chat-input");
+  if (!item || !input) return;
+  const cur = input.value;
+  const leadingSlash = cur.match(/^\/[a-zA-Z_-]*\s?/);
+  const rest = leadingSlash ? cur.slice(leadingSlash[0].length) : cur;
+  input.value = `${item.cmd} ${rest}`;
+  closeSlashPopover();
+  autoResizeChatInput();
+  syncSendButtonForInput();
+  input.focus();
+  const pos = item.cmd.length + 1;
+  input.setSelectionRange(pos, input.value.length || pos);
+}
+
+function syncSlashPopoverFromInput() {
+  const val = $("chat-input")?.value || "";
+  const m = val.match(/^(\/[a-zA-Z_-]*)$/);
+  if (m) {
+    renderSlashPopover(m[1]);
+  } else {
+    closeSlashPopover();
   }
 }
 
@@ -409,7 +587,9 @@ function toggleMorePopover() {
     if ($("btn-chat-menu-delete")) $("btn-chat-menu-delete").disabled = !isSaved;
     if ($("btn-chat-menu-rename")) $("btn-chat-menu-rename").disabled = !isSaved;
     if ($("btn-chat-menu-export")) $("btn-chat-menu-export").disabled = !(session?.turns?.length > 0);
-    if ($("btn-chat-clear")) $("btn-chat-clear").disabled = !session?.turns?.length || sessionBusy(session);
+    if ($("btn-chat-clear")) {
+      $("btn-chat-clear").disabled = !session?.turns?.length || sessionBusy(session);
+    }
   });
 }
 
@@ -429,7 +609,82 @@ function openModelCatalogFromChat() {
   if (localTab) localTab.click();
 }
 
-/* --- SQLite sessions and optional browser history import --- */
+/* --- Sandboxed Right-Hand Artifacts Drawer --- */
+
+function buildSandboxedSrcdoc(kind, rawCode) {
+  const isDark = state.theme === "dark";
+  const bg = isDark ? "#1C1C1F" : "#FAF8F5";
+  const fg = isDark ? "#F4F4F6" : "#1C1917";
+
+  if (kind === "mermaid") {
+    const svg = renderMermaidToSvg(rawCode, { dark: isDark });
+    return {
+      srcdoc: `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:16px;min-height:100%;box-sizing:border-box;background:${bg};color:${fg};display:grid;place-items:center;font-family:-apple-system,BlinkMacSystemFont,sans-serif}</style></head><body>${svg}</body></html>`,
+      downloadPayload: svg,
+      ext: "svg",
+      mime: "image/svg+xml;charset=utf-8",
+    };
+  }
+
+  if (kind === "svg") {
+    const svgMatch = rawCode.match(/<svg[\s\S]*<\/svg>/i);
+    const svgBody = svgMatch ? svgMatch[0] : rawCode;
+    return {
+      srcdoc: `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;padding:16px;min-height:100%;box-sizing:border-box;background:${bg};color:${fg};display:grid;place-items:center}svg{max-width:100%;height:auto}</style></head><body>${svgBody}</body></html>`,
+      downloadPayload: svgBody,
+      ext: "svg",
+      mime: "image/svg+xml;charset=utf-8",
+    };
+  }
+
+  const trimmed = rawCode.trim();
+  const isFullDoc = /^<!doctype\s+html/i.test(trimmed) || /^<html[\s>]/i.test(trimmed);
+  const srcdoc = isFullDoc
+    ? rawCode
+    : `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:16px;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','PingFang SC',sans-serif;line-height:1.55;color:${fg};background:${bg}}</style></head><body>${rawCode}</body></html>`;
+
+  return {
+    srcdoc,
+    downloadPayload: srcdoc,
+    ext: "html",
+    mime: "text/html;charset=utf-8",
+  };
+}
+
+function openArtifactPreview(kind, rawCode) {
+  const drawer = $("chat-artifact-drawer");
+  const frame = $("chat-artifact-frame");
+  if (!drawer || !frame) return;
+
+  // Enforce strict opaque origin isolation before assigning srcdoc
+  frame.setAttribute("sandbox", "allow-scripts");
+  frame.setAttribute("referrerpolicy", "no-referrer");
+
+  const built = buildSandboxedSrcdoc(kind, rawCode);
+  currentArtifact = {
+    kind,
+    rawCode,
+    downloadPayload: built.downloadPayload,
+    ext: built.ext,
+    mime: built.mime,
+  };
+
+  if ($("chat-artifact-kind")) $("chat-artifact-kind").textContent = kind.toUpperCase();
+  frame.srcdoc = built.srcdoc;
+  drawer.classList.remove("hidden");
+  $("chat-workspace")?.classList.add("is-artifact-open");
+}
+
+function closeArtifactPreview() {
+  const drawer = $("chat-artifact-drawer");
+  const frame = $("chat-artifact-frame");
+  if (drawer) drawer.classList.add("hidden");
+  if (frame) frame.srcdoc = "";
+  $("chat-workspace")?.classList.remove("is-artifact-open");
+  currentArtifact = null;
+}
+
+/* --- SQLite sessions, Attachments, Media Cards & Branching --- */
 
 function createDraftSession() {
   const now = Date.now();
@@ -483,9 +738,40 @@ function compactComparePayload(compare) {
   };
 }
 
-function compactTurnForApi(turn) {
+function compactDocAttachment(att) {
+  if (!att || typeof att !== "object") return null;
+  const rawContent = String(att.content ?? att.text ?? "");
+  return {
+    filename: String(att.filename || "document.txt").slice(0, 240),
+    format: String(att.format || "text").slice(0, 32),
+    char_count: Number(att.char_count) || rawContent.length,
+    page_or_sheet_count:
+      typeof att.page_or_sheet_count === "number" ? att.page_or_sheet_count : null,
+    truncated: Boolean(att.truncated || rawContent.length > MAX_PERSISTED_ATTACHMENT_CHARS),
+    content: rawContent.slice(0, MAX_PERSISTED_ATTACHMENT_CHARS),
+  };
+}
+
+function compactMediaCard(mc) {
+  if (!mc || typeof mc !== "object") return null;
+  return {
+    jobId: String(mc.jobId || ""),
+    modality: mc.modality === "music" ? "music" : "image",
+    prompt: String(mc.prompt || "").slice(0, 4000),
+    model: mc.model ? String(mc.model) : null,
+    status: String(mc.status || "running"),
+    progressPct: typeof mc.progressPct === "number" ? mc.progressPct : null,
+    stepText: mc.stepText ? String(mc.stepText).slice(0, 240) : "",
+    mediaUrl: mc.mediaUrl ? String(mc.mediaUrl) : null,
+    thumbUrl: mc.thumbUrl ? String(mc.thumbUrl) : null,
+    error: mc.error ? String(mc.error).slice(0, 400) : null,
+  };
+}
+
+function compactTurnForApi(turn, depth = 0) {
   const rawThumb = turn.thumb ? String(turn.thumb) : null;
-  const safeThumb = rawThumb?.startsWith("data:image/") && rawThumb.length <= MAX_THUMB_CHARS ? rawThumb : null;
+  const safeThumb =
+    rawThumb?.startsWith("data:image/") && rawThumb.length <= MAX_THUMB_CHARS ? rawThumb : null;
   const out = {
     role: turn.role,
     text: String(turn.text || ""),
@@ -494,9 +780,60 @@ function compactTurnForApi(turn) {
     metrics: turn.metrics || null,
     reasoning: turn.reasoning ? String(turn.reasoning) : null,
   };
+  if (Array.isArray(turn.attachments) && turn.attachments.length > 0) {
+    out.attachments = turn.attachments.map(compactDocAttachment).filter(Boolean);
+  }
+  if (turn.mediaCard) {
+    out.mediaCard = compactMediaCard(turn.mediaCard);
+  }
   if (turn.error) Object.assign(out, chatErrorFields(turn));
   if (turn.compare) out.compare = compactComparePayload(turn.compare);
+
+  if (depth < 4 && Array.isArray(turn.branches) && turn.branches.length > 1) {
+    const activeIdx = Math.max(
+      0,
+      Math.min(Number(turn.activeBranch) || 0, turn.branches.length - 1)
+    );
+    out.activeBranch = activeIdx;
+    out.branches = turn.branches.map((br) => {
+      const uThumb = br?.user?.thumb ? String(br.user.thumb) : null;
+      return {
+        user: {
+          text: String(br?.user?.text || ""),
+          thumb:
+            uThumb?.startsWith("data:image/") && uThumb.length <= MAX_THUMB_CHARS ? uThumb : null,
+          attachments: Array.isArray(br?.user?.attachments)
+            ? br.user.attachments.map(compactDocAttachment).filter(Boolean)
+            : undefined,
+        },
+        tail: Array.isArray(br?.tail)
+          ? br.tail
+              .filter((tItem) => !tItem?.failedDraft)
+              .map((tItem) => compactTurnForApi(tItem, depth + 1))
+          : [],
+      };
+    });
+  }
   return out;
+}
+
+function syncActiveBranchSnapshots(turns) {
+  if (!Array.isArray(turns)) return;
+  for (let i = 0; i < turns.length; i++) {
+    const turn = turns[i];
+    if (turn?.role === "user" && Array.isArray(turn.branches) && turn.branches.length > 1) {
+      const idx = Math.max(0, Math.min(Number(turn.activeBranch) || 0, turn.branches.length - 1));
+      turn.activeBranch = idx;
+      turn.branches[idx] = {
+        user: {
+          text: turn.text || "",
+          thumb: turn.thumb || null,
+          attachments: turn.attachments ? turn.attachments.slice() : undefined,
+        },
+        tail: turns.slice(i + 1).map((tItem) => ({ ...tItem })),
+      };
+    }
+  }
 }
 
 function getActiveSession() {
@@ -524,21 +861,36 @@ function rememberSession(session) {
 
 function stashComposer() {
   const current = getActiveSession();
-  current._text = $("chat-input").value;
+  current._text = $("chat-input")?.value || "";
   current._image = state.attachedImageDataUrl;
-  if (current._text || current._image || current._reader || current.turns.length) rememberSession(current);
+  current._imageName = attachedImageFilename;
+  current._docs = attachedDocs.slice();
+  if (
+    current._text ||
+    current._image ||
+    current._docs.length ||
+    current._reader ||
+    current.turns.length
+  ) {
+    rememberSession(current);
+  }
 }
 
 function activateSession(session) {
+  stopActiveDictation();
+  stopActiveTts();
   openingSession = null;
   draftSession = session._draft ? session : null;
   state.activeChatSessionId = session.id;
   if (session._draft) localStorage.removeItem(ACTIVE_SESSION_KEY);
   else localStorage.setItem(ACTIVE_SESSION_KEY, session.id);
-  $("chat-input").value = session._text || "";
+  if ($("chat-input")) $("chat-input").value = session._text || "";
   autoResizeChatInput();
-  clearAttachedImage();
-  if (session._image) setAttachedImage(session._image);
+  state.attachedImageDataUrl = session._image || null;
+  attachedImageFilename = session._imageName || "image.png";
+  attachedDocs = Array.isArray(session._docs) ? session._docs.slice() : [];
+  pendingDocExtracts = [];
+  renderComposerAttachments();
   closeMobileChatRail();
   renderSessionList();
   renderActiveSessionFeed();
@@ -547,22 +899,29 @@ function activateSession(session) {
 
 async function saveSession(session, patch = null, replacement = null) {
   if (session._saving || session._deleting || (!patch && !session._loaded)) return;
-  const payload = patch ? { ...patch } : {
-    title: session.title,
-    model_id: session.model_id,
-    compare_model_id: session.compare_model_id,
-    pinned: session.pinned,
-    turns: (replacement ?? session.turns).filter((turn) => !turn.failedDraft).map(compactTurnForApi),
-    created_at_ms: session.created_at_ms,
-  };
+  const sourceTurns = replacement ?? session.turns;
+  if (!patch) syncActiveBranchSnapshots(sourceTurns);
+  const payload = patch
+    ? { ...patch }
+    : {
+        title: session.title,
+        model_id: session.model_id,
+        compare_model_id: session.compare_model_id,
+        pinned: session.pinned,
+        turns: sourceTurns.filter((turn) => !turn.failedDraft).map((tItem) => compactTurnForApi(tItem)),
+        created_at_ms: session.created_at_ms,
+      };
   session._saving = true;
   setStreamingUi(hasActiveStream());
   try {
-    const { session: saved } = await apiJson(`/api/chat/sessions/${encodeURIComponent(session.id)}`, {
-      method: patch ? "PATCH" : "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const { session: saved } = await apiJson(
+      `/api/chat/sessions/${encodeURIComponent(session.id)}`,
+      {
+        method: patch ? "PATCH" : "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    );
     if (!Number.isSafeInteger(saved?.updated_at_ms)) throw new Error(t("chat.save_failed"));
     Object.assign(session, patch || {}, saved);
     if (replacement) session.turns = replacement;
@@ -571,7 +930,9 @@ async function saveSession(session, patch = null, replacement = null) {
       session._draft = false;
       session._saveError = null;
       if (draftSession === session) draftSession = null;
-      if (session.id === state.activeChatSessionId) localStorage.setItem(ACTIVE_SESSION_KEY, session.id);
+      if (session.id === state.activeChatSessionId) {
+        localStorage.setItem(ACTIVE_SESSION_KEY, session.id);
+      }
     }
     sortSessionsInMemory();
     return true;
@@ -601,7 +962,11 @@ async function retrySave(session) {
 
 async function readSession(id) {
   const { session } = await apiJson(`/api/chat/sessions/${encodeURIComponent(id)}`);
-  if (session?.id !== id || !Array.isArray(session.turns) || !Number.isSafeInteger(session.updated_at_ms)) {
+  if (
+    session?.id !== id ||
+    !Array.isArray(session.turns) ||
+    !Number.isSafeInteger(session.updated_at_ms)
+  ) {
     throw new Error(t("chat.load_failed"));
   }
   return session;
@@ -631,8 +996,9 @@ function getPendingLegacySessions() {
       continue;
     }
     existingIds.add(item.id);
-    const turns = item.turns.map(compactTurnForApi);
-    const updated = Number.isSafeInteger(item.updatedAt) && item.updatedAt > 0 ? item.updatedAt : Date.now();
+    const turns = item.turns.map((tItem) => compactTurnForApi(tItem));
+    const updated =
+      Number.isSafeInteger(item.updatedAt) && item.updatedAt > 0 ? item.updatedAt : Date.now();
     pending.push({
       id: item.id,
       title: String(item.title || ""),
@@ -659,9 +1025,14 @@ async function importLocalSessions() {
     syncLegacyImportButton();
     return;
   }
-  if (!await confirmDialog(t("chat.import_confirm", { n: pending.length }), {
-    title: t("chat.import_local"), confirmLabel: t("chat.import_local"),
-  })) return;
+  if (
+    !(await confirmDialog(t("chat.import_confirm", { n: pending.length }), {
+      title: t("chat.import_local"),
+      confirmLabel: t("chat.import_local"),
+    }))
+  ) {
+    return;
+  }
   btn.disabled = true;
   try {
     let imported = 0;
@@ -704,8 +1075,17 @@ async function hydrateSessionsFromServer(restoreActive = false) {
     sortSessionsInMemory();
     sessionListError = false;
     const savedId = localStorage.getItem(ACTIVE_SESSION_KEY);
-    if (restoreActive && initial === draftSession && !initial?.turns.length && !openingSession &&
-        !hasActiveStream() && !$("chat-input").value && !state.attachedImageDataUrl && savedId) {
+    if (
+      restoreActive &&
+      initial === draftSession &&
+      !initial?.turns.length &&
+      !openingSession &&
+      !hasActiveStream() &&
+      !$("chat-input")?.value &&
+      !state.attachedImageDataUrl &&
+      !attachedDocs.length &&
+      savedId
+    ) {
       await openChatSession(savedId, true);
     }
   } catch {
@@ -717,6 +1097,23 @@ async function hydrateSessionsFromServer(restoreActive = false) {
   }
 }
 
+export async function openOrActivateChatSession(sessionId) {
+  if (!sessionId) return;
+  let target = state.chatSessions.find((s) => s.id === sessionId);
+  if (!target) {
+    try {
+      const data = await readSession(sessionId);
+      target = { ...data, _loaded: true };
+      state.chatSessions.push(target);
+      sortSessionsInMemory();
+    } catch (err) {
+      showToast({ message: err?.message || t("chat.load_failed"), type: "error" });
+      return;
+    }
+  }
+  await openChatSession(sessionId, false);
+}
+
 async function openChatSession(sessionId, restoring = false) {
   const target = state.chatSessions.find((s) => s.id === sessionId);
   if (!target || target._deleting || target._saving) return;
@@ -726,10 +1123,21 @@ async function openChatSession(sessionId, restoring = false) {
   try {
     if (!target._loaded) {
       const data = await readSession(target.id);
-      if (openingSession !== request || !state.chatSessions.includes(target) || target._deleting) return;
+      if (openingSession !== request || !state.chatSessions.includes(target) || target._deleting) {
+        return;
+      }
       Object.assign(target, data, { _loaded: true });
     }
-    if (restoring && ($("chat-input").value || state.attachedImageDataUrl || draftSession?._reader || hasActiveStream())) return;
+    if (
+      restoring &&
+      ($("chat-input")?.value ||
+        state.attachedImageDataUrl ||
+        attachedDocs.length ||
+        draftSession?._reader ||
+        hasActiveStream())
+    ) {
+      return;
+    }
   } catch (err) {
     if (openingSession === request) showToast({ message: err.message, type: "error" });
     return;
@@ -740,14 +1148,50 @@ async function openChatSession(sessionId, restoring = false) {
   if (hasActiveStream()) stopActiveStreams();
   stashComposer();
 
-  // Keep unavailable selections visible until discovery catches up or the user changes them.
   state.chatModelB = target.compare_model_id || "";
   state.chatCompareMode = Boolean(state.chatModelB);
   state.chatModelA = target.model_id || defaultLocalChatModel(state.chatModelB);
   activateSession(target);
 }
 
-/* --- Session Sidebar Rendering & Actions --- */
+/* --- Session Sidebar Rendering & Full-Text Search --- */
+
+function scheduleSidebarFullTextSearch(rawQ) {
+  if (sidebarSearchTimer) {
+    clearTimeout(sidebarSearchTimer);
+    sidebarSearchTimer = null;
+  }
+  const trimmed = rawQ.trim();
+  const seq = ++sidebarSearchSeq;
+  if (trimmed.length < 2) {
+    remoteSearchSessions = null;
+    renderSessionList();
+    return;
+  }
+  sidebarSearchTimer = setTimeout(async () => {
+    sidebarSearchTimer = null;
+    try {
+      const { sessions } = await apiJson(
+        `/api/chat/sessions?limit=80&q=${encodeURIComponent(trimmed)}`
+      );
+      if (seq !== sidebarSearchSeq) return;
+      remoteSearchSessions = Array.isArray(sessions) ? sessions : null;
+      // Register any missing summary stubs into state.chatSessions so clicking them opens seamlessly
+      if (remoteSearchSessions) {
+        const known = new Set(state.chatSessions.map((s) => s.id));
+        for (const row of remoteSearchSessions) {
+          if (!known.has(row.id)) {
+            state.chatSessions.push({ ...row, turns: [], _loaded: false });
+          }
+        }
+        sortSessionsInMemory();
+      }
+      renderSessionList();
+    } catch {
+      // Fall back to in-memory filter silently
+    }
+  }, 180);
+}
 
 function classifySessionGroup(session, startOfTodayMs, sevenDaysAgoMs) {
   if (session.pinned) return "pinned";
@@ -765,8 +1209,14 @@ function renderSessionList() {
     ? `<button type="button" class="link-btn" data-chat-reload>${escapeHtml(t("chat.load_failed"))}</button>`
     : "";
   const q = searchQuery.trim().toLowerCase();
+  const remoteMap =
+    q && Array.isArray(remoteSearchSessions)
+      ? new Map(remoteSearchSessions.map((r) => [r.id, r]))
+      : null;
+
   const filtered = q
     ? state.chatSessions.filter((s) => {
+        if (remoteMap?.has(s.id)) return true;
         const hay = `${s.title || ""} ${s.preview || ""} ${s.model_id || ""}`.toLowerCase();
         return hay.includes(q);
       })
@@ -803,9 +1253,14 @@ function renderSessionList() {
     html += `<div class="chat-session-group-label">${escapeHtml(g.label)}</div>`;
     for (const s of items) {
       const isActive = s.id === state.activeChatSessionId;
-      const title = s.title || s.preview || s._text?.slice(0, 36) || t("chat.new_session", "新对话");
-      const metaModel = s.model_id ? shortModelName(s.model_id) : "";
-      const pinTitle = s.pinned ? t("chat.unpin_session", "取消置顶") : t("chat.pin_session", "置顶");
+      const remoteHit = remoteMap?.get(s.id);
+      const title =
+        s.title || s.preview || s._text?.slice(0, 36) || t("chat.new_session", "新对话");
+      const snippet = remoteHit?.match_snippet || "";
+      const metaModel = snippet || (s.model_id ? shortModelName(s.model_id) : "");
+      const pinTitle = s.pinned
+        ? t("chat.unpin_session", "取消置顶")
+        : t("chat.pin_session", "置顶");
       const renTitle = t("chat.rename_session", "重命名");
       const delTitle = t("chat.delete_session", "删除会话");
 
@@ -847,11 +1302,12 @@ function beginInlineRename(sessionId) {
   if (!session || session._draft || sessionBusy(session) || editingSessionId === sessionId) return;
   closeAllChatPopovers();
 
-  // Prefer inline edit inside the topbar if renaming active session, else inside the rail item
   const isActive = session.id === state.activeChatSessionId;
   const host = isActive
     ? $("btn-chat-title")
-    : document.querySelector(`.chat-session-item[data-session-id="${CSS.escape(sessionId)}"] .chat-session-title`);
+    : document.querySelector(
+        `.chat-session-item[data-session-id="${CSS.escape(sessionId)}"] .chat-session-title`
+      );
   if (!host) return;
 
   editingSessionId = sessionId;
@@ -900,8 +1356,12 @@ function beginInlineRename(sessionId) {
 }
 
 function sessionBusy(session) {
-  return Boolean(session._saving || session._deleting || openingSession ||
-    (session.id === state.activeChatSessionId && hasActiveStream()));
+  return Boolean(
+    session._saving ||
+      session._deleting ||
+      openingSession ||
+      (session.id === state.activeChatSessionId && hasActiveStream())
+  );
 }
 
 function togglePinSession(sessionId) {
@@ -951,13 +1411,26 @@ function exportActiveSessionMarkdown() {
   const lines = [`# ${title}`, ""];
   for (const turn of session.turns) {
     if (turn.role === "user") {
-      lines.push("## User", "", turn.text || "[image]", "");
+      const attNotes = Array.isArray(turn.attachments)
+        ? turn.attachments.map((a) => `> Attached: \`${a.filename}\``).join("\n")
+        : "";
+      lines.push("## User", "");
+      if (attNotes) lines.push(attNotes, "");
+      lines.push(turn.text || "[attachment]", "");
     } else if (turn.role === "assistant") {
       lines.push(`## Assistant (${turn.model || "Model"})`, "");
       if (turn.reasoning) {
         lines.push("<details><summary>Reasoning</summary>", "", turn.reasoning, "", "</details>", "");
       }
-      lines.push(turn.text || "", "");
+      if (turn.mediaCard) {
+        lines.push(
+          `**[${turn.mediaCard.modality}]** ${turn.mediaCard.prompt || ""}`,
+          turn.mediaCard.mediaUrl ? `Artifact: ${turn.mediaCard.mediaUrl}` : "",
+          ""
+        );
+      } else {
+        lines.push(turn.text || "", "");
+      }
     }
   }
   const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
@@ -989,8 +1462,10 @@ function applyChatRailState() {
   $("chat-rail-backdrop")?.classList.toggle("hidden", !mobile || !open);
   toggleBtn?.setAttribute("aria-expanded", String(open));
   const rail = $("chat-rail");
-  if (!open && rail.contains(document.activeElement)) toggleBtn?.focus();
-  rail.inert = !open;
+  if (rail) {
+    if (!open && rail.contains(document.activeElement)) toggleBtn?.focus();
+    rail.inert = !open;
+  }
 }
 
 function closeMobileChatRail() {
@@ -1008,7 +1483,7 @@ function toggleChatRail() {
   applyChatRailState();
 }
 
-/* --- History Context & Thumbnails --- */
+/* --- History Context, Document Injection & Thumbnails --- */
 
 async function createLightThumbnail(dataUrl, maxDim = 640, quality = 0.78) {
   if (!dataUrl || !dataUrl.startsWith("data:image/")) return null;
@@ -1040,26 +1515,53 @@ async function createLightThumbnail(dataUrl, maxDim = 640, quality = 0.78) {
   });
 }
 
+function expandPersonaPromptText(rawText) {
+  const txt = String(rawText || "");
+  const m = txt.match(/^(\/[a-zA-Z_-]+)\s+([\s\S]+)$/);
+  if (!m) return txt;
+  const cmdName = m[1].toLowerCase();
+  const cmd = getSlashCommands().find((c) => c.cmd === cmdName && c.kind === "persona");
+  return cmd?.expand ? cmd.expand(m[2]) : txt;
+}
+
+function composeTurnTextForLlm(rawText, attachments) {
+  const expanded = expandPersonaPromptText(rawText);
+  if (!Array.isArray(attachments) || attachments.length === 0) {
+    return expanded;
+  }
+  const xmlBlocks = attachments.map((att) => {
+    const safeName = String(att.filename || "document.txt")
+      .replace(/["<>]/g, "_")
+      .slice(0, 200);
+    const body = String(att.content ?? att.text ?? "");
+    return `<attachment filename="${safeName}">\n${body}\n</attachment>`;
+  });
+  const question =
+    expanded.trim() || t("chat.analyze_attached_doc", "请阅读并分析所附文档的核心内容。");
+  return `${xmlBlocks.join("\n\n")}\n\n${question}`;
+}
+
 export function buildHistoryMessagesFromTurns(turns) {
   const list = Array.isArray(turns) ? turns : [];
   let imgCount = 0;
   const result = [];
   for (let i = list.length - 1; i >= 0; i--) {
     const turn = list[i];
-    if (turn.failedDraft) continue;
+    if (turn.failedDraft || turn.mediaCard) continue;
     if (turn.role === "user") {
       const imgUrl = turn.fullImage || turn.thumb;
+      const fullText = composeTurnTextForLlm(turn.text, turn.attachments);
       if (imgUrl && imgCount < MAX_HISTORY_IMAGES) {
         imgCount += 1;
         result.unshift({
           role: "user",
           content: [
-            { type: "text", text: turn.text || "Describe this image." },
+            { type: "text", text: fullText || "Describe this image." },
             { type: "image_url", image_url: { url: imgUrl } },
           ],
         });
       } else {
-        result.unshift({ role: "user", content: turn.text || "[image]" });
+        result.unshift({ role: "user", content: fullText || "[image]" });
       }
     } else if (turn.role === "assistant" && turn.text && !turn.error) {
       result.unshift({ role: "assistant", content: turn.text });
@@ -1095,8 +1597,6 @@ function scrollFeedToBottom(force = false) {
   const feed = $("chat-feed");
   if (!feed) return;
   if (force || !autoScrollLocked) {
-    // Setting a large scrollTop lets the browser clamp to max scroll without forcing
-    // a synchronous scrollHeight layout read after DOM writes.
     feed.scrollTop = 1e9;
     if (force) {
       autoScrollLocked = false;
@@ -1150,12 +1650,32 @@ export function refreshChatLocale() {
   syncChatModelReadiness();
   renderSessionList();
   syncTopbarTitle();
+  renderComposerAttachments();
   if (!hasActiveStream()) {
     renderActiveSessionFeed();
   }
 }
 
-/* --- Message Rendering --- */
+/* --- Message Rendering, Branching & Inline Media Cards --- */
+
+function formatDocMetaLine(att) {
+  const parts = [];
+  const count = att.page_or_sheet_count;
+  if (typeof count === "number" && count > 0) {
+    if (att.format === "xlsx") {
+      parts.push(t("chat.doc_sheets_meta", { n: count }, `${count} 表`));
+    } else if (att.format === "pptx") {
+      parts.push(t("chat.doc_slides_meta", { n: count }, `${count} 页幻灯`));
+    } else {
+      parts.push(t("chat.doc_pages_meta", { n: count }, `${count} 页`));
+    }
+  }
+  const chars = Number(att.char_count) || 0;
+  const compactChars = chars >= 1000 ? `${(chars / 1000).toFixed(1)}k` : String(chars);
+  parts.push(t("chat.doc_chars_meta", { n: compactChars }, `${compactChars} 字`));
+  if (att.truncated) parts.push(t("chat.doc_truncated_tag", "已截断"));
+  return parts.join(" · ");
+}
 
 function clearCardErrorBanner(card) {
   card.box.classList.remove("is-error");
@@ -1179,7 +1699,11 @@ function renderCardErrorBanner(card, failure, { retryAction = "regen", compareSi
     action = `<button type="button" class="btn-soft" data-open-settings>${escapeHtml(t("action.update_token"))}</button>`;
   } else if (missingModel) {
     action = `<button type="button" class="btn-soft" data-chat-configure>${escapeHtml(t("chat.configure_models"))}</button>`;
-  } else if (retryAction && (errorDetail?.retryable ?? (!errorStatus || errorStatus >= 500 || errorStatus === 429 || errorStatus === 408))) {
+  } else if (
+    retryAction &&
+    (errorDetail?.retryable ??
+      (!errorStatus || errorStatus >= 500 || errorStatus === 429 || errorStatus === 408))
+  ) {
     action = `<button type="button" class="msg-action-btn is-retry" data-chat-retry="${escapeAttr(retryAction)}"${sideAttr}>${escapeHtml(t("chat.retry"))}</button>`;
   }
   banner.innerHTML = `<span class="inline-error-copy msg-error-text">${escapeHtml(errorMessage || t("status.failed"))}<span>${escapeHtml(hint)}</span></span>${action}`;
@@ -1258,7 +1782,11 @@ function attachComparePickButtons(session, turn, cardA, cardB) {
     rebuildChatHistoryFromSession(session);
     saveSession(session);
     showToast({
-      message: t("chat.picked_model", { model: shortModelName(modelId) }, `已选用 ${shortModelName(modelId)} 继续对话`),
+      message: t(
+        "chat.picked_model",
+        { model: shortModelName(modelId) },
+        `已选用 ${shortModelName(modelId)} 继续对话`
+      ),
       type: "ok",
       durationMs: 2200,
     });
@@ -1282,24 +1810,182 @@ export function extractCleanPromptFromMessage(rawText) {
   return text.replace(/\n{3,}/g, "\n\n").trim();
 }
 
-function createUserMessageElement(text, thumbUrl) {
+function createUserMessageElement(turn, turnIdx = -1) {
   const div = document.createElement("div");
   div.className = "msg user";
+  if (turnIdx >= 0) div.dataset.turnIndex = String(turnIdx);
+
   const bubble = document.createElement("div");
   bubble.className = "msg-user-bubble";
-  if (String(thumbUrl).startsWith("data:image/")) {
+
+  if (String(turn.thumb).startsWith("data:image/")) {
     const img = document.createElement("img");
     img.className = "msg-thumb";
-    img.src = thumbUrl;
+    img.src = turn.thumb;
     img.alt = "attached";
     bubble.appendChild(img);
   }
+
+  if (Array.isArray(turn.attachments) && turn.attachments.length > 0) {
+    const chipWrap = document.createElement("div");
+    chipWrap.className = "msg-doc-chips";
+    chipWrap.innerHTML = turn.attachments
+      .map(
+        (att) => `<div class="attach-chip">
+          <span class="attach-chip-icon">${escapeHtml((att.format || "DOC").slice(0, 4))}</span>
+          <span class="attach-chip-meta">
+            <span class="attach-chip-name">${escapeHtml(att.filename)}</span>
+            <span class="attach-chip-sub">${escapeHtml(formatDocMetaLine(att))}</span>
+          </span>
+        </div>`
+      )
+      .join("");
+    bubble.appendChild(chipWrap);
+  }
+
   const body = document.createElement("div");
   body.className = "msg-body";
-  body.textContent = text || t("chat.attached_image_tag", "[已附图片]");
+  const fallbackTag =
+    Array.isArray(turn.attachments) && turn.attachments.length > 0
+      ? t("chat.attached_doc_tag", "[已附文档]")
+      : t("chat.attached_image_tag", "[已附图片]");
+  body.textContent = turn.text || fallbackTag;
   bubble.appendChild(body);
   div.appendChild(bubble);
+
+  if (turnIdx >= 0) {
+    const tools = document.createElement("div");
+    tools.className = "msg-user-tools";
+    const totalBranches = Array.isArray(turn.branches) ? turn.branches.length : 0;
+    const activeBr = Math.max(0, Math.min(Number(turn.activeBranch) || 0, totalBranches - 1));
+    const branchHtml =
+      totalBranches > 1
+        ? `<span class="branch-switcher">
+            <button type="button" data-user-branch-step="-1" ${activeBr <= 0 ? "disabled" : ""} aria-label="Previous branch">‹</button>
+            <span>${activeBr + 1}/${totalBranches}</span>
+            <button type="button" data-user-branch-step="1" ${activeBr >= totalBranches - 1 ? "disabled" : ""} aria-label="Next branch">›</button>
+          </span>`
+        : "";
+    tools.innerHTML = `${branchHtml}<button type="button" class="msg-user-edit-btn" data-user-edit-branch>${escapeHtml(t("chat.edit_branch", "编辑并分支"))}</button>`;
+    div.appendChild(tools);
+  }
+
   return div;
+}
+
+function beginEditAndBranch(turnIdx, msgEl) {
+  const session = getActiveSession();
+  const turn = session.turns[turnIdx];
+  if (!turn || turn.role !== "user" || sessionBusy(session)) return;
+  if (msgEl.querySelector(".msg-branch-editor")) return;
+
+  const preflight = validateChatPreflight();
+  if (!preflight.ok) {
+    handlePreflightFailure(preflight);
+    return;
+  }
+
+  const bubble = msgEl.querySelector(".msg-user-bubble");
+  const tools = msgEl.querySelector(".msg-user-tools");
+  if (!bubble) return;
+  bubble.classList.add("hidden");
+  tools?.classList.add("hidden");
+
+  const editor = document.createElement("div");
+  editor.className = "msg-branch-editor";
+  editor.innerHTML = `
+    <textarea rows="3"></textarea>
+    <div class="msg-branch-editor-actions">
+      <button type="button" class="btn-soft" data-branch-cancel>${escapeHtml(t("action.cancel", "取消"))}</button>
+      <button type="button" class="btn-cta" data-branch-submit>${escapeHtml(t("chat.save_branch", "保存并生成分支"))}</button>
+    </div>`;
+  const ta = editor.querySelector("textarea");
+  ta.value = turn.text || "";
+  msgEl.appendChild(editor);
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+
+  const cancelEdit = () => {
+    editor.remove();
+    bubble.classList.remove("hidden");
+    tools?.classList.remove("hidden");
+  };
+
+  const submitBranch = async () => {
+    const nextText = ta.value.trim();
+    if (!nextText && !turn.thumb && !(turn.attachments?.length > 0)) return;
+    if (sessionBusy(session)) return;
+
+    syncActiveBranchSnapshots(session.turns);
+    const curUserSnap = {
+      text: turn.text || "",
+      thumb: turn.thumb || null,
+      attachments: turn.attachments ? turn.attachments.slice() : undefined,
+    };
+    const curTail = session.turns.slice(turnIdx + 1).map((tItem) => ({ ...tItem }));
+
+    if (!Array.isArray(turn.branches) || turn.branches.length === 0) {
+      turn.branches = [{ user: curUserSnap, tail: curTail }];
+    } else {
+      const idx = Math.max(0, Math.min(Number(turn.activeBranch) || 0, turn.branches.length - 1));
+      turn.branches[idx] = { user: curUserSnap, tail: curTail };
+    }
+
+    const newUserSnap = {
+      text: nextText,
+      thumb: turn.thumb || null,
+      attachments: turn.attachments ? turn.attachments.slice() : undefined,
+    };
+    turn.branches.push({ user: newUserSnap, tail: [] });
+    turn.activeBranch = turn.branches.length - 1;
+    turn.text = nextText;
+    delete turn.failedDraft;
+
+    session.turns = session.turns.slice(0, turnIdx + 1);
+    renderActiveSessionFeed();
+    await runChatTurn(nextText, turn.fullImage || turn.thumb || null, turnIdx);
+  };
+
+  editor.querySelector("[data-branch-cancel]")?.addEventListener("click", cancelEdit);
+  editor.querySelector("[data-branch-submit]")?.addEventListener("click", submitBranch);
+  ta.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      cancelEdit();
+    } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      void submitBranch();
+    }
+  });
+}
+
+async function switchUserTurnBranch(turnIdx, stepDelta) {
+  const session = getActiveSession();
+  const turn = session.turns[turnIdx];
+  if (!turn || !Array.isArray(turn.branches) || turn.branches.length <= 1 || sessionBusy(session)) {
+    return;
+  }
+  syncActiveBranchSnapshots(session.turns);
+  const curIdx = Math.max(0, Math.min(Number(turn.activeBranch) || 0, turn.branches.length - 1));
+  const nextIdx = curIdx + stepDelta;
+  if (nextIdx < 0 || nextIdx >= turn.branches.length) return;
+
+  const targetBranch = turn.branches[nextIdx];
+  turn.activeBranch = nextIdx;
+  turn.text = targetBranch?.user?.text || "";
+  turn.thumb = targetBranch?.user?.thumb || null;
+  turn.attachments = targetBranch?.user?.attachments
+    ? targetBranch.user.attachments.slice()
+    : undefined;
+  delete turn.fullImage;
+  delete turn.failedDraft;
+
+  const nextTail = Array.isArray(targetBranch?.tail)
+    ? targetBranch.tail.map((tItem) => ({ ...tItem }))
+    : [];
+  session.turns = [...session.turns.slice(0, turnIdx), turn, ...nextTail];
+  renderActiveSessionFeed();
+  await saveSession(session);
 }
 
 function readCardElements(box) {
@@ -1313,7 +1999,10 @@ function readCardElements(box) {
   };
 }
 
-function createAssistantMessageCard(modelId, { turnIndex = -1, showRegenerate = true, streaming = false } = {}) {
+function createAssistantMessageCard(
+  modelId,
+  { turnIndex = -1, showRegenerate = true, streaming = false } = {}
+) {
   const box = document.createElement("div");
   box.className = streaming ? "msg is-streaming" : "msg";
   box.dataset.turnIndex = String(turnIndex);
@@ -1330,6 +2019,7 @@ function createAssistantMessageCard(modelId, { turnIndex = -1, showRegenerate = 
     <div class="msg-body md-body"></div>
     <div class="msg-actions">
       <button type="button" class="msg-action-btn" data-chat-copy>${escapeHtml(t("chat.copy_msg", "复制"))}</button>
+      <button type="button" class="msg-action-btn" data-chat-speak>${escapeHtml(t("chat.speak_msg", "朗读"))}</button>
       ${showRegenerate ? `<button type="button" class="msg-action-btn" data-chat-regen>${escapeHtml(t("chat.regenerate", "重新生成"))}</button>` : ""}
       <span class="msg-handoff-group">
         <button type="button" class="msg-action-btn is-handoff" data-chat-to-studio="image">${escapeHtml(t("chat.send_to_image", "生图"))}</button>
@@ -1338,6 +2028,261 @@ function createAssistantMessageCard(modelId, { turnIndex = -1, showRegenerate = 
       </span>
     </div>`;
   return readCardElements(box);
+}
+
+/* --- Inline Image & Music Generation Cards --- */
+
+function extractPreviewUrlFromEvent(d) {
+  const raw =
+    d?.data?.preview_data_url ||
+    d?.data?.preview_url ||
+    d?.data?.preview ||
+    d?.data?.image_data_url ||
+    d?.data?.image ||
+    d?.data?.data_url ||
+    d?.data?.url ||
+    d?.preview_data_url ||
+    d?.preview_url ||
+    (typeof d?.message === "string" && d.message.startsWith("data:image/") ? d.message : "");
+  if (typeof raw === "string" && raw.startsWith("/9j/")) {
+    return `data:image/jpeg;base64,${raw}`;
+  }
+  return safeUrl(raw);
+}
+
+function createInlineMediaTurnElement(session, turn, turnIdx) {
+  const mc = turn.mediaCard || {};
+  const isMusic = mc.modality === "music";
+  const box = document.createElement("div");
+  box.className = "msg";
+  box.dataset.turnIndex = String(turnIdx);
+  box.dataset.mediaJobId = mc.jobId || "";
+
+  const title = isMusic
+    ? t("chat.inline_music_title", "对话内配乐")
+    : t("chat.inline_image_title", "对话内生图");
+  const st = normalizeStatusKey(mc.status || "running");
+  const active = isActiveJobStatus(st);
+  const pct = Math.max(3, Math.min(100, Number(mc.progressPct) || (st === "succeeded" ? 100 : 4)));
+  const mediaSrc = safeUrl(mc.mediaUrl || "");
+  const previewSrc = safeUrl(mc.thumbUrl || "");
+
+  let stageHtml = "";
+  if (st === "succeeded" && mediaSrc) {
+    stageHtml = isMusic
+      ? `<audio controls preload="metadata" src="${escapeAttr(mediaSrc)}"></audio>`
+      : `<a href="${escapeAttr(mediaSrc)}" target="_blank" rel="noopener"><img src="${escapeAttr(mediaSrc)}" alt="${escapeAttr(mc.prompt || "generated image")}" loading="lazy" /></a>`;
+  } else if (!isMusic && previewSrc) {
+    stageHtml = `<img src="${escapeAttr(previewSrc)}" alt="preview" />`;
+  }
+
+  box.innerHTML = `
+    <div class="msg-head">
+      <strong>${escapeHtml(title)}${mc.model ? ` · ${escapeHtml(String(mc.model).split("/").pop())}` : ""}</strong>
+      <span class="msg-metrics">${escapeHtml(t(`status.${st}`, st))}</span>
+    </div>
+    <div class="chat-media-card">
+      <div class="chat-media-prompt">${escapeHtml(mc.prompt || "")}</div>
+      <div class="chat-media-progress${active ? "" : " hidden"}">
+        <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+        <div class="chat-media-step-row">
+          <span class="chat-media-step">${escapeHtml(mc.stepText || t("studio.job_running", { id: mc.jobId || "" }, "生成中..."))}</span>
+          ${mc.jobId ? `<button type="button" class="link-btn" data-cancel-inline-job="${escapeAttr(mc.jobId)}">${escapeHtml(t("action.cancel", "取消"))}</button>` : ""}
+        </div>
+      </div>
+      ${mc.error && st !== "succeeded" ? `<div class="inline-error-copy">${escapeHtml(mc.error)}</div>` : ""}
+      <div class="chat-media-stage">${stageHtml}</div>
+      <div class="chat-media-foot">
+        <span class="mono-input">${escapeHtml(mc.jobId || "")}</span>
+        <div class="inline-actions">
+          ${st === "succeeded" && mediaSrc ? `<a class="link-btn" href="${escapeAttr(mediaSrc)}" download>${escapeHtml(t("action.download", "下载"))}</a>` : ""}
+          <button type="button" class="link-btn" data-open-studio-deep="${escapeAttr(mc.modality || "image")}" data-studio-prompt="${escapeAttr(mc.prompt || "")}">${escapeHtml(t("chat.open_in_studio", "在工坊打开"))} →</button>
+        </div>
+      </div>
+    </div>`;
+
+  if (active && mc.jobId) {
+    ensureInlineMediaJobWatcher(session, turn, mc.jobId);
+  }
+  return box;
+}
+
+function updateInlineMediaDom(jobId, mc) {
+  const box = $("chat-feed")?.querySelector(`.msg[data-media-job-id="${CSS.escape(jobId)}"]`);
+  if (!box) return;
+  const st = normalizeStatusKey(mc.status || "running");
+  const active = isActiveJobStatus(st);
+  const metrics = box.querySelector(".msg-metrics");
+  if (metrics) metrics.textContent = t(`status.${st}`, st);
+  const progWrap = box.querySelector(".chat-media-progress");
+  progWrap?.classList.toggle("hidden", !active);
+  const fill = box.querySelector(".progress-fill");
+  if (fill && mc.progressPct != null) {
+    fill.style.width = `${Math.max(3, Math.min(100, Number(mc.progressPct)))}%`;
+  }
+  const stepEl = box.querySelector(".chat-media-step");
+  if (stepEl && mc.stepText) stepEl.textContent = mc.stepText;
+
+  const stage = box.querySelector(".chat-media-stage");
+  const mediaSrc = safeUrl(mc.mediaUrl || "");
+  const previewSrc = safeUrl(mc.thumbUrl || "");
+  if (stage) {
+    if (st === "succeeded" && mediaSrc) {
+      stage.innerHTML =
+        mc.modality === "music"
+          ? `<audio controls preload="metadata" src="${escapeAttr(mediaSrc)}"></audio>`
+          : `<a href="${escapeAttr(mediaSrc)}" target="_blank" rel="noopener"><img src="${escapeAttr(mediaSrc)}" alt="${escapeAttr(mc.prompt || "generated image")}" /></a>`;
+    } else if (mc.modality !== "music" && previewSrc) {
+      const existingImg = stage.querySelector("img");
+      if (existingImg) existingImg.src = previewSrc;
+      else stage.innerHTML = `<img src="${escapeAttr(previewSrc)}" alt="preview" />`;
+    }
+  }
+}
+
+function ensureInlineMediaJobWatcher(session, turn, jobId) {
+  if (!jobId || inlineMediaWatchers.has(jobId)) return;
+  const mc = turn.mediaCard;
+  if (!mc) return;
+
+  const handleFrame = (d) => {
+    const pUrl = extractPreviewUrlFromEvent(d);
+    if (pUrl) {
+      mc.thumbUrl = pUrl;
+      updateInlineMediaDom(jobId, mc);
+    }
+  };
+
+  const watcher = watchJobEvents(jobId, {
+    onPreview: handleFrame,
+    onStatus(d) {
+      if (d?.message) mc.stepText = d.message;
+      if (d?.data?.progress_pct != null) mc.progressPct = Number(d.data.progress_pct);
+      handleFrame(d);
+      updateInlineMediaDom(jobId, mc);
+    },
+    async onFinish(d) {
+      inlineMediaWatchers.delete(jobId);
+      const st = normalizeStatusKey(d?.data?.status || (d?.kind === "done" ? "succeeded" : "failed"));
+      mc.status = st;
+      mc.progressPct = st === "succeeded" ? 100 : mc.progressPct;
+      if (st === "succeeded") {
+        try {
+          const jobData = d?.data?.job || (await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`));
+          const job = jobData?.job || jobData;
+          if (job?.model) mc.model = job.model;
+          const arts = Array.isArray(job?.artifacts) ? job.artifacts : [];
+          const primary =
+            arts.find((a) => /\.(png|jpe?g|webp|flac|wav|mp3|m4a)$/i.test(String(a))) || arts[0];
+          if (primary) {
+            mc.mediaUrl = String(primary).startsWith("/")
+              ? primary
+              : `/api/artifacts/${encodeURIComponent(jobId)}/${encodeURIComponent(String(primary).split("/").pop())}`;
+          }
+        } catch {
+          // Keep status update even if artifact lookup lags
+        }
+      } else {
+        mc.error = d?.message || t("status.failed", "失败");
+      }
+
+      if (session.id === state.activeChatSessionId) {
+        renderActiveSessionFeed();
+      }
+      await saveSession(session);
+      hooks.markOverviewDirty();
+      hooks.refreshGallery?.(mc.modality);
+      hooks.updateGlobalJobsBadge?.();
+    },
+  });
+
+  inlineMediaWatchers.set(jobId, watcher);
+}
+
+async function dispatchInlineMediaInChat(modality, rawPrompt, { recordUserTurn = false } = {}) {
+  const prompt = String(rawPrompt || "").trim();
+  if (!prompt) {
+    showToast({
+      message: t("chat.media_prompt_required", "请输入生成描述词，例如 /image 暖阳下的书房"),
+      type: "info",
+    });
+    return false;
+  }
+
+  const session = getActiveSession();
+  setEmptyLayoutState(false);
+
+  let reqUrl = "/api/images/generate";
+  let payload;
+  if (modality === "music") {
+    reqUrl = "/api/music/generate";
+    payload = {
+      prompt,
+      model: state.musicModel || "mlx-community/MiniMax-Music3-8bit",
+      lyrics: "",
+      instrumental: false,
+      duration_sec: state.musicDur || 30,
+      steps: 30,
+    };
+  } else {
+    const [w, h] = String(state.imgSize || "1024x1024")
+      .split("x")
+      .map(Number);
+    payload = {
+      prompt,
+      width: w || 1024,
+      height: h || 1024,
+    };
+    const nodeVal = $("img-node")?.value?.trim();
+    const modelVal = $("img-model")?.value?.trim();
+    if (nodeVal) payload.node = nodeVal;
+    if (modelVal) payload.model = modelVal;
+  }
+
+  try {
+    const res = await apiJson(reqUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const jobId = res?.job_id;
+    if (!jobId) throw new Error(t("status.failed", "失败"));
+
+    if (recordUserTurn) {
+      session.turns.push({ role: "user", text: `/${modality} ${prompt}`, thumb: null });
+    }
+    if (!session.title) {
+      session.title = prompt.replace(/\s+/g, " ").slice(0, 36);
+      syncTopbarTitle();
+    }
+
+    const mediaTurn = {
+      role: "assistant",
+      text: `[${modality}] ${prompt}`,
+      model: payload.model || modality,
+      mediaCard: {
+        jobId,
+        modality,
+        prompt,
+        model: payload.model || null,
+        status: "running",
+        progressPct: 3,
+        stepText: t("studio.job_running", { id: jobId }, `任务 ${jobId} 运行中...`),
+        mediaUrl: null,
+        thumbUrl: null,
+        error: null,
+      },
+    };
+    session.turns.push(mediaTurn);
+    renderActiveSessionFeed();
+    ensureInlineMediaJobWatcher(session, mediaTurn, jobId);
+    await saveSession(session);
+    hooks.updateGlobalJobsBadge?.();
+    return true;
+  } catch (err) {
+    showToast({ message: err?.message || t("status.failed", "失败"), type: "error" });
+    return false;
+  }
 }
 
 function renderActiveSessionFeed() {
@@ -1354,19 +2299,28 @@ function renderActiveSessionFeed() {
   setEmptyLayoutState(false);
   feed.innerHTML = "";
   session.turns.forEach((turn, idx) => {
-    const showRegenerate = idx === session.turns.length - 1 && session.turns[idx - 1]?.role === "user";
+    const showRegenerate =
+      idx === session.turns.length - 1 && session.turns[idx - 1]?.role === "user";
     if (turn.role === "user") {
-      feed.appendChild(createUserMessageElement(turn.text, turn.thumb));
+      feed.appendChild(createUserMessageElement(turn, idx));
       for (const [model, failure] of turn.failedDraft || []) {
         const card = createAssistantMessageCard(model, { showRegenerate: false });
         populateAssistantCard(card, failure);
         feed.appendChild(card.box);
       }
+    } else if (turn.mediaCard) {
+      feed.appendChild(createInlineMediaTurnElement(session, turn, idx));
     } else if (turn.compare && turn.compare.modelA && turn.compare.modelB) {
       const wrap = document.createElement("div");
       wrap.className = "compare-grid";
-      const cardA = createAssistantMessageCard(turn.compare.modelA, { turnIndex: idx, showRegenerate });
-      const cardB = createAssistantMessageCard(turn.compare.modelB, { turnIndex: idx, showRegenerate });
+      const cardA = createAssistantMessageCard(turn.compare.modelA, {
+        turnIndex: idx,
+        showRegenerate,
+      });
+      const cardB = createAssistantMessageCard(turn.compare.modelB, {
+        turnIndex: idx,
+        showRegenerate,
+      });
       cardA.box.dataset.compareSide = "A";
       cardB.box.dataset.compareSide = "B";
       populateAssistantCard(cardA, turn.compare.valA, { retryAction: "compare", compareSide: "A" });
@@ -1376,7 +2330,10 @@ function renderActiveSessionFeed() {
       wrap.appendChild(cardB.box);
       feed.appendChild(wrap);
     } else {
-      const card = createAssistantMessageCard(turn.model || "Assistant", { turnIndex: idx, showRegenerate });
+      const card = createAssistantMessageCard(turn.model || "Assistant", {
+        turnIndex: idx,
+        showRegenerate,
+      });
       populateAssistantCard(card, turn, { retryAction: showRegenerate ? "regen" : null });
       feed.appendChild(card.box);
     }
@@ -1385,27 +2342,78 @@ function renderActiveSessionFeed() {
   requestAnimationFrame(() => scrollFeedToBottom(true));
 }
 
-/* --- Image Attachments --- */
+/* --- Universal Attachments (Vision Images + Extracted Documents + Audio ASR) --- */
+
+function renderComposerAttachments() {
+  const p = $("chat-image-preview");
+  if (!p) return;
+  const hasImg = Boolean(state.attachedImageDataUrl);
+  const hasDocs = attachedDocs.length > 0 || pendingDocExtracts.length > 0;
+  if (!hasImg && !hasDocs) {
+    p.classList.add("hidden");
+    p.innerHTML = "";
+    return;
+  }
+  p.classList.remove("hidden");
+  const chips = [];
+
+  if (hasImg) {
+    chips.push(`<div class="attach-chip">
+      <img src="${escapeAttr(state.attachedImageDataUrl)}" alt="preview" />
+      <span class="attach-chip-meta">
+        <span class="attach-chip-name">${escapeHtml(attachedImageFilename)}</span>
+        <span class="attach-chip-sub">${escapeHtml(t("chat.cap_vision", "视觉"))}</span>
+      </span>
+      <button type="button" class="attach-chip-rm" data-rm-attached-img aria-label="${escapeAttr(t("action.remove", "移除"))}">×</button>
+    </div>`);
+  }
+
+  for (const item of pendingDocExtracts) {
+    chips.push(`<div class="attach-chip">
+      <span class="attach-chip-icon">…</span>
+      <span class="attach-chip-meta">
+        <span class="attach-chip-name">${escapeHtml(item.filename)}</span>
+        <span class="attach-chip-sub">${escapeHtml(t("chat.doc_extracting", "正在解析文档…"))}</span>
+      </span>
+    </div>`);
+  }
+
+  for (const doc of attachedDocs) {
+    chips.push(`<div class="attach-chip">
+      <span class="attach-chip-icon">${escapeHtml((doc.format || "DOC").slice(0, 4))}</span>
+      <span class="attach-chip-meta">
+        <span class="attach-chip-name" title="${escapeAttr(doc.filename)}">${escapeHtml(doc.filename)}</span>
+        <span class="attach-chip-sub">${escapeHtml(formatDocMetaLine(doc))}</span>
+      </span>
+      <button type="button" class="attach-chip-rm" data-rm-attached-doc="${escapeAttr(doc.id)}" aria-label="${escapeAttr(t("action.remove", "移除"))}">×</button>
+    </div>`);
+  }
+
+  p.innerHTML = chips.join("");
+}
 
 export function setAttachedImage(dataUrl, filename = "image.png") {
   if (!dataUrl || !String(dataUrl).startsWith("data:image/")) return;
   state.attachedImageDataUrl = dataUrl;
-  const p = $("chat-image-preview");
-  if (!p) return;
-  p.classList.remove("hidden");
-  p.innerHTML = `<img src="${escapeAttr(dataUrl)}" alt="preview" /><span>${escapeHtml(filename)}</span><button type="button" class="link-btn" id="btn-rm-img" data-i18n="action.remove">${escapeHtml(t("action.remove", "移除"))}</button>`;
-  $("btn-rm-img")?.addEventListener("click", clearAttachedImage);
+  attachedImageFilename = filename || "image.png";
+  renderComposerAttachments();
 }
 
 export function clearAttachedImage() {
   state.attachedImageDataUrl = null;
+  attachedImageFilename = "image.png";
   const input = $("chat-image-file");
   if (input) input.value = "";
-  const p = $("chat-image-preview");
-  if (p) {
-    p.classList.add("hidden");
-    p.innerHTML = "";
-  }
+  renderComposerAttachments();
+}
+
+function clearAllComposerAttachments() {
+  state.attachedImageDataUrl = null;
+  attachedImageFilename = "image.png";
+  attachedDocs = [];
+  const input = $("chat-image-file");
+  if (input) input.value = "";
+  renderComposerAttachments();
 }
 
 function attachImageFile(file) {
@@ -1418,9 +2426,607 @@ function attachImageFile(file) {
     if (session.id === state.activeChatSessionId) setAttachedImage(url, file.name || "image.png");
     else session._image = url;
   };
-  reader.onerror = () => showToast({ message: t("toast.image_read_failed", "读取图片失败"), type: "error" });
-  reader.onloadend = () => { session._reader = null; };
+  reader.onerror = () =>
+    showToast({ message: t("toast.image_read_failed", "读取图片失败"), type: "error" });
+  reader.onloadend = () => {
+    session._reader = null;
+  };
   reader.readAsDataURL(file);
+}
+
+async function transcribeAudioFileToComposer(file) {
+  const name = file.name || "audio.wav";
+  showToast({
+    message: t("chat.audio_transcribing", { name }, `正在转写音频: ${name}…`),
+    type: "info",
+    durationMs: 2400,
+  });
+  try {
+    const fd = new FormData();
+    fd.append("file", file, name);
+    fd.append("response_format", "json");
+    const resp = await fetch("/v1/audio/transcriptions", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: authHeaders(),
+      body: fd,
+    });
+    if (!resp.ok) throw await responseError(resp);
+    const data = await resp.json();
+    const text = String(data?.text || "").trim();
+    if (!text) return;
+    const input = $("chat-input");
+    if (input) {
+      const prefix = input.value && !/\s$/.test(input.value) ? " " : "";
+      input.setRangeText(
+        `${prefix}${text}`,
+        input.selectionStart ?? input.value.length,
+        input.selectionEnd ?? input.value.length,
+        "end"
+      );
+      autoResizeChatInput();
+      syncSendButtonForInput();
+      input.focus();
+    }
+    showToast({
+      message: t("chat.audio_transcribed", "已将音频转写填入输入框"),
+      type: "ok",
+      durationMs: 2000,
+    });
+  } catch (err) {
+    showToast({ message: err?.message || t("status.failed", "失败"), type: "error" });
+  }
+}
+
+async function extractDocumentFile(file) {
+  const name = file.name || "document.txt";
+  if (file.size > MAX_DOC_UPLOAD_BYTES) {
+    showToast({
+      message: t("chat.doc_too_large", "文件超过 20 MiB 上限"),
+      type: "error",
+    });
+    return;
+  }
+  const tempId = `doc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const targetSession = getActiveSession();
+  pendingDocExtracts.push({ id: tempId, filename: name });
+  renderComposerAttachments();
+
+  try {
+    const fd = new FormData();
+    fd.append("file", file, name);
+    const resp = await fetch("/api/chat/extract", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: authHeaders(),
+      body: fd,
+    });
+    if (!resp.ok) throw await responseError(resp);
+    const extracted = await resp.json();
+    const docEntry = {
+      id: tempId,
+      filename: extracted.filename || name,
+      format: extracted.format || "text",
+      content: String(extracted.text ?? ""),
+      truncated: Boolean(extracted.truncated),
+      char_count: Number(extracted.char_count) || 0,
+      page_or_sheet_count:
+        typeof extracted.page_or_sheet_count === "number" ? extracted.page_or_sheet_count : null,
+    };
+    if (targetSession.id === state.activeChatSessionId) {
+      attachedDocs.push(docEntry);
+    } else {
+      targetSession._docs = [...(targetSession._docs || []), docEntry];
+    }
+  } catch (err) {
+    const isScannedPdf = err?.data?.error?.code === "pdf_no_text_layer";
+    showToast({
+      message: isScannedPdf
+        ? t(
+            "chat.pdf_scanned_hint",
+            "该 PDF 未检测到文本层（疑似扫描件），请截图或导出图片拖入对话使用视觉模型识图"
+          )
+        : err?.message || t("status.failed", "失败"),
+      type: "error",
+      durationMs: isScannedPdf ? 4600 : 3000,
+    });
+  } finally {
+    pendingDocExtracts = pendingDocExtracts.filter((p) => p.id !== tempId);
+    renderComposerAttachments();
+    syncSendButtonForInput();
+  }
+}
+
+function classifyIncomingFile(file) {
+  const mime = String(file.type || "").toLowerCase();
+  const name = String(file.name || "");
+  if (mime.startsWith("image/") || IMAGE_EXT_RE.test(name)) return "image";
+  if (
+    mime.startsWith("audio/") ||
+    AUDIO_EXT_RE.test(name) ||
+    (/\.webm$/i.test(name) && !mime.startsWith("video/"))
+  ) {
+    return "audio";
+  }
+  return "document";
+}
+
+function handleIncomingChatFiles(fileList) {
+  const files = Array.from(fileList || []);
+  for (const file of files) {
+    const kind = classifyIncomingFile(file);
+    if (kind === "image") attachImageFile(file);
+    else if (kind === "audio") void transcribeAudioFileToComposer(file);
+    else void extractDocumentFile(file);
+  }
+}
+
+/* --- Inline Mic Dictation (16kHz PCM16 -> WS /v1/audio/transcriptions/stream) --- */
+
+function downsampleTo16kPcm16(float32Input, inputRate) {
+  if (!float32Input?.length) return null;
+  const targetRate = 16000;
+  if (inputRate === targetRate) {
+    const out = new Int16Array(float32Input.length);
+    for (let i = 0; i < float32Input.length; i++) {
+      const s = Math.max(-1, Math.min(1, float32Input[i]));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    return out;
+  }
+  const ratio = inputRate / targetRate;
+  const outLen = Math.floor(float32Input.length / ratio);
+  if (outLen <= 0) return null;
+  const out = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(float32Input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+    let acc = 0;
+    for (let j = start; j < end; j++) acc += float32Input[j];
+    const avg = Math.max(-1, Math.min(1, acc / (end - start)));
+    out[i] = avg < 0 ? avg * 0x8000 : avg * 0x7fff;
+  }
+  return out;
+}
+
+function joinDictationSegments(base, extra) {
+  const a = String(base || "");
+  const b = String(extra || "").trim();
+  if (!b) return a;
+  if (!a) return b;
+  const needsSpace = /[A-Za-z0-9]$/.test(a) && /^[A-Za-z0-9]/.test(b);
+  return `${a}${needsSpace ? " " : ""}${b}`;
+}
+
+function syncMicButtonUi(recording) {
+  const btn = $("btn-chat-mic");
+  if (!btn) return;
+  btn.classList.toggle("is-recording", Boolean(recording));
+  btn.setAttribute("aria-pressed", recording ? "true" : "false");
+  const tip = recording
+    ? t("chat.mic_stop_dictate", "停止听写")
+    : t("chat.mic_dictate", "语音听写");
+  btn.title = tip;
+  btn.setAttribute("aria-label", tip);
+}
+
+function stopActiveDictation({ gracefulEos = false } = {}) {
+  const cur = activeDictation;
+  if (!cur) return;
+  activeDictation = null;
+  syncMicButtonUi(false);
+
+  try {
+    cur.processor?.disconnect();
+    cur.source?.disconnect();
+  } catch {
+    // noop
+  }
+  for (const track of cur.stream?.getTracks() || []) {
+    try {
+      track.stop();
+    } catch {
+      // noop
+    }
+  }
+  if (cur.audioCtx && cur.audioCtx.state !== "closed") {
+    cur.audioCtx.close().catch(() => {});
+  }
+  if (cur.ws) {
+    const ws = cur.ws;
+    if (gracefulEos && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify({ type: "eos" }));
+      } catch {
+        // noop
+      }
+      setTimeout(() => {
+        try {
+          ws.close();
+        } catch {
+          // noop
+        }
+      }, 450);
+    } else {
+      try {
+        ws.close();
+      } catch {
+        // noop
+      }
+    }
+  }
+}
+
+async function toggleChatMicDictation() {
+  if (activeDictation) {
+    stopActiveDictation({ gracefulEos: true });
+    return;
+  }
+  const micBtn = $("btn-chat-mic");
+  if (micBtn?.disabled) return;
+
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!navigator.mediaDevices?.getUserMedia || !AudioCtx) {
+    if (micBtn) {
+      micBtn.disabled = true;
+      micBtn.classList.add("is-denied");
+      micBtn.title = t("chat.mic_denied_tip", "麦克风权限被拒绝或当前环境不支持");
+    }
+    showToast({
+      message: t("chat.mic_denied_tip", "麦克风权限被拒绝或当前环境不支持"),
+      type: "error",
+    });
+    return;
+  }
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    });
+  } catch {
+    if (micBtn) {
+      micBtn.disabled = true;
+      micBtn.classList.add("is-denied");
+      micBtn.title = t("chat.mic_denied_tip", "麦克风权限被拒绝或当前环境不支持");
+    }
+    showToast({
+      message: t("chat.mic_denied_tip", "麦克风权限被拒绝或当前环境不支持"),
+      type: "error",
+    });
+    return;
+  }
+
+  let audioCtx;
+  try {
+    audioCtx = new AudioCtx({ sampleRate: 16000 });
+  } catch {
+    audioCtx = new AudioCtx();
+  }
+  if (audioCtx.state === "suspended") {
+    await audioCtx.resume().catch(() => {});
+  }
+
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const lang = state.locale === "en-US" ? "en" : "zh";
+  const wsUrl = `${proto}//${window.location.host}/v1/audio/transcriptions/stream?sample_rate=16000&language=${lang}&auto_eos=true`;
+  const ws = new WebSocket(wsUrl);
+  ws.binaryType = "arraybuffer";
+
+  const input = $("chat-input");
+  const sessionCtx = {
+    ws,
+    stream,
+    audioCtx,
+    source: null,
+    processor: null,
+    committedText: input?.value || "",
+  };
+  activeDictation = sessionCtx;
+  syncMicButtonUi(true);
+
+  const source = audioCtx.createMediaStreamSource(stream);
+  const processor = audioCtx.createScriptProcessor(2048, 1, 1);
+  sessionCtx.source = source;
+  sessionCtx.processor = processor;
+
+  processor.onaudioprocess = (ev) => {
+    if (activeDictation !== sessionCtx || ws.readyState !== WebSocket.OPEN) return;
+    const chan = ev.inputBuffer.getChannelData(0);
+    const pcm16 = downsampleTo16kPcm16(chan, audioCtx.sampleRate);
+    if (pcm16 && pcm16.byteLength > 0) {
+      ws.send(pcm16.buffer);
+    }
+  };
+  source.connect(processor);
+  processor.connect(audioCtx.destination);
+
+  ws.onmessage = (ev) => {
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    const ta = $("chat-input");
+    if (!ta) return;
+    if (msg.type === "partial") {
+      ta.value = joinDictationSegments(sessionCtx.committedText, msg.text || "");
+      autoResizeChatInput();
+      syncSendButtonForInput();
+    } else if (msg.type === "final") {
+      sessionCtx.committedText = joinDictationSegments(sessionCtx.committedText, msg.text || "");
+      ta.value = sessionCtx.committedText;
+      autoResizeChatInput();
+      syncSendButtonForInput();
+    } else if (msg.type === "error" && msg.message) {
+      showToast({ message: msg.message, type: "error" });
+      if (activeDictation === sessionCtx) stopActiveDictation();
+    }
+  };
+
+  ws.onerror = () => {
+    if (activeDictation === sessionCtx) stopActiveDictation();
+  };
+  ws.onclose = () => {
+    if (activeDictation === sessionCtx) stopActiveDictation();
+  };
+}
+
+/* --- Single Shared Assistant Read-Aloud Player (POST /v1/audio/speech) --- */
+
+function stopActiveTts() {
+  const cur = activeTts;
+  if (!cur) return;
+  activeTts = null;
+  cur.abortCtrl?.abort();
+  if (cur.audio) {
+    try {
+      cur.audio.pause();
+      cur.audio.removeAttribute("src");
+    } catch {
+      // noop
+    }
+  }
+  if (cur.objectUrl) {
+    URL.revokeObjectURL(cur.objectUrl);
+  }
+  if (cur.audioCtx && cur.audioCtx.state !== "closed") {
+    cur.audioCtx.close().catch(() => {});
+  }
+  if (cur.btn) {
+    cur.btn.classList.remove("is-speaking");
+    cur.btn.textContent = t("chat.speak_msg", "朗读");
+  }
+}
+
+function parseWavHeader(bytes) {
+  if (bytes.length < 44) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const riff =
+    String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) === "RIFF" &&
+    String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]) === "WAVE";
+  if (!riff) return null;
+  let offset = 12;
+  let audioFormat = 1;
+  let channels = 1;
+  let sampleRate = 24000;
+  let bitsPerSample = 16;
+
+  while (offset + 8 <= bytes.length) {
+    const id = String.fromCharCode(
+      bytes[offset],
+      bytes[offset + 1],
+      bytes[offset + 2],
+      bytes[offset + 3]
+    );
+    const size = view.getUint32(offset + 4, true);
+    if (id === "fmt " && offset + 24 <= bytes.length) {
+      audioFormat = view.getUint16(offset + 8, true);
+      channels = view.getUint16(offset + 10, true);
+      sampleRate = view.getUint32(offset + 12, true);
+      bitsPerSample = view.getUint16(offset + 22, true);
+    } else if (id === "data") {
+      return {
+        dataOffset: offset + 8,
+        audioFormat,
+        channels: Math.max(1, channels),
+        sampleRate: Math.max(8000, sampleRate),
+        bitsPerSample,
+      };
+    }
+    offset += 8 + size + (size % 2);
+  }
+  return null;
+}
+
+function extractSpeechTextFromTurn(rawText) {
+  let clean = String(rawText || "")
+    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[#>*_`~]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) clean = String(rawText || "").replace(/\s+/g, " ").trim();
+  return clean.slice(0, 3600);
+}
+
+async function toggleSpeakAssistantTurn(btn) {
+  if (activeTts?.btn === btn) {
+    stopActiveTts();
+    return;
+  }
+  const card = btn.closest(".msg");
+  const raw = card?.dataset.rawText || card?.querySelector(".msg-body")?.textContent || "";
+  const speechInput = extractSpeechTextFromTurn(raw);
+  if (!speechInput) return;
+
+  stopActiveTts();
+  const abortCtrl = new AbortController();
+  const ctxState = {
+    btn,
+    abortCtrl,
+    audio: null,
+    objectUrl: null,
+    audioCtx: null,
+  };
+  activeTts = ctxState;
+  btn.classList.add("is-speaking");
+  btn.textContent = t("chat.stop_speak", "停止朗读");
+
+  const defaultVoice = state.voices?.[0]?.id || "Vivian";
+  const lang = state.locale === "en-US" ? "english" : "chinese";
+
+  try {
+    const resp = await fetch("/v1/audio/speech", {
+      method: "POST",
+      credentials: "same-origin",
+      signal: abortCtrl.signal,
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        input: speechInput,
+        voice: defaultVoice,
+        language: lang,
+        response_format: "wav",
+        stream: true,
+      }),
+    });
+    if (!resp.ok) throw await responseError(resp);
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (resp.body && AudioCtx) {
+      const reader = resp.body.getReader();
+      let headerBuf = new Uint8Array(0);
+      let wavSpec = null;
+      let leftover = new Uint8Array(0);
+      let allChunks = [];
+      let audioCtx = null;
+      let nextPlayTime = 0;
+      let lastSource = null;
+
+      const concatBytes = (a, b) => {
+        if (!a.length) return b;
+        if (!b.length) return a;
+        const c = new Uint8Array(a.length + b.length);
+        c.set(a, 0);
+        c.set(b, a.length);
+        return c;
+      };
+
+      const schedulePcmSlice = (pcmBytes) => {
+        const bytesPerSample = wavSpec.bitsPerSample / 8;
+        const frameStride = bytesPerSample * wavSpec.channels;
+        const frames = Math.floor(pcmBytes.length / frameStride);
+        if (frames <= 0) return pcmBytes;
+        const usedLen = frames * frameStride;
+        const audioBuffer = audioCtx.createBuffer(wavSpec.channels, frames, wavSpec.sampleRate);
+        const dv = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, usedLen);
+        for (let ch = 0; ch < wavSpec.channels; ch++) {
+          const out = audioBuffer.getChannelData(ch);
+          for (let f = 0; f < frames; f++) {
+            const off = f * frameStride + ch * bytesPerSample;
+            out[f] =
+              wavSpec.audioFormat === 3 && wavSpec.bitsPerSample === 32
+                ? dv.getFloat32(off, true)
+                : dv.getInt16(off, true) / 32768;
+          }
+        }
+        const srcNode = audioCtx.createBufferSource();
+        srcNode.buffer = audioBuffer;
+        srcNode.connect(audioCtx.destination);
+        const startAt = Math.max(audioCtx.currentTime + 0.02, nextPlayTime);
+        srcNode.start(startAt);
+        nextPlayTime = startAt + audioBuffer.duration;
+        lastSource = srcNode;
+        return pcmBytes.subarray(usedLen);
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (activeTts !== ctxState) return;
+
+        if (!wavSpec) {
+          headerBuf = concatBytes(headerBuf, value);
+          allChunks.push(value);
+          if (headerBuf.length >= 44) {
+            const parsed = parseWavHeader(headerBuf);
+            if (
+              parsed &&
+              ((parsed.audioFormat === 1 && parsed.bitsPerSample === 16) ||
+                (parsed.audioFormat === 3 && parsed.bitsPerSample === 32))
+            ) {
+              wavSpec = parsed;
+              allChunks = [];
+              audioCtx = new AudioCtx();
+              ctxState.audioCtx = audioCtx;
+              if (audioCtx.state === "suspended") await audioCtx.resume().catch(() => {});
+              nextPlayTime = audioCtx.currentTime + 0.02;
+              leftover = schedulePcmSlice(headerBuf.subarray(parsed.dataOffset));
+              headerBuf = new Uint8Array(0);
+            } else if (headerBuf.length > 512) {
+              // Non-PCM audio format: collect chunks and fall back to <audio>
+              wavSpec = { fallbackBlob: true };
+            }
+          }
+        } else if (wavSpec.fallbackBlob) {
+          allChunks.push(value);
+        } else {
+          leftover = schedulePcmSlice(concatBytes(leftover, value));
+        }
+      }
+
+      if (activeTts !== ctxState) return;
+      if (wavSpec && !wavSpec.fallbackBlob && audioCtx) {
+        const remainingMs = Math.max(0, (nextPlayTime - audioCtx.currentTime) * 1000);
+        if (!lastSource || remainingMs <= 15) {
+          stopActiveTts();
+        } else {
+          lastSource.onended = () => {
+            if (activeTts === ctxState) stopActiveTts();
+          };
+          setTimeout(() => {
+            if (activeTts === ctxState) stopActiveTts();
+          }, remainingMs + 120);
+        }
+        return;
+      }
+
+      const blob = new Blob(allChunks.length ? allChunks : [headerBuf], {
+        type: resp.headers.get("content-type") || "audio/wav",
+      });
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      ctxState.objectUrl = url;
+      ctxState.audio = audio;
+      audio.onended = () => {
+        if (activeTts === ctxState) stopActiveTts();
+      };
+      audio.onerror = () => {
+        if (activeTts === ctxState) stopActiveTts();
+      };
+      await audio.play();
+      return;
+    }
+
+    const blob = await resp.blob();
+    if (activeTts !== ctxState) return;
+    const url = URL.createObjectURL(blob);
+    const audio = new Audio(url);
+    ctxState.objectUrl = url;
+    ctxState.audio = audio;
+    audio.onended = () => {
+      if (activeTts === ctxState) stopActiveTts();
+    };
+    await audio.play();
+  } catch (err) {
+    if (err?.name !== "AbortError") {
+      showToast({ message: err?.message || t("status.failed", "失败"), type: "error" });
+    }
+    if (activeTts === ctxState) stopActiveTts();
+  }
 }
 
 /* --- Streaming Completion --- */
@@ -1559,7 +3165,6 @@ export async function streamCompletion(
       try {
         chunk = JSON.parse(payload);
       } catch {
-        // ignore partial/malformed JSON line
         return;
       }
       if (chunk?.error) throw apiError(chunk);
@@ -1598,7 +3203,6 @@ export async function streamCompletion(
       }
     }
 
-    // Flush trailing UTF-8 bytes and any final SSE line lacking a trailing newline
     buf += decoder.decode();
     if (buf.trim()) {
       for (const raw of buf.split("\n")) {
@@ -1662,14 +3266,38 @@ export async function streamCompletion(
     return { content, reasoning, metrics: card.metricsEl.textContent, ...failure, partial: false };
   }
   const complete = !aborted && (sawDone || Boolean(finishReason));
-  return { content, reasoning, metrics: card.metricsEl.textContent, error: false, errorMessage: "", partial: false, complete };
+  return {
+    content,
+    reasoning,
+    metrics: card.metricsEl.textContent,
+    error: false,
+    errorMessage: "",
+    partial: false,
+    complete,
+  };
 }
 
 function replacementFailure(result, signal) {
   if (signal.aborted) return { error: true, errorMessage: t("chat.stopped") };
   if (result.error) return result;
-  if (!result.complete || !result.content?.trim()) return { error: true, errorMessage: t("chat.stream_interrupted") };
+  if (!result.complete || !result.content?.trim()) {
+    return { error: true, errorMessage: t("chat.stream_interrupted") };
+  }
   return null;
+}
+
+function isMediaSlashInput(rawVal) {
+  return /^\/(?:image|music)(?:\s|$)/i.test(String(rawVal || "").trim());
+}
+
+function syncSendButtonForInput() {
+  if (hasActiveStream()) return;
+  const sendBtn = $("btn-chat-send");
+  if (!sendBtn) return;
+  const busy = sessionBusy(getActiveSession()) || pendingDocExtracts.length > 0;
+  const val = $("chat-input")?.value || "";
+  const ready = validateChatPreflight().ok || isMediaSlashInput(val);
+  sendBtn.disabled = busy || !ready;
 }
 
 function setStreamingUi(isStreaming, modelReady = validateChatPreflight().ok) {
@@ -1677,7 +3305,12 @@ function setStreamingUi(isStreaming, modelReady = validateChatPreflight().ok) {
   const stopBtn = $("btn-chat-stop");
   if (sendBtn) {
     sendBtn.classList.toggle("hidden", isStreaming);
-    sendBtn.disabled = isStreaming || sessionBusy(getActiveSession()) || !modelReady;
+    const allowMediaSlash = isMediaSlashInput($("chat-input")?.value || "");
+    sendBtn.disabled =
+      isStreaming ||
+      sessionBusy(getActiveSession()) ||
+      pendingDocExtracts.length > 0 ||
+      (!modelReady && !allowMediaSlash);
   }
   stopBtn?.classList.toggle("hidden", !isStreaming);
 }
@@ -1686,11 +3319,14 @@ export function stopActiveStreams() {
   const session = getActiveSession();
   const pending = session.turns.at(-1);
   if (hasActiveStream() && pending?.role === "user" && !pending.failedDraft) {
-    // Switching away must not add an unanswered request to the next prompt.
     pending.failedDraft = [[session.model_id, { error: true, errorMessage: t("chat.stopped") }]];
-    if (!$("chat-input").value && !state.attachedImageDataUrl) {
-      $("chat-input").value = pending.text;
+    if (!$("chat-input")?.value && !state.attachedImageDataUrl && !attachedDocs.length) {
+      if ($("chat-input")) $("chat-input").value = pending.text;
       if (pending.fullImage) setAttachedImage(pending.fullImage);
+      if (pending.attachments?.length) {
+        attachedDocs = pending.attachments.map((a, idx) => ({ id: `restored_${idx}`, ...a }));
+        renderComposerAttachments();
+      }
     }
   }
   for (const ctrl of activeControllers) ctrl.abort();
@@ -1698,25 +3334,30 @@ export function stopActiveStreams() {
   setStreamingUi(false);
 }
 
-function buildRequestMessages(priorTurns, userText, imageUrl) {
+function buildRequestMessages(priorTurns, userText, imageUrl, attachments = null) {
   const messages = [];
   const sys = $("chat-system")?.value.trim();
   if (sys) messages.push({ role: "system", content: sys });
   for (const h of buildHistoryMessagesFromTurns(priorTurns)) messages.push(h);
+  const fullText = composeTurnTextForLlm(userText, attachments);
   messages.push({
     role: "user",
     content: imageUrl
       ? [
-          { type: "text", text: userText || "Describe this image." },
+          { type: "text", text: fullText || "Describe this image." },
           { type: "image_url", image_url: { url: imageUrl } },
         ]
-      : userText,
+      : fullText,
   });
   return messages;
 }
 
-async function runChatTurn(text, imageDataUrl, retryUserIndex = null) {
+async function runChatTurn(text, imageDataUrl, retryUserIndex = null, explicitDocs = null) {
   const skipAppendUser = retryUserIndex !== null;
+  const docsForTurn = skipAppendUser
+    ? getActiveSession().turns[retryUserIndex]?.attachments || null
+    : explicitDocs ?? (attachedDocs.length > 0 ? attachedDocs.slice() : null);
+
   const preflight = validateChatPreflight();
   if (!preflight.ok) {
     handlePreflightFailure(preflight);
@@ -1743,26 +3384,42 @@ async function runChatTurn(text, imageDataUrl, retryUserIndex = null) {
 
   if (!skipAppendUser) {
     const input = $("chat-input");
-    if (input.value.trim() === text && state.attachedImageDataUrl === imageDataUrl) {
+    if (input && input.value.trim() === text && state.attachedImageDataUrl === imageDataUrl) {
       input.value = "";
       autoResizeChatInput();
-      clearAttachedImage();
+      clearAllComposerAttachments();
     }
-    feed.querySelectorAll('[data-chat-regen], [data-chat-retry="regen"]').forEach((button) => button.remove());
-    feed.appendChild(createUserMessageElement(text, thumb));
+    feed.querySelectorAll('[data-chat-regen], [data-chat-retry="regen"]').forEach((b) => b.remove());
+
+    const userTurn = {
+      role: "user",
+      text,
+      thumb,
+      fullImage: imageDataUrl || null,
+      ...(docsForTurn?.length ? { attachments: docsForTurn } : {}),
+    };
+    const userIdx = session.turns.length;
+    session.turns.push(userTurn);
+    feed.appendChild(createUserMessageElement(userTurn, userIdx));
 
     if (!session.title) {
-      session.title = (text || t("chat.attached_image_tag", "[已附图片]")).replace(/\s+/g, " ").trim().slice(0, 36);
+      const fallbackTitle =
+        docsForTurn?.[0]?.filename || t("chat.attached_image_tag", "[已附图片]");
+      session.title = (text || fallbackTitle).replace(/\s+/g, " ").trim().slice(0, 36);
     }
     session.model_id = modelA;
     session.compare_model_id = isCompare ? modelB : "";
-    session.turns.push({ role: "user", text, thumb, fullImage: imageDataUrl || null });
     syncTopbarTitle();
   }
 
   const turnIdx = skipAppendUser ? retryUserIndex + 1 : session.turns.length;
   const replacing = turnIdx < session.turns.length;
-  const messages = buildRequestMessages(session.turns.slice(0, turnIdx - 1), text, imageDataUrl);
+  const messages = buildRequestMessages(
+    session.turns.slice(0, turnIdx - 1),
+    text,
+    imageDataUrl,
+    docsForTurn
+  );
 
   scrollFeedToBottom(true);
 
@@ -1771,8 +3428,16 @@ async function runChatTurn(text, imageDataUrl, retryUserIndex = null) {
     if (isCompare) {
       const wrap = document.createElement("div");
       wrap.className = "compare-grid";
-      const cardA = createAssistantMessageCard(modelA, { turnIndex: turnIdx, showRegenerate: true, streaming: true });
-      const cardB = createAssistantMessageCard(modelB, { turnIndex: turnIdx, showRegenerate: true, streaming: true });
+      const cardA = createAssistantMessageCard(modelA, {
+        turnIndex: turnIdx,
+        showRegenerate: true,
+        streaming: true,
+      });
+      const cardB = createAssistantMessageCard(modelB, {
+        turnIndex: turnIdx,
+        showRegenerate: true,
+        streaming: true,
+      });
       cardA.box.dataset.compareSide = "A";
       cardB.box.dataset.compareSide = "B";
       wrap.appendChild(cardA.box);
@@ -1798,18 +3463,32 @@ async function runChatTurn(text, imageDataUrl, retryUserIndex = null) {
       const valA =
         resA.status === "fulfilled"
           ? resA.value
-          : { content: "", reasoning: "", metrics: t("status.failed", "失败"), error: true, errorMessage: "Stream error" };
+          : {
+              content: "",
+              reasoning: "",
+              metrics: t("status.failed", "失败"),
+              error: true,
+              errorMessage: "Stream error",
+            };
       const valB =
         resB.status === "fulfilled"
           ? resB.value
-          : { content: "", reasoning: "", metrics: t("status.failed", "失败"), error: true, errorMessage: "Stream error" };
+          : {
+              content: "",
+              reasoning: "",
+              metrics: t("status.failed", "失败"),
+              error: true,
+              errorMessage: "Stream error",
+            };
 
       if (replacing) {
         const failureA = replacementFailure(valA, ctrlA.signal);
         const failure = failureA || replacementFailure(valB, ctrlB.signal);
         if (failure) {
           wrap.remove();
-          const failed = createAssistantMessageCard(failureA ? modelA : modelB, { showRegenerate: false });
+          const failed = createAssistantMessageCard(failureA ? modelA : modelB, {
+            showRegenerate: false,
+          });
           populateAssistantCard(failed, failure);
           feed.appendChild(failed.box);
           return false;
@@ -1817,8 +3496,10 @@ async function runChatTurn(text, imageDataUrl, retryUserIndex = null) {
       }
       const bothEmptyFailed = Boolean(valA.error && !valA.content && valB.error && !valB.content);
       if (bothEmptyFailed) {
-        session.turns.at(-1).failedDraft = [[modelA, valA], [modelB, valB]];
-        // Do not store broken empty assistant turn; switch both error banners to full-turn retry
+        session.turns.at(-1).failedDraft = [
+          [modelA, valA],
+          [modelB, valB],
+        ];
         cardA.box.dataset.turnIndex = "-1";
         cardB.box.dataset.turnIndex = "-1";
         renderCardErrorBanner(cardA, valA, { retryAction: "regen" });
@@ -1831,7 +3512,8 @@ async function runChatTurn(text, imageDataUrl, retryUserIndex = null) {
           valB: normalizeCompareSide(valB),
           picked: null,
         };
-        const primaryVal = !valA.error && valA.content ? valA : !valB.error && valB.content ? valB : valA;
+        const primaryVal =
+          !valA.error && valA.content ? valA : !valB.error && valB.content ? valB : valA;
         const primaryModel = primaryVal === valB ? modelB : modelA;
         answer = {
           role: "assistant",
@@ -1839,7 +3521,9 @@ async function runChatTurn(text, imageDataUrl, retryUserIndex = null) {
           reasoning: primaryVal.reasoning || "",
           model: primaryModel,
           metrics: primaryVal.metrics || "",
-          ...(valA.error && valB.error ? { error: true, errorMessage: valA.errorMessage || valB.errorMessage || "" } : {}),
+          ...(valA.error && valB.error
+            ? { error: true, errorMessage: valA.errorMessage || valB.errorMessage || "" }
+            : {}),
           compare,
         };
         if (!replacing) attachComparePickButtons(session, answer, cardA, cardB);
@@ -1849,7 +3533,9 @@ async function runChatTurn(text, imageDataUrl, retryUserIndex = null) {
       feed.appendChild(card.box);
       scrollFeedToBottom(true);
 
-      const res = await streamCompletion(modelA, messages, card, ctrlA.signal, { retryAction: "regen" });
+      const res = await streamCompletion(modelA, messages, card, ctrlA.signal, {
+        retryAction: "regen",
+      });
       if (activeControllers[0] !== ctrlA) return false;
       if (replacing) {
         const failure = replacementFailure(res, ctrlA.signal);
@@ -1860,7 +3546,6 @@ async function runChatTurn(text, imageDataUrl, retryUserIndex = null) {
       }
       if (res.error && !res.content) {
         session.turns.at(-1).failedDraft = [[modelA, res]];
-        // Failed before any tokens arrived: do not store broken empty assistant turn
         card.box.dataset.turnIndex = "-1";
       } else {
         answer = {
@@ -1874,7 +3559,6 @@ async function runChatTurn(text, imageDataUrl, retryUserIndex = null) {
       }
     }
 
-    // Keep the original answer and its prompt intact until the replacement is committed.
     if (replacing) {
       const saved = await saveSession(session, null, [...session.turns.slice(0, turnIdx), answer]);
       if (activeControllers[0] === ctrlA) renderActiveSessionFeed();
@@ -1882,13 +3566,16 @@ async function runChatTurn(text, imageDataUrl, retryUserIndex = null) {
       return saved;
     }
     if (answer) session.turns.push(answer);
-    // Keep newer edits intact if the user started another draft during the request.
     const input = $("chat-input");
     if (session.turns.at(-1)?.failedDraft) {
-      if (!input.value && !state.attachedImageDataUrl) {
+      if (input && !input.value && !state.attachedImageDataUrl && !attachedDocs.length) {
         input.value = text;
         autoResizeChatInput();
         if (imageDataUrl) setAttachedImage(imageDataUrl);
+        if (docsForTurn?.length) {
+          attachedDocs = docsForTurn.slice();
+          renderComposerAttachments();
+        }
       }
       return false;
     }
@@ -1934,7 +3621,8 @@ async function retryCompareSide(turnIndex, side, cardBox) {
   const messages = buildRequestMessages(
     session.turns.slice(0, turnIndex - 1),
     userTurn.text,
-    userTurn.fullImage || userTurn.thumb || null
+    userTurn.fullImage || userTurn.thumb || null,
+    userTurn.attachments || null
   );
 
   setStreamingUi(true);
@@ -1998,12 +3686,41 @@ function autoResizeChatInput() {
 
 async function handleChatSubmit(e) {
   e.preventDefault();
-  if (sessionBusy(getActiveSession())) return;
+  if (sessionBusy(getActiveSession()) || pendingDocExtracts.length > 0) return;
+  stopActiveDictation({ gracefulEos: false });
   closeAllChatPopovers();
+
   const input = $("chat-input");
   const text = input?.value?.trim() || "";
+
+  // Check inline media slash commands (`/image <prompt>` or `/music <prompt>`) before LLM preflight
+  const mediaMatch = text.match(/^\/(image|music)(?:\s+([\s\S]*))?$/i);
+  if (mediaMatch) {
+    const mod = mediaMatch[1].toLowerCase();
+    const mediaPrompt = (mediaMatch[2] || "").trim();
+    if (!mediaPrompt) {
+      showToast({
+        message: t("chat.media_prompt_required", "请输入生成描述词，例如 /image 暖阳下的书房"),
+        type: "info",
+      });
+      return;
+    }
+    if (input) {
+      input.value = "";
+      autoResizeChatInput();
+    }
+    await dispatchInlineMediaInChat(mod, mediaPrompt, { recordUserTurn: true });
+    return;
+  }
+
   const imgData = state.attachedImageDataUrl;
-  const preflight = validateChatPreflight({ requireInput: true, text, imageDataUrl: imgData });
+  const docsSnapshot = attachedDocs.slice();
+  const preflight = validateChatPreflight({
+    requireInput: true,
+    text,
+    imageDataUrl: imgData,
+    docs: docsSnapshot,
+  });
   if (!preflight.ok) {
     handlePreflightFailure(preflight);
     return;
@@ -2014,7 +3731,7 @@ async function handleChatSubmit(e) {
     session.turns.pop();
     renderActiveSessionFeed();
   }
-  await runChatTurn(text, imgData);
+  await runChatTurn(text, imgData, null, docsSnapshot);
 }
 
 async function regenerateLastTurn() {
@@ -2036,9 +3753,12 @@ async function regenerateLastTurn() {
 
   if (lastUser.failedDraft) {
     delete lastUser.failedDraft;
-    if ($("chat-input").value === lastUser.text && state.attachedImageDataUrl === lastUser.fullImage) {
-      $("chat-input").value = "";
-      clearAttachedImage();
+    if (
+      $("chat-input")?.value === lastUser.text &&
+      state.attachedImageDataUrl === lastUser.fullImage
+    ) {
+      if ($("chat-input")) $("chat-input").value = "";
+      clearAllComposerAttachments();
     }
   }
   renderActiveSessionFeed();
@@ -2073,6 +3793,7 @@ function toggleCompareMode() {
 }
 
 export function bindChatEvents() {
+  hooks.openChatSession = openOrActivateChatSession;
   draftSession = createDraftSession();
   state.activeChatSessionId = draftSession.id;
   applyChatRailState();
@@ -2081,7 +3802,6 @@ export function bindChatEvents() {
   renderSessionList();
   renderActiveSessionFeed();
 
-  // Hydrate SQLite sessions asynchronously without blocking first paint
   hydrateSessionsFromServer(true);
   $("btn-chat-import")?.addEventListener("click", importLocalSessions);
 
@@ -2093,6 +3813,72 @@ export function bindChatEvents() {
   $("chat-feed")?.addEventListener("scroll", updateJumpPill, { passive: true });
   $("btn-chat-configure-models")?.addEventListener("click", openModelCatalogFromChat);
 
+  // Attachment chip removals
+  $("chat-image-preview")?.addEventListener("click", (e) => {
+    if (e.target.closest("[data-rm-attached-img]")) {
+      clearAttachedImage();
+      syncSendButtonForInput();
+      return;
+    }
+    const rmDoc = e.target.closest("[data-rm-attached-doc]");
+    if (rmDoc) {
+      const id = rmDoc.dataset.rmAttachedDoc;
+      attachedDocs = attachedDocs.filter((d) => d.id !== id);
+      renderComposerAttachments();
+      syncSendButtonForInput();
+    }
+  });
+
+  // Inline Mic Dictation & Slash menu button
+  $("btn-chat-mic")?.addEventListener("click", () => {
+    void toggleChatMicDictation();
+  });
+  $("btn-chat-slash")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const pop = $("chat-slash-popover");
+    const wasOpen = pop && !pop.classList.contains("hidden");
+    closeAllChatPopovers();
+    if (!wasOpen) {
+      slashActiveIdx = 0;
+      renderSlashPopover("");
+      $("chat-input")?.focus();
+    }
+  });
+  $("chat-slash-popover")?.addEventListener("click", (e) => {
+    const item = e.target.closest("button[data-slash-idx]");
+    if (!item) return;
+    applySlashCommandSelection(Number(item.dataset.slashIdx));
+  });
+
+  // Sandboxed Artifacts Drawer controls
+  $("btn-artifact-close")?.addEventListener("click", closeArtifactPreview);
+  $("btn-artifact-copy")?.addEventListener("click", async () => {
+    if (!currentArtifact) return;
+    try {
+      await navigator.clipboard.writeText(currentArtifact.rawCode);
+      showToast({ message: t("chat.copied", "已复制"), type: "ok", durationMs: 1600 });
+    } catch {
+      showToast({ message: t("toast.copy_failed", "复制失败"), type: "error" });
+    }
+  });
+  $("btn-artifact-download")?.addEventListener("click", () => {
+    if (!currentArtifact) return;
+    const blob = new Blob([currentArtifact.downloadPayload], { type: currentArtifact.mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `mira-artifact-${Date.now().toString(36)}.${currentArtifact.ext}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast({
+      message: t("chat.artifact_downloaded", "已下载预览文件"),
+      type: "ok",
+      durationMs: 1800,
+    });
+  });
+
   // Sidebar & topbar controls
   $("btn-chat-new-session")?.addEventListener("click", startNewChatSession);
   $("btn-chat-rail-toggle")?.addEventListener("click", toggleChatRail);
@@ -2103,6 +3889,7 @@ export function bindChatEvents() {
   $("chat-session-search")?.addEventListener("input", (e) => {
     searchQuery = e.target.value || "";
     renderSessionList();
+    scheduleSidebarFullTextSearch(searchQuery);
   });
 
   $("btn-chat-title")?.addEventListener("click", () => {
@@ -2139,7 +3926,6 @@ export function bindChatEvents() {
     toggleMorePopover();
   });
 
-  // Model popover selection
   $("chat-model-popover")?.addEventListener("click", (e) => {
     const openCenter = e.target.closest("button[data-open-model-center]");
     if (openCenter) {
@@ -2159,7 +3945,6 @@ export function bindChatEvents() {
     closeAllChatPopovers();
   });
 
-  // Reasoning popover selection
   $("chat-reasoning-popover")?.addEventListener("click", (e) => {
     const pick = e.target.closest("button[data-pick-reasoning]");
     if (!pick) return;
@@ -2168,7 +3953,6 @@ export function bindChatEvents() {
     syncChatReasoningOptions();
   });
 
-  // Params popover inputs & reset
   for (const id of ["chat-temp", "chat-max-tokens", "chat-system"]) {
     $(id)?.addEventListener("input", syncOptsOverrideIndicator);
   }
@@ -2179,7 +3963,6 @@ export function bindChatEvents() {
     syncOptsOverrideIndicator();
   });
 
-  // Topbar More menu actions
   $("btn-chat-menu-rename")?.addEventListener("click", () => {
     const s = getActiveSession();
     if (s && !s._draft) beginInlineRename(s.id);
@@ -2198,20 +3981,20 @@ export function bindChatEvents() {
     const session = getActiveSession();
     if (!session.turns.length || sessionBusy(session)) return;
     const confirmed = await confirmDialog(t("chat.clear_confirm"), {
-      title: t("action.clear"), confirmLabel: t("action.clear"),
+      title: t("action.clear"),
+      confirmLabel: t("action.clear"),
     });
     if (!confirmed || getActiveSession() !== session || sessionBusy(session)) return;
     if (session._draft) {
       session.turns = [];
       session.preview = "";
       session._saveError = null;
-    } else if (!await saveSession(session, null, [])) {
+    } else if (!(await saveSession(session, null, []))) {
       return;
     }
     if (getActiveSession() === session) renderActiveSessionFeed();
   });
 
-  // Session sidebar list delegation
   $("chat-session-list")?.addEventListener("click", (e) => {
     if (e.target.closest("[data-chat-reload]")) return hydrateSessionsFromServer();
     const item = e.target.closest(".chat-session-item");
@@ -2239,11 +4022,29 @@ export function bindChatEvents() {
     }
   });
 
-  // Welcome starter chips
+  // Welcome starter chips (including quick inline Image & Music generation)
   $("chat-starter-row")?.addEventListener("click", (e) => {
     const chip = e.target.closest("button[data-starter]");
     if (!chip) return;
     const key = chip.dataset.starter;
+    const input = $("chat-input");
+    if (!input) return;
+
+    if (key === "image" || key === "music") {
+      const existing = input.value.trim();
+      if (existing && !existing.startsWith("/")) {
+        input.value = "";
+        autoResizeChatInput();
+        void dispatchInlineMediaInChat(key, existing, { recordUserTurn: true });
+        return;
+      }
+      input.value = `/${key} `;
+      autoResizeChatInput();
+      syncSendButtonForInput();
+      input.focus();
+      return;
+    }
+
     const promptMap = {
       summarize: t(
         "chat.starter_summarize_prompt",
@@ -2262,8 +4063,6 @@ export function bindChatEvents() {
         "请详细描述这张图片的内容，并提取关键文字与信息。"
       ),
     };
-    const input = $("chat-input");
-    if (!input) return;
     const prompt = promptMap[key] || "";
     input.setRangeText(prompt, input.selectionStart, input.selectionEnd, "end");
     autoResizeChatInput();
@@ -2273,9 +4072,12 @@ export function bindChatEvents() {
     }
   });
 
-  // Dismiss popovers on outside click / Escape; ⌘B toggles chat rail
   document.addEventListener("click", (e) => {
-    if (!e.target.closest(".chat-popover, .chat-popover-anchor, .chat-menu-anchor")) {
+    if (
+      !e.target.closest(
+        ".chat-popover, .chat-popover-anchor, .chat-menu-anchor, #btn-chat-slash"
+      )
+    ) {
       closeAllChatPopovers();
     }
   });
@@ -2283,18 +4085,24 @@ export function bindChatEvents() {
     if (e.key === "Escape") {
       closeAllChatPopovers({ blurTrigger: true });
       closeMobileChatRail();
-    } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && state.activeView === "chat") {
+    } else if (
+      (e.metaKey || e.ctrlKey) &&
+      e.key.toLowerCase() === "b" &&
+      state.activeView === "chat"
+    ) {
       e.preventDefault();
       toggleChatRail();
     }
   });
 
-  // Return-from-Model-Center focus & lazy refresh
+  // Return-from-Model-Center focus & lazy refresh; re-theme Mermaid artifact on theme switch
   const chatViewEl = $("view-chat");
   if (chatViewEl && typeof MutationObserver !== "undefined") {
     const viewObserver = new MutationObserver(() => {
       if (!chatViewEl.classList.contains("active")) {
         closeAllChatPopovers();
+        stopActiveDictation();
+        stopActiveTts();
         return;
       }
       syncChatModelReadiness();
@@ -2305,13 +4113,55 @@ export function bindChatEvents() {
       }
     });
     viewObserver.observe(chatViewEl, { attributes: true, attributeFilter: ["class"] });
+
+    const themeObserver = new MutationObserver(() => {
+      if (currentArtifact?.kind === "mermaid") {
+        openArtifactPreview("mermaid", currentArtifact.rawCode);
+      }
+    });
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
   }
 
-  // Textarea keyboard & auto-resize
+  // Textarea keyboard, `/` slash autocomplete & auto-resize
   const chatInput = $("chat-input");
-  chatInput?.addEventListener("input", autoResizeChatInput);
+  chatInput?.addEventListener("input", () => {
+    autoResizeChatInput();
+    syncSlashPopoverFromInput();
+    syncSendButtonForInput();
+  });
   chatInput?.addEventListener("keydown", (e) => {
-    if (e.isComposing || $("btn-chat-send")?.disabled) return;
+    if (e.isComposing) return;
+    const slashPop = $("chat-slash-popover");
+    const slashOpen = slashPop && !slashPop.classList.contains("hidden") && slashFiltered.length > 0;
+    if (slashOpen) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        slashActiveIdx = (slashActiveIdx + 1) % slashFiltered.length;
+        renderSlashPopover(($("chat-input")?.value || "").trim());
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        slashActiveIdx = (slashActiveIdx - 1 + slashFiltered.length) % slashFiltered.length;
+        renderSlashPopover(($("chat-input")?.value || "").trim());
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        e.preventDefault();
+        applySlashCommandSelection(slashActiveIdx);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeSlashPopover();
+        return;
+      }
+    }
+
+    if ($("btn-chat-send")?.disabled) return;
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
       $("chat-form")?.requestSubmit();
@@ -2321,25 +4171,32 @@ export function bindChatEvents() {
     }
   });
 
-  // Clipboard ⌘V image paste into Chat
+  // Clipboard ⌘V universal file/image paste into Chat
   chatInput?.addEventListener("paste", (e) => {
+    const files = Array.from(e.clipboardData?.files || []);
+    if (files.length > 0) {
+      e.preventDefault();
+      handleIncomingChatFiles(files);
+      return;
+    }
     const items = Array.from(e.clipboardData?.items || []);
-    const imgItem = items.find((it) => it.type.startsWith("image/"));
-    if (!imgItem) return;
-    e.preventDefault();
-    const file = imgItem.getAsFile();
+    const fileItem = items.find((it) => it.kind === "file");
+    if (!fileItem) return;
+    const file = fileItem.getAsFile();
     if (!file) return;
-    attachImageFile(file);
+    e.preventDefault();
+    handleIncomingChatFiles([file]);
   });
 
-  // File picker
+  // Universal file picker
   $("chat-image-file")?.addEventListener("change", (e) => {
-    const f = e.target.files?.[0];
-    if (!f) return;
-    attachImageFile(f);
+    const files = e.target.files;
+    if (!files?.length) return;
+    handleIncomingChatFiles(files);
+    e.target.value = "";
   });
 
-  // Drag-and-Drop onto Chat view
+  // Universal Drag-and-Drop onto Chat view
   const chatView = $("view-chat");
   const composer = $("chat-form");
   if (chatView) {
@@ -2354,18 +4211,29 @@ export function bindChatEvents() {
     });
     chatView.addEventListener("drop", (e) => {
       composer?.classList.remove("is-dragover");
-      const file = Array.from(e.dataTransfer?.files || []).find((f) => f.type.startsWith("image/"));
-      if (!file) return;
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (!files.length) return;
       e.preventDefault();
-      attachImageFile(file);
+      handleIncomingChatFiles(files);
     });
   }
 
-  // Delegated Copy code block, Copy message, Regenerate, Studio handoff
+  // Delegated Chat Feed actions: Copy/Preview code, Speak, Edit & Branch, Inline Media, Regenerate
   $("chat-feed")?.addEventListener("click", async (e) => {
+    const codePreview = e.target.closest("button[data-preview-artifact]");
+    if (codePreview) {
+      const kind = codePreview.dataset.previewArtifact;
+      const rawCode =
+        codePreview.closest(".md-code-block, .md-code-wrap")?.querySelector("code")?.textContent ||
+        "";
+      openArtifactPreview(kind, rawCode);
+      return;
+    }
+
     const codeCopy = e.target.closest("button[data-copy-code]");
     if (codeCopy) {
-      const txt = codeCopy.closest(".md-code-block, .md-code-wrap")?.querySelector("code")?.textContent || "";
+      const txt =
+        codeCopy.closest(".md-code-block, .md-code-wrap")?.querySelector("code")?.textContent || "";
       try {
         await navigator.clipboard.writeText(txt);
         const orig = codeCopy.textContent;
@@ -2376,6 +4244,59 @@ export function bindChatEvents() {
       } catch {
         showToast({ message: t("toast.copy_failed", "复制失败"), type: "error" });
       }
+      return;
+    }
+
+    const editBranchBtn = e.target.closest("button[data-user-edit-branch]");
+    if (editBranchBtn) {
+      const msgEl = editBranchBtn.closest(".msg.user");
+      const idx = Number(msgEl?.dataset.turnIndex ?? -1);
+      if (idx >= 0) beginEditAndBranch(idx, msgEl);
+      return;
+    }
+
+    const branchStepBtn = e.target.closest("button[data-user-branch-step]");
+    if (branchStepBtn && !branchStepBtn.disabled) {
+      const msgEl = branchStepBtn.closest(".msg.user");
+      const idx = Number(msgEl?.dataset.turnIndex ?? -1);
+      const delta = Number(branchStepBtn.dataset.userBranchStep || 0);
+      if (idx >= 0 && delta) await switchUserTurnBranch(idx, delta);
+      return;
+    }
+
+    const speakBtn = e.target.closest("button[data-chat-speak]");
+    if (speakBtn) {
+      await toggleSpeakAssistantTurn(speakBtn);
+      return;
+    }
+
+    const cancelJobBtn = e.target.closest("button[data-cancel-inline-job]");
+    if (cancelJobBtn) {
+      const jobId = cancelJobBtn.dataset.cancelInlineJob;
+      if (jobId) {
+        try {
+          await apiJson(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
+          showToast({
+            message: t("toast.job_cancelling", { id: jobId }, `已发送取消请求: ${jobId}`),
+            type: "info",
+          });
+        } catch (err) {
+          showToast({ message: err?.message || t("status.failed", "失败"), type: "error" });
+        }
+      }
+      return;
+    }
+
+    const studioDeepBtn = e.target.closest("button[data-open-studio-deep]");
+    if (studioDeepBtn) {
+      const target = studioDeepBtn.dataset.openStudioDeep || "image";
+      const prompt = studioDeepBtn.dataset.studioPrompt || "";
+      const promptId =
+        target === "image" ? "img-prompt" : target === "video" ? "vid-prompt" : "music-prompt";
+      const promptEl = $(promptId);
+      if (promptEl && prompt) promptEl.value = prompt;
+      hooks.switchView(target);
+      requestAnimationFrame(() => promptEl?.focus());
       return;
     }
 
@@ -2418,22 +4339,28 @@ export function bindChatEvents() {
       const raw = card?.dataset.rawText || card?.querySelector(".msg-body")?.textContent || "";
       const cleanPrompt = extractCleanPromptFromMessage(raw);
       if (!cleanPrompt) {
-        showToast({ message: t("chat.handoff_empty", "该回复没有可发送的提示词内容"), type: "info" });
+        showToast({
+          message: t("chat.handoff_empty", "该回复没有可发送的提示词内容"),
+          type: "info",
+        });
         return;
       }
-      const promptId = target === "image" ? "img-prompt" : target === "video" ? "vid-prompt" : "music-prompt";
-      const promptEl = $(promptId);
+      // For Image & Music, generate directly inline inside the chat thread without ejecting user!
+      if (target === "image" || target === "music") {
+        await dispatchInlineMediaInChat(target, cleanPrompt, { recordUserTurn: false });
+        return;
+      }
+      const promptEl = $("vid-prompt");
       if (promptEl) promptEl.value = cleanPrompt;
-      hooks.switchView(target);
+      hooks.switchView("video");
       requestAnimationFrame(() => promptEl?.focus());
-      const targetName =
-        target === "image"
-          ? t("nav.image", "生图")
-          : target === "video"
-            ? t("nav.video", "生视频")
-            : t("nav.music", "音乐");
+      const targetName = t("nav.video", "生视频");
       showToast({
-        message: t("chat.handoff_ready", { target: targetName }, `已填入「${targetName}」提示词，可直接生成`),
+        message: t(
+          "chat.handoff_ready",
+          { target: targetName },
+          `已填入「${targetName}」提示词，可直接生成`
+        ),
         type: "ok",
         durationMs: 2400,
       });

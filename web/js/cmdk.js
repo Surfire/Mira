@@ -1,12 +1,17 @@
 import { state, $, escapeHtml, hooks } from "./state.js";
-import { t, loadLocale, normalizeStatusKey } from "./i18n.js";
+import { t, loadLocale, normalizeStatusKey, modalityLabel } from "./i18n.js";
 import { apiJson } from "./api.js";
 import { openModal, closeModal, isModalOpen, showToast } from "./modal.js";
+import { openOrActivateChatSession, startNewChatSession } from "./chat.js";
 
 let activeIndex = 0;
 let filteredItems = [];
+let remoteChatHits = [];
+let remoteGalleryHits = [];
+let searchTimerId = null;
+let searchSeq = 0;
 
-function buildCommandList() {
+function buildStaticCommandList() {
   const navGroup = t("cmdk.group_views", "切换视图");
   const modelGroup = t("cmdk.group_models", "本地模型");
   const computeGroup = t("cmdk.group_compute", "算力控制");
@@ -15,6 +20,16 @@ function buildCommandList() {
   const cmds = [
     { group: navGroup, label: t("nav.overview", "总览"), sub: "⌘1", keywords: "overview home dashboard", run: () => hooks.switchView("overview") },
     { group: navGroup, label: t("nav.chat", "对话"), sub: "⌘2", keywords: "chat vision vlm splash", run: () => hooks.switchView("chat") },
+    {
+      group: navGroup,
+      label: t("chat.new_session", "新对话"),
+      sub: "Chat",
+      keywords: "new chat conversation session",
+      run: () => {
+        hooks.switchView("chat");
+        startNewChatSession();
+      },
+    },
     { group: navGroup, label: t("nav.image", "生图"), sub: "⌘3", keywords: "image studio flux z-image", run: () => hooks.switchView("image") },
     { group: navGroup, label: t("nav.video", "生视频"), sub: "⌘4", keywords: "video wan minimax", run: () => hooks.switchView("video") },
     { group: navGroup, label: t("nav.music", "音乐"), sub: "⌘5", keywords: "music audio song", run: () => hooks.switchView("music") },
@@ -150,18 +165,88 @@ function buildCommandList() {
   return cmds;
 }
 
+function buildDynamicChatItems(q) {
+  const chatGroup = t("cmdk.group_chats", "历史对话");
+  const seen = new Set();
+  const rows = [];
+
+  const source = q ? remoteChatHits : (remoteChatHits.length ? remoteChatHits : (state.chatSessions || []).filter((s) => !s._draft).slice(0, 5));
+  for (const s of source) {
+    if (!s?.id || seen.has(s.id)) continue;
+    if (!q && s._draft) continue;
+    seen.add(s.id);
+    const title = s.title || s.preview || t("chat.new_session", "新对话");
+    const snippet = s.match_snippet || (s.preview && s.preview !== title ? s.preview : "");
+    const modelShort = s.model_id ? String(s.model_id).split("/").pop() : "";
+    rows.push({
+      group: chatGroup,
+      label: title,
+      detail: snippet ? snippet.slice(0, 96) : "",
+      sub: modelShort || t("nav.chat", "对话"),
+      run: async () => {
+        hooks.switchView("chat");
+        await openOrActivateChatSession(s.id);
+      },
+    });
+    if (rows.length >= (q ? 10 : 4)) break;
+  }
+  return rows;
+}
+
+function buildDynamicGalleryItems(q) {
+  const galleryGroup = t("cmdk.group_gallery", "画廊与作品");
+  const seen = new Set();
+  const candidates = [...remoteGalleryHits, ...Object.values(state.galleryById || {})];
+  const rows = [];
+
+  for (const it of candidates) {
+    const jobId = it?.job_id;
+    if (!jobId || seen.has(jobId)) continue;
+    seen.add(jobId);
+    const hay = `${it.prompt || ""} ${it.model || ""} ${it.modality || ""} ${jobId}`.toLowerCase();
+    if (q && !hay.includes(q)) continue;
+    const mod = modalityLabel(it.modality || "image");
+    const promptTxt = String(it.prompt || jobId).replace(/\s+/g, " ").trim();
+    const shortPrompt = promptTxt.length > 56 ? `${promptTxt.slice(0, 55)}…` : promptTxt;
+    const shortModel = String(it.model || "").split("/").pop();
+    rows.push({
+      group: galleryGroup,
+      label: shortPrompt,
+      detail: shortModel ? `${mod} · ${shortModel}` : mod,
+      sub: mod,
+      run: async () => {
+        if (it.job_id && !state.galleryById[it.job_id] && it.media_url) {
+          state.galleryById[it.job_id] = it;
+        }
+        await hooks.openJobById(jobId);
+      },
+    });
+    if (rows.length >= (q ? 8 : 3)) break;
+  }
+  return rows;
+}
+
 function renderCmdkList(query = "") {
   const listEl = $("cmdk-list");
   if (!listEl) return;
   const q = query.trim().toLowerCase();
-  const all = buildCommandList();
+  const staticCmds = buildStaticCommandList();
+  const matchedCmds = q
+    ? staticCmds.filter((c) =>
+        `${c.label} ${c.sub || ""} ${c.keywords || ""} ${c.group}`.toLowerCase().includes(q)
+      )
+    : staticCmds;
+
+  const chatItems = buildDynamicChatItems(q);
+  const galleryItems = q ? buildDynamicGalleryItems(q) : buildDynamicGalleryItems("");
+
   filteredItems = q
-    ? all.filter((c) => `${c.label} ${c.sub || ""} ${c.keywords || ""} ${c.group}`.toLowerCase().includes(q))
-    : all;
+    ? [...chatItems, ...galleryItems, ...matchedCmds]
+    : [...matchedCmds.slice(0, 8), ...chatItems, ...galleryItems, ...matchedCmds.slice(8)];
 
   if (!filteredItems.length) {
     activeIndex = 0;
-    listEl.innerHTML = `<div class="empty-row">${escapeHtml(t("cmdk.empty", "没有匹配的命令"))}</div>`;
+    listEl.innerHTML = `<div class="empty-row">${escapeHtml(t("cmdk.empty", "没有匹配的命令或记录"))}</div>`;
     return;
   }
 
@@ -177,7 +262,10 @@ function renderCmdkList(query = "") {
     html += `<button type="button" class="cmdk-item${idx === activeIndex ? " is-active" : ""}" role="option" aria-selected="${
       idx === activeIndex ? "true" : "false"
     }" data-cmdk-idx="${idx}">
-      <span>${escapeHtml(item.label)}</span>
+      <span class="cmdk-item-copy">
+        <span class="cmdk-item-title">${escapeHtml(item.label)}</span>
+        ${item.detail ? `<span class="cmdk-item-snippet">${escapeHtml(item.detail)}</span>` : ""}
+      </span>
       <span class="cmdk-item-sub mono-input">${escapeHtml(item.sub || "")}</span>
     </button>`;
   });
@@ -185,6 +273,49 @@ function renderCmdkList(query = "") {
 
   const activeEl = listEl.querySelector(".cmdk-item.is-active");
   activeEl?.scrollIntoView({ block: "nearest" });
+}
+
+function scheduleCmdkRemoteSearch(rawQuery) {
+  if (searchTimerId) {
+    clearTimeout(searchTimerId);
+    searchTimerId = null;
+  }
+  const q = String(rawQuery ?? "").trim();
+  const reqId = ++searchSeq;
+
+  const runFetch = async () => {
+    const chatUrl = q
+      ? `/api/chat/sessions?limit=12&q=${encodeURIComponent(q)}`
+      : "/api/chat/sessions?limit=6";
+    const galleryUrl = q
+      ? `/api/gallery?compact=true&limit=12&q=${encodeURIComponent(q)}`
+      : "/api/gallery?compact=true&limit=6";
+
+    const [chatRes, galRes] = await Promise.allSettled([apiJson(chatUrl), apiJson(galleryUrl)]);
+    if (reqId !== searchSeq || !isModalOpen("cmdk-modal")) return;
+
+    if (chatRes.status === "fulfilled" && Array.isArray(chatRes.value?.sessions)) {
+      remoteChatHits = chatRes.value.sessions;
+    }
+    if (galRes.status === "fulfilled") {
+      const list = Array.isArray(galRes.value?.items)
+        ? galRes.value.items
+        : Array.isArray(galRes.value)
+          ? galRes.value
+          : [];
+      remoteGalleryHits = list;
+    }
+    renderCmdkList($("cmdk-input")?.value || "");
+  };
+
+  if (!q) {
+    void runFetch();
+  } else {
+    searchTimerId = setTimeout(() => {
+      searchTimerId = null;
+      void runFetch();
+    }, 130);
+  }
 }
 
 async function executeCmdkAt(idx) {
@@ -202,8 +333,10 @@ export function openCmdk() {
   const input = $("cmdk-input");
   if (input) input.value = "";
   activeIndex = 0;
+  remoteChatHits = [];
   renderCmdkList("");
   openModal("cmdk-modal", { focusEl: input });
+  scheduleCmdkRemoteSearch("");
 }
 
 export function toggleCmdk() {
@@ -219,7 +352,16 @@ export function bindCmdkEvents() {
 
   $("cmdk-input")?.addEventListener("input", (e) => {
     activeIndex = 0;
-    renderCmdkList(e.target.value);
+    const val = e.target.value;
+    // Instant local match before remote debounce completes
+    remoteChatHits = (state.chatSessions || []).filter((s) => {
+      if (s._draft) return false;
+      const q = val.trim().toLowerCase();
+      if (!q) return true;
+      return `${s.title || ""} ${s.preview || ""} ${s.model_id || ""}`.toLowerCase().includes(q);
+    });
+    renderCmdkList(val);
+    scheduleCmdkRemoteSearch(val);
   });
 
   $("cmdk-input")?.addEventListener("keydown", (e) => {

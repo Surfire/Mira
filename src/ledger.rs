@@ -297,6 +297,8 @@ pub struct ChatSessionSummary {
     pub pinned: bool,
     pub turn_count: i64,
     pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_snippet: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -1532,38 +1534,204 @@ fn delete_chat_session_row(conn: &Connection, id: &str, expected: Option<i64>) -
         == 1)
 }
 
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        return haystack
+            .as_bytes()
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+fn build_match_snippet(text: &str, needle_lower: &str) -> Option<String> {
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || !contains_case_insensitive(&collapsed, needle_lower) {
+        return None;
+    }
+    let chars: Vec<char> = collapsed.chars().collect();
+    if chars.len() <= 136 {
+        return Some(collapsed);
+    }
+    let lower_collapsed = collapsed.to_lowercase();
+    let byte_hit = lower_collapsed.find(needle_lower).unwrap_or(0);
+    let char_hit = lower_collapsed[..byte_hit].chars().count();
+    let start = char_hit.saturating_sub(42);
+    let end = (start + 128).min(chars.len());
+    let mut snippet: String = chars[start..end].iter().collect();
+    if start > 0 {
+        snippet.insert(0, '…');
+    }
+    if end < chars.len() {
+        snippet.push('…');
+    }
+    Some(snippet)
+}
+
+fn search_turn_value_for_snippet(val: &serde_json::Value, needle_lower: &str) -> Option<String> {
+    let obj = val.as_object()?;
+    for field in ["text", "reasoning"] {
+        if let Some(s) = obj.get(field).and_then(serde_json::Value::as_str)
+            && let Some(snip) = build_match_snippet(s, needle_lower)
+        {
+            return Some(snip);
+        }
+    }
+    if let Some(cmp) = obj.get("compare").and_then(serde_json::Value::as_object) {
+        for side in ["valA", "valB"] {
+            if let Some(content) = cmp
+                .get(side)
+                .and_then(|v| v.get("content"))
+                .and_then(serde_json::Value::as_str)
+                && let Some(snip) = build_match_snippet(content, needle_lower)
+            {
+                return Some(snip);
+            }
+        }
+    }
+    if let Some(prompt) = obj
+        .get("mediaCard")
+        .and_then(|v| v.get("prompt"))
+        .and_then(serde_json::Value::as_str)
+        && let Some(snip) = build_match_snippet(prompt, needle_lower)
+    {
+        return Some(snip);
+    }
+    if let Some(atts) = obj.get("attachments").and_then(serde_json::Value::as_array) {
+        for att in atts {
+            for key in ["filename", "content"] {
+                if let Some(s) = att.get(key).and_then(serde_json::Value::as_str)
+                    && let Some(snip) = build_match_snippet(s, needle_lower)
+                {
+                    return Some(snip);
+                }
+            }
+        }
+    }
+    if let Some(branches) = obj.get("branches").and_then(serde_json::Value::as_array) {
+        for br in branches {
+            if let Some(u_txt) = br
+                .get("user")
+                .and_then(|u| u.get("text"))
+                .and_then(serde_json::Value::as_str)
+                && let Some(snip) = build_match_snippet(u_txt, needle_lower)
+            {
+                return Some(snip);
+            }
+            if let Some(tail) = br.get("tail").and_then(serde_json::Value::as_array) {
+                for t_turn in tail {
+                    if let Some(snip) = search_turn_value_for_snippet(t_turn, needle_lower) {
+                        return Some(snip);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_turn_match_snippet(turns_json: &str, needle_lower: &str) -> Option<String> {
+    let turns: Vec<serde_json::Value> = serde_json::from_str(turns_json).ok()?;
+    for turn in turns.iter().rev() {
+        if let Some(snip) = search_turn_value_for_snippet(turn, needle_lower) {
+            return Some(snip);
+        }
+    }
+    None
+}
+
 fn query_list_chat_sessions(
     conn: &Connection,
     limit: usize,
     query: Option<&str>,
 ) -> Result<Vec<ChatSessionSummary>> {
-    let pattern = query.map(str::trim).filter(|s| !s.is_empty()).map(|q| {
-        let escaped = q
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        format!("%{escaped}%")
-    });
+    let clamped_limit = limit.clamp(1, 500);
+    let trimmed_query = query.map(str::trim).filter(|s| !s.is_empty());
+
+    let Some(raw_q) = trimmed_query else {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, title, model_id, compare_model_id, pinned, turn_count, preview, created_at_ms, updated_at_ms
+             FROM chat_sessions
+             ORDER BY pinned DESC, updated_at_ms DESC, id LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![clamped_limit as i64], |row| {
+            Ok(ChatSessionSummary {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                model_id: row.get(2)?,
+                compare_model_id: row.get(3)?,
+                pinned: row.get(4)?,
+                turn_count: row.get(5)?,
+                preview: row.get(6)?,
+                match_snippet: None,
+                created_at_ms: row.get(7)?,
+                updated_at_ms: row.get(8)?,
+            })
+        })?;
+        return Ok(rows.collect::<rusqlite::Result<_>>()?);
+    };
+
+    let escaped = raw_q
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pattern = format!("%{escaped}%");
+    let needle_lower = raw_q.to_lowercase();
+    let candidate_limit = (clamped_limit * 3).min(1500) as i64;
+
     let mut stmt = conn.prepare_cached(
-        "SELECT id, title, model_id, compare_model_id, pinned, turn_count, preview, created_at_ms, updated_at_ms
+        "SELECT id, title, model_id, compare_model_id, pinned, turn_count, preview, created_at_ms, updated_at_ms, turns_json
          FROM chat_sessions
-         WHERE ?1 IS NULL OR title LIKE ?1 ESCAPE '\\' OR preview LIKE ?1 ESCAPE '\\' OR model_id LIKE ?1 ESCAPE '\\'
+         WHERE title LIKE ?1 ESCAPE '\\'
+            OR preview LIKE ?1 ESCAPE '\\'
+            OR model_id LIKE ?1 ESCAPE '\\'
+            OR turns_json LIKE ?1 ESCAPE '\\'
          ORDER BY pinned DESC, updated_at_ms DESC, id LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![pattern, limit.clamp(1, 500) as i64], |row| {
-        Ok(ChatSessionSummary {
-            id: row.get(0)?,
-            title: row.get(1)?,
-            model_id: row.get(2)?,
-            compare_model_id: row.get(3)?,
-            pinned: row.get(4)?,
-            turn_count: row.get(5)?,
-            preview: row.get(6)?,
-            created_at_ms: row.get(7)?,
-            updated_at_ms: row.get(8)?,
-        })
+    let rows = stmt.query_map(params![pattern, candidate_limit], |row| {
+        Ok((
+            ChatSessionSummary {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                model_id: row.get(2)?,
+                compare_model_id: row.get(3)?,
+                pinned: row.get(4)?,
+                turn_count: row.get(5)?,
+                preview: row.get(6)?,
+                match_snippet: None,
+                created_at_ms: row.get(7)?,
+                updated_at_ms: row.get(8)?,
+            },
+            row.get::<_, String>(9)?,
+        ))
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+
+    let mut out = Vec::with_capacity(clamped_limit.min(32));
+    for item in rows {
+        let (mut summary, turns_json) = item?;
+        let meta_hit = contains_case_insensitive(&summary.title, &needle_lower)
+            || contains_case_insensitive(&summary.preview, &needle_lower)
+            || contains_case_insensitive(&summary.model_id, &needle_lower);
+        let body_snip = extract_turn_match_snippet(&turns_json, &needle_lower);
+        if !meta_hit && body_snip.is_none() {
+            continue;
+        }
+        if let Some(snip) = body_snip {
+            if !contains_case_insensitive(&summary.preview, &needle_lower) {
+                summary.preview = snip.clone();
+            }
+            summary.match_snippet = Some(snip);
+        }
+        out.push(summary);
+        if out.len() >= clamped_limit {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn query_get_chat_session(conn: &Connection, id: &str) -> Result<Option<ChatSessionRecord>> {
@@ -3227,10 +3395,47 @@ mod tests {
         assert!(listed[0].pinned);
         assert_eq!(listed[0].title, "Pinned Rust review");
 
-        // Search matches title/preview/model_id
+        // Search matches title/preview/model_id AND deep turns_json message body (ignoring base64 thumb noise)
         let hits = ledger.list_chat_sessions(50, Some("Glimmer")).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "s_beta");
+
+        let s_deep = ChatSessionRecord {
+            id: "s_deep".to_string(),
+            title: "Networking notes".to_string(),
+            model_id: "incoai/Qwen4-35B-A3B-Splash".to_string(),
+            compare_model_id: String::new(),
+            pinned: false,
+            turns_json: r#"[{"role":"user","text":"Configure WireGuard MTU 1380 for Tailscale tunnel","thumb":"data:image/jpeg;base64,ZXlKaGJHY2lPaUpJVXpJMU5pSXNJblI1Y0NJNklrcFhWQ0o5"},{"role":"assistant","text":"Done, tunnel is stable!"}]"#.to_string(),
+            turn_count: 2,
+            preview: "Done, tunnel is stable!".to_string(),
+            created_at_ms: 1_500,
+            updated_at_ms: 1_500,
+        };
+        assert!(ledger.save_chat_session(s_deep, None).await.unwrap());
+
+        let deep_hits = ledger.list_chat_sessions(50, Some("wireguard")).unwrap();
+        assert_eq!(deep_hits.len(), 1);
+        assert_eq!(deep_hits[0].id, "s_deep");
+        assert!(deep_hits[0].preview.contains("WireGuard MTU 1380"));
+        assert!(
+            deep_hits[0]
+                .match_snippet
+                .as_deref()
+                .is_some_and(|s| s.contains("WireGuard MTU 1380"))
+        );
+
+        // Base64 thumb substring must NOT trigger false-positive full-text hit
+        let thumb_false_hits = ledger
+            .list_chat_sessions(50, Some("ZXlKaGJHY2lPaUpJ"))
+            .unwrap();
+        assert!(thumb_false_hits.is_empty());
+        assert!(
+            ledger
+                .delete_chat_session("s_deep".into(), None)
+                .await
+                .unwrap()
+        );
 
         // Idempotent import must NOT overwrite existing s_alpha, but must insert s_gamma
         let mut stale_alpha = s1.clone();
