@@ -261,8 +261,10 @@ fn extract_plain_text(
     // UTF-16 BOM handling (common in Excel-exported TSV/CSV)
     if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len().is_multiple_of(2) {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         let decoded = String::from_utf16(&u16s).map_err(|_| {
             ExtractError::BinaryFileRejected("invalid UTF-16LE text payload".to_string())
@@ -276,8 +278,10 @@ fn extract_plain_text(
     }
     if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len().is_multiple_of(2) {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         let decoded = String::from_utf16(&u16s).map_err(|_| {
             ExtractError::BinaryFileRejected("invalid UTF-16BE text payload".to_string())
@@ -1669,7 +1673,7 @@ fn parse_pdf_tounicode_cmap(data: &[u8], cmap: &mut HashMap<u32, String>) {
         };
         let block = &after[..end];
         let hex_tokens = collect_angle_hex_tokens(block);
-        for pair in hex_tokens.chunks_exact(2) {
+        for pair in hex_tokens.as_chunks::<2>().0 {
             if cmap.len() >= MAX_CMAP_ENTRIES {
                 break;
             }
@@ -1751,8 +1755,10 @@ fn decode_utf16be_hex_str(hex: &str) -> Option<String> {
     }
     if bytes.len().is_multiple_of(2) {
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         if let Ok(s) = String::from_utf16(&units) {
             return Some(s);
@@ -1816,9 +1822,11 @@ fn decode_pdf_bytes_to_string(
     if raw.starts_with(&[0xFE, 0xFF]) && raw.len() >= 4 {
         let max_units = (*budget).saturating_add(4);
         let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .take(max_units)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         if let Ok(s) = String::from_utf16(&units) {
             return finish(s, budget);
@@ -1829,8 +1837,8 @@ fn decode_pdf_bytes_to_string(
         if is_hex && raw.len().is_multiple_of(2) && raw.len() >= 2 {
             let mut mapped = String::new();
             let mut all_hit = true;
-            for pair in raw.chunks_exact(2) {
-                let code = u16::from_be_bytes([pair[0], pair[1]]) as u32;
+            for pair in raw.as_chunks::<2>().0 {
+                let code = u16::from_be_bytes(*pair) as u32;
                 if let Some(ch) = cmap.get(&code) {
                     mapped.push_str(ch);
                     if mapped.len() >= *budget {
