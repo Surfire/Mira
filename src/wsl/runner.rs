@@ -93,20 +93,11 @@ pub(crate) fn build_soft_release_comfy_cmd() -> String {
            if curl -fsS --max-time 10 -X POST http://127.0.0.1:{WSL_COMFY_H3_PORT}/free \
              -H 'Content-Type: application/json' \
              -d '{{\"unload_models\":true,\"free_memory\":true}}' >/dev/null 2>&1; then \
-             python3 -c 'import json,time,urllib.request\n\
-for _ in range(12):\n\
-    try:\n\
-        d=json.loads(urllib.request.urlopen(\"http://127.0.0.1:{WSL_COMFY_H3_PORT}/system_stats\",timeout=2).read())\n\
-        devs=d.get(\"devices\") or []\n\
-        if not devs: break\n\
-        dev=devs[0]\n\
-        tv=dev.get(\"torch_vram_total\",0)\n\
-        tot=dev.get(\"vram_total\",0)\n\
-        free=dev.get(\"vram_free\",0)\n\
-        if tv<=512*1024*1024 or (tot>0 and free>=tot*0.70): break\n\
-    except Exception:\n\
-        break\n\
-    time.sleep(0.25)' >/dev/null 2>&1 || true; \
+             for _i in 1 2 3 4 5 6 7 8 9 10 11 12; do \
+               curl -fsS --max-time 2 http://127.0.0.1:{WSL_COMFY_H3_PORT}/system_stats \
+                 | python3 -c 'import json,sys; d=json.load(sys.stdin); devs=d.get(\"devices\") or []; sys.exit(0 if (not devs or devs[0].get(\"torch_vram_total\",0)<=536870912 or (devs[0].get(\"vram_total\",0)>0 and devs[0].get(\"vram_free\",0)>=devs[0].get(\"vram_total\",0)*0.70)) else 1)' >/dev/null 2>&1 && break; \
+               sleep 0.25; \
+             done || true; \
            else \
              if [ -f /tmp/mira-comfy-h3/pgid ]; then PGID=$(cat /tmp/mira-comfy-h3/pgid); kill -TERM -$PGID 2>/dev/null || true; sleep 0.4; kill -KILL -$PGID 2>/dev/null || true; rm -f /tmp/mira-comfy-h3/pgid; fi; \
            fi; \

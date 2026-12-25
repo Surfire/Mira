@@ -657,13 +657,18 @@ function buildSandboxedSrcdoc(kind, rawCode) {
   };
 }
 
-function deliverArtifactToSandboxFrame() {
+function deliverArtifactToSandboxFrame(expectedNonce = null) {
   const frame = $("chat-artifact-frame");
   if (!frame?.contentWindow || !currentArtifact) return;
+  if (expectedNonce != null && String(expectedNonce) !== String(currentArtifact.nonce)) return;
   if (artifactDeliveredNonce === currentArtifact.nonce) return;
   artifactDeliveredNonce = currentArtifact.nonce;
   frame.contentWindow.postMessage(
-    { type: "mira-artifact-render", html: currentArtifact.renderHtml },
+    {
+      type: "mira-artifact-render",
+      nonce: String(currentArtifact.nonce),
+      html: currentArtifact.renderHtml,
+    },
     "*"
   );
 }
@@ -870,9 +875,15 @@ function compactTurnForApi(turn, depth = 0, { inBranchArchive = false } = {}) {
   return out;
 }
 
+function utf8ByteLength(str) {
+  if (typeof Blob === "function") return new Blob([str]).size;
+  if (typeof TextEncoder === "function") return new TextEncoder().encode(str).length;
+  return str.length * 3;
+}
+
 function enforceSessionPayloadBudget(turns) {
   let encoded = JSON.stringify(turns);
-  if (encoded.length <= MAX_CLIENT_SESSION_BYTES) return turns;
+  if (utf8ByteLength(encoded) <= MAX_CLIENT_SESSION_BYTES) return turns;
 
   // 1. Strip older persisted attachment contents first (keep latest 2 turns intact)
   for (let i = 0; i < Math.max(0, turns.length - 2); i++) {
@@ -884,14 +895,14 @@ function enforceSessionPayloadBudget(turns) {
     }
   }
   encoded = JSON.stringify(turns);
-  if (encoded.length <= MAX_CLIENT_SESSION_BYTES) return turns;
+  if (utf8ByteLength(encoded) <= MAX_CLIENT_SESSION_BYTES) return turns;
 
   // 2. Drop older image thumbnails if session is still huge
   for (let i = 0; i < Math.max(0, turns.length - 2); i++) {
     if (turns[i].thumb) {
       turns[i].thumb = null;
       encoded = JSON.stringify(turns);
-      if (encoded.length <= MAX_CLIENT_SESSION_BYTES) return turns;
+      if (utf8ByteLength(encoded) <= MAX_CLIENT_SESSION_BYTES) return turns;
     }
   }
 
@@ -901,7 +912,7 @@ function enforceSessionPayloadBudget(turns) {
       delete turns[i].branches;
       delete turns[i].activeBranch;
       encoded = JSON.stringify(turns);
-      if (encoded.length <= MAX_CLIENT_SESSION_BYTES) return turns;
+      if (utf8ByteLength(encoded) <= MAX_CLIENT_SESSION_BYTES) return turns;
     }
   }
   return turns;
@@ -3992,7 +4003,7 @@ export function bindChatEvents() {
     const frame = $("chat-artifact-frame");
     if (!frame || ev.source !== frame.contentWindow) return;
     if (ev.data?.type === "mira-artifact-ready") {
-      deliverArtifactToSandboxFrame();
+      deliverArtifactToSandboxFrame(ev.data.nonce ?? null);
     }
   });
   $("btn-artifact-close")?.addEventListener("click", closeArtifactPreview);

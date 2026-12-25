@@ -20,15 +20,17 @@ const ARTIFACT_SANDBOX_HTML: &str = r#"<!doctype html>
 <head><meta charset="utf-8"><title>Mira Artifact Sandbox</title></head>
 <body>
 <script>
+var miraNonce = (new URLSearchParams(location.search)).get("r") || "";
 window.addEventListener("message", function onArtifact(ev) {
   var d = ev && ev.data;
   if (!d || d.type !== "mira-artifact-render" || typeof d.html !== "string") return;
+  if (miraNonce && d.nonce && String(d.nonce) !== miraNonce) return;
   window.removeEventListener("message", onArtifact);
   document.open();
   document.write(d.html);
   document.close();
 });
-parent.postMessage({ type: "mira-artifact-ready" }, "*");
+parent.postMessage({ type: "mira-artifact-ready", nonce: miraNonce }, "*");
 </script>
 </body>
 </html>"#;
