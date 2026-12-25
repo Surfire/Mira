@@ -1539,7 +1539,7 @@ function attachJobMonitor(kind, jobId, els, onDone) {
       try {
         const d = JSON.parse(ev.data || "{}");
         const src = safeUrl(d?.data?.data_url || "");
-        if (!src || !src.startsWith("data:image/") || !previewEls.wrap || !previewEls.img) return;
+        if (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(src) || !previewEls.wrap || !previewEls.img) return;
         previewEls.img.src = src;
         const step = d?.data?.step;
         const total = d?.data?.total;

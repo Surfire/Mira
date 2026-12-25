@@ -85,27 +85,31 @@ pub(crate) fn build_gpu_stream_remote_cmd(cfg: &NodeConfig) -> String {
 }
 
 /// Soft-release VRAM held by ComfyUI (:18189) via `POST /free` while keeping the Python/CUDA
-/// runtime warm until its idle TTL; only falls back to process kill if soft release fails or times out.
+/// runtime warm until its idle TTL; polls `/system_stats` briefly (up to ~3s) so diffusers does not
+/// race ComfyUI's asynchronous model-free flag, and falls back to process kill if `/free` fails.
 pub(crate) fn build_soft_release_comfy_cmd() -> String {
     format!(
         "if curl -fsS --max-time 2 http://127.0.0.1:{WSL_COMFY_H3_PORT}/system_stats >/dev/null 2>&1; then \
-           curl -fsS --max-time 10 -X POST http://127.0.0.1:{WSL_COMFY_H3_PORT}/free \
+           if curl -fsS --max-time 10 -X POST http://127.0.0.1:{WSL_COMFY_H3_PORT}/free \
              -H 'Content-Type: application/json' \
-             -d '{{\"unload_models\":true,\"free_memory\":true}}' >/dev/null 2>&1 \
-           || {{ if [ -f /tmp/mira-comfy-h3/pgid ]; then PGID=$(cat /tmp/mira-comfy-h3/pgid); kill -TERM -$PGID 2>/dev/null || true; sleep 0.4; kill -KILL -$PGID 2>/dev/null || true; rm -f /tmp/mira-comfy-h3/pgid; fi; }}; \
-         fi"
-    )
-}
-
-/// Soft-release VRAM held by warm diffusers runner (:18091) via `POST /unload` while keeping it warm;
-/// only falls back to shutdown/kill if soft release fails or times out.
-pub(crate) fn build_soft_release_diffusers_cmd() -> String {
-    format!(
-        "if curl -fsS --max-time 2 http://127.0.0.1:{WSL_WARM_PORT}/health >/dev/null 2>&1; then \
-           curl -fsS --max-time 8 -X POST http://127.0.0.1:{WSL_WARM_PORT}/unload \
-             -H 'Content-Type: application/json' -d '{{}}' >/dev/null 2>&1 \
-           || {{ curl -fsS --max-time 3 -X POST http://127.0.0.1:{WSL_WARM_PORT}/shutdown >/dev/null 2>&1 || true; \
-                if [ -f /tmp/mira-warm/pgid ]; then PGID=$(cat /tmp/mira-warm/pgid); kill -TERM -$PGID 2>/dev/null || true; sleep 0.4; kill -KILL -$PGID 2>/dev/null || true; rm -f /tmp/mira-warm/pgid; fi; }}; \
+             -d '{{\"unload_models\":true,\"free_memory\":true}}' >/dev/null 2>&1; then \
+             python3 -c 'import json,time,urllib.request\n\
+for _ in range(12):\n\
+    try:\n\
+        d=json.loads(urllib.request.urlopen(\"http://127.0.0.1:{WSL_COMFY_H3_PORT}/system_stats\",timeout=2).read())\n\
+        devs=d.get(\"devices\") or []\n\
+        if not devs: break\n\
+        dev=devs[0]\n\
+        tv=dev.get(\"torch_vram_total\",0)\n\
+        tot=dev.get(\"vram_total\",0)\n\
+        free=dev.get(\"vram_free\",0)\n\
+        if tv<=512*1024*1024 or (tot>0 and free>=tot*0.70): break\n\
+    except Exception:\n\
+        break\n\
+    time.sleep(0.25)' >/dev/null 2>&1 || true; \
+           else \
+             if [ -f /tmp/mira-comfy-h3/pgid ]; then PGID=$(cat /tmp/mira-comfy-h3/pgid); kill -TERM -$PGID 2>/dev/null || true; sleep 0.4; kill -KILL -$PGID 2>/dev/null || true; rm -f /tmp/mira-comfy-h3/pgid; fi; \
+           fi; \
          fi"
     )
 }
@@ -115,16 +119,6 @@ pub(crate) fn build_soft_release_diffusers_cmd() -> String {
 pub(crate) fn build_warm_preflight_cmd() -> String {
     format!(
         "{}; curl -fsS --max-time 2 http://127.0.0.1:{WSL_WARM_PORT}/health",
-        build_soft_release_comfy_cmd()
-    )
-}
-
-/// Soft-release both warm WSL workers (:18091 and :18189) in one SSH round trip before an
-/// arbitrary PEP 723 workflow runs, falling back to process kill only on timeout/error.
-pub(crate) fn build_soft_release_all_cmd() -> String {
-    format!(
-        "{}; {}",
-        build_soft_release_diffusers_cmd(),
         build_soft_release_comfy_cmd()
     )
 }
@@ -2207,8 +2201,7 @@ impl WslRunner {
         );
 
         if unload_before {
-            let soft_cmd = build_soft_release_all_cmd();
-            let _ = ssh_command(&host, 12, &soft_cmd).output().await;
+            let _ = self.unload_warm_worker_for_node(Some(&node_name)).await;
         }
 
         let local_out_dir = self.outputs_dir.join(&job_id);
@@ -3106,26 +3099,19 @@ mod tests {
     }
 
     #[test]
-    fn soft_vram_release_commands_prefer_http_free_and_unload_with_kill_fallback() {
+    fn soft_vram_release_commands_prefer_http_free_with_vram_poll_and_kill_fallback() {
         let comfy = build_soft_release_comfy_cmd();
         assert!(comfy.contains("http://127.0.0.1:18189/free"));
         assert!(comfy.contains("\"unload_models\":true"));
         assert!(comfy.contains("\"free_memory\":true"));
-        assert!(comfy.contains("|| {"));
+        assert!(comfy.contains("http://127.0.0.1:18189/system_stats"));
+        assert!(comfy.contains("torch_vram_total"));
+        assert!(comfy.contains("else"));
         assert!(comfy.contains("/tmp/mira-comfy-h3/pgid"));
-
-        let diff = build_soft_release_diffusers_cmd();
-        assert!(diff.contains("http://127.0.0.1:18091/unload"));
-        assert!(diff.contains("|| {"));
-        assert!(diff.contains("/tmp/mira-warm/pgid"));
 
         let preflight = build_warm_preflight_cmd();
         assert!(preflight.contains("http://127.0.0.1:18189/free"));
         assert!(preflight.contains("http://127.0.0.1:18091/health"));
-
-        let all = build_soft_release_all_cmd();
-        assert!(all.contains("http://127.0.0.1:18091/unload"));
-        assert!(all.contains("http://127.0.0.1:18189/free"));
     }
 
     #[tokio::test]

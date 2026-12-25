@@ -335,6 +335,17 @@ pub fn shell_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\"'\"'"))
 }
 
+const MAX_REMOTE_FILENAME_TAR_SAFE: usize = 96;
+
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
 pub(crate) fn sanitize_remote_filename(raw: &str) -> Result<String> {
     let base = PathBuf::from(raw.trim())
         .file_name()
@@ -357,7 +368,22 @@ pub(crate) fn sanitize_remote_filename(raw: &str) -> Result<String> {
             "workflow input filename '{raw}' contains forbidden characters"
         ));
     }
-    Ok(base)
+    if base.len() <= MAX_REMOTE_FILENAME_TAR_SAFE {
+        return Ok(base);
+    }
+
+    // Cap at 96 bytes (within ustar's 100-byte entry name limit) while preserving
+    // the file extension and adding a short deterministic hash to avoid collisions.
+    let hash_suffix = format!("_{:08x}", fnv1a_32(base.as_bytes()));
+    let (stem, ext_with_dot) = match base.rfind('.') {
+        Some(dot) if dot > 0 && base.len() - dot <= 16 => (&base[..dot], &base[dot..]),
+        _ => (base.as_str(), ""),
+    };
+    let max_stem = MAX_REMOTE_FILENAME_TAR_SAFE
+        .saturating_sub(hash_suffix.len())
+        .saturating_sub(ext_with_dot.len());
+    let truncated_stem = &stem[..stem.len().min(max_stem)];
+    Ok(format!("{truncated_stem}{hash_suffix}{ext_with_dot}"))
 }
 
 pub(crate) fn resolve_sandboxed_input_path(
@@ -554,5 +580,25 @@ mod tests {
         assert_eq!(fs::read(root.join("job_payload.json")).unwrap(), payload);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_remote_filename_caps_120_byte_name_preserving_extension_for_ustar() {
+        let long_a = format!("{}.png", "a".repeat(116));
+        let long_b = format!("{}b.png", "a".repeat(115));
+        assert_eq!(long_a.len(), 120);
+        assert_eq!(long_b.len(), 120);
+
+        let safe_a = sanitize_remote_filename(&long_a).unwrap();
+        let safe_b = sanitize_remote_filename(&long_b).unwrap();
+        assert!(safe_a.len() <= MAX_REMOTE_FILENAME_TAR_SAFE);
+        assert!(safe_b.len() <= MAX_REMOTE_FILENAME_TAR_SAFE);
+        assert!(safe_a.ends_with(".png"));
+        assert!(safe_b.ends_with(".png"));
+        assert_ne!(safe_a, safe_b);
+
+        let archive = build_in_memory_tar(&[(&safe_a, b"png-bytes")]).unwrap();
+        assert_eq!(archive.len() % 512, 0);
+        assert_eq!(&archive[257..263], b"ustar\0");
     }
 }

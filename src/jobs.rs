@@ -94,9 +94,33 @@ impl JobEvent {
     }
 }
 
+fn is_valid_preview_data_url(url: &str) -> bool {
+    if url.len() > MAX_PREVIEW_DATA_URL_BYTES {
+        return false;
+    }
+    let payload = url
+        .strip_prefix("data:image/jpeg;base64,")
+        .or_else(|| url.strip_prefix("data:image/png;base64,"))
+        .or_else(|| url.strip_prefix("data:image/webp;base64,"));
+    let Some(b64) = payload else {
+        return false;
+    };
+    if b64.is_empty() {
+        return false;
+    }
+    let trimmed_pad = b64.trim_end_matches('=');
+    let pad_len = b64.len() - trimmed_pad.len();
+    if pad_len > 2 || trimmed_pad.is_empty() {
+        return false;
+    }
+    trimmed_pad
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+}
+
 /// Parse a worker stdout `MIRA_PREVIEW ...` line into `(data_url, step, total)`.
-/// Accepts both `MIRA_PREVIEW data:image/jpeg;base64,...` and JSON
-/// `MIRA_PREVIEW {"data_url":"data:image/...","step":2,"total":8}`.
+/// Accepts both `MIRA_PREVIEW data:image/(jpeg|png|webp);base64,...` and JSON
+/// `MIRA_PREVIEW {"data_url":"data:image/jpeg;base64,...","step":2,"total":8}`.
 pub fn parse_mira_preview_line(
     line: &str,
     fallback_step: Option<u32>,
@@ -106,15 +130,13 @@ pub fn parse_mira_preview_line(
     if rest.is_empty() || rest.len() > MAX_PREVIEW_DATA_URL_BYTES {
         return None;
     }
-    if rest.starts_with("data:image/") && rest.contains(";base64,") {
+    if is_valid_preview_data_url(rest) {
         return Some((rest.to_string(), fallback_step, fallback_total));
     }
     if rest.starts_with('{')
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(rest)
         && let Some(url) = val.get("data_url").and_then(|v| v.as_str()).map(str::trim)
-        && url.starts_with("data:image/")
-        && url.contains(";base64,")
-        && url.len() <= MAX_PREVIEW_DATA_URL_BYTES
+        && is_valid_preview_data_url(url)
     {
         let step = val
             .get("step")
@@ -1491,6 +1513,39 @@ mod tests {
 
         assert!(
             parse_mira_preview_line("MIRA_PREVIEW https://evil.test/x.jpg", None, None).is_none()
+        );
+        assert!(
+            parse_mira_preview_line(
+                "MIRA_PREVIEW data:image/svg+xml;base64,PHN2Zz48c2NyaXB0Lz48L3N2Zz4=",
+                None,
+                None
+            )
+            .is_none(),
+            "SVG data URLs must be rejected"
+        );
+        assert!(
+            parse_mira_preview_line(
+                "MIRA_PREVIEW data:image/jpeg;base64,not valid<script>",
+                None,
+                None
+            )
+            .is_none(),
+            "invalid base64 characters must be rejected"
+        );
+        assert!(
+            parse_mira_preview_line("MIRA_PREVIEW data:image/png;base64,", None, None).is_none()
+        );
+        assert!(
+            parse_mira_preview_line(
+                "MIRA_PREVIEW data:image/png;base64,iVBORw0KGgo=",
+                None,
+                None
+            )
+            .is_some()
+        );
+        assert!(
+            parse_mira_preview_line("MIRA_PREVIEW data:image/webp;base64,UklGRg==", None, None)
+                .is_some()
         );
         assert!(parse_mira_preview_line("MIRA_PROGRESS {}", None, None).is_none());
 
