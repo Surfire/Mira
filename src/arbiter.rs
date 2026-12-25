@@ -1714,16 +1714,44 @@ impl Arbiter {
         selected
     }
 
-    async fn run_pinned_prewarm(self: Arc<Self>) -> Vec<String> {
-        let (specs, _) = self.refresh_models_async(false).await;
+    async fn run_pinned_prewarm(
+        self: Arc<Self>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Vec<String> {
+        if cancel.is_cancelled() {
+            return Vec::new();
+        }
+        let (specs, _) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Vec::new(),
+            res = self.refresh_models_async(false) => res,
+        };
         let targets = self.select_pinned_prewarm_targets(&specs);
         if targets.is_empty() {
             return Vec::new();
         }
         let mut warmed = Vec::new();
         for model_id in targets {
+            if cancel.is_cancelled() {
+                info!(
+                    model = %model_id,
+                    "cancelling remaining startup pinned pre-warm due to shutdown"
+                );
+                break;
+            }
             info!(model = %model_id, "pre-warming pinned local Splash model on startup");
-            match self.manual_load(&model_id).await {
+            let load_result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    info!(
+                        model = %model_id,
+                        "cancelled in-flight startup pinned pre-warm due to shutdown"
+                    );
+                    break;
+                }
+                res = self.manual_load(&model_id) => res,
+            };
+            match load_result {
                 Ok(spec) => {
                     info!(
                         model = %spec.model_id,
@@ -1746,13 +1774,14 @@ impl Arbiter {
 
     /// Spawn a background task that pre-warms configured `[llm].pinned_models` up to `llm.max_hot`
     /// without blocking server bind or crashing if a configured model is missing or fails to start.
-    pub fn spawn_pinned_prewarm(self: &Arc<Self>) {
-        if self.cfg.pinned_models.is_empty() || self.cfg.max_hot == 0 {
+    /// Cancelling `cancel` stops any in-flight or remaining pre-warm cleanly during shutdown.
+    pub fn spawn_pinned_prewarm(self: &Arc<Self>, cancel: tokio_util::sync::CancellationToken) {
+        if self.cfg.pinned_models.is_empty() || self.cfg.max_hot == 0 || cancel.is_cancelled() {
             return;
         }
         let arbiter = Arc::clone(self);
         tokio::spawn(async move {
-            let _ = arbiter.run_pinned_prewarm().await;
+            let _ = arbiter.run_pinned_prewarm(cancel).await;
         });
     }
 
@@ -4308,7 +4337,10 @@ mod tests {
         );
 
         // Missing model is skipped, broken model logs & fails cleanly, healthy pinned model is warmed!
-        let warmed = Arc::clone(&arbiter).run_pinned_prewarm().await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let warmed = Arc::clone(&arbiter)
+            .run_pinned_prewarm(cancel.clone())
+            .await;
         assert_eq!(warmed, vec!["test/healthy-pinned".to_string()]);
         assert_eq!(warm_pings.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -4318,9 +4350,125 @@ mod tests {
         assert_eq!(arbiter.test_inflight_count("test/healthy-pinned"), 0);
 
         // Public non-blocking entrypoint spawns cleanly without blocking caller.
-        arbiter.spawn_pinned_prewarm();
+        arbiter.spawn_pinned_prewarm(cancel);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn pinned_prewarm_honors_cancellation_before_and_during_load() {
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let first_started = Arc::new(Notify::new());
+        let first_gate = Arc::new(Notify::new());
+        let second_hits = Arc::new(AtomicUsize::new(0));
+
+        let started_srv = Arc::clone(&first_started);
+        let gate_srv = Arc::clone(&first_gate);
+        let app_first = axum::Router::new()
+            .route(
+                "/status",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ready": true,
+                        "weights": { "released": true, "restoring": false },
+                        "http": { "requests": { "active": 0 } }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let started = Arc::clone(&started_srv);
+                    let gate = Arc::clone(&gate_srv);
+                    async move {
+                        started.notify_one();
+                        gate.notified().await;
+                        axum::Json(serde_json::json!({ "choices": [] }))
+                    }
+                }),
+            );
+
+        let second_hits_srv = Arc::clone(&second_hits);
+        let app_second = axum::Router::new()
+            .route(
+                "/status",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ready": true,
+                        "weights": { "released": true, "restoring": false },
+                        "http": { "requests": { "active": 0 } }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    second_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    async { axum::Json(serde_json::json!({ "choices": [] })) }
+                }),
+            );
+
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port1 = l1.local_addr().unwrap().port();
+        let s1 = tokio::spawn(async move {
+            let _ = axum::serve(l1, app_first).await;
+        });
+
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = l2.local_addr().unwrap().port();
+        let s2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, app_second).await;
+        });
+
+        let arbiter = make_test_arbiter(
+            2,
+            vec!["test/pinned-first".into(), "test/pinned-second".into()],
+            "10m",
+        );
+        let mut specs = BTreeMap::new();
+        specs.insert(
+            "test/pinned-first".into(),
+            make_mock_spec("test/pinned-first", port1),
+        );
+        specs.insert(
+            "test/pinned-second".into(),
+            make_mock_spec("test/pinned-second", port2),
+        );
+        arbiter.set_test_catalog(
+            specs,
+            vec!["test/pinned-first".into(), "test/pinned-second".into()],
+        );
+
+        // 1) Pre-cancelled token exits immediately without touching any model.
+        let precancel = tokio_util::sync::CancellationToken::new();
+        precancel.cancel();
+        let none_warmed = Arc::clone(&arbiter).run_pinned_prewarm(precancel).await;
+        assert!(none_warmed.is_empty());
+        assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+
+        // 2) Mid-flight cancellation drops model 1 cleanly (inflight -> 0) and skips model 2.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let handle = tokio::spawn(Arc::clone(&arbiter).run_pinned_prewarm(cancel.clone()));
+        tokio::time::timeout(Duration::from_secs(5), first_started.notified())
+            .await
+            .expect("first pinned model warm ping should start");
+        assert_eq!(arbiter.test_inflight_count("test/pinned-first"), 1);
+
+        cancel.cancel();
+        let warmed = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("prewarm task should exit promptly on cancellation")
+            .unwrap();
+        assert!(warmed.is_empty());
+        assert_eq!(arbiter.test_inflight_count("test/pinned-first"), 0);
+        assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+
+        first_gate.notify_waiters();
+        s1.abort();
+        s2.abort();
     }
 
     #[tokio::test]
