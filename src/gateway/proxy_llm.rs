@@ -19,7 +19,10 @@ use uuid::Uuid;
 
 use crate::arbiter::{Arbiter, ResidencyState, SplashInflightLease};
 use crate::ledger::{JobRecord, Ledger};
-use crate::nodes::MAC_LOCAL_ID;
+use crate::nodes::{
+    KIND_OPENAI_PROVIDER, MAC_LOCAL_ID, canonical_node_kind, infer_cloud_preset,
+    lookup_cloud_preset, resolve_openai_endpoint_url, shared_openai_provider_client,
+};
 
 use super::AppState;
 use super::auth::{cors_headers, json_error};
@@ -1598,6 +1601,68 @@ async fn requested_model_or_default(arbiter: &Arbiter, raw: Option<&str>) -> Opt
     }
 }
 
+enum CloudDispatchTarget {
+    Enabled {
+        provider_id: String,
+        base_url: String,
+        upstream_model: String,
+    },
+    Disabled {
+        provider_id: String,
+    },
+}
+
+/// Zero-I/O check for an explicit `<provider_id>/<upstream_model>` request targeting a configured
+/// `openai_provider` node. Never matches omitted/null/`default`/`auto` models, guaranteeing that
+/// local/default requests NEVER silently fall back to a paid cloud provider.
+fn resolve_explicit_cloud_provider(
+    state: &AppState,
+    raw_model: Option<&str>,
+) -> Option<CloudDispatchTarget> {
+    let trimmed = raw_model?.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("auto")
+    {
+        return None;
+    }
+    let (prefix, rest) = trimmed.split_once('/')?;
+    let prefix_trimmed = prefix.trim();
+    if prefix_trimmed.is_empty() {
+        return None;
+    }
+    let guard = state.config.read().unwrap();
+    let (provider_id, node_cfg) = guard
+        .nodes
+        .get_key_value(prefix_trimmed)
+        .filter(|(_, n)| canonical_node_kind(&n.kind) == Some(KIND_OPENAI_PROVIDER))
+        .or_else(|| {
+            guard.nodes.iter().find(|(id, n)| {
+                id.eq_ignore_ascii_case(prefix_trimmed)
+                    && canonical_node_kind(&n.kind) == Some(KIND_OPENAI_PROVIDER)
+            })
+        })?;
+    if !node_cfg.enabled {
+        if state.arbiter.lookup_spec_cached(trimmed).is_some() {
+            return None;
+        }
+        return Some(CloudDispatchTarget::Disabled {
+            provider_id: provider_id.clone(),
+        });
+    }
+    let base_url = node_cfg
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    Some(CloudDispatchTarget::Enabled {
+        provider_id: provider_id.clone(),
+        base_url,
+        upstream_model: rest.trim().to_string(),
+    })
+}
+
 pub(crate) async fn proxy_to_splash(
     state: Arc<AppState>,
     method: Method,
@@ -1645,6 +1710,7 @@ pub(crate) async fn proxy_to_splash(
     } else if !body.is_empty() {
         let mut rewritten_body: Option<Bytes> = None;
         let mut colab_dispatch: Option<(String, String)> = None;
+        let mut cloud_dispatch: Option<(String, String, String, String)> = None;
         let mut owned_rewritten_messages: Option<Box<RawValue>> = None;
         match serde_json::from_slice::<RawTopLevel<'_>>(&body) {
             Ok(RawTopLevel::Object(mut fields)) => {
@@ -1727,162 +1793,119 @@ pub(crate) async fn proxy_to_splash(
                         (None, _) => body.len() + 96,
                     };
 
-                let requested_model =
-                    requested_model_or_default(&state.arbiter, raw_model.as_deref()).await;
-
-                // Transparent Colab VLM branch BEFORE touching local Splash arbiter (zero hot-path tax)
-                if let Some(ref requested) = requested_model
-                    && let Some(upstream_model) = requested.strip_prefix("colab/")
-                {
-                    let upstream_model = upstream_model.trim().to_string();
-                    if upstream_model.is_empty() {
-                        return json_error(
-                            &req_headers,
-                            StatusCode::BAD_REQUEST,
-                            "missing model name after 'colab/' prefix",
-                        );
-                    }
-                    if modality != "vision"
-                        && fields
-                            .get("messages")
-                            .is_some_and(|raw| probe_messages_has_vision(raw))
-                    {
-                        modality = "vision".to_string();
-                    }
-                    let needs_stream_usage = stream == Some(true) && !has_stream_options;
-                    let model_raw = match serde_json::to_string(&upstream_model)
-                        .and_then(RawValue::from_string)
-                    {
-                        Ok(r) => r,
-                        Err(err) => {
-                            return json_error(
-                                &req_headers,
-                                StatusCode::BAD_REQUEST,
-                                format!("failed to encode Colab VLM model: {err}"),
-                            );
-                        }
-                    };
-                    match serialize_rewritten_fields(
-                        &mut fields,
-                        rewritten_cap_hint,
-                        Some(model_raw.as_ref()),
-                        None,
-                        needs_stream_usage,
-                    ) {
-                        Ok(encoded) => rewritten_body = Some(Bytes::from(encoded)),
-                        Err(err) => {
-                            return json_error(
-                                &req_headers,
-                                StatusCode::BAD_REQUEST,
-                                format!("failed to encode Colab VLM request: {err}"),
-                            );
-                        }
-                    }
-                    colab_dispatch = Some((upstream_model, modality.clone()));
-                    model = None;
-                } else {
-                    let Some(resolved_model) = requested_model else {
+                // Zero-hot-path-tax Cloud Provider branch BEFORE touching local Splash arbiter.
+                // Strictly requires an explicit `<provider_id>/<upstream_model_id>` model string.
+                match resolve_explicit_cloud_provider(&state, raw_model.as_deref()) {
+                    Some(CloudDispatchTarget::Disabled { provider_id }) => {
                         return json_error(
                             &req_headers,
                             StatusCode::SERVICE_UNAVAILABLE,
-                            "no valid Splash models found on disk",
+                            format!("cloud provider '{provider_id}' is disabled"),
                         );
-                    };
-                    if let Some(resolved_spec) =
-                        state.arbiter.resolve_spec_async(&resolved_model).await
-                    {
-                        let canonical_model = resolved_spec.model_id.clone();
-                        // Only scan `messages` for vision parts on the cold/non-Loaded slow path;
-                        // warm `Loaded` hot-path requests skip scanning entirely.
+                    }
+                    Some(CloudDispatchTarget::Enabled {
+                        provider_id,
+                        base_url,
+                        upstream_model,
+                    }) => {
+                        if upstream_model.is_empty() {
+                            return json_error(
+                                &req_headers,
+                                StatusCode::BAD_REQUEST,
+                                format!("missing model name after '{provider_id}/' prefix"),
+                            );
+                        }
+                        if base_url.is_empty() {
+                            return json_error(
+                                &req_headers,
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                format!(
+                                    "cloud provider '{provider_id}' has no base_url configured"
+                                ),
+                            );
+                        }
                         if modality != "vision"
-                            && !state.arbiter.is_loaded_cached(&canonical_model)
                             && fields
                                 .get("messages")
                                 .is_some_and(|raw| probe_messages_has_vision(raw))
                         {
                             modality = "vision".to_string();
                         }
-                        model = Some(canonical_model.clone());
-
-                        let needs_model_rewrite =
-                            raw_model.as_deref() != Some(canonical_model.as_str());
-                        let default_reasoning = (path_only == "/v1/chat/completions"
-                            && !has_reasoning_effort)
-                            .then(|| resolved_spec.default_reasoning_effort());
                         let needs_stream_usage = path_only == "/v1/chat/completions"
                             && stream == Some(true)
                             && !has_stream_options;
-
-                        if needs_model_rewrite || default_reasoning.is_some() || needs_stream_usage
+                        let model_raw = match serde_json::to_string(&upstream_model)
+                            .and_then(RawValue::from_string)
                         {
-                            let owned_model = if needs_model_rewrite {
-                                serde_json::to_string(&canonical_model)
-                                    .and_then(RawValue::from_string)
-                                    .ok()
-                            } else {
-                                None
-                            };
-                            if let Ok(encoded) = serialize_rewritten_fields(
-                                &mut fields,
-                                rewritten_cap_hint,
-                                owned_model.as_deref(),
-                                default_reasoning,
-                                needs_stream_usage,
-                            ) {
-                                rewritten_body = Some(Bytes::from(encoded));
-                            }
-                        } else if let Some(new_msgs) = owned_rewritten_messages.as_deref() {
-                            if let Some((s, e)) = orig_messages_span {
-                                let new_msg_bytes = new_msgs.get().as_bytes();
-                                let mut spliced = Vec::with_capacity(
-                                    body.len().saturating_sub(e - s) + new_msg_bytes.len(),
+                            Ok(r) => r,
+                            Err(err) => {
+                                return json_error(
+                                    &req_headers,
+                                    StatusCode::BAD_REQUEST,
+                                    format!("failed to encode cloud provider model: {err}"),
                                 );
-                                spliced.extend_from_slice(&body[..s]);
-                                spliced.extend_from_slice(new_msg_bytes);
-                                spliced.extend_from_slice(&body[e..]);
-                                rewritten_body = Some(Bytes::from(spliced));
-                            } else if let Ok(encoded) = serialize_rewritten_fields(
-                                &mut fields,
-                                rewritten_cap_hint,
-                                None,
-                                None,
-                                false,
-                            ) {
-                                rewritten_body = Some(Bytes::from(encoded));
+                            }
+                        };
+                        match serialize_rewritten_fields(
+                            &mut fields,
+                            rewritten_cap_hint,
+                            Some(model_raw.as_ref()),
+                            None,
+                            needs_stream_usage,
+                        ) {
+                            Ok(encoded) => rewritten_body = Some(Bytes::from(encoded)),
+                            Err(err) => {
+                                return json_error(
+                                    &req_headers,
+                                    StatusCode::BAD_REQUEST,
+                                    format!("failed to encode cloud provider request: {err}"),
+                                );
                             }
                         }
-                    } else if state.colab.matches_unprefixed_vlm_model(&resolved_model) {
-                        if modality != "vision"
-                            && fields
-                                .get("messages")
-                                .is_some_and(|raw| probe_messages_has_vision(raw))
+                        cloud_dispatch =
+                            Some((provider_id, base_url, upstream_model, modality.clone()));
+                        model = None;
+                    }
+                    None => {
+                        let requested_model =
+                            requested_model_or_default(&state.arbiter, raw_model.as_deref()).await;
+
+                        // Transparent Colab VLM branch BEFORE touching local Splash arbiter (zero hot-path tax)
+                        if let Some(ref requested) = requested_model
+                            && let Some(upstream_model) = requested.strip_prefix("colab/")
                         {
-                            modality = "vision".to_string();
-                        }
-                        let needs_model_rewrite =
-                            raw_model.as_deref() != Some(resolved_model.as_str());
-                        let needs_stream_usage = stream == Some(true) && !has_stream_options;
-                        if needs_model_rewrite || needs_stream_usage {
-                            let owned_model = if needs_model_rewrite {
-                                match serde_json::to_string(&resolved_model)
-                                    .and_then(RawValue::from_string)
-                                {
-                                    Ok(r) => Some(r),
-                                    Err(err) => {
-                                        return json_error(
-                                            &req_headers,
-                                            StatusCode::BAD_REQUEST,
-                                            format!("failed to encode Colab VLM model: {err}"),
-                                        );
-                                    }
+                            let upstream_model = upstream_model.trim().to_string();
+                            if upstream_model.is_empty() {
+                                return json_error(
+                                    &req_headers,
+                                    StatusCode::BAD_REQUEST,
+                                    "missing model name after 'colab/' prefix",
+                                );
+                            }
+                            if modality != "vision"
+                                && fields
+                                    .get("messages")
+                                    .is_some_and(|raw| probe_messages_has_vision(raw))
+                            {
+                                modality = "vision".to_string();
+                            }
+                            let needs_stream_usage = stream == Some(true) && !has_stream_options;
+                            let model_raw = match serde_json::to_string(&upstream_model)
+                                .and_then(RawValue::from_string)
+                            {
+                                Ok(r) => r,
+                                Err(err) => {
+                                    return json_error(
+                                        &req_headers,
+                                        StatusCode::BAD_REQUEST,
+                                        format!("failed to encode Colab VLM model: {err}"),
+                                    );
                                 }
-                            } else {
-                                None
                             };
                             match serialize_rewritten_fields(
                                 &mut fields,
                                 rewritten_cap_hint,
-                                owned_model.as_deref(),
+                                Some(model_raw.as_ref()),
                                 None,
                                 needs_stream_usage,
                             ) {
@@ -1895,38 +1918,164 @@ pub(crate) async fn proxy_to_splash(
                                     );
                                 }
                             }
-                        } else if let Some(new_msgs) = owned_rewritten_messages.as_deref() {
-                            if let Some((s, e)) = orig_messages_span {
-                                let new_msg_bytes = new_msgs.get().as_bytes();
-                                let mut spliced = Vec::with_capacity(
-                                    body.len().saturating_sub(e - s) + new_msg_bytes.len(),
+                            colab_dispatch = Some((upstream_model, modality.clone()));
+                            model = None;
+                        } else {
+                            let Some(resolved_model) = requested_model else {
+                                return json_error(
+                                    &req_headers,
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "no valid Splash models found on disk",
                                 );
-                                spliced.extend_from_slice(&body[..s]);
-                                spliced.extend_from_slice(new_msg_bytes);
-                                spliced.extend_from_slice(&body[e..]);
-                                rewritten_body = Some(Bytes::from(spliced));
-                            } else if let Ok(encoded) = serialize_rewritten_fields(
-                                &mut fields,
-                                rewritten_cap_hint,
-                                None,
-                                None,
-                                false,
-                            ) {
-                                rewritten_body = Some(Bytes::from(encoded));
+                            };
+                            if let Some(resolved_spec) =
+                                state.arbiter.resolve_spec_async(&resolved_model).await
+                            {
+                                let canonical_model = resolved_spec.model_id.clone();
+                                // Only scan `messages` for vision parts on the cold/non-Loaded slow path;
+                                // warm `Loaded` hot-path requests skip scanning entirely.
+                                if modality != "vision"
+                                    && !state.arbiter.is_loaded_cached(&canonical_model)
+                                    && fields
+                                        .get("messages")
+                                        .is_some_and(|raw| probe_messages_has_vision(raw))
+                                {
+                                    modality = "vision".to_string();
+                                }
+                                model = Some(canonical_model.clone());
+
+                                let needs_model_rewrite =
+                                    raw_model.as_deref() != Some(canonical_model.as_str());
+                                let default_reasoning = (path_only == "/v1/chat/completions"
+                                    && !has_reasoning_effort)
+                                    .then(|| resolved_spec.default_reasoning_effort());
+                                let needs_stream_usage = path_only == "/v1/chat/completions"
+                                    && stream == Some(true)
+                                    && !has_stream_options;
+
+                                if needs_model_rewrite
+                                    || default_reasoning.is_some()
+                                    || needs_stream_usage
+                                {
+                                    let owned_model = if needs_model_rewrite {
+                                        serde_json::to_string(&canonical_model)
+                                            .and_then(RawValue::from_string)
+                                            .ok()
+                                    } else {
+                                        None
+                                    };
+                                    if let Ok(encoded) = serialize_rewritten_fields(
+                                        &mut fields,
+                                        rewritten_cap_hint,
+                                        owned_model.as_deref(),
+                                        default_reasoning,
+                                        needs_stream_usage,
+                                    ) {
+                                        rewritten_body = Some(Bytes::from(encoded));
+                                    }
+                                } else if let Some(new_msgs) = owned_rewritten_messages.as_deref() {
+                                    if let Some((s, e)) = orig_messages_span {
+                                        let new_msg_bytes = new_msgs.get().as_bytes();
+                                        let mut spliced = Vec::with_capacity(
+                                            body.len().saturating_sub(e - s) + new_msg_bytes.len(),
+                                        );
+                                        spliced.extend_from_slice(&body[..s]);
+                                        spliced.extend_from_slice(new_msg_bytes);
+                                        spliced.extend_from_slice(&body[e..]);
+                                        rewritten_body = Some(Bytes::from(spliced));
+                                    } else if let Ok(encoded) = serialize_rewritten_fields(
+                                        &mut fields,
+                                        rewritten_cap_hint,
+                                        None,
+                                        None,
+                                        false,
+                                    ) {
+                                        rewritten_body = Some(Bytes::from(encoded));
+                                    }
+                                }
+                            } else if state.colab.matches_unprefixed_vlm_model(&resolved_model) {
+                                if modality != "vision"
+                                    && fields
+                                        .get("messages")
+                                        .is_some_and(|raw| probe_messages_has_vision(raw))
+                                {
+                                    modality = "vision".to_string();
+                                }
+                                let needs_model_rewrite =
+                                    raw_model.as_deref() != Some(resolved_model.as_str());
+                                let needs_stream_usage =
+                                    stream == Some(true) && !has_stream_options;
+                                if needs_model_rewrite || needs_stream_usage {
+                                    let owned_model = if needs_model_rewrite {
+                                        match serde_json::to_string(&resolved_model)
+                                            .and_then(RawValue::from_string)
+                                        {
+                                            Ok(r) => Some(r),
+                                            Err(err) => {
+                                                return json_error(
+                                                    &req_headers,
+                                                    StatusCode::BAD_REQUEST,
+                                                    format!(
+                                                        "failed to encode Colab VLM model: {err}"
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    match serialize_rewritten_fields(
+                                        &mut fields,
+                                        rewritten_cap_hint,
+                                        owned_model.as_deref(),
+                                        None,
+                                        needs_stream_usage,
+                                    ) {
+                                        Ok(encoded) => rewritten_body = Some(Bytes::from(encoded)),
+                                        Err(err) => {
+                                            return json_error(
+                                                &req_headers,
+                                                StatusCode::BAD_REQUEST,
+                                                format!(
+                                                    "failed to encode Colab VLM request: {err}"
+                                                ),
+                                            );
+                                        }
+                                    }
+                                } else if let Some(new_msgs) = owned_rewritten_messages.as_deref() {
+                                    if let Some((s, e)) = orig_messages_span {
+                                        let new_msg_bytes = new_msgs.get().as_bytes();
+                                        let mut spliced = Vec::with_capacity(
+                                            body.len().saturating_sub(e - s) + new_msg_bytes.len(),
+                                        );
+                                        spliced.extend_from_slice(&body[..s]);
+                                        spliced.extend_from_slice(new_msg_bytes);
+                                        spliced.extend_from_slice(&body[e..]);
+                                        rewritten_body = Some(Bytes::from(spliced));
+                                    } else if let Ok(encoded) = serialize_rewritten_fields(
+                                        &mut fields,
+                                        rewritten_cap_hint,
+                                        None,
+                                        None,
+                                        false,
+                                    ) {
+                                        rewritten_body = Some(Bytes::from(encoded));
+                                    }
+                                }
+                                colab_dispatch = Some((resolved_model, modality.clone()));
+                                model = None;
+                            } else {
+                                let (_, available) = state.arbiter.current_specs();
+                                return json_error(
+                                    &req_headers,
+                                    StatusCode::NOT_FOUND,
+                                    format!(
+                                        "unknown or unavailable model '{resolved_model}'; available models: {}",
+                                        available.join(", ")
+                                    ),
+                                );
                             }
                         }
-                        colab_dispatch = Some((resolved_model, modality.clone()));
-                        model = None;
-                    } else {
-                        let (_, available) = state.arbiter.current_specs();
-                        return json_error(
-                            &req_headers,
-                            StatusCode::NOT_FOUND,
-                            format!(
-                                "unknown or unavailable model '{resolved_model}'; available models: {}",
-                                available.join(", ")
-                            ),
-                        );
                     }
                 }
             }
@@ -1943,6 +2092,22 @@ pub(crate) async fn proxy_to_splash(
         }
         if let Some(encoded) = rewritten_body {
             body = encoded;
+        }
+        if let Some((provider_id, base_url, upstream_model, cloud_modality)) = cloud_dispatch {
+            return proxy_to_openai_provider(
+                state,
+                method,
+                upstream_path,
+                req_headers,
+                body,
+                provider_id,
+                base_url,
+                upstream_model,
+                cloud_modality,
+                req_is_stream,
+                vision_cache_hits,
+            )
+            .await;
         }
         if let Some((upstream_model, colab_modality)) = colab_dispatch {
             return proxy_to_colab_vlm(
@@ -2339,6 +2504,106 @@ async fn proxy_to_colab_vlm(
     build_instrumented_llm_response(resp, guard, &req_headers, is_sse).await
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn proxy_to_openai_provider(
+    state: Arc<AppState>,
+    method: Method,
+    upstream_path: String,
+    req_headers: HeaderMap,
+    body: Bytes,
+    provider_id: String,
+    base_url: String,
+    upstream_model: String,
+    modality: String,
+    req_is_stream: bool,
+    vision_cache_hits: usize,
+) -> Response {
+    // 0-disk-I/O secret lookup from in-memory SecretsStore
+    let secret = state.secrets().get(&provider_id);
+    if secret.is_none() {
+        let preset_key = state
+            .cloud_providers()
+            .get(&provider_id)
+            .and_then(|m| m.preset)
+            .unwrap_or_else(|| infer_cloud_preset(&provider_id, Some(&base_url)).to_string());
+        let requires_key = lookup_cloud_preset(&preset_key).is_some_and(|p| p.requires_api_key);
+        if requires_key {
+            return json_error(
+                &req_headers,
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("API key not configured for cloud provider '{provider_id}'"),
+            );
+        }
+    }
+
+    let req_started = Instant::now();
+    let created_at = Utc::now().to_rfc3339();
+    let url = resolve_openai_endpoint_url(&base_url, &upstream_path);
+    let mut req_builder = shared_openai_provider_client(&base_url)
+        .request(method, &url)
+        .timeout(Duration::from_secs(600));
+
+    for (name, val) in &req_headers {
+        if is_hop_by_hop_req_header(name, true) {
+            continue;
+        }
+        req_builder = req_builder.header(name, val);
+    }
+    if let Some(ref api_key) = secret {
+        req_builder = req_builder.bearer_auth(api_key);
+    }
+    req_builder = req_builder
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body);
+
+    let upstream_started = Instant::now();
+    let resp = match req_builder.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            return json_error(
+                &req_headers,
+                StatusCode::BAD_GATEWAY,
+                format!("cloud provider '{provider_id}' upstream error: {err}"),
+            );
+        }
+    };
+
+    let is_sse = is_event_stream_content_type(resp.headers());
+    let is_stream = req_is_stream || is_sse;
+    let queue_load_ms = Some(
+        upstream_started
+            .saturating_duration_since(req_started)
+            .as_millis() as i64,
+    );
+
+    let guard = InflightGuard {
+        arbiter: None,
+        colab_vlm_lease: None,
+        foreground_guard: None,
+        ledger: Arc::clone(&state.ledger),
+        node: provider_id.clone(),
+        model: format!("{provider_id}/{upstream_model}"),
+        modality,
+        started: req_started,
+        upstream_started,
+        created_at,
+        request_mode: Some(if is_stream { "stream" } else { "non_stream" }.to_string()),
+        queue_load_ms,
+        ttft_ms: None,
+        first_visible_ms: None,
+        prompt_tokens: None,
+        completion_tokens: None,
+        cached_tokens: None,
+        prompt_ms: None,
+        tok_per_sec: None,
+        vision_cache_hits,
+        status_ok: resp.status().is_success(),
+        released: false,
+    };
+
+    build_instrumented_llm_response(resp, guard, &req_headers, is_sse).await
+}
+
 /// Opportunistic, foreground-preemptible background Prefix KV-Cache warmup (`POST /v1/chat/prefill`).
 ///
 /// Reuses `/v1/chat/completions` payloads (including `cache://<sha256>` vision expansion), forces
@@ -2406,6 +2671,9 @@ pub(crate) async fn v1_chat_prefill(
         }
     };
 
+    if resolve_explicit_cloud_provider(&state, raw_model.as_deref()).is_some() {
+        return prefill_skipped_response(&req_headers, PrefillSkipReason::RemoteModelUnsupported);
+    }
     let requested_model = requested_model_or_default(&state.arbiter, raw_model.as_deref()).await;
     if requested_model
         .as_deref()
@@ -5141,6 +5409,432 @@ mod tests {
         assert_eq!(got, vec!["low", "low", "medium", "high", "xhigh"]);
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cloud_provider_crud_secrets_proxy_streaming_ledger_discovery_and_no_fallback() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mira-cloud-gw-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+        let mut cfg = MiraConfig::default();
+        cfg.server.api_key = "mira-local-test-token".to_string();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.llm.models_root = dir.join("empty-models").to_string_lossy().into_owned();
+        cfg.llm.hf_cache = dir.join("empty-hf").to_string_lossy().into_owned();
+        std::fs::write(&cfg_path, toml::to_string_pretty(&cfg).unwrap()).unwrap();
+
+        // Spin up a real mock OpenAI-compatible cloud upstream server
+        let seen_requests: Arc<parking_lot::Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_for_chat = Arc::clone(&seen_requests);
+        let expected_cloud_secret = "sk-test-cloud-secret-4321";
+
+        let upstream_app = axum::Router::new()
+            .route(
+                "/v1/models",
+                axum::routing::get(move |headers: HeaderMap| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != format!("Bearer {expected_cloud_secret}") {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(serde_json::json!({"error": "bad upstream bearer"})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "object": "list",
+                            "data": [
+                                {"id": "deepseek-chat", "object": "model"},
+                                {"id": "openai/gpt-4.1-mini", "object": "model"}
+                            ]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(move |headers: HeaderMap, body: Bytes| {
+                    let seen = Arc::clone(&seen_for_chat);
+                    async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let parsed: serde_json::Value =
+                            serde_json::from_slice(&body).unwrap_or_default();
+                        seen.lock().push((auth.clone(), parsed.clone()));
+                        if auth != format!("Bearer {expected_cloud_secret}") {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                serde_json::json!({"error": "unauthorized upstream"}).to_string(),
+                            )
+                                .into_response();
+                        }
+                        let model = parsed["model"].as_str().unwrap_or("unknown").to_string();
+                        if parsed["stream"] == serde_json::Value::Bool(true) {
+                            let sse_payload = format!(
+                                "data: {{\"id\":\"chatcmpl-cloud-1\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"Hello \"}}}}]}}\n\n\
+                                 data: {{\"id\":\"chatcmpl-cloud-1\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"Cloud!\"}}}}],\"usage\":{{\"prompt_tokens\":12,\"completion_tokens\":5,\"total_tokens\":17}}}}\n\n\
+                                 data: [DONE]\n\n"
+                            );
+                            (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                sse_payload,
+                            )
+                                .into_response()
+                        } else {
+                            (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "application/json")],
+                                serde_json::json!({
+                                    "id": "chatcmpl-cloud-ns",
+                                    "object": "chat.completion",
+                                    "created": 1700000000,
+                                    "model": model,
+                                    "choices": [{
+                                        "index": 0,
+                                        "message": {"role": "assistant", "content": "Non-stream reply"},
+                                        "finish_reason": "stop"
+                                    }],
+                                    "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12}
+                                })
+                                .to_string(),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            );
+
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_srv = tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_app).await;
+        });
+
+        let state =
+            crate::gateway::tests::make_test_state(&dir, cfg.clone(), cfg_path.clone(), None);
+        let state_ref = Arc::clone(&state);
+        let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, crate::gateway::build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{gw_addr}");
+        let local_key = &cfg.server.api_key;
+        let upstream_base = format!("http://{upstream_addr}/v1");
+
+        // 1) Unauthenticated GET /.well-known/mira.json succeeds with zero secrets
+        let wk_before: serde_json::Value = client
+            .get(format!("{base}/.well-known/mira.json"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(wk_before["service"], "mira");
+        assert_eq!(wk_before["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            wk_before["openai_base_url"],
+            format!("http://127.0.0.1:{}/v1", gw_addr.port())
+        );
+        assert_eq!(wk_before["auth_required"], true);
+        assert_eq!(wk_before["cloud_providers"], 0);
+        assert_eq!(wk_before["bonjour_service"], "_mira._tcp.local.");
+        assert!(
+            wk_before["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("prefill"))
+        );
+        assert!(!wk_before.to_string().contains(local_key));
+
+        // 2) Draft probe with api_key fetches upstream /v1/models with Bearer auth
+        let probe_res: serde_json::Value = client
+            .post(format!("{base}/api/nodes/probe"))
+            .bearer_auth(local_key)
+            .json(&serde_json::json!({
+                "kind": "openai_provider",
+                "base_url": upstream_base,
+                "api_key": expected_cloud_secret
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(probe_res["reachable"], true);
+        assert_eq!(probe_res["details"]["models_count"], 2);
+
+        // 3) Create cloud provider node -> secret stored ONLY in 0600 secrets.json, NEVER in mira.toml or API response
+        let create_resp = client
+            .post(format!("{base}/api/nodes"))
+            .bearer_auth(local_key)
+            .json(&serde_json::json!({
+                "id": "deepseek",
+                "kind": "openai_provider",
+                "preset": "deepseek",
+                "label": "DeepSeek Cloud",
+                "base_url": upstream_base,
+                "api_key": expected_cloud_secret
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::OK);
+        let create_text = create_resp.text().await.unwrap();
+        assert!(
+            !create_text.contains(expected_cloud_secret),
+            "HTTP API response must NEVER expose raw cloud API key"
+        );
+        let create_json: serde_json::Value = serde_json::from_str(&create_text).unwrap();
+        assert_eq!(create_json["node"]["has_api_key"], true);
+        assert_eq!(create_json["node"]["masked_api_key"], "sk-...4321");
+
+        let toml_on_disk = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            !toml_on_disk.contains(expected_cloud_secret),
+            "mira.toml must NEVER contain cloud provider API keys"
+        );
+        let secrets_path = dir.join("secrets.json");
+        assert!(secrets_path.is_file());
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&secrets_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 4) /.well-known/mira.json now reports cloud_providers = 1 (still zero secrets!)
+        let wk_after: serde_json::Value = client
+            .get(format!("{base}/.well-known/mira.json"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(wk_after["cloud_providers"], 1);
+        assert!(!wk_after.to_string().contains(expected_cloud_secret));
+
+        // 5) Unified GET /v1/models and GET /api/models expose <provider_id>/<upstream_model_id>
+        let v1_list: serde_json::Value = client
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(local_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let v1_ids: Vec<&str> = v1_list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert!(v1_ids.contains(&"deepseek/deepseek-chat"));
+        assert!(v1_ids.contains(&"deepseek/openai/gpt-4.1-mini"));
+        let ds_entry = v1_list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "deepseek/deepseek-chat")
+            .unwrap();
+        assert_eq!(ds_entry["owned_by"], "deepseek");
+        assert_eq!(ds_entry["node"], "deepseek");
+        assert_eq!(ds_entry["source"], "cloud");
+        assert_eq!(ds_entry["is_cloud"], true);
+
+        let api_models: serde_json::Value = client
+            .get(format!("{base}/api/models"))
+            .bearer_auth(local_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(api_models["cloud_models"].as_array().unwrap().len(), 2);
+
+        // 6) Non-streaming chat completion strips `<provider_id>/` prefix (including multi-slash OpenRouter IDs!)
+        let ns_resp: serde_json::Value = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(local_key)
+            .json(&serde_json::json!({
+                "model": "deepseek/openai/gpt-4.1-mini",
+                "messages": [{"role": "user", "content": "ping"}],
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            ns_resp["choices"][0]["message"]["content"],
+            "Non-stream reply"
+        );
+        {
+            let recorded = seen_requests.lock();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, format!("Bearer {expected_cloud_secret}"));
+            assert_eq!(
+                recorded[0].1["model"], "openai/gpt-4.1-mini",
+                "gateway must strip only '<provider_id>/' prefix and preserve multi-slash upstream model ID"
+            );
+            assert!(
+                recorded[0].1.get("reasoning_effort").is_none(),
+                "gateway must not inject Splash-only reasoning_effort onto cloud providers"
+            );
+        }
+
+        // 7) Streaming SSE chat completion streams chunks + records usage & provider node in ledger
+        let stream_resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(local_key)
+            .json(&serde_json::json!({
+                "model": "deepseek/deepseek-chat",
+                "messages": [{"role": "user", "content": "stream hello"}],
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let sse_body = stream_resp.text().await.unwrap();
+        assert!(sse_body.contains("Hello "));
+        assert!(sse_body.contains("Cloud!"));
+        assert!(sse_body.contains("[DONE]"));
+
+        // Wait for background async ledger writer to commit and verify cloud provider job telemetry
+        let mut stream_job_opt = None;
+        let mut non_stream_job_opt = None;
+        for _ in 0..50 {
+            let recent_jobs = state_ref.ledger.list_jobs_async(10, None).await.unwrap();
+            stream_job_opt = recent_jobs
+                .iter()
+                .find(|j| {
+                    j.model == "deepseek/deepseek-chat"
+                        && j.request_mode.as_deref() == Some("stream")
+                })
+                .cloned();
+            non_stream_job_opt = recent_jobs
+                .iter()
+                .find(|j| {
+                    j.model == "deepseek/openai/gpt-4.1-mini"
+                        && j.request_mode.as_deref() == Some("non_stream")
+                })
+                .cloned();
+            if stream_job_opt.is_some() && non_stream_job_opt.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let stream_job =
+            stream_job_opt.expect("streaming cloud completion must be recorded in ledger");
+        assert_eq!(stream_job.node, "deepseek");
+        assert_eq!(stream_job.status, "succeeded");
+        assert_eq!(stream_job.prompt_tokens, Some(12));
+        assert_eq!(stream_job.completion_tokens, Some(5));
+        assert!(stream_job.ttft_ms.is_some());
+
+        let non_stream_job =
+            non_stream_job_opt.expect("non-stream cloud completion must be recorded in ledger");
+        assert_eq!(non_stream_job.node, "deepseek");
+        assert_eq!(non_stream_job.status, "succeeded");
+        assert_eq!(non_stream_job.prompt_tokens, Some(9));
+        assert_eq!(non_stream_job.completion_tokens, Some(3));
+
+        // 8) NON-NEGOTIABLE RED LINE: Omitted/default model or unknown local model NEVER falls back to paid cloud!
+        let before_upstream_calls = seen_requests.lock().len();
+        let omitted_model_resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(local_key)
+            .json(&serde_json::json!({
+                "messages": [{"role": "user", "content": "must not hit cloud"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(omitted_model_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let missing_local_resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(local_key)
+            .json(&serde_json::json!({
+                "model": "local-org/missing-splash-model",
+                "messages": [{"role": "user", "content": "must not hit cloud"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_local_resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            seen_requests.lock().len(),
+            before_upstream_calls,
+            "local/default failures must NEVER silently fall back to cloud provider"
+        );
+
+        // 9) Background /v1/chat/prefill skips cloud models cleanly without hitting upstream
+        let prefill_resp: serde_json::Value = client
+            .post(format!("{base}/v1/chat/prefill"))
+            .bearer_auth(local_key)
+            .json(&serde_json::json!({
+                "model": "deepseek/deepseek-chat",
+                "messages": [{"role": "system", "content": "warm me"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(prefill_resp["skipped"], true);
+        assert_eq!(seen_requests.lock().len(), before_upstream_calls);
+
+        // 10) Deleting cloud provider node removes both secret and exposed models
+        let del_resp = client
+            .delete(format!("{base}/api/nodes/deepseek"))
+            .bearer_auth(local_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        assert_eq!(state_ref.secrets().get("deepseek"), None);
+
+        gw_srv.abort();
+        upstream_srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

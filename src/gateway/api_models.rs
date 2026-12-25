@@ -8,6 +8,8 @@ use bytes::Bytes;
 use chrono::Utc;
 use serde::Deserialize;
 
+use crate::nodes::{self, MAC_LOCAL_ID};
+
 use super::AppState;
 use super::api_system::RefreshQuery;
 use super::auth::{check_access, json_error, json_with_cors};
@@ -65,6 +67,30 @@ pub(crate) async fn v1_models(
             obj.insert("max_model_len".to_string(), serde_json::json!(ctx));
         }
         data.push(entry);
+    }
+    // Zero-I/O cache lookup: aggregate enabled OpenAI-compatible cloud provider models
+    let cfg_snap = state.cfg_snapshot();
+    let cloud_store = state.cloud_providers();
+    for (provider_id, node_cfg) in nodes::enabled_openai_provider_nodes(&cfg_snap) {
+        let label = node_cfg
+            .label
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| provider_id.clone());
+        for upstream_model in cloud_store.effective_models(&provider_id) {
+            let full_id = format!("{provider_id}/{upstream_model}");
+            data.push(serde_json::json!({
+                "id": full_id,
+                "object": "model",
+                "created": created,
+                "owned_by": provider_id,
+                "node": provider_id,
+                "source": "cloud",
+                "is_cloud": true,
+                "upstream_model": upstream_model,
+                "provider_label": label,
+            }));
+        }
     }
     json_with_cors(
         &headers,
@@ -131,6 +157,39 @@ pub(crate) async fn v1_get_model(
         }
     }
 
+    // Check exposed cloud provider models (<provider_id>/<upstream_model_id>, zero I/O)
+    if let Some((prefix, rest)) = id.split_once('/') {
+        let upstream = rest.trim();
+        let cfg_snap = state.cfg_snapshot();
+        if !upstream.is_empty()
+            && let Some((provider_id, node_cfg)) =
+                nodes::openai_provider_node_by_id(&cfg_snap, prefix)
+        {
+            let exposed = state.cloud_providers().effective_models(&provider_id);
+            if exposed.is_empty() || exposed.iter().any(|m| m == upstream) {
+                let label = node_cfg
+                    .label
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| provider_id.clone());
+                return json_with_cors(
+                    &headers,
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "id": format!("{provider_id}/{upstream}"),
+                        "object": "model",
+                        "created": created,
+                        "owned_by": provider_id,
+                        "node": provider_id,
+                        "source": "cloud",
+                        "is_cloud": true,
+                        "upstream_model": upstream,
+                        "provider_label": label,
+                    }),
+                );
+            }
+        }
+    }
+
     // Unknown-model miss: rescan once if we haven't already forced a refresh above
     if !force && let Some(spec) = state.arbiter.resolve_spec_async(id).await {
         return json_with_cors(
@@ -147,7 +206,7 @@ pub(crate) async fn v1_get_model(
 
     MiraError::not_found(format!("model '{id}' not found"))
         .with_code("model_not_found")
-        .with_hint("Call GET /v1/models to list available local and Colab models")
+        .with_hint("Call GET /v1/models to list available local, Colab, and cloud models")
         .into_response_with_cors(&headers)
 }
 
@@ -162,8 +221,56 @@ pub(crate) async fn api_list_models(
     let force = q.force();
     let snapshot = state.telemetry.display_snapshot(force).await;
     let (effective_gpu_share, gpu_share_mixed) = snapshot.gpu_share_observation();
-    let max_hot = state.cfg_snapshot().llm.max_hot;
+    let cfg_snap = state.cfg_snapshot();
+    let max_hot = cfg_snap.llm.max_hot;
     let default_model = state.arbiter.lookup_default_cached();
+
+    let mut all_models: Vec<serde_json::Value> = snapshot
+        .models
+        .iter()
+        .map(|m| {
+            let mut v = serde_json::to_value(m).unwrap_or_default();
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("node".to_string(), serde_json::json!(MAC_LOCAL_ID));
+                obj.insert("source".to_string(), serde_json::json!("local"));
+                obj.insert("is_cloud".to_string(), serde_json::json!(false));
+                obj.insert("owned_by".to_string(), serde_json::json!("splash"));
+            }
+            v
+        })
+        .collect();
+
+    let cloud_store = state.cloud_providers();
+    let mut cloud_models: Vec<serde_json::Value> = Vec::new();
+    for (provider_id, node_cfg) in nodes::enabled_openai_provider_nodes(&cfg_snap) {
+        let label = node_cfg
+            .label
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| provider_id.clone());
+        for upstream_model in cloud_store.effective_models(&provider_id) {
+            let full_id = format!("{provider_id}/{upstream_model}");
+            let entry = serde_json::json!({
+                "model_id": full_id,
+                "id": full_id,
+                "upstream_model": upstream_model,
+                "node": provider_id,
+                "owned_by": provider_id,
+                "provider_label": label,
+                "source": "cloud",
+                "is_cloud": true,
+                "service": "openai_provider",
+                "family": label,
+                "state": "ready",
+                "is_default": false,
+                "pinned": false,
+                "inflight": 0,
+            });
+            cloud_models.push(entry.clone());
+            all_models.push(entry);
+        }
+    }
+
     json_with_cors(
         &headers,
         StatusCode::OK,
@@ -173,7 +280,8 @@ pub(crate) async fn api_list_models(
             "gpu_share": state.arbiter.gpu_share(),
             "effective_gpu_share": effective_gpu_share,
             "gpu_share_mixed": gpu_share_mixed,
-            "models": snapshot.models,
+            "models": all_models,
+            "cloud_models": cloud_models,
             "sampled_at": snapshot.ts,
         }),
     )

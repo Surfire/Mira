@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -12,9 +13,10 @@ use tracing::info;
 use crate::colab::ColabWakeOptions;
 use crate::config::NodeConfig;
 use crate::nodes::{
-    self, KIND_COLAB_GATE, KIND_LOCAL_MAC, KIND_REMOTE_SSH, MAC_LOCAL_ID, NodeProbeRequest,
-    NodeUpsertRequest,
+    self, KIND_COLAB_GATE, KIND_LOCAL_MAC, KIND_OPENAI_PROVIDER, KIND_REMOTE_SSH, MAC_LOCAL_ID,
+    NodeProbeRequest, NodeUpsertRequest,
 };
+use crate::secrets::validate_secret_value;
 use crate::telemetry::WslGpuTelemetry;
 
 use super::AppState;
@@ -32,11 +34,32 @@ pub(crate) async fn api_list_nodes(
     headers: HeaderMap,
 ) -> Response {
     let cfg_snap = state.cfg_snapshot();
-    let views = nodes::build_node_views(&cfg_snap, &state.arbiter, &state.telemetry);
+    let secrets = state.secrets();
+    let cloud_store = state.cloud_providers();
+    let views = nodes::build_node_views_with_cloud(
+        &cfg_snap,
+        &state.arbiter,
+        &state.telemetry,
+        Some(&secrets),
+        Some(&cloud_store),
+    );
     json_with_cors(
         &headers,
         StatusCode::OK,
-        serde_json::json!({ "nodes": views }),
+        serde_json::json!({
+            "nodes": views,
+            "presets": nodes::cloud_provider_presets(),
+        }),
+    )
+}
+
+pub(crate) async fn api_list_cloud_presets(headers: HeaderMap) -> Response {
+    json_with_cors(
+        &headers,
+        StatusCode::OK,
+        serde_json::json!({
+            "presets": nodes::cloud_provider_presets(),
+        }),
     )
 }
 
@@ -63,6 +86,24 @@ async fn upsert_node_inner(
     path_id: Option<String>,
     req: NodeUpsertRequest,
 ) -> Response {
+    let preset_raw = req.preset.clone();
+    let api_key_raw = req.api_key.clone();
+    let clear_api_key = req.clear_api_key;
+    let models_raw = req.models.clone();
+    let discovered_raw = req.discovered_models.clone();
+
+    let validated_secret = match api_key_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_key) => match validate_secret_value(raw_key) {
+            Ok(clean) => Some(clean),
+            Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+        },
+        None => None,
+    };
+
     let _persist_guard = state.config_write_lock.lock().await;
     let mut next_cfg = state.cfg_snapshot();
     let lookup_id = path_id
@@ -76,7 +117,27 @@ async fn upsert_node_inner(
         Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
     };
 
-    next_cfg.nodes.insert(id.clone(), node);
+    let is_cloud = node.kind == KIND_OPENAI_PROVIDER;
+    let norm_manual = match models_raw {
+        Some(list) if is_cloud => {
+            match nodes::normalize_provider_model_list(&id, node.base_url.as_deref(), list) {
+                Ok(v) => Some(v),
+                Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+            }
+        }
+        _ => None,
+    };
+    let norm_discovered = match discovered_raw {
+        Some(list) if is_cloud => {
+            match nodes::normalize_provider_model_list(&id, node.base_url.as_deref(), list) {
+                Ok(v) => Some(v),
+                Err(err) => return json_error(&headers, StatusCode::BAD_REQUEST, err.to_string()),
+            }
+        }
+        _ => None,
+    };
+
+    next_cfg.nodes.insert(id.clone(), node.clone());
     let persist_cfg = next_cfg.clone();
     let cfg_path = state.config_path.clone();
     match tokio::task::spawn_blocking(move || persist_cfg.persist_nodes(&cfg_path)).await {
@@ -97,16 +158,78 @@ async fn upsert_node_inner(
         }
     }
 
+    let secrets = state.secrets();
+    let cloud_store = state.cloud_providers();
+    if is_cloud {
+        if clear_api_key {
+            if let Err(err) = secrets.remove(&id) {
+                return json_error(
+                    &headers,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to clear secret from secrets.json: {err}"),
+                );
+            }
+        } else if let Some(ref secret) = validated_secret
+            && let Err(err) = secrets.set(&id, secret)
+        {
+            return json_error(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to persist secret to secrets.json: {err}"),
+            );
+        }
+
+        let canonical_preset = preset_raw
+            .as_deref()
+            .and_then(nodes::lookup_cloud_preset)
+            .map(|p| p.id.to_string())
+            .or_else(|| cloud_store.get(&id).and_then(|m| m.preset))
+            .or_else(|| Some(nodes::infer_cloud_preset(&id, node.base_url.as_deref()).to_string()));
+        if let Err(err) = cloud_store.upsert(&id, canonical_preset, norm_discovered, norm_manual) {
+            return json_error(
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to persist cloud provider catalog: {err}"),
+            );
+        }
+    }
+
     let wsl_enabled = nodes::has_enabled_remote_ssh(&next_cfg);
     let colab_enabled = nodes::has_enabled_colab_gate(&next_cfg);
     *state.config.write().unwrap() = next_cfg.clone();
     drop(_persist_guard);
 
+    // Best-effort upstream /models discovery on initial cloud provider setup when no models are cached yet.
+    if is_cloud
+        && node.enabled
+        && cloud_store.effective_models(&id).is_empty()
+        && let Some(ref base_url) = node.base_url
+    {
+        let stored_key = secrets.get(&id);
+        if let Ok(fetched) = nodes::fetch_openai_provider_models(
+            base_url,
+            stored_key.as_deref(),
+            None,
+            Duration::from_secs(4),
+        )
+        .await
+            && !fetched.is_empty()
+        {
+            let _ = cloud_store.update_discovered(&id, fetched);
+        }
+    }
+
     state.telemetry.set_wsl_enabled(wsl_enabled);
     state.telemetry.set_colab_enabled(colab_enabled);
     state.telemetry.invalidate_node_health();
 
-    let views = nodes::build_node_views(&next_cfg, &state.arbiter, &state.telemetry);
+    let views = nodes::build_node_views_with_cloud(
+        &next_cfg,
+        &state.arbiter,
+        &state.telemetry,
+        Some(&secrets),
+        Some(&cloud_store),
+    );
     let saved = views.iter().find(|v| v.id == id).cloned();
     info!(node_id = %id, "saved compute node configuration");
 
@@ -164,6 +287,13 @@ pub(crate) async fn api_delete_node(
         }
     }
 
+    let secrets = state.secrets();
+    let cloud_store = state.cloud_providers();
+    let _ = secrets.remove(&normalized_id);
+    let _ = secrets.remove(&id);
+    let _ = cloud_store.remove(&normalized_id);
+    let _ = cloud_store.remove(&id);
+
     let wsl_enabled = nodes::has_enabled_remote_ssh(&next_cfg);
     let colab_enabled = nodes::has_enabled_colab_gate(&next_cfg);
     *state.config.write().unwrap() = next_cfg.clone();
@@ -173,7 +303,13 @@ pub(crate) async fn api_delete_node(
     state.telemetry.set_colab_enabled(colab_enabled);
     state.telemetry.invalidate_node_health();
 
-    let views = nodes::build_node_views(&next_cfg, &state.arbiter, &state.telemetry);
+    let views = nodes::build_node_views_with_cloud(
+        &next_cfg,
+        &state.arbiter,
+        &state.telemetry,
+        Some(&secrets),
+        Some(&cloud_store),
+    );
     info!(node_id = %id, "deleted compute node configuration");
 
     json_with_cors(
@@ -192,12 +328,20 @@ pub(crate) async fn api_probe_draft_node(
     headers: HeaderMap,
     Json(req): Json<NodeProbeRequest>,
 ) -> Response {
+    let preset_meta = req
+        .preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(nodes::lookup_cloud_preset);
     let kind_raw = req
         .kind
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
-            if req
+            if preset_meta.is_some() {
+                Some(KIND_OPENAI_PROVIDER)
+            } else if req
                 .ssh_host
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
@@ -217,20 +361,47 @@ pub(crate) async fn api_probe_draft_node(
         return json_error(
             &headers,
             StatusCode::BAD_REQUEST,
-            "kind is required (local_mac, remote_ssh, or colab_gate)",
+            "kind is required (local_mac, remote_ssh, colab_gate, or openai_provider)",
         );
     };
+    let resolved_base_url = req
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            preset_meta
+                .map(|p| p.base_url.trim())
+                .filter(|u| !u.is_empty())
+                .map(ToString::to_string)
+        });
+    let effective_api_key = req
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| req.id.as_deref().and_then(|id| state.secrets().get(id)));
     let draft = NodeConfig {
         enabled: true,
         kind: kind_raw.to_string(),
         label: req.label,
         ssh_host: req.ssh_host,
-        base_url: req.base_url,
+        base_url: resolved_base_url,
         uv_bin: req.uv_bin,
         nvidia_smi_bin: req.nvidia_smi_bin,
         ..Default::default()
     };
-    match nodes::probe_node(kind_raw, &draft, &state.arbiter, state.colab.http_client()).await {
+    match nodes::probe_node_with_auth(
+        kind_raw,
+        &draft,
+        effective_api_key.as_deref(),
+        &state.arbiter,
+        state.colab.http_client(),
+    )
+    .await
+    {
         Ok((result, _)) => json_with_cors(
             &headers,
             StatusCode::OK,
@@ -274,9 +445,37 @@ pub(crate) async fn api_probe_saved_node(
         }
     };
 
-    let is_remote_ssh = nodes::canonical_node_kind(&kind) == Some(KIND_REMOTE_SSH);
-    match nodes::probe_node(&kind, &node_cfg, &state.arbiter, state.colab.http_client()).await {
+    let canonical = nodes::canonical_node_kind(&kind);
+    let is_remote_ssh = canonical == Some(KIND_REMOTE_SSH);
+    let is_cloud = canonical == Some(KIND_OPENAI_PROVIDER);
+    let saved_key = if is_cloud {
+        state.secrets().get(&id)
+    } else {
+        None
+    };
+
+    match nodes::probe_node_with_auth(
+        &kind,
+        &node_cfg,
+        saved_key.as_deref(),
+        &state.arbiter,
+        state.colab.http_client(),
+    )
+    .await
+    {
         Ok((result, gpu_snap)) => {
+            if is_cloud
+                && result.reachable
+                && let Some(arr) = result.details.get("models").and_then(|v| v.as_array())
+            {
+                let discovered: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect();
+                if !discovered.is_empty() {
+                    let _ = state.cloud_providers().update_discovered(&id, discovered);
+                }
+            }
             if is_remote_ssh {
                 match gpu_snap {
                     Some(snap) if result.reachable => {
@@ -322,6 +521,79 @@ pub(crate) async fn api_probe_saved_node(
             }
             json_error(&headers, StatusCode::BAD_REQUEST, err.to_string())
         }
+    }
+}
+
+pub(crate) async fn api_refresh_node_models(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let normalized = id.trim().to_ascii_lowercase();
+    let node_cfg = {
+        let guard = state.config.read().unwrap();
+        guard
+            .nodes
+            .get(&normalized)
+            .cloned()
+            .or_else(|| guard.nodes.get(&id).cloned())
+    };
+    let Some(node_cfg) = node_cfg else {
+        return json_error(
+            &headers,
+            StatusCode::NOT_FOUND,
+            format!("node '{id}' not found"),
+        );
+    };
+    if nodes::canonical_node_kind(&node_cfg.kind) != Some(KIND_OPENAI_PROVIDER) {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            format!("node '{id}' is not an openai_provider"),
+        );
+    }
+    let Some(base_url) = node_cfg.base_url.as_deref() else {
+        return json_error(
+            &headers,
+            StatusCode::BAD_REQUEST,
+            format!("node '{id}' has no base_url configured"),
+        );
+    };
+    let secret = state.secrets().get(&normalized);
+    match nodes::fetch_openai_provider_models(
+        base_url,
+        secret.as_deref(),
+        None,
+        Duration::from_secs(8),
+    )
+    .await
+    {
+        Ok(fetched) => {
+            let cloud_store = state.cloud_providers();
+            if let Err(err) = cloud_store.update_discovered(&normalized, fetched.clone()) {
+                return json_error(
+                    &headers,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to save discovered models: {err}"),
+                );
+            }
+            let effective: Vec<String> = cloud_store
+                .effective_models(&normalized)
+                .into_iter()
+                .map(|m| format!("{normalized}/{m}"))
+                .collect();
+            json_with_cors(
+                &headers,
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "id": normalized,
+                    "discovered_models": fetched,
+                    "exposed_models": effective,
+                }),
+            )
+        }
+        Err(err) => json_error(&headers, StatusCode::BAD_GATEWAY, err.to_string()),
     }
 }
 

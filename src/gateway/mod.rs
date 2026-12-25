@@ -16,7 +16,7 @@ pub(crate) mod vision_cache;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::DefaultBodyLimit;
@@ -34,7 +34,8 @@ use crate::config::{MiraConfig, expand_tilde};
 use crate::jobs::JobRegistry;
 use crate::ledger::Ledger;
 use crate::mac_mlx::MacMlxRunner;
-use crate::nodes;
+use crate::nodes::{self, CloudProviderStore};
+use crate::secrets::SecretsStore;
 use crate::telemetry::TelemetryHub;
 use crate::voice::VoiceManager;
 use crate::web;
@@ -80,6 +81,9 @@ pub struct AppState {
     pub priority_gate: Arc<priority_gate::InteractivePriorityGate>,
 }
 
+type CloudStoresEntry = (Arc<SecretsStore>, Arc<CloudProviderStore>);
+type CloudStoresRegistry = parking_lot::RwLock<HashMap<String, CloudStoresEntry>>;
+
 impl AppState {
     pub fn new_session_token() -> String {
         format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
@@ -91,6 +95,68 @@ impl AppState {
 
     pub fn api_key(&self) -> String {
         self.config.read().unwrap().server.api_key.clone()
+    }
+
+    fn cloud_stores_registry() -> &'static CloudStoresRegistry {
+        static REGISTRY: OnceLock<CloudStoresRegistry> = OnceLock::new();
+        REGISTRY.get_or_init(|| parking_lot::RwLock::new(HashMap::new()))
+    }
+
+    pub fn warm_cloud_stores(&self) -> anyhow::Result<()> {
+        let reg = Self::cloud_stores_registry();
+        if reg.read().contains_key(&self.session_token) {
+            return Ok(());
+        }
+        let secrets = SecretsStore::load_for_config(&self.config_path)?;
+        let providers = CloudProviderStore::load_for_config(&self.config_path)?;
+        reg.write()
+            .entry(self.session_token.clone())
+            .or_insert((secrets, providers));
+        Ok(())
+    }
+
+    #[inline]
+    pub fn secrets(&self) -> Arc<SecretsStore> {
+        let reg = Self::cloud_stores_registry();
+        if let Some((s, _)) = reg.read().get(&self.session_token) {
+            return Arc::clone(s);
+        }
+        let secrets = SecretsStore::load_for_config(&self.config_path).unwrap_or_else(|_| {
+            SecretsStore::load(self.config_path.with_file_name("secrets.json"))
+                .expect("in-memory secrets fallback")
+        });
+        let providers =
+            CloudProviderStore::load_for_config(&self.config_path).unwrap_or_else(|_| {
+                CloudProviderStore::load(self.config_path.with_file_name("cloud_models.json"))
+                    .expect("in-memory cloud_models fallback")
+            });
+        let mut guard = reg.write();
+        let (s, _) = guard
+            .entry(self.session_token.clone())
+            .or_insert((secrets, providers));
+        Arc::clone(s)
+    }
+
+    #[inline]
+    pub fn cloud_providers(&self) -> Arc<CloudProviderStore> {
+        let reg = Self::cloud_stores_registry();
+        if let Some((_, cp)) = reg.read().get(&self.session_token) {
+            return Arc::clone(cp);
+        }
+        let secrets = SecretsStore::load_for_config(&self.config_path).unwrap_or_else(|_| {
+            SecretsStore::load(self.config_path.with_file_name("secrets.json"))
+                .expect("in-memory secrets fallback")
+        });
+        let providers =
+            CloudProviderStore::load_for_config(&self.config_path).unwrap_or_else(|_| {
+                CloudProviderStore::load(self.config_path.with_file_name("cloud_models.json"))
+                    .expect("in-memory cloud_models fallback")
+            });
+        let mut guard = reg.write();
+        let (_, cp) = guard
+            .entry(self.session_token.clone())
+            .or_insert((secrets, providers));
+        Arc::clone(cp)
     }
 
     pub async fn persist_pinned_models_serialized(
@@ -142,12 +208,17 @@ fn build_router_with_shutdown(
             "/nodes",
             get(api_nodes::api_list_nodes).post(api_nodes::api_create_node),
         )
+        .route("/nodes/presets", get(api_nodes::api_list_cloud_presets))
         .route("/nodes/probe", post(api_nodes::api_probe_draft_node))
         .route(
             "/nodes/{id}",
             put(api_nodes::api_update_node).delete(api_nodes::api_delete_node),
         )
         .route("/nodes/{id}/probe", post(api_nodes::api_probe_saved_node))
+        .route(
+            "/nodes/{id}/models",
+            post(api_nodes::api_refresh_node_models),
+        )
         .route("/models", get(api_models::api_list_models))
         .route("/models/default", post(api_models::api_set_default_model))
         .route("/models/{*id_action}", post(api_models::api_model_action))
@@ -370,6 +441,10 @@ fn build_router_with_shutdown(
         .route("/", get(web::serve_index))
         .route("/assets/{*path}", get(web::serve_asset))
         .route("/health", get(api_system::health_handler))
+        .route(
+            "/.well-known/mira.json",
+            get(api_system::well_known_mira_handler).options(auth::cors_preflight),
+        )
         .merge(v1_slash_router)
         .nest("/v1", v1_router)
         .nest("/api", api_router)
@@ -377,10 +452,17 @@ fn build_router_with_shutdown(
         .with_state(state)
 }
 
-pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result<()> {
+pub async fn run_server(mut cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result<()> {
     // Claim the port before Ledger::open reconciles interrupted jobs on restart.
     let addr = format!("{}:{}", cfg.server.host, cfg.server.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let bound_port = listener
+        .local_addr()
+        .map(|a| a.port())
+        .unwrap_or(cfg.server.port);
+    if cfg.server.port == 0 {
+        cfg.server.port = bound_port;
+    }
     cfg.ensure_storage_dirs()?;
     let outputs_dir = expand_tilde(&cfg.storage.outputs_dir);
     let (ledger, interrupted_evals) =
@@ -494,6 +576,10 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         vision_cache: Arc::new(vision_cache::VisionByteCache::default()),
         priority_gate: Arc::new(priority_gate::InteractivePriorityGate::new()),
     });
+    state.warm_cloud_stores()?;
+
+    #[cfg(target_os = "macos")]
+    let mut bonjour_guard = spawn_bonjour_advertisement(bound_port, !cfg.server.api_key.is_empty());
 
     let stop_subscriptions = CancellationToken::new();
     let app = build_router_with_shutdown(state, stop_subscriptions.clone());
@@ -515,12 +601,64 @@ pub async fn run_server(cfg: MiraConfig, config_path: PathBuf) -> anyhow::Result
         })
         .await?;
 
+    #[cfg(target_os = "macos")]
+    bonjour_guard.shutdown().await;
+
     // Keep engines and the ledger available until in-flight HTTP requests finish.
     mac_mlx.shutdown().await;
     voice.shutdown().await;
     arbiter.shutdown_managed_children().await;
     ledger.shutdown().await;
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+struct BonjourGuard {
+    child: Option<tokio::process::Child>,
+}
+
+#[cfg(target_os = "macos")]
+impl BonjourGuard {
+    async fn shutdown(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_bonjour_advertisement(port: u16, auth_required: bool) -> BonjourGuard {
+    if cfg!(test)
+        || port == 0
+        || std::env::var("MIRA_NO_BONJOUR")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+    {
+        return BonjourGuard { child: None };
+    }
+    let port_str = port.to_string();
+    let version_txt = format!("version={}", env!("CARGO_PKG_VERSION"));
+    let auth_txt = format!("auth={}", if auth_required { "1" } else { "0" });
+    let child = tokio::process::Command::new("/usr/bin/dns-sd")
+        .args([
+            "-R",
+            "Mira",
+            "_mira._tcp",
+            "local",
+            &port_str,
+            &version_txt,
+            "path=/.well-known/mira.json",
+            "openai_path=/v1",
+            &auth_txt,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok();
+    BonjourGuard { child }
 }
 
 async fn wait_for_shutdown_signal() {

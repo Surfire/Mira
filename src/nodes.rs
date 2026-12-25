@@ -1,12 +1,20 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
+use chrono::Utc;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::arbiter::{Arbiter, ResidencyState};
 use crate::config::{MiraConfig, NodeConfig, parse_duration_secs};
+use crate::secrets::SecretsStore;
 use crate::telemetry::{TelemetryHub, WslGpuTelemetry, sample_mac_memory};
 use crate::wsl::{WslRunner, parse_nvidia_smi_csv};
 
@@ -163,6 +171,456 @@ pub fn media_capabilities_for_kind(kind: &str) -> Option<NodeMediaCapabilities> 
     }
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CloudProviderPreset {
+    pub id: &'static str,
+    pub default_slug: &'static str,
+    pub label: &'static str,
+    pub base_url: &'static str,
+    pub requires_api_key: bool,
+    pub suggested_models: &'static [&'static str],
+}
+
+pub const PRESET_OPENAI: &str = "openai";
+pub const PRESET_DEEPSEEK: &str = "deepseek";
+pub const PRESET_GEMINI: &str = "gemini";
+pub const PRESET_OPENROUTER: &str = "openrouter";
+pub const PRESET_CUSTOM: &str = "custom";
+
+const CLOUD_PRESETS: &[CloudProviderPreset] = &[
+    CloudProviderPreset {
+        id: PRESET_OPENAI,
+        default_slug: "openai",
+        label: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        requires_api_key: true,
+        suggested_models: &["gpt-4.1", "gpt-4.1-mini", "o4-mini", "gpt-4o"],
+    },
+    CloudProviderPreset {
+        id: PRESET_DEEPSEEK,
+        default_slug: "deepseek",
+        label: "DeepSeek",
+        base_url: "https://api.deepseek.com/v1",
+        requires_api_key: true,
+        suggested_models: &["deepseek-chat", "deepseek-reasoner"],
+    },
+    CloudProviderPreset {
+        id: PRESET_GEMINI,
+        default_slug: "gemini",
+        label: "Google AI Studio",
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        requires_api_key: true,
+        suggested_models: &["gemini-2.5-pro", "gemini-2.5-flash"],
+    },
+    CloudProviderPreset {
+        id: PRESET_OPENROUTER,
+        default_slug: "openrouter",
+        label: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        requires_api_key: true,
+        suggested_models: &[
+            "openai/gpt-4.1-mini",
+            "deepseek/deepseek-r1",
+            "google/gemini-2.5-pro",
+        ],
+    },
+    CloudProviderPreset {
+        id: PRESET_CUSTOM,
+        default_slug: "custom_cloud",
+        label: "Custom OpenAI Provider",
+        base_url: "",
+        requires_api_key: false,
+        suggested_models: &[],
+    },
+];
+
+pub fn cloud_provider_presets() -> &'static [CloudProviderPreset] {
+    CLOUD_PRESETS
+}
+
+pub fn lookup_cloud_preset(raw: &str) -> Option<&'static CloudProviderPreset> {
+    let key = raw.trim().to_ascii_lowercase();
+    match key.as_str() {
+        "openai" => CLOUD_PRESETS.iter().find(|p| p.id == PRESET_OPENAI),
+        "deepseek" => CLOUD_PRESETS.iter().find(|p| p.id == PRESET_DEEPSEEK),
+        "gemini" | "google" | "google_ai_studio" | "aistudio" => {
+            CLOUD_PRESETS.iter().find(|p| p.id == PRESET_GEMINI)
+        }
+        "openrouter" => CLOUD_PRESETS.iter().find(|p| p.id == PRESET_OPENROUTER),
+        "custom" => CLOUD_PRESETS.iter().find(|p| p.id == PRESET_CUSTOM),
+        _ => None,
+    }
+}
+
+pub fn infer_cloud_preset(node_id: &str, base_url: Option<&str>) -> &'static str {
+    if let Some(url) = base_url {
+        let low = url.trim().trim_end_matches('/').to_ascii_lowercase();
+        if low.starts_with("https://api.openai.com") {
+            return PRESET_OPENAI;
+        }
+        if low.starts_with("https://api.deepseek.com") {
+            return PRESET_DEEPSEEK;
+        }
+        if low.contains("generativelanguage.googleapis.com") {
+            return PRESET_GEMINI;
+        }
+        if low.contains("openrouter.ai") {
+            return PRESET_OPENROUTER;
+        }
+    }
+    match lookup_cloud_preset(node_id) {
+        Some(p) if p.id != PRESET_CUSTOM && base_url.is_none() => p.id,
+        _ => PRESET_CUSTOM,
+    }
+}
+
+/// Resolve an OpenAI-compatible sub-endpoint (`"models"`, `"chat/completions"`, etc.)
+/// against a validated `base_url`:
+/// - When `base_url` already carries a non-root path (`/v1`, `/api/v1`, `/v1beta/openai`, etc.),
+///   appends `/<suffix>` directly (`https://generativelanguage.googleapis.com/v1beta/openai/models`).
+/// - When `base_url` is a bare host (`https://api.openai.com` or `http://127.0.0.1:9000`),
+///   appends `/v1/<suffix>`.
+pub fn resolve_openai_endpoint_url(base_url: &str, suffix: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let clean_suffix = suffix.trim_start_matches('/');
+    let clean_suffix = clean_suffix.strip_prefix("v1/").unwrap_or(clean_suffix);
+    let has_path = reqwest::Url::parse(trimmed)
+        .ok()
+        .is_some_and(|u| !u.path().trim_matches('/').is_empty());
+    if has_path {
+        format!("{trimmed}/{clean_suffix}")
+    } else {
+        format!("{trimmed}/v1/{clean_suffix}")
+    }
+}
+
+pub fn is_loopback_base_url(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| matches!(h.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1"))
+}
+
+pub fn shared_openai_provider_client(base_url: &str) -> &'static reqwest::Client {
+    static EXTERNAL_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    static LOOPBACK_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if is_loopback_base_url(base_url) {
+        LOOPBACK_CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .tcp_nodelay(true)
+                .connect_timeout(Duration::from_secs(10))
+                .user_agent(concat!("mira/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .expect("failed to build loopback OpenAI provider HTTP client")
+        })
+    } else {
+        EXTERNAL_CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .tcp_nodelay(true)
+                .connect_timeout(Duration::from_secs(15))
+                .user_agent(concat!("mira/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .expect("failed to build external OpenAI provider HTTP client")
+        })
+    }
+}
+
+fn normalize_upstream_model_id(
+    provider_id: Option<&str>,
+    base_url: Option<&str>,
+    raw: &str,
+) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() || s.len() > 200 || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    // Strip Google AI Studio's leading `models/` prefix so `gemini/<id>` maps cleanly to `gemini-2.5-pro`.
+    if base_url.is_some_and(|u| {
+        u.to_ascii_lowercase()
+            .contains("generativelanguage.googleapis.com")
+    }) && let Some(stripped) = s.strip_prefix("models/")
+    {
+        s = stripped.trim();
+    }
+    if let Some(pid) = provider_id {
+        let prefix = format!("{}/", pid.trim());
+        if s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+            s = s[prefix.len()..].trim();
+        }
+    }
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+pub fn normalize_provider_model_list(
+    provider_id: &str,
+    base_url: Option<&str>,
+    raw: Vec<String>,
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for entry in raw {
+        for part in entry.split([',', '\n', '\r']) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let norm = normalize_upstream_model_id(Some(provider_id), base_url, trimmed)
+                .ok_or_else(|| anyhow!("invalid model id '{trimmed}'"))?;
+            if !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Fetch upstream `/models` from an OpenAI-compatible provider using optional Bearer auth.
+pub async fn fetch_openai_provider_models(
+    base_url: &str,
+    api_key: Option<&str>,
+    http: Option<&reqwest::Client>,
+    timeout: Duration,
+) -> Result<Vec<String>> {
+    let base = validate_base_url(base_url)?;
+    let models_url = resolve_openai_endpoint_url(&base, "models");
+    let client = http.unwrap_or_else(|| shared_openai_provider_client(&base));
+    let mut req = client.get(&models_url).timeout(timeout);
+    if let Some(secret) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(secret);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to connect to {models_url}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(anyhow!("upstream {models_url} returned HTTP {status}"));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .with_context(|| format!("invalid JSON from {models_url}"))?;
+    let arr = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| body.as_array())
+        .ok_or_else(|| anyhow!("expected 'data' array from {models_url}"))?;
+    let mut models = Vec::with_capacity(arr.len());
+    for item in arr {
+        let raw_id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .or_else(|| item.as_str());
+        if let Some(id_str) = raw_id
+            && let Some(clean) = normalize_upstream_model_id(None, Some(&base), id_str)
+            && !models.contains(&clean)
+        {
+            models.push(clean);
+        }
+    }
+    Ok(models)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CloudProviderMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discovered_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+impl CloudProviderMeta {
+    pub fn effective_models(&self) -> &[String] {
+        if !self.manual_models.is_empty() {
+            &self.manual_models
+        } else {
+            &self.discovered_models
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct CloudModelsFileV1 {
+    #[serde(default = "default_cloud_models_version")]
+    version: u32,
+    #[serde(default)]
+    providers: HashMap<String, CloudProviderMeta>,
+}
+
+fn default_cloud_models_version() -> u32 {
+    1
+}
+
+/// In-memory cache + `<config_dir>/cloud_models.json` persistence for cloud provider
+/// discovered models and optional manual allowlists (keeps `mira.toml` clean and hot paths 0-I/O).
+#[derive(Clone)]
+pub struct CloudProviderStore {
+    path: PathBuf,
+    cache: Arc<RwLock<HashMap<String, CloudProviderMeta>>>,
+    write_lock: Arc<Mutex<()>>,
+}
+
+impl CloudProviderStore {
+    pub fn path_for_config(config_path: &Path) -> PathBuf {
+        config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("cloud_models.json"))
+            .unwrap_or_else(|| {
+                let home = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                home.join(".config").join("mira").join("cloud_models.json")
+            })
+    }
+
+    pub fn load_for_config(config_path: &Path) -> Result<Arc<Self>> {
+        Self::load(Self::path_for_config(config_path))
+    }
+
+    pub fn load(path: PathBuf) -> Result<Arc<Self>> {
+        let mut map = HashMap::new();
+        if path.exists()
+            && let Ok(raw) = fs::read_to_string(&path)
+            && !raw.trim().is_empty()
+            && let Ok(parsed) = serde_json::from_str::<CloudModelsFileV1>(&raw)
+        {
+            for (k, meta) in parsed.providers {
+                let id = k.trim().to_ascii_lowercase();
+                if !id.is_empty() {
+                    map.insert(id, meta);
+                }
+            }
+        }
+        Ok(Arc::new(Self {
+            path,
+            cache: Arc::new(RwLock::new(map)),
+            write_lock: Arc::new(Mutex::new(())),
+        }))
+    }
+
+    #[inline]
+    pub fn get(&self, provider_id: &str) -> Option<CloudProviderMeta> {
+        let key = provider_id.trim().to_ascii_lowercase();
+        self.cache.read().get(&key).cloned()
+    }
+
+    #[inline]
+    pub fn effective_models(&self, provider_id: &str) -> Vec<String> {
+        let key = provider_id.trim().to_ascii_lowercase();
+        self.cache
+            .read()
+            .get(&key)
+            .map(|m| m.effective_models().to_vec())
+            .unwrap_or_default()
+    }
+
+    pub fn upsert(
+        &self,
+        provider_id: &str,
+        preset: Option<String>,
+        discovered_models: Option<Vec<String>>,
+        manual_models: Option<Vec<String>>,
+    ) -> Result<CloudProviderMeta> {
+        let key = validate_node_id(provider_id)?;
+        let _guard = self.write_lock.lock();
+        let mut next = self.cache.read().clone();
+        let existing = next.get(&key).cloned().unwrap_or_default();
+        let merged = CloudProviderMeta {
+            preset: preset.or(existing.preset),
+            discovered_models: discovered_models.unwrap_or(existing.discovered_models),
+            manual_models: manual_models.unwrap_or(existing.manual_models),
+            updated_at: Some(Utc::now().to_rfc3339()),
+        };
+        next.insert(key, merged.clone());
+        Self::write_atomic(&self.path, &next)?;
+        *self.cache.write() = next;
+        Ok(merged)
+    }
+
+    pub fn update_discovered(&self, provider_id: &str, discovered: Vec<String>) -> Result<()> {
+        let _ = self.upsert(provider_id, None, Some(discovered), None)?;
+        Ok(())
+    }
+
+    pub fn remove(&self, provider_id: &str) -> Result<bool> {
+        let key = provider_id.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Ok(false);
+        }
+        let _guard = self.write_lock.lock();
+        let mut next = self.cache.read().clone();
+        let removed = next.remove(&key).is_some();
+        if removed && (self.path.exists() || !next.is_empty()) {
+            Self::write_atomic(&self.path, &next)?;
+        }
+        *self.cache.write() = next;
+        Ok(removed)
+    }
+
+    fn write_atomic(path: &Path, providers: &HashMap<String, CloudProviderMeta>) -> Result<()> {
+        let payload = CloudModelsFileV1 {
+            version: 1,
+            providers: providers.clone(),
+        };
+        let mut serialized =
+            serde_json::to_vec_pretty(&payload).context("failed to encode cloud_models.json")?;
+        serialized.push(b'\n');
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create cloud_models dir {}", parent.display())
+            })?;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cloud_models.json");
+        let tmp_name = format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            &Uuid::new_v4().to_string()[..8]
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path).with_context(|| {
+            format!(
+                "failed to create temp cloud_models file {}",
+                tmp_path.display()
+            )
+        })?;
+
+        let res = (|| -> Result<()> {
+            file.write_all(&serialized)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        res
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeView {
     pub id: String,
@@ -182,6 +640,18 @@ pub struct NodeView {
     pub accelerator_order: Option<Vec<String>>,
     pub fallback_timeout_secs: Option<u64>,
     pub idle_timeout_min: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub has_api_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masked_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_models_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposed_models: Option<Vec<String>>,
     pub capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_capabilities: Option<NodeMediaCapabilities>,
@@ -190,11 +660,14 @@ pub struct NodeView {
     pub builtin: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct NodeUpsertRequest {
     #[serde(default)]
     pub id: Option<String>,
+    #[serde(default)]
     pub kind: String,
+    #[serde(default)]
+    pub preset: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default = "default_true")]
@@ -203,6 +676,14 @@ pub struct NodeUpsertRequest {
     pub ssh_host: Option<String>,
     #[serde(default)]
     pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+    #[serde(default, deserialize_with = "deserialize_opt_model_vec_flexible")]
+    pub models: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_model_vec_flexible")]
+    pub discovered_models: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_opt_duration_string")]
     pub idle_ttl: Option<String>,
     #[serde(default)]
@@ -229,18 +710,22 @@ pub struct NodeUpsertRequest {
     pub idle_timeout_min: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct NodeProbeRequest {
     #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
     pub kind: Option<String>,
     #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
     pub ssh_host: Option<String>,
     #[serde(default)]
     pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
     #[serde(default)]
     pub uv_bin: Option<String>,
     #[serde(default)]
@@ -377,6 +862,44 @@ where
         }
         Some(_) => Err(serde::de::Error::custom(
             "expected string array or comma-separated string",
+        )),
+    }
+}
+
+pub(crate) fn deserialize_opt_model_vec_flexible<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            let parts: Vec<String> = s
+                .split([',', '\n', '\r'])
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect();
+            Ok(Some(parts))
+        }
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return Err(serde::de::Error::custom(
+                        "models array elements must be strings",
+                    ));
+                };
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(serde::de::Error::custom(
+            "expected string array or comma/newline-separated string",
         )),
     }
 }
@@ -763,19 +1286,48 @@ pub fn normalize_upsert(
     req: NodeUpsertRequest,
     existing: Option<&NodeConfig>,
 ) -> Result<(String, NodeConfig)> {
-    let canonical_kind = canonical_node_kind(&req.kind).ok_or_else(|| {
+    let resolved_preset = match req.preset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => Some(lookup_cloud_preset(p).ok_or_else(|| {
+            anyhow!(
+                "unknown cloud provider preset '{p}'; expected openai, deepseek, gemini, openrouter, or custom"
+            )
+        })?),
+        None => None,
+    };
+
+    let raw_kind = if req.kind.trim().is_empty() && resolved_preset.is_some() {
+        KIND_OPENAI_PROVIDER
+    } else {
+        req.kind.as_str()
+    };
+
+    let canonical_kind = canonical_node_kind(raw_kind).ok_or_else(|| {
         anyhow!(
             "unsupported node kind '{}'; expected local_mac, remote_ssh, colab_gate, or openai_provider",
             req.kind
         )
     })?;
 
+    if resolved_preset.is_some() && canonical_kind != KIND_OPENAI_PROVIDER {
+        return Err(anyhow!(
+            "cloud provider preset is only valid with kind 'openai_provider'"
+        ));
+    }
+
     let id = if let Some(pid) = path_id {
         validate_node_id(pid)?
     } else if let Some(req_id) = clean_opt(req.id) {
         validate_node_id(&req_id)?
+    } else if let Some(preset) = resolved_preset
+        && preset.id != PRESET_CUSTOM
+    {
+        validate_node_id(preset.default_slug)?
     } else {
-        let lbl = req.label.as_deref().unwrap_or("");
+        let lbl = req
+            .label
+            .as_deref()
+            .or_else(|| resolved_preset.map(|p| p.label))
+            .unwrap_or("");
         slugify_node_id(lbl, canonical_kind)
     };
 
@@ -802,6 +1354,12 @@ pub fn normalize_upsert(
         }
         KIND_OPENAI_PROVIDER => {
             let raw = merge_opt_string(req.base_url, existing.and_then(|e| e.base_url.as_ref()))
+                .or_else(|| {
+                    resolved_preset
+                        .map(|p| p.base_url.trim())
+                        .filter(|u| !u.is_empty())
+                        .map(ToString::to_string)
+                })
                 .ok_or_else(|| anyhow!("openai_provider node requires base_url"))?;
             Some(validate_base_url(&raw)?)
         }
@@ -882,6 +1440,13 @@ pub fn normalize_upsert(
         }
     };
 
+    let merged_label = merge_opt_string(req.label, existing.and_then(|e| e.label.as_ref()))
+        .or_else(|| {
+            resolved_preset
+                .filter(|p| p.id != PRESET_CUSTOM)
+                .map(|p| p.label.to_string())
+        });
+
     let node = NodeConfig {
         enabled: if id == MAC_LOCAL_ID {
             true
@@ -889,7 +1454,7 @@ pub fn normalize_upsert(
             req.enabled
         },
         kind: canonical_kind.to_string(),
-        label: merge_opt_string(req.label, existing.and_then(|e| e.label.as_ref())),
+        label: merged_label,
         ssh_host,
         base_url,
         model_cache_dir,
@@ -944,6 +1509,16 @@ pub fn build_node_views(
     arbiter: &Arbiter,
     telemetry: &TelemetryHub,
 ) -> Vec<NodeView> {
+    build_node_views_with_cloud(cfg, arbiter, telemetry, None, None)
+}
+
+pub fn build_node_views_with_cloud(
+    cfg: &MiraConfig,
+    arbiter: &Arbiter,
+    telemetry: &TelemetryHub,
+    secrets: Option<&SecretsStore>,
+    cloud_store: Option<&CloudProviderStore>,
+) -> Vec<NodeView> {
     let latest = telemetry.latest_snapshot();
     let wsl_snap = telemetry.current_wsl();
     let colab_snap = telemetry.current_colab();
@@ -988,6 +1563,12 @@ pub fn build_node_views(
         accelerator_order: None,
         fallback_timeout_secs: None,
         idle_timeout_min: None,
+        preset: None,
+        has_api_key: false,
+        masked_api_key: None,
+        models: None,
+        discovered_models_count: None,
+        exposed_models: None,
         capabilities: capabilities_for(KIND_LOCAL_MAC, cfg),
         media_capabilities: media_capabilities_for_kind(KIND_LOCAL_MAC),
         status: "online".to_string(),
@@ -1010,7 +1591,72 @@ pub fn build_node_views(
             .label
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| default_label_for(id, &kind));
+            .unwrap_or_else(|| {
+                if kind == KIND_OPENAI_PROVIDER {
+                    let inferred = infer_cloud_preset(id, node.base_url.as_deref());
+                    if let Some(p) = lookup_cloud_preset(inferred)
+                        && p.id != PRESET_CUSTOM
+                    {
+                        return p.label.to_string();
+                    }
+                }
+                default_label_for(id, &kind)
+            });
+
+        let is_cloud = kind == KIND_OPENAI_PROVIDER;
+        let (has_api_key, masked_api_key) = if is_cloud {
+            secrets.map(|s| s.status(id)).unwrap_or((false, None))
+        } else {
+            (false, None)
+        };
+        let cloud_meta = if is_cloud {
+            cloud_store.and_then(|cs| cs.get(id))
+        } else {
+            None
+        };
+        let preset = if is_cloud {
+            Some(
+                cloud_meta
+                    .as_ref()
+                    .and_then(|m| m.preset.clone())
+                    .unwrap_or_else(|| {
+                        infer_cloud_preset(id, node.base_url.as_deref()).to_string()
+                    }),
+            )
+        } else {
+            None
+        };
+        let effective_cloud_models = if is_cloud {
+            cloud_meta
+                .as_ref()
+                .map(|m| m.effective_models().to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let exposed_models = if is_cloud {
+            Some(
+                effective_cloud_models
+                    .iter()
+                    .map(|m| format!("{id}/{m}"))
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            None
+        };
+        let manual_models = if is_cloud {
+            cloud_meta
+                .as_ref()
+                .map(|m| m.manual_models.clone())
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        };
+        let discovered_models_count = if is_cloud {
+            Some(cloud_meta.as_ref().map_or(0, |m| m.discovered_models.len()))
+        } else {
+            None
+        };
 
         let (status, detail) = match kind.as_str() {
             KIND_REMOTE_SSH => {
@@ -1071,6 +1717,34 @@ pub fn build_node_views(
                     ("idle".to_string(), node.base_url.clone())
                 }
             }
+            KIND_OPENAI_PROVIDER => {
+                if !node.enabled {
+                    ("disabled".to_string(), node.base_url.clone())
+                } else {
+                    let requires_key = preset
+                        .as_deref()
+                        .and_then(lookup_cloud_preset)
+                        .is_some_and(|p| p.requires_api_key);
+                    let st = if requires_key && !has_api_key {
+                        "idle".to_string()
+                    } else {
+                        "online".to_string()
+                    };
+                    let mut parts = Vec::new();
+                    if let Some(ref masked) = masked_api_key {
+                        parts.push(masked.clone());
+                    }
+                    if !effective_cloud_models.is_empty() {
+                        parts.push(format!("{} models", effective_cloud_models.len()));
+                    }
+                    let d = if parts.is_empty() {
+                        node.base_url.clone()
+                    } else {
+                        Some(parts.join(" · "))
+                    };
+                    (st, d)
+                }
+            }
             _ => (
                 if node.enabled {
                     "online".to_string()
@@ -1122,6 +1796,12 @@ pub fn build_node_views(
             accelerator_order,
             fallback_timeout_secs,
             idle_timeout_min,
+            preset,
+            has_api_key,
+            masked_api_key,
+            models: manual_models,
+            discovered_models_count,
+            exposed_models,
             capabilities: capabilities_for(&kind, cfg),
             media_capabilities: media_capabilities_for_kind(&kind),
             status,
@@ -1146,6 +1826,16 @@ pub fn build_node_views(
 pub async fn probe_node(
     kind_raw: &str,
     node: &NodeConfig,
+    arbiter: &Arbiter,
+    http: &reqwest::Client,
+) -> Result<(NodeProbeResult, Option<WslGpuTelemetry>)> {
+    probe_node_with_auth(kind_raw, node, None, arbiter, http).await
+}
+
+pub async fn probe_node_with_auth(
+    kind_raw: &str,
+    node: &NodeConfig,
+    api_key: Option<&str>,
     arbiter: &Arbiter,
     http: &reqwest::Client,
 ) -> Result<(NodeProbeResult, Option<WslGpuTelemetry>)> {
@@ -1451,28 +2141,42 @@ pub async fn probe_node(
                 .as_deref()
                 .ok_or_else(|| anyhow!("base_url is required for openai_provider probe"))?;
             let base = validate_base_url(raw_url)?;
-            let models_url = if base.ends_with("/v1") {
-                format!("{base}/models")
-            } else {
-                format!("{base}/v1/models")
-            };
-            let resp = http
-                .get(&models_url)
-                .timeout(Duration::from_secs(4))
-                .send()
-                .await;
+            let models_url = resolve_openai_endpoint_url(&base, "models");
+            let client = shared_openai_provider_client(&base);
+            let mut req = client.get(&models_url).timeout(Duration::from_secs(6));
+            if let Some(secret) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+                req = req.bearer_auth(secret);
+            }
+            let resp = req.send().await;
             let latency_ms = started.elapsed().as_millis() as u64;
             match resp {
                 Ok(r) if r.status().is_success() => {
                     let body = r.json::<serde_json::Value>().await.unwrap_or_default();
-                    let count = body
+                    let mut models = Vec::new();
+                    if let Some(arr) = body
                         .get("data")
                         .and_then(|v| v.as_array())
-                        .map_or(0, Vec::len);
+                        .or_else(|| body.as_array())
+                    {
+                        for item in arr {
+                            let raw_id = item
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .or_else(|| item.as_str());
+                            if let Some(id_str) = raw_id
+                                && let Some(clean) =
+                                    normalize_upstream_model_id(None, Some(&base), id_str)
+                                && !models.contains(&clean)
+                            {
+                                models.push(clean);
+                            }
+                        }
+                    }
+                    let count = models.len();
                     let summary = if count > 0 {
                         format!("OpenAI-compatible endpoint reachable · {count} models")
                     } else {
-                        "OpenAI-compatible endpoint reachable".to_string()
+                        "OpenAI-compatible endpoint reachable · 0 models listed".to_string()
                     };
                     Ok((
                         NodeProbeResult {
@@ -1485,11 +2189,33 @@ pub async fn probe_node(
                                 "base_url": base,
                                 "models_url": models_url,
                                 "models_count": count,
+                                "models": models,
                             }),
                         },
                         None,
                     ))
                 }
+                Ok(r) if matches!(r.status().as_u16(), 404 | 405 | 501) => Ok((
+                    NodeProbeResult {
+                        ok: true,
+                        reachable: true,
+                        summary: format!(
+                            "Endpoint reachable (HTTP {} on /models — enter manual model IDs)",
+                            r.status()
+                        ),
+                        latency_ms,
+                        details: serde_json::json!({
+                            "kind": KIND_OPENAI_PROVIDER,
+                            "base_url": base,
+                            "models_url": models_url,
+                            "http_status": r.status().as_u16(),
+                            "models_unsupported": true,
+                            "models_count": 0,
+                            "models": [],
+                        }),
+                    },
+                    None,
+                )),
                 Ok(r) => Ok((
                     NodeProbeResult {
                         ok: true,
@@ -1592,6 +2318,7 @@ mod tests {
                 accelerator_order: None,
                 fallback_timeout_secs: None,
                 idle_timeout_min: None,
+                ..Default::default()
             },
             None,
         )
@@ -1643,6 +2370,7 @@ mod tests {
                 accelerator_order: None,
                 fallback_timeout_secs: None,
                 idle_timeout_min: None,
+                ..Default::default()
             },
             None,
         );
@@ -1857,5 +2585,110 @@ mod tests {
         assert_eq!(id, "openai_lab");
         assert_eq!(node.kind, KIND_OPENAI_PROVIDER);
         assert_eq!(node.base_url.as_deref(), Some("https://api.example.com/v1"));
+    }
+
+    #[test]
+    fn cloud_presets_resolve_endpoints_and_store_models_cleanly() {
+        let presets = cloud_provider_presets();
+        assert_eq!(presets.len(), 5);
+        assert_eq!(
+            lookup_cloud_preset("openai").unwrap().base_url,
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            lookup_cloud_preset("deepseek").unwrap().base_url,
+            "https://api.deepseek.com/v1"
+        );
+        assert_eq!(
+            lookup_cloud_preset("gemini").unwrap().base_url,
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
+        assert_eq!(
+            lookup_cloud_preset("openrouter").unwrap().base_url,
+            "https://openrouter.ai/api/v1"
+        );
+        assert_eq!(lookup_cloud_preset("custom").unwrap().base_url, "");
+
+        assert_eq!(
+            resolve_openai_endpoint_url(
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "/v1/chat/completions"
+            ),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            resolve_openai_endpoint_url("https://openrouter.ai/api/v1/", "models"),
+            "https://openrouter.ai/api/v1/models"
+        );
+        assert_eq!(
+            resolve_openai_endpoint_url("http://127.0.0.1:9000", "chat/completions"),
+            "http://127.0.0.1:9000/v1/chat/completions"
+        );
+
+        // Preset auto-fills id, label, kind, and base_url
+        let preset_req: NodeUpsertRequest = serde_json::from_value(serde_json::json!({
+            "preset": "gemini"
+        }))
+        .unwrap();
+        let (gid, gnode) = normalize_upsert(None, preset_req, None).unwrap();
+        assert_eq!(gid, "gemini");
+        assert_eq!(gnode.kind, KIND_OPENAI_PROVIDER);
+        assert_eq!(gnode.label.as_deref(), Some("Google AI Studio"));
+        assert_eq!(
+            gnode.base_url.as_deref(),
+            Some("https://generativelanguage.googleapis.com/v1beta/openai")
+        );
+
+        // Custom preset still enforces SSRF-safe base_url
+        let bad_custom: NodeUpsertRequest = serde_json::from_value(serde_json::json!({
+            "preset": "custom",
+            "base_url": "http://169.254.169.254/v1"
+        }))
+        .unwrap();
+        assert!(normalize_upsert(None, bad_custom, None).is_err());
+
+        // Model normalization strips duplicate provider prefix and Google models/ prefix
+        let norm = normalize_provider_model_list(
+            "gemini",
+            Some("https://generativelanguage.googleapis.com/v1beta/openai"),
+            vec![
+                "models/gemini-2.5-pro, gemini/gemini-2.5-flash".to_string(),
+                "gemini-2.5-pro".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(norm, vec!["gemini-2.5-pro", "gemini-2.5-flash"]);
+
+        let dir = std::env::temp_dir().join(format!("mira-cloud-store-{}", Uuid::new_v4()));
+        let cfg_path = dir.join("mira.toml");
+        let store = CloudProviderStore::load_for_config(&cfg_path).unwrap();
+        store
+            .upsert(
+                "deepseek",
+                Some("deepseek".to_string()),
+                Some(vec![
+                    "deepseek-chat".to_string(),
+                    "deepseek-reasoner".to_string(),
+                ]),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store.effective_models("deepseek"),
+            vec!["deepseek-chat", "deepseek-reasoner"]
+        );
+        // Allowlist overrides discovered models
+        store
+            .upsert(
+                "deepseek",
+                None,
+                None,
+                Some(vec!["deepseek-chat".to_string()]),
+            )
+            .unwrap();
+        assert_eq!(store.effective_models("deepseek"), vec!["deepseek-chat"]);
+        let reloaded = CloudProviderStore::load_for_config(&cfg_path).unwrap();
+        assert_eq!(reloaded.effective_models("deepseek"), vec!["deepseek-chat"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

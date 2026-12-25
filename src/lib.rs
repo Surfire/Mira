@@ -15,6 +15,7 @@ pub mod mac_mlx;
 pub mod model_assets;
 pub mod nodes;
 pub mod router;
+pub mod secrets;
 pub mod telemetry;
 pub mod voice;
 pub mod web;
