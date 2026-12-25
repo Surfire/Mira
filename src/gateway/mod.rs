@@ -515,6 +515,7 @@ pub async fn run_server(mut cfg: MiraConfig, config_path: PathBuf) -> anyhow::Re
     let catalog = CatalogStore::new(custom_models_path, catalog::default_mac_mlx_cache_dir());
 
     telemetry.spawn_background();
+    arbiter.spawn_pinned_prewarm();
 
     if wsl.is_enabled() {
         let wsl_init = Arc::clone(&wsl);
