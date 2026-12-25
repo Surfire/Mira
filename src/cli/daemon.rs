@@ -1,12 +1,18 @@
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", test))]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
-use mira::config::{default_config_path, expand_tilde};
+#[cfg(target_os = "macos")]
+use mira::config::default_config_path;
+use mira::config::expand_tilde;
+#[cfg(target_os = "macos")]
 use uuid::Uuid;
 
 use super::client::{CliContext, CliError};
@@ -50,6 +56,7 @@ pub fn default_log_path(ctx: &CliContext) -> PathBuf {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn resolve_mira_binary(override_bin: Option<&Path>) -> Result<PathBuf> {
     if let Some(explicit) = override_bin {
         if !explicit.is_file() {
@@ -101,6 +108,7 @@ pub fn resolve_mira_binary(override_bin: Option<&Path>) -> Result<PathBuf> {
     .into())
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn xml_escape(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -109,6 +117,7 @@ fn xml_escape(raw: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+#[cfg(target_os = "macos")]
 pub fn build_launchd_path_env() -> String {
     let entries = [
         expand_tilde("~/.local/bin").display().to_string(),
@@ -123,6 +132,7 @@ pub fn build_launchd_path_env() -> String {
     entries.join(":")
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub fn render_launch_agent_plist(
     label: &str,
     bin_path: &Path,
@@ -225,6 +235,7 @@ fn launchctl_status(_label: &str) -> (bool, Option<u32>, String) {
     (false, None, "unsupported platform (macOS only)".to_string())
 }
 
+#[cfg(target_os = "macos")]
 fn write_atomic(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()

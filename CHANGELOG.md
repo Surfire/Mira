@@ -4,6 +4,17 @@
 
 ---
 
+## v0.3.3
+
+- **对话会话与历史导入按第一性原理简化**：`/api/chat/sessions/{id}` 的 `PUT` / `PATCH` / `DELETE` 将 `expected_updated_at_ms` 改为可选（单用户默认直接更新/删除，显式传入版本号时仍支持乐观锁校验），并合并为单条缓存 SQL；旧浏览器 `localStorage` 仅在确实存在非空且未入库的历史会话时才展示「导入本地历史」按钮，消除空会话常驻按钮噪音与多跳冲突副本分支；同时清理旧版对话顶栏遗留样式与死文案。
+- **CI 流水线瘦身提速**：将跨平台 Rust `clippy` 与全量单元测试下沉至 `ubuntu-latest`（改用 `Swatinem/rust-cache@v2`），`macos-15` 仅执行原生 `cargo check` 与 SwiftUI 测试，按需通过 `workflow_dispatch` 干跑打包，按分支自动取消重复排队，根治主线 macOS 队列长时间排队取消问题；同时补齐 `src/cli/daemon.rs` 的 Linux `#[cfg]` 门控。
+- **升级回归自动化**：新增纯标准库 `scripts/smoke-upgrade-chat.py`，一键验收 `/health`、`/api/version`、Studio 对话侧栏与内嵌模型选择器 DOM 标记以及 SQLite 会话 CRUD 闭环与自动清理。
+- **First-principles chat session & import simplification**: Made `expected_updated_at_ms` optional on `PUT` / `PATCH` / `DELETE /api/chat/sessions/{id}` (last-write-wins for single-user workflows while keeping opt-in CAS when supplied) and collapsed SQLite updates into single cached statements. The browser history import button now appears only when legacy `localStorage` actually holds non-empty unimported conversations, removing permanent button noise, conflict-copy loops, and dead CSS/locale keys.
+- **Lean, fast CI pipeline**: Moved cross-platform `cargo clippy` and `cargo test` onto `ubuntu-latest` with `Swatinem/rust-cache@v2`, kept `macos-15` focused on macOS `cargo check` and SwiftUI tests, made unsigned DMG/ZIP packaging opt-in via `workflow_dispatch`, enabled per-branch concurrency cancellation, and gated macOS-only LaunchAgent helpers in `src/cli/daemon.rs` for clean Linux Clippy builds.
+- **Automated chat upgrade smoke**: Added stdlib-only `scripts/smoke-upgrade-chat.py` to verify `/health`, `/api/version`, Studio chat workspace markers, and a clean SQLite session CRUD round-trip.
+
+---
+
 ## v0.3.2
 
 - Studio 对话新增可折叠会话栏、搜索与置顶，并在输入框旁提供模型选择。可直接打开已有 SQLite 历史，也可按需手动导入浏览器里的会话。

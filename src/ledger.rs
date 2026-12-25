@@ -322,7 +322,7 @@ pub struct ChatSessionMetaPatch {
     pub pinned: Option<bool>,
     pub model_id: Option<String>,
     pub compare_model_id: Option<String>,
-    pub expected_updated_at_ms: i64,
+    pub expected_updated_at_ms: Option<i64>,
     pub updated_at_ms: i64,
 }
 
@@ -340,7 +340,7 @@ enum LedgerCmd {
     SaveChatSession(Box<ChatSessionRecord>, Option<i64>, ChatAck<bool>),
     ImportChatSessionsIfMissing(Vec<ChatSessionRecord>, ChatAck<usize>),
     PatchChatSessionMeta(String, ChatSessionMetaPatch, ChatAck<bool>),
-    DeleteChatSession(String, i64, ChatAck<bool>),
+    DeleteChatSession(String, Option<i64>, ChatAck<bool>),
     Flush(tokio::sync::oneshot::Sender<()>),
 }
 
@@ -563,7 +563,7 @@ impl Ledger {
             .await
     }
 
-    pub async fn delete_chat_session(&self, id: String, expected: i64) -> Result<bool> {
+    pub async fn delete_chat_session(&self, id: String, expected: Option<i64>) -> Result<bool> {
         self.chat_write(|ack| LedgerCmd::DeleteChatSession(id, expected, ack))
             .await
     }
@@ -1413,7 +1413,7 @@ fn delete_job_rows(conn: &Connection, job_id: &str) -> Result<()> {
     Ok(())
 }
 
-// A write without a prior version is a create. Updates cannot recreate a deleted session.
+// Omit `expected` for last-write-wins upsert; pass `Some(ts)` for an optimistic CAS update.
 fn save_chat_session_row(
     conn: &Connection,
     s: &ChatSessionRecord,
@@ -1442,9 +1442,28 @@ fn save_chat_session_row(
             "INSERT INTO chat_sessions (
                 id, title, model_id, compare_model_id, pinned, turns_json, turn_count, preview, created_at_ms, updated_at_ms
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(id) DO NOTHING"
-        )?.execute(params![s.id, s.title, s.model_id, s.compare_model_id, s.pinned,
-            s.turns_json, s.turn_count, s.preview, s.created_at_ms, s.updated_at_ms])?
+             ON CONFLICT(id) DO UPDATE SET
+                title=excluded.title,
+                model_id=excluded.model_id,
+                compare_model_id=excluded.compare_model_id,
+                pinned=excluded.pinned,
+                turns_json=excluded.turns_json,
+                turn_count=excluded.turn_count,
+                preview=excluded.preview,
+                updated_at_ms=excluded.updated_at_ms",
+        )?
+        .execute(params![
+            s.id,
+            s.title,
+            s.model_id,
+            s.compare_model_id,
+            s.pinned,
+            s.turns_json,
+            s.turn_count,
+            s.preview,
+            s.created_at_ms,
+            s.updated_at_ms
+        ])?
     };
     Ok(changed == 1)
 }
@@ -1455,8 +1474,27 @@ fn import_chat_sessions_if_missing_rows(
 ) -> Result<usize> {
     let tx = conn.unchecked_transaction()?;
     let mut imported = 0;
-    for session in sessions {
-        imported += usize::from(save_chat_session_row(&tx, session, None)?);
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO chat_sessions (
+                id, title, model_id, compare_model_id, pinned, turns_json, turn_count, preview, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO NOTHING",
+        )?;
+        for s in sessions {
+            imported += stmt.execute(params![
+                s.id,
+                s.title,
+                s.model_id,
+                s.compare_model_id,
+                s.pinned,
+                s.turns_json,
+                s.turn_count,
+                s.preview,
+                s.created_at_ms,
+                s.updated_at_ms
+            ])?;
+        }
     }
     tx.commit()?;
     Ok(imported)
@@ -1467,18 +1505,29 @@ fn patch_chat_session_meta_row(
     id: &str,
     patch: &ChatSessionMetaPatch,
 ) -> Result<bool> {
-    let changed = conn.prepare_cached(
-        "UPDATE chat_sessions SET title=COALESCE(?2, title), model_id=COALESCE(?3, model_id),
-            compare_model_id=COALESCE(?4, compare_model_id), pinned=COALESCE(?5, pinned), updated_at_ms=?6
-         WHERE id=?1 AND updated_at_ms=?7"
-    )?.execute(params![id, patch.title, patch.model_id, patch.compare_model_id, patch.pinned,
-        patch.updated_at_ms, patch.expected_updated_at_ms])?;
+    let changed = conn
+        .prepare_cached(
+            "UPDATE chat_sessions SET title=COALESCE(?2, title), model_id=COALESCE(?3, model_id),
+                compare_model_id=COALESCE(?4, compare_model_id), pinned=COALESCE(?5, pinned), updated_at_ms=?6
+             WHERE id=?1 AND (?7 IS NULL OR updated_at_ms=?7)",
+        )?
+        .execute(params![
+            id,
+            patch.title,
+            patch.model_id,
+            patch.compare_model_id,
+            patch.pinned,
+            patch.updated_at_ms,
+            patch.expected_updated_at_ms
+        ])?;
     Ok(changed == 1)
 }
 
-fn delete_chat_session_row(conn: &Connection, id: &str, expected: i64) -> Result<bool> {
+fn delete_chat_session_row(conn: &Connection, id: &str, expected: Option<i64>) -> Result<bool> {
     Ok(conn
-        .prepare_cached("DELETE FROM chat_sessions WHERE id=?1 AND updated_at_ms=?2")?
+        .prepare_cached(
+            "DELETE FROM chat_sessions WHERE id=?1 AND (?2 IS NULL OR updated_at_ms=?2)",
+        )?
         .execute(params![id, expected])?
         == 1)
 }
@@ -3132,13 +3181,13 @@ mod tests {
         assert_eq!(listed[0].id, "s_beta");
         assert_eq!(listed[1].id, "s_alpha");
 
-        // Pin older session -> moves to top
+        // Pin older session (without CAS version) -> moves to top
         assert!(
             ledger
                 .patch_chat_session_meta(
                     "s_alpha".into(),
                     ChatSessionMetaPatch {
-                        expected_updated_at_ms: 1000,
+                        expected_updated_at_ms: None,
                         updated_at_ms: 1100,
                         title: Some("Pinned Rust review".to_string()),
                         pinned: Some(true),
@@ -3148,6 +3197,31 @@ mod tests {
                 .await
                 .unwrap()
         );
+        // Optional CAS check rejects stale expected_updated_at_ms
+        assert!(
+            !ledger
+                .patch_chat_session_meta(
+                    "s_alpha".into(),
+                    ChatSessionMetaPatch {
+                        expected_updated_at_ms: Some(1000),
+                        updated_at_ms: 1200,
+                        title: Some("Stale".to_string()),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .unwrap()
+        );
+        // Last-write-wins save preserves created_at_ms on existing session
+        let mut s2_updated = s2.clone();
+        s2_updated.title = "Glimmer benchmark v2".to_string();
+        s2_updated.created_at_ms = 9_999;
+        s2_updated.updated_at_ms = 2_100;
+        assert!(ledger.save_chat_session(s2_updated, None).await.unwrap());
+        let saved_beta = ledger.get_chat_session("s_beta").unwrap().unwrap();
+        assert_eq!(saved_beta.title, "Glimmer benchmark v2");
+        assert_eq!(saved_beta.created_at_ms, 2_000);
+        assert_eq!(saved_beta.updated_at_ms, 2_100);
         let listed = ledger.list_chat_sessions(50, None).unwrap();
         assert_eq!(listed[0].id, "s_alpha");
         assert!(listed[0].pinned);
@@ -3184,16 +3258,22 @@ mod tests {
         );
         assert!(ledger.get_chat_session("s_gamma").unwrap().is_some());
 
-        // Delete removes row cleanly
+        // Delete removes row cleanly (both conditional and unconditional)
+        assert!(
+            !ledger
+                .delete_chat_session("s_beta".into(), Some(2000))
+                .await
+                .unwrap()
+        );
         assert!(
             ledger
-                .delete_chat_session("s_beta".into(), 2000)
+                .delete_chat_session("s_beta".into(), None)
                 .await
                 .unwrap()
         );
         assert!(
             !ledger
-                .delete_chat_session("s_beta".into(), 2000)
+                .delete_chat_session("s_beta".into(), None)
                 .await
                 .unwrap()
         );

@@ -22,7 +22,6 @@ import {
   bindChatEvents,
   hasPendingChatWork,
   setAttachedImage,
-  renderSessionSelect,
   refreshChatLocale,
   retryChatSessionList,
   syncChatModels,
