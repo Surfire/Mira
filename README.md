@@ -44,7 +44,7 @@
   </picture>
 </p>
 
-> **Mira v0.5.0** 带来 **69.6ms** 流式 TTS 与 SenseVoice+Qwen3-ASR 双层精准听写、生图/视频 **1 秒实时草图预览**与 WSL 软切显存、零依赖纯 Rust 文档提取（PDF/Office/代码，`#39`）、隔离沙箱交互 Artifacts 以及对话内语音/生图与 `⌘K` 全文搜索。[查看更新日志](CHANGELOG.md#v050)
+> **Mira v0.5.1** 完整适配 **Splash 1.9.2**（新增 `[llm].persistent_cache` 明文缓存隐私开关、`--max-cache-disk 0` 冲突保护、Inkling-2 `bf16` 默认保护与 Eval Lab `/status` 内存/草稿命中率采集；M5 Max 实测 Muse Glimmer 1.5 预填充 +62.9%、4 并发 +65.5%、Qwen4 省 4 GiB 内存），并延续 v0.5.0 的 **69.6ms** 流式 TTS、双层精准听写、1 秒生图实时预览与纯 Rust 文档提取。[查看更新日志](CHANGELOG.md#v051)
 
 排查构建差异时，请记录「关于 Mira」中的版本、提交、Web 摘要和本地修改标记。[密钥轮换](wiki/zh-Getting-Started.md) · [重启后性能对比](wiki/zh-Mac-Splash-and-Models.md)
 
@@ -130,7 +130,7 @@ mira update [--json]                                     # 检查 GitHub Release
 
 ### 01 · 极薄 Rust 控制面 + Apple Silicon 自适应显存仲裁
 - **零热路径税的单二进制核心**：基于 `Rust 2024 + axum + tokio + rusqlite (bundled)`，与 [Lumen](https://github.com/Surfire/Lumen) 同源的工程纪律——流式 LLM/VLM 代理路径零同步子进程、零逐请求磁盘遍历，遥测与账本全异步落盘。
-- **Splash 1.9.1 硬件自适应加速、原生 GGUF 与 Energy Mode**：自动发现 `~/models` 与 HuggingFace 缓存中的 MLX 与原生 GGUF 权重（覆盖 `Qwen4-35B-A3B`、`Muse-Glimmer-1.5-30B`、`Qwen3.8-Flash-Next`、`Qwen3.8-27B`、`Qwen3.6-35B-A3B`、`Flint`、`Inkling-2-Mini` 等家族）；无需为 GGUF 伪造 `config.json`/`tokenizer.json`，直接复用 Splash 原生 `--model-dir <gguf>`、`--mmproj`、`--draft-model`（自动识别分片、视觉投影、DFlash2 草稿并拦截未完成稀疏下载）；按本机芯片代际、统一内存与 Splash 能力自动适配 Qwen4 原生 **`nvfp4` KV**、Glimmer 可选 **`q4_gs32_zpf16` 4-bit KV**（Splash 1.9.1+，默认保持 INT8）、Apple **M5+ 8-bit 激活预填充加速**及高内存 **8 路并发解码**（旧芯片/小内存机型与旧版 Splash 自动保持安全默认值，所有参数均可在 `mira.toml` 显式覆盖），并支持跨会话 **SSD 持久化 KV 缓存**与实时 `100% / 75% / 50%` 节能降噪档位。
+- **Splash 1.9.2 硬件自适应加速、原生 GGUF 与 Energy Mode**：自动发现 `~/models` 与 HuggingFace 缓存中的 MLX 与原生 GGUF 权重（覆盖 `Qwen4-35B-A3B`、`Muse-Glimmer-1.5-30B`、`Qwen3.8-Flash-Next`、`Qwen3.8-27B`、`Qwen3.6-35B-A3B`、`Flint`、`Inkling-2-Mini` 等家族）；无需为 GGUF 伪造 `config.json`/`tokenizer.json`，直接复用 Splash 原生 `--model-dir <gguf>`、`--mmproj`、`--draft-model`（自动识别分片、视觉投影、DFlash2 草稿并拦截未完成稀疏下载）；按本机芯片代际、统一内存与 Splash 能力自动适配 Qwen4 原生 **`nvfp4` KV**、Glimmer **`q4_gs32_zpf16` 4-bit KV**（Splash 1.9.1+）、Apple **M5+ 8-bit 激活加速**（自动保留 Inkling-2 的 `bf16` 默认）及自适应并发槽位（所有参数含 `[llm].persistent_cache` 均可在 `mira.toml` 显式覆盖），并支持跨会话 **SSD 持久化 KV 缓存**与实时 `100% / 75% / 50%` 节能降噪档位。
 - **确定性 `Arbiter` 状态机**：统一管理 `max_hot` LRU 热驻上限、`pinned_models` 常驻锁保护（重启持久化）、在途请求防驱逐（绝不打断正在生成的流）、`POST /v1/memory/release` 秒级释放权重与空闲自动回收。
 
 ### 02 · 远程 WSL / Linux CUDA 零常驻按需算力节点
@@ -264,7 +264,7 @@ cargo test --locked
 python3 -B scripts/test-asr-worker.py -v  # 需要 NumPy
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
-python3 -B scripts/check-release-readiness.py --version 0.5.0
+python3 -B scripts/check-release-readiness.py --version 0.5.1
 cargo build --release --locked
 python3 -B scripts/smoke-control-plane.py --isolated --studio --bin target/release/mira  # macOS / WebKit
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos

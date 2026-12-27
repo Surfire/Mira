@@ -84,6 +84,11 @@ pub struct LlmConfig {
     pub max_memory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context: Option<String>,
+    /// Keep Splash's SSD prefix cache across restarts (`--persistent-cache`).
+    /// Defaults to enabled (`None` or `Some(true)`). Set `Some(false)` for ephemeral-only
+    /// session caching (avoids writing unencrypted `splash-replies` / token caches to SSD).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_cache: Option<bool>,
     /// Automatically share a compatible same-family GGUF vision projector (`--mmproj`)
     /// across scanned model roots when a GGUF model's own directory has none.
     /// Defaults to enabled (`None` or `Some(true)`). Set `Some(false)` to disable.
@@ -398,6 +403,7 @@ impl Default for LlmConfig {
             max_concurrent_requests: None,
             max_memory: None,
             max_context: None,
+            persistent_cache: None,
             shared_mmproj: None,
             mmproj_overrides: BTreeMap::new(),
             managed_roots: Vec::new(),

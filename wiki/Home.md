@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/Surfire/Mira/main/docs/brand/mira-logo.svg" width="64" height="64" alt="Mira Logo">
 </p>
 
-<h1 align="center">Mira Wiki (v0.5.0)</h1>
+<h1 align="center">Mira Wiki (v0.5.1)</h1>
 
 <p align="center">
   <strong>简体中文使用文档</strong> · <strong>English Documentation</strong><br>
@@ -22,7 +22,7 @@
 
 ## 🇨🇳 简体中文文档导航
 
-**Mira v0.5.0** 带来 69.6ms 流式 TTS、双层精准听写、1 秒生图实时预览、WSL 软切显存、纯 Rust 文档拖放提取（PDF/Office/代码）与交互沙箱 Artifacts。
+**Mira v0.5.1** 完整适配 Splash 1.9.2（新增 `[llm].persistent_cache` 明文缓存隐私开关、Inkling-2 `bf16` 默认保护与 Eval Lab `/status` 内存/草稿采集），延续 69.6ms 流式 TTS、双层精准听写、1 秒生图实时预览与纯 Rust 文档提取。
 
 | 主题分类 | 文档页面 | 你将了解 |
 | :--- | :--- | :--- |
@@ -38,7 +38,7 @@
 
 ## 🇺🇸 English Documentation
 
-**Mira v0.5.0** brings 69.6ms streaming TTS, two-tier SenseVoice + Qwen3-ASR live dictation, 1s live latent previews, WSL soft VRAM switching, pure-Rust document extraction, and sandboxed interactive Artifacts.
+**Mira v0.5.1** adds full Splash 1.9.2 support (`[llm].persistent_cache` privacy opt-out, Inkling-2 `bf16` activation preservation, and `/status` `memory_actual` + draft acceptance metrics in Eval Lab), alongside 69.6ms streaming TTS, two-tier ASR, 1s live previews, and pure-Rust document extraction.
 
 | Category | Guide | What You Will Learn |
 | :--- | :--- | :--- |
