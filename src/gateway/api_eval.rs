@@ -623,6 +623,10 @@ fn extract_splash_memory_mb(raw_status: Option<&serde_json::Value>) -> Option<f6
         }
     }
     for ptr in [
+        "/memory_actual/current_bytes",
+        "/memory_actual/peak_bytes",
+        "/memory_actual/allocated_bytes",
+        "/memory_audit/device_current_allocated_bytes",
         "/weights/memory_bytes",
         "/memory/resident_bytes",
         "/memory/used_bytes",
@@ -639,6 +643,7 @@ fn extract_splash_memory_mb(raw_status: Option<&serde_json::Value>) -> Option<f6
 fn extract_splash_draft_acceptance(raw_status: Option<&serde_json::Value>) -> Option<f64> {
     let v = raw_status?;
     for ptr in [
+        "/metrics/draft_acceptance_rate",
         "/speculative/acceptance_rate",
         "/draft/acceptance_rate",
         "/draft_acceptance_rate",
@@ -3192,5 +3197,27 @@ mod tests {
         server.abort();
         mock_handle.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_splash_192_schema_v9_memory_actual_and_draft_acceptance() {
+        let status_v9 = serde_json::json!({
+            "schema_version": 9,
+            "ready": true,
+            "memory_actual": {
+                "allocated_bytes": 19_600_000_000_u64,
+                "current_bytes": 19_650_000_000_u64,
+                "peak_bytes": 19_700_000_000_u64
+            },
+            "metrics": {
+                "draft_acceptance_rate": 0.422244
+            }
+        });
+        let mb =
+            super::extract_splash_memory_mb(Some(&status_v9)).expect("memory_actual current_bytes");
+        assert!((mb - 18739.7).abs() < 0.2, "got {mb}");
+        let acc = super::extract_splash_draft_acceptance(Some(&status_v9))
+            .expect("metrics.draft_acceptance_rate");
+        assert!((acc - 0.4222).abs() < 1e-4, "got {acc}");
     }
 }

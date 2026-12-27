@@ -2302,6 +2302,7 @@ fn resolve_kv_format(
 
 fn resolve_activations(
     cfg: &LlmConfig,
+    family: &str,
     hw: &HostHardwareProfile,
     caps: SplashCapabilities,
 ) -> Option<&'static str> {
@@ -2332,6 +2333,11 @@ fn resolve_activations(
             }
         }
         None | Some("adaptive") => {
+            // Splash 1.9.2+ defaults Inkling-2 to bf16 because INT8 prefill degrades its KL;
+            // keep Splash's native default on Inkling families unless explicitly overridden.
+            if family.to_ascii_lowercase().starts_with("inkling") {
+                return None;
+            }
             let is_m5_or_newer = hw
                 .apple_silicon_gen
                 .is_some_and(|g| g >= ADAPTIVE_ACTIVATIONS_MIN_APPLE_SILICON_GEN);
@@ -2438,6 +2444,28 @@ fn has_extra_flag(extra_args: &[String], flag: &str) -> bool {
     extra_args
         .iter()
         .any(|arg| arg == flag || arg.starts_with(&prefix))
+}
+
+fn has_extra_flag_zero(extra_args: &[String], flag: &str) -> bool {
+    let prefix = format!("{flag}=");
+    let mut i = 0;
+    while i < extra_args.len() {
+        let arg = &extra_args[i];
+        if arg == flag {
+            if extra_args.get(i + 1).is_some_and(|v| v.trim() == "0") {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix(&prefix)
+            && val.trim() == "0"
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn splash_cache_dir_for_spec(spec: &ModelSpec) -> PathBuf {
@@ -2573,10 +2601,17 @@ fn build_splash_serve_args_for_host_with_context(
         // Serve each model's native context window (or user-configured cap) without forcing YaRN.
         "--max-context".to_string(),
         max_context,
-        // Preserve per-model-hashed SSD prefix caches across restarts (14-day Splash GC).
-        "--persistent-cache".to_string(),
         "--no-webui".to_string(),
     ]);
+    // Preserve per-model-hashed SSD prefix caches across restarts by default (14-day Splash GC),
+    // unless disabled via `[llm].persistent_cache = false` (privacy opt-out from on-disk
+    // `splash-replies` / token persistence) or incompatible `--max-cache-disk 0` in `extra_args`.
+    if cfg.persistent_cache.unwrap_or(true)
+        && !has_extra_flag_zero(&spec.extra_args, "--max-cache-disk")
+        && !has_extra_flag(&spec.extra_args, "--persistent-cache")
+    {
+        args.push("--persistent-cache".to_string());
+    }
     if caps.supports_max_cache_disk
         && cache_free_gib.is_some_and(|free| free >= PERSISTENT_CACHE_MIN_FREE_DISK_GIB)
         && !has_extra_flag(&spec.extra_args, "--max-cache-disk")
@@ -2591,7 +2626,7 @@ fn build_splash_serve_args_for_host_with_context(
         args.push(PERSISTENT_CACHE_HISTORY_SPACING.to_string());
     }
 
-    let act_override = resolve_activations(cfg, hw, caps);
+    let act_override = resolve_activations(cfg, &spec.family, hw, caps);
     let kv_override = resolve_kv_format(cfg, &spec.family, caps);
     let gpu_share_arg = resolve_gpu_share(gpu_share, caps);
     let max_conc_arg = resolve_max_concurrent_requests(cfg, hw, caps);
@@ -3426,6 +3461,7 @@ mod tests {
             max_concurrent_requests: None,
             max_memory: None,
             max_context: None,
+            persistent_cache: None,
             shared_mmproj: None,
             mmproj_overrides: BTreeMap::new(),
             managed_roots: Vec::new(),
@@ -4761,5 +4797,113 @@ mod tests {
         assert!(!is_local_model_complete_on_disk(&mlx_spec));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn splash_192_persistent_cache_opt_out_max_cache_disk_zero_and_inkling_activations() {
+        let hw_m5_128 = HostHardwareProfile {
+            apple_silicon_gen: Some(5),
+            total_memory_gib: 128,
+        };
+        let caps_192 = SplashCapabilities::parse_help(
+            "--offline --mmproj FILE --kv-format {int8,bf16,nvfp4,q4_gs32_zpf16} --max-cache-disk SIZE --cache-history-spacing TOKENS --max-concurrent-requests REQUESTS --decode-gap MS --gpu-share PERCENT --activations {auto,bf16}",
+        );
+
+        let glimmer = ModelSpec {
+            model_id: "local/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K".into(),
+            port: 8094,
+            service: "dyn_glimmer".into(),
+            family: "Muse-Glimmer-1.5-30B".into(),
+            model_dir: "/models/glimmer.gguf".into(),
+            weight_key: "/models/glimmer.gguf".into(),
+            max_memory: "44G".into(),
+            ..Default::default()
+        };
+
+        // 1) [llm].persistent_cache = false omits --persistent-cache (privacy opt-out from splash-replies).
+        let cfg_no_persist = LlmConfig {
+            persistent_cache: Some(false),
+            ..LlmConfig::default()
+        };
+        let args_no_persist = build_splash_serve_args_for_host_with_context(
+            &glimmer,
+            &cfg_no_persist,
+            100,
+            &hw_m5_128,
+            caps_192,
+            Some(300),
+            true,
+        );
+        assert!(!args_no_persist.iter().any(|a| a == "--persistent-cache"));
+        assert!(
+            args_no_persist
+                .windows(2)
+                .any(|w| w == ["--activations", "auto"])
+        );
+
+        // 2) Explicit --max-cache-disk 0 (or =0) in extra_args must not combine with --persistent-cache (Splash 1.9.2 refuses).
+        for zero_args in [
+            vec!["--max-cache-disk".into(), "0".into()],
+            vec!["--max-cache-disk=0".into()],
+        ] {
+            let mut spec_zero = glimmer.clone();
+            spec_zero.extra_args = zero_args;
+            let args_zero = build_splash_serve_args_for_host_with_context(
+                &spec_zero,
+                &LlmConfig::default(),
+                100,
+                &hw_m5_128,
+                caps_192,
+                Some(300),
+                true,
+            );
+            assert!(
+                !args_zero.iter().any(|a| a == "--persistent-cache"),
+                "--max-cache-disk 0 must suppress --persistent-cache: {args_zero:?}"
+            );
+        }
+
+        // 3) Inkling-2 keeps Splash 1.9.2's bf16 activation default on M5 unless user explicitly sets activations="auto".
+        let inkling = ModelSpec {
+            model_id: "local/Inkling-2-Mini".into(),
+            port: 8095,
+            service: "dyn_inkling".into(),
+            family: "Inkling-2-Mini".into(),
+            model_dir: "/models/inkling".into(),
+            weight_key: "/models/inkling/model.safetensors".into(),
+            max_memory: "24G".into(),
+            ..Default::default()
+        };
+        let args_inkling_default = build_splash_serve_args_for_host_with_context(
+            &inkling,
+            &LlmConfig::default(),
+            100,
+            &hw_m5_128,
+            caps_192,
+            Some(300),
+            true,
+        );
+        assert!(
+            !args_inkling_default.iter().any(|a| a == "--activations"),
+            "Inkling-2 must not force --activations auto on M5"
+        );
+        let cfg_explicit_auto = LlmConfig {
+            activations: Some("auto".into()),
+            ..LlmConfig::default()
+        };
+        let args_inkling_explicit = build_splash_serve_args_for_host_with_context(
+            &inkling,
+            &cfg_explicit_auto,
+            100,
+            &hw_m5_128,
+            caps_192,
+            Some(300),
+            true,
+        );
+        assert!(
+            args_inkling_explicit
+                .windows(2)
+                .any(|w| w == ["--activations", "auto"])
+        );
     }
 }

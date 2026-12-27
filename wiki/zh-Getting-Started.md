@@ -2,7 +2,7 @@
 
 # 快速安装与首次启动
 
-本指南适用于 Apple Silicon macOS 上的 **Mira v0.5.0**。
+本指南适用于 Apple Silicon macOS 上的 **Mira v0.5.1**。
 
 ---
 
@@ -11,7 +11,7 @@
 | 组件 | 推荐要求 | 说明 |
 | :--- | :--- | :--- |
 | **本机控制面（必选）** | Apple Silicon Mac（M1–M5）· **macOS 14 Sonoma+** | 运行 Rust 核心守护进程、`Mira.app` 菜单栏端、`WidgetKit` 小组件与本地 Splash / MLX 引擎 |
-| **本地 LLM 引擎（推荐）** | `Splash` 1.9.1（兼容 1.7.x） | 通过 Homebrew 安装/升级：`brew install incoai/tap/splash` |
+| **本地 LLM 引擎（推荐）** | `Splash` 1.9.2（兼容 1.7.x） | 通过 Homebrew 安装/升级：`brew install incoai/tap/splash` |
 | **远端 CUDA 节点（可选）** | Windows WSL2 / Linux + NVIDIA GPU（16 GB+ 显存推荐） | 通过免密 SSH + `uv` 按需调度，空闲后释放 Mira 占用的显存 |
 | **媒体工具（推荐）** | `ffmpeg` | 用于 FLAC/MP3/M4A 音频转码与 `--from-last-frame` 视频尾帧提取 |
 
@@ -44,7 +44,7 @@
 ```sh
 git clone https://github.com/Surfire/Mira.git
 cd Mira
-git switch --detach v0.5.0
+git switch --detach v0.5.1
 cargo build --release --locked
 # 可选：构建原生 macOS 菜单栏应用与桌面小组件
 MIRA_EMBED_DAEMON=1 bash scripts/build-macos-app.sh

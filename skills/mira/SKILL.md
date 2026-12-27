@@ -1,16 +1,16 @@
 ---
 name: mira
 description: >-
-  Orchestrate local Apple Silicon LLM/VLM/TTS/ASR/Music models (Splash 1.9.0 / 1.9.1 & MLX), ephemeral
+  Orchestrate local Apple Silicon LLM/VLM/TTS/ASR/Music models (Splash 1.9.0–1.9.2 & MLX), ephemeral
   remote SSH/WSL CUDA workflows, and elastic Colab GPU/VLM gateways through the Mira personal AI
   hub (http://127.0.0.1:8003).
 ---
 
 # Mira Agent Skill
 
-CLI and MCP reference for Mira `v0.5.0`.
+CLI and MCP reference for Mira `v0.5.1`.
 
-Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Music inference (`Splash 1.9.0 / 1.9.1` + `MLX`), ephemeral remote SSH/WSL CUDA image/video/Python workflows, and explicit-only Colab GPU & VLM routing.
+Use Mira as the unified local control plane for Apple Silicon LLM/VLM/Voice/Music inference (`Splash 1.9.0–1.9.2` + `MLX`), ephemeral remote SSH/WSL CUDA image/video/Python workflows, and explicit-only Colab GPU & VLM routing.
 
 **Always prefer the `mira` CLI or native `mira mcp` stdio server first** (progress and structured errors print to `stderr`; final artifact path or global `--json` prints to `stdout`). Global flags `--json`, `--host`, `--port`, and `--config` work before or after any subcommand, with semantic exit codes (`1` general/API, `2` usage/validation, `3` daemon unreachable, `4` auth failed). Fall back to direct HTTP calls on `http://127.0.0.1:8003` only for custom raw endpoints.
 
@@ -60,8 +60,8 @@ Studio 对话可读取网关 SQLite 账本中已有的会话。侧栏支持搜�
   - Custom community HuggingFace / ModelScope checkpoints and acceleration LoRAs are supported via `--model` and `--lora`.
 - The selected SSH node supplies the default image/video models. The starter configuration uses Z-Image-Turbo and Wan2.2-TI2V-5B. Pass `--node` and `--model` when a recipe requires a specific model.
 - **NEVER wake or route to Colab (`--node colab`, `--model colab/...`, or `mira colab wake`) unless the user explicitly asks for Colab.** Colab GPU capacity is often contended; always use WSL by default.
-- **LLM/VLM chat, Music (`MiniMax-Music3`), Voice Cloning TTS (`Qwen3-TTS`), and ASR (`Qwen3-ASR` + optional `Sherpa-ONNX SenseVoice` CPU streaming) default to local Apple Silicon Mac** (`Splash 1.9.0 / 1.9.1` + `MLX`):
-  - Supports both **MLX** and **native GGUF v3** models (including **`Muse-Glimmer-1.5-30B`** official QAT `INT4-Q4_K` + `mmproj` + BF16 DFlash2 draft, community abliterated/quantized GGUF, and all Qwen/Flint/Inkling families). Splash 1.9.1 adapts `--kv-format nvfp4` (Qwen4-only), opt-in `--kv-format q4_gs32_zpf16` (Muse Glimmer + Splash 1.9.1+ only; default stays `int8`), M5+ `--activations auto`, adaptive `--max-memory`, up to **64 concurrent requests**, inline `image_url`/`video_url`, and live Energy Mode (`mira gpu-share 100|75|50`). Omitted `reasoning_effort` defaults to `"none"` on Qwen and `"low"` on Muse Glimmer 1.5 (`low`/`medium`/`high`/`xhigh`).
+- **LLM/VLM chat, Music (`MiniMax-Music3`), Voice Cloning TTS (`Qwen3-TTS`), and ASR (`Qwen3-ASR` + optional `Sherpa-ONNX SenseVoice` CPU streaming) default to local Apple Silicon Mac** (`Splash 1.9.0–1.9.2` + `MLX`):
+  - Supports both **MLX** and **native GGUF v3** models (including **`Muse-Glimmer-1.5-30B`** official QAT `INT4-Q4_K` + `mmproj` + BF16 DFlash2 draft, community abliterated/quantized GGUF, and all Qwen/Flint/Inkling families). Splash 1.9.1 / 1.9.2 adapts `--kv-format nvfp4` (Qwen4-only), `--kv-format q4_gs32_zpf16` (Muse Glimmer + Splash 1.9.1+), M5+ `--activations auto` (keeping `bf16` default on Inkling-2), optional `[llm].persistent_cache = false` opt-out (avoids on-disk `splash-replies`), adaptive `--max-memory`, up to **64 concurrent requests**, inline `image_url`/`video_url`, and live Energy Mode (`mira gpu-share 100|75|50`). Omitted `reasoning_effort` defaults to `"none"` on Qwen and `"low"` on Muse Glimmer 1.5 (`low`/`medium`/`high`/`xhigh`).
   - `[voice.asr]` supports optional zero-GPU-contention Phase B streaming (`streaming_backend = "auto" | "sherpa-onnx" | "qwen3-asr"`, `streaming_model_dir`, `streaming_threads = 1..=16`): when `sherpa-onnx` + SenseVoice-Small int8 are configured, `WS /v1/audio/transcriptions/stream` runs partials & finals on a dedicated CPU executor with cooperative session/epoch cancellation while batch `POST /v1/audio/transcriptions` stays on MLX `Qwen3-ASR`.
 
 ## One-Line Multimodal CLI (Preferred for Agents)

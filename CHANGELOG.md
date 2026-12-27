@@ -4,6 +4,14 @@
 
 ---
 
+## v0.5.1
+
+- **Splash 1.9.2 适配与持久化缓存隐私开关**：新增 `[llm].persistent_cache` 可选开关（默认开启，设为 `false` 时省略 `--persistent-cache`，避免在 SSD 落盘未加密 `splash-replies` 与跨重启明文前缀 token），并在用户 `extra_args` 含 `--max-cache-disk 0` 时自动抑制 `--persistent-cache` 以避免 Splash 1.9.2 拒启；`resolve_activations` 在 M5+ 自适应模式下为 `Inkling-2` 家族保留 Splash 1.9.2 的 `bf16` 质量默认（其余模型保持 `auto` 加速，显式覆盖始终生效）；`src/gateway/api_eval.rs` 补齐对 Splash 1.9.x `/status`（含 schema v9）中 `memory_actual.current_bytes` 与 `metrics.draft_acceptance_rate` 的准确采集。
+- **M5 Max 128 GB 实机升级收益（Splash 1.9.1 → 1.9.2）**：`Muse-Glimmer-1.5-30B-INT4-Q4_K`（`reasoning_effort=low`）16.7K 预填充提速 **+62.9%**（`694 → 1131 tok/s`）、4 并发聚合吞吐 **+65.5%**、4 并发中位首字 **-46.6%**、写代码解码 **+19.8%** 且省内存 **1.10 GiB**；`Qwen4-35B-A3B-Splash` 4 并发首字 **-21.4%**、20K 预填充 **+14.0%**（`6824 → 7778 tok/s`）、Metal 内存省 **4.03 GiB**。
+- **Splash 1.9.2 compatibility, persistent-cache privacy opt-out & live `/status` metrics**: Added optional `[llm].persistent_cache` (defaults to `true`; set `false` to disable `--persistent-cache` and avoid persisting unencrypted `splash-replies` / prefix tokens on SSD) and automatically suppressed `--persistent-cache` when `extra_args` specifies `--max-cache-disk 0` (which Splash 1.9.2 rejects); updated M5+ adaptive `resolve_activations` to preserve Splash 1.9.2's `bf16` default for `Inkling-2` while keeping `auto` for Qwen/Muse Glimmer; fixed `api_eval.rs` to read Splash 1.9.x `/status` (including schema v9) `memory_actual.current_bytes` and `metrics.draft_acceptance_rate`.
+
+---
+
 ## v0.5.0
 
 - **69.6ms 实时流式 TTS + 双层精准实时 ASR + 语音常驻**：`workers/tts_worker.py` 新增 `POST /synthesize_stream`（24 kHz 流式 WAV 帧、分句接力、零前瞻峰值限幅、克隆声纹缓存）并接入 `POST /v1/audio/speech`（`stream: true` 零落盘透传，M5 Max 实测首块音频 **69.6ms**）；`workers/asr_worker.py` 与 `src/gateway/asr_stream.rs` 升级为双层接力听写——`partial=true` 走 CPU SenseVoice 10s 滑窗（**56ms**，真正透传语种），`partial=false` 停顿定稿自动升级 `Qwen3-ASR-1.7B`（**284ms**，彻底根治中英混杂误识别与长语音 $O(N^2)$ 卡顿），支持 Silero-VAD，64 GiB+ Mac 默认语音常驻（单点收口于 Rust 且尊重用户显式 TTL）。

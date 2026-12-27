@@ -2,7 +2,7 @@
 
 # Installation & Quick Start
 
-This guide covers **Mira v0.5.0** on Apple Silicon macOS.
+This guide covers **Mira v0.5.1** on Apple Silicon macOS.
 
 ---
 
@@ -11,7 +11,7 @@ This guide covers **Mira v0.5.0** on Apple Silicon macOS.
 | Component | Recommended Spec | Notes |
 | :--- | :--- | :--- |
 | **Local Control Plane (Required)** | Apple Silicon Mac (M1–M5) · **macOS 14 Sonoma+** | Runs the Rust daemon, `Mira.app`, `WidgetKit` widgets, and local Splash / MLX workers |
-| **Local LLM Engine (Recommended)** | `Splash` 1.9.1 (1.7.x compatible) | Install via Homebrew: `brew install incoai/tap/splash` |
+| **Local LLM Engine (Recommended)** | `Splash` 1.9.2 (1.7.x compatible) | Install via Homebrew: `brew install incoai/tap/splash` |
 | **Remote CUDA Node (Optional)** | Windows WSL2 / Linux + NVIDIA GPU (16 GB+ VRAM recommended) | On-demand SSH + `uv` execution; releases VRAM to idle automatically |
 | **Media Helper (Recommended)** | `ffmpeg` | Used for FLAC/MP3/M4A audio export and `--from-last-frame` video chaining |
 
@@ -44,7 +44,7 @@ Ideal for terminal-first workflows or headless API serving:
 ```sh
 git clone https://github.com/Surfire/Mira.git
 cd Mira
-git switch --detach v0.5.0
+git switch --detach v0.5.1
 cargo build --release --locked
 # Optional: build native SwiftUI MenuBar app & WidgetKit bundle
 MIRA_EMBED_DAEMON=1 bash scripts/build-macos-app.sh
