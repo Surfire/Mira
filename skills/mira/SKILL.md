@@ -93,12 +93,14 @@ mira image --node wsl_cuda --model wsl/minimax-h3-image "warm editorial ceramic 
 mira image --node wsl_cuda --model wsl/noctq-v4 --steps 25 --guidance 3.0 --negative "blurry face, plastic skin, artifacts" "natural 85mm DSLR full-body portrait in soft window light" --width 1152 --height 1728 --out ./noctq.png
 # Fast 6-step NoctQ V4 (~12s/image) with Qwen-Image-2.1 acceleration LoRA:
 mira image --node wsl_cuda --model wsl/noctq-v4 --steps 6 --guidance 1.0 --lora "qwen-image-2.1/p_q_image_2.1_6_steps_v0.2_comfyui_bf16.safetensors:1.0" --char alice "full-body sunlit studio portrait" --width 1152 --height 1728 --out ./noctq_fast.png
-# Multi-person two-subject composite (prefer wsl/noctq-v4 25-step with Qwen3-VL-8B to avoid cross-identity bleed):
-mira image --node wsl_cuda --model wsl/noctq-v4 --steps 25 --guidance 3.0 "two friends sitting on a sunlit cafe bench: on the left is the woman from the first reference image, on the right is the woman from the second reference image" --ref ./a.png --ref ./b.png --width 1600 --height 1200 --out ./duo.png
+# Multi-person composite using native repeatable/comma-separated `--char` (prefer wsl/noctq-v4 25-step with Qwen3-VL-8B to avoid cross-identity bleed):
+mira image --node wsl_cuda --model wsl/noctq-v4 --steps 25 --guidance 3.0 "two friends sitting on a sunlit cafe bench: on the left is <Picture 1>, on the right is <Picture 2>" --char alice --char bob --width 1600 --height 1200 --out ./duo.png
+# Three characters with shorthand comma-separated `--char`:
+mira image --node wsl_cuda --model wsl/noctq-v4 --steps 25 --guidance 3.0 "three friends smiling at a wooden cafe table: left <Picture 1>, center <Picture 2>, right <Picture 3>" --char alice,bob,carol --width 1600 --height 1088 --out ./trio.png
 mira image --node wsl_cuda --model wsl/minimax-h3-image "change outfit to black leather jacket on a rainy Tokyo neon street, keep face identical" --ref ./portrait.jpg --out ./edited.png
 # Multi-reference scene/two-person composite (<Picture 1>, <Picture 2>, ...):
 mira image --node wsl_cuda --model wsl/minimax-h3-image "<Picture 1> man and <Picture 2> woman talking in a warm sunlit cafe, natural 35mm film" --ref ./man.jpg --ref ./woman.jpg --out ./scene.png
-# Character consistency workflow (single 1024x1024 face anchor + hard constraints + pose-only transfer):
+# Character consistency workflow (single 1024x1024 face anchor + hard constraints + pose-only transfer; supports 1..9 roles via `--char`, MCP `characters: [...]`, or HTTP `characters: [...]`):
 mira char anchor alice --from ./raw_photo.jpg --crop upper --out ./alice_anchor_preview.png
 mira char save alice --face ./alice_anchor_preview.png --constraint "approx 168 cm tall, slim athletic build, shoulder-length straight dark hair, NOT bulky"
 mira image --node wsl_cuda --model wsl/minimax-h3-image "full-body editorial street portrait in morning sunlight, wearing a beige trench coat" --char alice --width 960 --height 1280 --out ./alice_street.png
@@ -111,8 +113,8 @@ mira video --node wsl_cuda --model wsl/minimax-h3-video "rain on neon window wit
 mira video --node wsl_cuda --model wsl/minimax-h3-video "gentle smile and hair swaying in evening breeze, soft harbour ambience" --ref ./portrait.jpg --out ./portrait_vid.mp4
 # Seamless shot continuation (auto-extracts last frame of shot1.mp4 via ffmpeg as opening frame):
 mira video --node wsl_cuda --model wsl/minimax-h3-video "camera pulls back slowly as character walks down the neon alley, footsteps and rain" --from-last-frame ./shot1.mp4 --out ./shot2.mp4
-# Multi-character reference-to-video (4-step Turbo, <Picture 1..9> + optional --ref-audio voice anchor):
-mira video --node wsl_cuda "<Picture 1> woman and <Picture 2> man walking along sunlit riverside, warm laughter and breeze" --model wsl/minimax-h3-ref2v --ref ./woman.png --ref ./man.png --out ./ref2v.mp4
+# Multi-character reference-to-video (4-step Turbo, native `--char` or `--ref` <Picture 1..9> + optional --ref-audio voice anchor):
+mira video --node wsl_cuda "<Picture 1> and <Picture 2> walking along sunlit riverside, warm laughter and breeze" --model wsl/minimax-h3-ref2v --char alice,bob --out ./ref2v.mp4
 # 720P Diffusers alternative on WSL:
 mira video --node wsl_cuda "misty mountain valley at sunrise, slow aerial dolly" --model Wan-AI/Wan2.2-TI2V-5B-Diffusers --out ./wan22.mp4
 
@@ -208,8 +210,8 @@ mira chat ["<prompt>"|-] [--image FILE]... [--video FILE] [-f FILE]... [--json-s
 mira batch [--input FILE] [--system TEXT] [--json-schema JSON|FILE] [-j 4] # Concurrent JSONL batch inference with shared /v1/chat/prefill warmup
 mira gpu-share [50..100] [--json]                        # Show observed Splash share or set the target
 mira char [list|show|save|anchor|delete]                 # Manage local character profiles & 1024x1024 head anchors
-mira image "<prompt>" [--char ID] [--pose-ref FILE] [-o OUT] # Generate or edit an image (SSE progress stream)
-mira video "<prompt>" [--char ID] [--ref FILE] [-o OUT]  # Generate T2V or I2V video (SSE progress stream)
+mira image "<prompt>" [--char ID[,ID2...]] [--pose-ref FILE] [-o OUT] # Generate or edit an image (single/multi-char, SSE progress stream)
+mira video "<prompt>" [--char ID[,ID2...]] [--ref FILE] [-o OUT]  # Generate T2V, I2V, or multi-char Ref2V video (SSE progress stream)
 mira music "<style>" [--lyrics ...] [-o OUT.flac]        # Local MiniMax-Music3 MLX + FLAC/MP3/M4A/WAV export
 mira tts ["<text>"|-] [--voice ...] [--style ...] [--play] [-o OUT] # Local Qwen3-TTS voice cloning + ASR verification (+ macOS afplay)
 mira asr <file> [--srt] [-o OUT]                         # Local Qwen3-ASR audio/video transcription

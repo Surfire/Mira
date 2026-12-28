@@ -2162,6 +2162,8 @@ mod tests {
             lora_scale: 1.0,
             loras: Vec::new(),
             compare_group: None,
+            character: None,
+            characters: Vec::new(),
             input_image_base64: None,
             input_images_base64: vec!["SGVsbG8=".to_string()],
             ref_artifacts: Vec::new(),

@@ -15,6 +15,9 @@ pub const AUTO_SINGLE_REF_MIN_SHORT_EDGE: u32 = 1024;
 /// Maximum recommended step count for distilled few-step image models (e.g. 6-step H3, 8-step Z-Image-Turbo).
 pub const DISTILLED_IMAGE_WARN_STEPS: u32 = 12;
 
+/// Maximum reference images accepted by multi-reference image/video backends (including characters and pose refs).
+pub const MAX_REFERENCE_IMAGES: usize = 9;
+
 /// Stored character profile (`~/.local/share/mira/characters/<id>/profile.json` or project dir).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CharacterProfile {
@@ -315,6 +318,44 @@ pub fn list_characters(characters_dir: &Path) -> Vec<ResolvedCharacter> {
     out
 }
 
+/// Resolve a saved character strictly by global slug under `characters_dir` (rejects filesystem paths).
+/// Use this on HTTP/API trust boundaries so callers cannot traverse outside `characters_dir`.
+pub fn resolve_character_by_id(characters_dir: &Path, id: &str) -> Result<ResolvedCharacter> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("character id must not be empty"));
+    }
+    let valid = validate_character_id(trimmed)?;
+    let dir = characters_dir.join(&valid);
+    if !dir.is_dir() {
+        return Err(anyhow!(
+            "character '{valid}' not found in {} (create one with `mira char save {valid} --face <img.png>`)",
+            characters_dir.display()
+        ));
+    }
+    load_character_from_dir(&dir)
+}
+
+/// Normalize single + repeated/comma-separated character specs while preserving order and deduplicating.
+pub fn parse_character_specs(single: Option<&str>, list: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_raw = |raw: &str| {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    };
+    if let Some(s) = single {
+        push_raw(s);
+    }
+    for item in list {
+        push_raw(item);
+    }
+    out
+}
+
 /// Resolve a character by global slug (under `characters_dir`) OR by direct local project path
 /// (either a directory containing `profile.json` / `face.png` or a direct path to `profile.json`).
 pub fn resolve_character(characters_dir: &Path, id_or_path: &str) -> Result<ResolvedCharacter> {
@@ -333,15 +374,7 @@ pub fn resolve_character(characters_dir: &Path, id_or_path: &str) -> Result<Reso
         return Err(anyhow!("character path not found: {}", expanded.display()));
     }
 
-    let id = validate_character_id(trimmed)?;
-    let dir = characters_dir.join(&id);
-    if !dir.is_dir() {
-        return Err(anyhow!(
-            "character '{id}' not found in {} (create one with `mira char save {id} --face <img.png>`)",
-            characters_dir.display()
-        ));
-    }
-    load_character_from_dir(&dir)
+    resolve_character_by_id(characters_dir, trimmed)
 }
 
 fn find_default_face_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -620,18 +653,37 @@ fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
     res
 }
 
-/// Compose the final prompt for an image/video request when a character profile and/or an explicit
-/// `--pose-ref` is active.
+fn ordinal_reference_label(slot: usize) -> String {
+    match slot {
+        1 => "first reference image".to_string(),
+        2 => "second reference image".to_string(),
+        3 => "third reference image".to_string(),
+        4 => "fourth reference image".to_string(),
+        5 => "fifth reference image".to_string(),
+        6 => "sixth reference image".to_string(),
+        7 => "seventh reference image".to_string(),
+        8 => "eighth reference image".to_string(),
+        9 => "ninth reference image".to_string(),
+        n => format!("reference image #{n}"),
+    }
+}
+
+/// Compose the final prompt for an image/video request when one or more character profiles
+/// and/or an explicit `--pose-ref` is active.
 ///
 /// Design invariants:
-/// - `<Picture 1>` is always the identity anchor (character's unique `face.png` or first `--ref`).
-/// - When `has_pose_ref` is true, `<Picture 2>` is the pose/composition reference and explicit
-///   identity-isolation wording is injected so the pose image never hijacks the face.
-/// - Quantitative physical constraints from the character profile are preserved verbatim.
-pub fn compose_consistency_prompt(
+/// - Characters occupy ordered slots `<Picture start_picture_index> .. <Picture start_picture_index + N - 1>`
+///   (with `start_picture_index = 1` for images and standard videos, or `2` when an opening frame precedes characters).
+/// - Single-character prompts starting at `<Picture 1>` preserve the compact single-anchor wording.
+/// - Multi-character prompts bind both `<Picture k>` (MiniMax-H3) and natural ordinals (`first/second/third reference image`,
+///   Qwen-Image-2.1 / NoctQ V4) plus explicit anti-blending instructions so distinct identities never merge.
+/// - When `pose_picture_index` is set, explicit identity-isolation wording points to the exact pose slot
+///   while protecting all character identity slots.
+pub fn compose_multi_character_prompt(
     user_prompt: &str,
-    character: Option<&CharacterProfile>,
-    has_pose_ref: bool,
+    characters: &[&CharacterProfile],
+    start_picture_index: usize,
+    pose_picture_index: Option<usize>,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     let base = user_prompt.trim();
@@ -639,7 +691,9 @@ pub fn compose_consistency_prompt(
         parts.push(base.to_string());
     }
 
-    if let Some(ch) = character {
+    let start = start_picture_index.max(1);
+    if characters.len() == 1 && start == 1 {
+        let ch = characters[0];
         if !base.contains("<Picture 1>") {
             parts.push(
                 "Subject identity strictly matches the person in <Picture 1> (keep exact face, facial structure, eyes, and hair)."
@@ -652,16 +706,109 @@ pub fn compose_consistency_prompt(
                 ch.constraints.join("; ")
             ));
         }
-    }
-
-    if has_pose_ref {
-        parts.push(
-            "Pose and framing rule: borrow ONLY the body pose, limb placement, camera angle, and framing from <Picture 2>. Strictly preserve ONLY the face, hair, and identity from <Picture 1>, completely ignoring the face, hair, and identity of any person in <Picture 2>."
+    } else if characters.len() == 1 {
+        let ch = characters[0];
+        let tag = format!("<Picture {start}>");
+        let ord = ordinal_reference_label(start);
+        if !base.contains(&tag) {
+            parts.push(format!(
+                "Subject identity strictly matches the person in {tag} ({ord}) (keep exact face, facial structure, eyes, and hair)."
+            ));
+        }
+        if !ch.constraints.is_empty() {
+            parts.push(format!(
+                "Strict physical constraints for {tag}: {}.",
+                ch.constraints.join("; ")
+            ));
+        }
+    } else if characters.len() >= 2 {
+        let mut lines = Vec::with_capacity(characters.len() + 1);
+        lines.push(
+            "Multi-character reference mapping (keep each subject's facial identity, hair, and build strictly distinct with zero face blending across subjects):"
                 .to_string(),
         );
+        for (offset, ch) in characters.iter().enumerate() {
+            let slot = start + offset;
+            let ord = ordinal_reference_label(slot);
+            let display_name = ch.name.trim();
+            let label = if display_name.is_empty() || display_name.eq_ignore_ascii_case(&ch.id) {
+                ch.id.clone()
+            } else {
+                format!("{display_name} ({})", ch.id)
+            };
+            let mut line = format!(
+                "- Character {} [{label}] = <Picture {slot}> ({ord}): strictly match the exact face, facial structure, eyes, and hair of <Picture {slot}>.",
+                offset + 1
+            );
+            if !ch.constraints.is_empty() {
+                line.push_str(&format!(
+                    " Strict physical constraints: {}.",
+                    ch.constraints.join("; ")
+                ));
+            }
+            lines.push(line);
+        }
+        parts.push(lines.join("\n"));
+    }
+
+    if let Some(pose_idx) = pose_picture_index {
+        let pose_idx = pose_idx.max(2);
+        if characters.len() <= 1 && start == 1 {
+            parts.push(format!(
+                "Pose and framing rule: borrow ONLY the body pose, limb placement, camera angle, and framing from <Picture {pose_idx}>. Strictly preserve ONLY the face, hair, and identity from <Picture 1>, completely ignoring the face, hair, and identity of any person in <Picture {pose_idx}>."
+            ));
+        } else {
+            let end_slot = start + characters.len().saturating_sub(1);
+            let subject_slots = if start == end_slot {
+                format!("<Picture {start}>")
+            } else {
+                format!("<Picture {start}> through <Picture {end_slot}>")
+            };
+            parts.push(format!(
+                "Pose and framing rule: borrow ONLY the body pose, limb placement, camera angle, and framing from <Picture {pose_idx}>. Strictly preserve ONLY the faces, hair, and identities from {subject_slots}, completely ignoring the face, hair, and identity of any person in <Picture {pose_idx}>."
+            ));
+        }
     }
 
     parts.join("\n")
+}
+
+/// Merge default negative prompts from one or more character profiles when the caller did not
+/// supply an explicit negative prompt override.
+pub fn merge_character_negatives(
+    explicit_negative: Option<String>,
+    characters: &[&CharacterProfile],
+) -> Option<String> {
+    if let Some(explicit) = explicit_negative.filter(|s| !s.trim().is_empty()) {
+        return Some(explicit);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut clauses = Vec::new();
+    for ch in characters {
+        if let Some(raw) = ch.negative.as_deref() {
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                    clauses.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    if clauses.is_empty() {
+        None
+    } else {
+        Some(clauses.join(", "))
+    }
+}
+
+/// Backwards-compatible single-character prompt composition wrapper.
+pub fn compose_consistency_prompt(
+    user_prompt: &str,
+    character: Option<&CharacterProfile>,
+    has_pose_ref: bool,
+) -> String {
+    let chars: Vec<&CharacterProfile> = character.into_iter().collect();
+    compose_multi_character_prompt(user_prompt, &chars, 1, has_pose_ref.then_some(2))
 }
 
 /// Build the studio close-up portrait prompt used by `mira char anchor` (two-pass workflow step 1).
@@ -868,5 +1015,83 @@ mod tests {
         assert!(prompt.contains("approx 168 cm tall, slim athletic build"));
         assert!(prompt.contains("borrow ONLY the body pose"));
         assert!(prompt.contains("<Picture 2>"));
+    }
+
+    #[test]
+    fn parses_dedupes_and_composes_multi_character_prompt_and_negatives() {
+        assert_eq!(
+            parse_character_specs(
+                Some("alice, bob"),
+                &[
+                    "bob".to_string(),
+                    "carol, alice".to_string(),
+                    " ".to_string()
+                ]
+            ),
+            vec!["alice", "bob", "carol"]
+        );
+
+        let alice = CharacterProfile {
+            id: "alice".to_string(),
+            name: "Alice".to_string(),
+            face_image: Some("face.png".to_string()),
+            constraints: vec!["165 cm slim build, straight black hair".to_string()],
+            negative: Some("blurry face, plastic skin".to_string()),
+            voice: None,
+        };
+        let bob = CharacterProfile {
+            id: "bob".to_string(),
+            name: "Bob".to_string(),
+            face_image: Some("face.png".to_string()),
+            constraints: vec!["178 cm lean build, short brown hair".to_string()],
+            negative: Some("Plastic Skin, extra fingers".to_string()),
+            voice: None,
+        };
+        let carol = CharacterProfile {
+            id: "carol".to_string(),
+            name: "Carol".to_string(),
+            face_image: Some("face.png".to_string()),
+            constraints: vec!["162 cm slender build, chin-length bob".to_string()],
+            negative: None,
+            voice: None,
+        };
+
+        let chars = [&alice, &bob, &carol];
+        let prompt = compose_multi_character_prompt(
+            "three friends laughing in a sunlit cafe",
+            &chars,
+            1,
+            Some(4),
+        );
+        assert!(prompt.contains("Multi-character reference mapping"));
+        assert!(prompt.contains("zero face blending"));
+        assert!(prompt.contains("<Picture 1> (first reference image)"));
+        assert!(prompt.contains("<Picture 2> (second reference image)"));
+        assert!(prompt.contains("<Picture 3> (third reference image)"));
+        assert!(prompt.contains("165 cm slim build"));
+        assert!(prompt.contains("178 cm lean build"));
+        assert!(prompt.contains("162 cm slender build"));
+        assert!(prompt.contains("from <Picture 4>"));
+        assert!(prompt.contains("<Picture 1> through <Picture 3>"));
+
+        // Video continuation with opening frame at <Picture 1> shifts single char to <Picture 2>
+        let shifted = compose_multi_character_prompt("continues walking", &[&alice], 2, None);
+        assert!(shifted.contains("<Picture 2> (second reference image)"));
+        assert!(shifted.contains("Strict physical constraints for <Picture 2>"));
+
+        // Negative prompt deduplication + explicit override
+        assert_eq!(
+            merge_character_negatives(None, &chars).as_deref(),
+            Some("blurry face, plastic skin, extra fingers")
+        );
+        assert_eq!(
+            merge_character_negatives(Some("custom neg".into()), &chars).as_deref(),
+            Some("custom neg")
+        );
+
+        // Strict ID resolver rejects path traversal
+        let tmp = std::env::temp_dir().join(format!("mira-strict-char-{}", Uuid::new_v4()));
+        assert!(resolve_character_by_id(&tmp, "../secret").is_err());
+        assert!(resolve_character_by_id(&tmp, "/tmp/alice").is_err());
     }
 }

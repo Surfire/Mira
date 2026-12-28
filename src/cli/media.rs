@@ -5,8 +5,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use mira::characters::{
-    check_distilled_image_steps_warning, check_ref_resolution_warning, compose_consistency_prompt,
-    inspect_image_dimensions, resolve_character,
+    MAX_REFERENCE_IMAGES, check_distilled_image_steps_warning, check_ref_resolution_warning,
+    compose_multi_character_prompt, inspect_image_dimensions, merge_character_negatives,
+    parse_character_specs, resolve_character,
 };
 use mira::config::{MiraConfig, expand_tilde};
 
@@ -48,10 +49,10 @@ pub struct ImageArgs {
     /// Optional reference image file(s) for editing/multi-ref (repeatable: --ref a.png --ref b.png)
     #[arg(long = "ref")]
     pub reference: Vec<PathBuf>,
-    /// Character profile ID (in ~/.local/share/mira/characters/) or local directory path; injects unique face anchor (<Picture 1>) and hard constraints
-    #[arg(long = "char")]
-    pub character: Option<String>,
-    /// Optional pose/composition reference image (<Picture 2>); explicitly instructs the model to borrow ONLY pose/framing and never the face
+    /// Character profile ID(s) (in ~/.local/share/mira/characters/) or local directory path(s). Repeatable or comma-separated (e.g. `--char alice` or `--char alice --char bob` / `--char alice,bob`); injects ordered face anchors (<Picture 1..N>) and hard constraints
+    #[arg(long = "char", value_delimiter = ',')]
+    pub characters: Vec<String>,
+    /// Optional pose/composition reference image (<Picture N+1>); explicitly instructs the model to borrow ONLY pose/framing and never the face
     #[arg(long = "pose-ref")]
     pub pose_ref: Option<PathBuf>,
     /// Text encoder mode for WSL MiniMax-H3 (auto, fast, 32b)
@@ -112,9 +113,9 @@ pub struct VideoArgs {
     /// Optional opening frame or reference image(s) (repeatable for Ref2V: --ref a.png --ref b.png)
     #[arg(long = "ref")]
     pub reference: Vec<PathBuf>,
-    /// Character profile ID or local directory path; prepends unique face anchor and injects hard constraints
-    #[arg(long = "char")]
-    pub character: Option<String>,
+    /// Character profile ID(s) or local directory path(s). Repeatable or comma-separated (`--char alice` or `--char alice,bob`); injects ordered face anchors and hard constraints
+    #[arg(long = "char", value_delimiter = ',')]
+    pub characters: Vec<String>,
     /// Extract the last frame from an existing video file and use it as the I2V opening frame
     #[arg(long = "from-last-frame")]
     pub from_last_frame: Option<PathBuf>,
@@ -297,7 +298,7 @@ pub struct ImagePayloadInput<'a> {
     pub seed: Option<i64>,
     pub negative: Option<String>,
     pub references: &'a [PathBuf],
-    pub character: Option<&'a str>,
+    pub characters: &'a [String],
     pub pose_ref: Option<&'a Path>,
     pub encoder: Option<String>,
     pub strength: Option<f32>,
@@ -316,33 +317,33 @@ fn read_and_inspect_ref(path: &Path, label: &str, warnings: &mut Vec<String>) ->
     Ok(encode_base64(&bytes))
 }
 
-/// Shared request builder for both `mira image` CLI and `mira_image` MCP tool.
-/// Enforces single face anchor ordering, explicit pose-only isolation, quantitative constraint
-/// injection, explicit_size propagation, and consistency warnings.
+/// Shared request builder for both `mira image` CLI and `mira_generate_image` MCP tool.
+/// Supports single and multi-character profiles (`--char a` or `--char a --char b` / `--char a,b`),
+/// ordered face anchors (`<Picture 1..N>`), pose-only isolation (`<Picture N+1>`), quantitative
+/// constraint injection, explicit_size propagation, and consistency warnings.
 pub fn prepare_image_request_body(
     cfg: &MiraConfig,
     input: ImagePayloadInput<'_>,
 ) -> Result<(serde_json::Value, Vec<String>)> {
     let mut warnings = Vec::new();
     let chars_dir = expand_tilde(&cfg.storage.characters_dir);
+    let char_specs = parse_character_specs(None, input.characters);
 
-    let resolved_char = match input.character.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(target) => {
-            let ch = resolve_character(&chars_dir, target)
-                .map_err(|e| CliError::Usage(e.to_string()))?;
-            if ch.face_path.is_none() {
-                return Err(CliError::Usage(format!(
-                    "character '{}' has no face anchor image yet; run `mira char anchor {} --from <photo> --apply` or `mira char save {} --face <1024x1024.png>`",
-                    ch.profile.id, ch.profile.id, ch.profile.id
-                ))
-                .into());
-            }
-            Some(ch)
+    let mut resolved_chars = Vec::with_capacity(char_specs.len());
+    for target in &char_specs {
+        let ch =
+            resolve_character(&chars_dir, target).map_err(|e| CliError::Usage(e.to_string()))?;
+        if ch.face_path.is_none() {
+            return Err(CliError::Usage(format!(
+                "character '{}' has no face anchor image yet; run `mira char anchor {} --from <photo> --apply` or `mira char save {} --face <1024x1024.png>`",
+                ch.profile.id, ch.profile.id, ch.profile.id
+            ))
+            .into());
         }
-        None => None,
-    };
+        resolved_chars.push(ch);
+    }
 
-    if input.pose_ref.is_some() && resolved_char.is_none() && input.references.is_empty() {
+    if input.pose_ref.is_some() && resolved_chars.is_empty() && input.references.is_empty() {
         return Err(CliError::Usage(
             "--pose-ref requires an identity anchor via --char <role> or --ref <face.png>"
                 .to_string(),
@@ -351,29 +352,51 @@ pub fn prepare_image_request_body(
     }
 
     // Build ordered reference list:
-    // <Picture 1> = character face anchor (or first --ref)
-    // <Picture 2> = --pose-ref when provided
-    // <Picture 3..> = any remaining --ref images
+    // <Picture 1..N> = character face anchor(s) (or first --ref when no --char)
+    // <Picture N+1>  = --pose-ref when provided
+    // <Picture ...>  = any remaining --ref images
     let mut encoded_refs: Vec<String> = Vec::new();
-    if let Some(ref ch) = resolved_char {
-        let face_path = ch.face_path.as_ref().expect("checked above");
-        encoded_refs.push(read_and_inspect_ref(
-            face_path,
-            &format!("character '{}' face anchor (<Picture 1>)", ch.profile.id),
-            &mut warnings,
-        )?);
+    let mut pose_picture_index: Option<usize> = None;
+
+    if !resolved_chars.is_empty() {
+        for (idx, ch) in resolved_chars.iter().enumerate() {
+            let slot = idx + 1;
+            let face_path = ch.face_path.as_ref().expect("checked above");
+            encoded_refs.push(read_and_inspect_ref(
+                face_path,
+                &format!(
+                    "character '{}' face anchor (<Picture {slot}>)",
+                    ch.profile.id
+                ),
+                &mut warnings,
+            )?);
+        }
         if let Some(pose_path) = input.pose_ref {
             let pose_bytes = fs::read(pose_path).with_context(|| {
                 format!("failed to read pose reference {}", pose_path.display())
             })?;
             encoded_refs.push(encode_base64(&pose_bytes));
+            pose_picture_index = Some(encoded_refs.len());
         }
         if !input.references.is_empty() {
-            warnings.push(format!(
-                "character '{}' already supplies the unique face anchor (<Picture 1>); adding {} extra --ref image(s) may cause face drift if they contain faces. For pose/framing transfer, prefer --pose-ref.",
-                ch.profile.id,
-                input.references.len()
-            ));
+            if resolved_chars.len() == 1 {
+                warnings.push(format!(
+                    "character '{}' already supplies the unique face anchor (<Picture 1>); adding {} extra --ref image(s) may cause face drift if they contain faces. For pose/framing transfer, prefer --pose-ref.",
+                    resolved_chars[0].profile.id,
+                    input.references.len()
+                ));
+            } else {
+                let ids: Vec<&str> = resolved_chars
+                    .iter()
+                    .map(|c| c.profile.id.as_str())
+                    .collect();
+                warnings.push(format!(
+                    "characters [{}] already supply face anchors (<Picture 1>..<Picture {}>); adding {} extra --ref image(s) may cause face drift if they contain faces. For pose/framing transfer, prefer --pose-ref.",
+                    ids.join(", "),
+                    resolved_chars.len(),
+                    input.references.len()
+                ));
+            }
             for (idx, p) in input.references.iter().enumerate() {
                 let pic_num = encoded_refs.len() + 1;
                 encoded_refs.push(read_and_inspect_ref(
@@ -392,6 +415,7 @@ pub fn prepare_image_request_body(
         let pose_bytes = fs::read(pose_path)
             .with_context(|| format!("failed to read pose reference {}", pose_path.display()))?;
         encoded_refs.push(encode_base64(&pose_bytes));
+        pose_picture_index = Some(2);
         if input.references.len() > 1 {
             warnings.push(
                 "multiple --ref images passed alongside --pose-ref; a single strong face anchor (<Picture 1>) preserves likeness better than multiple face refs."
@@ -416,12 +440,18 @@ pub fn prepare_image_request_body(
         }
     }
 
-    let final_prompt = if resolved_char.is_some() || input.pose_ref.is_some() {
-        compose_consistency_prompt(
-            &input.prompt,
-            resolved_char.as_ref().map(|c| &c.profile),
-            input.pose_ref.is_some(),
-        )
+    if encoded_refs.len() > MAX_REFERENCE_IMAGES {
+        return Err(CliError::Usage(format!(
+            "at most {MAX_REFERENCE_IMAGES} reference images are supported in total (got {} across --char, --pose-ref, and --ref)",
+            encoded_refs.len()
+        ))
+        .into());
+    }
+
+    let char_profiles: Vec<&mira::characters::CharacterProfile> =
+        resolved_chars.iter().map(|c| &c.profile).collect();
+    let final_prompt = if !char_profiles.is_empty() || pose_picture_index.is_some() {
+        compose_multi_character_prompt(&input.prompt, &char_profiles, 1, pose_picture_index)
     } else {
         input.prompt
     };
@@ -442,11 +472,7 @@ pub fn prepare_image_request_body(
         warnings.push(w);
     }
 
-    let effective_negative = input.negative.filter(|s| !s.trim().is_empty()).or_else(|| {
-        resolved_char
-            .as_ref()
-            .and_then(|c| c.profile.negative.clone())
-    });
+    let effective_negative = merge_character_negatives(input.negative, &char_profiles);
 
     let mut body = serde_json::json!({
         "prompt": final_prompt,
@@ -514,10 +540,10 @@ pub struct VideoCharacterInputs {
     pub warnings: Vec<String>,
 }
 
-/// Shared character resolver for `mira video --char` (CLI) and `mira_video(character=...)` (MCP).
+/// Shared single & multi-character resolver for `mira video --char` (CLI) and `mira_generate_video` (MCP).
 pub fn prepare_video_character_inputs(
     cfg: &MiraConfig,
-    character: Option<&str>,
+    characters: &[String],
     prompt: &str,
     from_last_frame: Option<&Path>,
     references: &[PathBuf],
@@ -527,13 +553,15 @@ pub fn prepare_video_character_inputs(
     let chars_dir = expand_tilde(&cfg.storage.characters_dir);
     let mut encoded_refs = Vec::new();
     let mut final_prompt = prompt.to_string();
-    let mut effective_negative = negative;
 
     if let Some(vid_path) = from_last_frame {
         encoded_refs.push(extract_last_frame_as_base64(vid_path)?);
     }
 
-    if let Some(target) = character.map(str::trim).filter(|s| !s.is_empty()) {
+    let char_specs = parse_character_specs(None, characters);
+    let char_start_slot = encoded_refs.len() + 1;
+    let mut resolved_chars = Vec::with_capacity(char_specs.len());
+    for target in &char_specs {
         let ch =
             resolve_character(&chars_dir, target).map_err(|e| CliError::Usage(e.to_string()))?;
         let Some(ref face_path) = ch.face_path else {
@@ -552,22 +580,32 @@ pub fn prepare_video_character_inputs(
             ),
             &mut warnings,
         )?);
-        final_prompt = compose_consistency_prompt(prompt, Some(&ch.profile), false);
-        if effective_negative
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(str::is_empty)
-        {
-            effective_negative = ch.profile.negative;
-        }
+        resolved_chars.push(ch);
     }
 
+    let char_profiles: Vec<&mira::characters::CharacterProfile> =
+        resolved_chars.iter().map(|c| &c.profile).collect();
+    if !char_profiles.is_empty() {
+        final_prompt =
+            compose_multi_character_prompt(prompt, &char_profiles, char_start_slot, None);
+    }
+    let effective_negative = merge_character_negatives(negative, &char_profiles);
+
     for (idx, ref_path) in references.iter().enumerate() {
+        let pic_num = encoded_refs.len() + 1;
         encoded_refs.push(read_and_inspect_ref(
             ref_path,
-            &format!("--ref #{}", idx + 1),
+            &format!("--ref #{} (<Picture {pic_num}>)", idx + 1),
             &mut warnings,
         )?);
+    }
+
+    if encoded_refs.len() > MAX_REFERENCE_IMAGES {
+        return Err(CliError::Usage(format!(
+            "at most {MAX_REFERENCE_IMAGES} reference images are supported in total (got {} across --from-last-frame, --char, and --ref)",
+            encoded_refs.len()
+        ))
+        .into());
     }
 
     Ok(VideoCharacterInputs {
@@ -593,7 +631,7 @@ pub async fn run_image(ctx: &CliContext, args: ImageArgs) -> Result<()> {
             seed: args.seed,
             negative: args.negative,
             references: &args.reference,
-            character: args.character.as_deref(),
+            characters: &args.characters,
             pose_ref: args.pose_ref.as_deref(),
             encoder: args.encoder,
             strength: args.strength,
@@ -624,7 +662,7 @@ pub async fn run_video(ctx: &CliContext, args: VideoArgs) -> Result<()> {
     let client = DaemonClient::from_context(ctx)?;
     let vid_inputs = prepare_video_character_inputs(
         &client.cfg,
-        args.character.as_deref(),
+        &args.characters,
         &args.prompt.join(" "),
         args.from_last_frame.as_deref(),
         &args.reference,
@@ -1449,7 +1487,7 @@ mod tests {
                 seed: None,
                 negative: None,
                 references: &[],
-                character: None,
+                characters: &[],
                 pose_ref: Some(&pose_src),
                 encoder: None,
                 strength: None,
@@ -1474,7 +1512,7 @@ mod tests {
                 seed: None,
                 negative: None,
                 references: std::slice::from_ref(&tiny_src),
-                character: Some("alice"),
+                characters: &["alice".to_string()],
                 pose_ref: Some(&pose_src),
                 encoder: None,
                 strength: None,
@@ -1494,6 +1532,107 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("6-step distilled")));
         assert!(warnings.iter().any(|w| w.contains("381x500")));
         assert!(warnings.iter().any(|w| w.contains("extra --ref")));
+
+        // Multi-character (--char alice,bob + --pose-ref at <Picture 3>) + video multi-char
+        let face_bob = assets.join("face_bob.png");
+        fs::write(&face_bob, sample_png(1024, 1280)).unwrap();
+        mira::characters::save_character(
+            &chars_dir,
+            "bob",
+            mira::characters::SaveCharacterParams {
+                name: Some("Bob"),
+                face_source: Some(&face_bob),
+                add_constraints: &["approx 178 cm, lean build".to_string()],
+                negative: Some("distorted hands, extra limbs"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let (multi_body, multi_warnings) = prepare_image_request_body(
+            &cfg,
+            ImagePayloadInput {
+                prompt: "two friends in a sunlit cafe".into(),
+                node: None,
+                model: Some("wsl/noctq-v4".into()),
+                width: Some(1600),
+                height: Some(1200),
+                steps: Some(25),
+                guidance: Some(3.0),
+                seed: Some(7),
+                negative: None,
+                references: &[],
+                characters: &["alice,bob".to_string(), "alice".to_string()],
+                pose_ref: Some(&pose_src),
+                encoder: None,
+                strength: None,
+                lora: None,
+                lora_scale: None,
+            },
+        )
+        .unwrap();
+
+        assert!(
+            multi_warnings.is_empty(),
+            "unexpected multi-char warnings: {multi_warnings:?}"
+        );
+        assert_eq!(
+            multi_body["negative_prompt"],
+            "distorted hands, extra limbs"
+        );
+        let multi_refs = multi_body["input_images_base64"].as_array().unwrap();
+        assert_eq!(multi_refs.len(), 3);
+        let mp = multi_body["prompt"].as_str().unwrap();
+        assert!(mp.contains("<Picture 1> (first reference image)"));
+        assert!(mp.contains("<Picture 2> (second reference image)"));
+        assert!(mp.contains("approx 178 cm, lean build"));
+        assert!(mp.contains("from <Picture 3>"));
+        assert!(mp.contains("<Picture 1> through <Picture 2>"));
+
+        let vid_multi = prepare_video_character_inputs(
+            &cfg,
+            &["alice".to_string(), "bob".to_string()],
+            "walking along riverside",
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(vid_multi.encoded_refs.len(), 2);
+        assert_eq!(
+            vid_multi.negative_prompt.as_deref(),
+            Some("distorted hands, extra limbs")
+        );
+        assert!(
+            vid_multi
+                .prompt
+                .contains("Multi-character reference mapping")
+        );
+
+        // Verify clap parses both repeated `--char` and comma-separated `--char` without eating prompt
+        use clap::Parser;
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            image: ImageArgs,
+        }
+        let parsed_comma =
+            TestCli::try_parse_from(["mira", "--char", "alice,bob", "two friends smiling"])
+                .unwrap();
+        assert_eq!(parsed_comma.image.characters, vec!["alice", "bob"]);
+        assert_eq!(parsed_comma.image.prompt, vec!["two friends smiling"]);
+
+        let parsed_repeat = TestCli::try_parse_from([
+            "mira",
+            "two friends smiling",
+            "--char",
+            "alice",
+            "--char",
+            "bob",
+        ])
+        .unwrap();
+        assert_eq!(parsed_repeat.image.characters, vec!["alice", "bob"]);
+        assert_eq!(parsed_repeat.image.prompt, vec!["two friends smiling"]);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -543,6 +543,197 @@ fn resolve_video_model_for_target(
 
 const MAX_REF_ARTIFACTS: usize = 16;
 
+struct ResolvedHttpCharacters {
+    profiles: Vec<crate::characters::CharacterProfile>,
+    encoded_faces: Vec<String>,
+}
+
+async fn load_http_characters(
+    characters_dir: std::path::PathBuf,
+    specs: Vec<String>,
+) -> Result<ResolvedHttpCharacters, (StatusCode, String)> {
+    tokio::task::spawn_blocking(move || {
+        let mut profiles = Vec::with_capacity(specs.len());
+        let mut encoded_faces = Vec::with_capacity(specs.len());
+        for raw_id in &specs {
+            let resolved = crate::characters::resolve_character_by_id(&characters_dir, raw_id)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let Some(ref face_path) = resolved.face_path else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "character '{}' has no face anchor image yet; run `mira char anchor {} --from <photo> --apply` or `mira char save {} --face <1024x1024.png>`",
+                        resolved.profile.id, resolved.profile.id, resolved.profile.id
+                    ),
+                ));
+            };
+            let bytes = std::fs::read(face_path).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "failed to read character '{}' face anchor: {e}",
+                        resolved.profile.id
+                    ),
+                )
+            })?;
+            encoded_faces.push(encode_base64_standard(&bytes));
+            profiles.push(resolved.profile);
+        }
+        Ok(ResolvedHttpCharacters {
+            profiles,
+            encoded_faces,
+        })
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("character resolution task failed: {e}"),
+        )
+    })?
+}
+
+fn collect_existing_unique_refs(primary: Option<&str>, list: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |s: &str| {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    };
+    if let Some(p) = primary {
+        push_unique(p);
+    }
+    for item in list {
+        push_unique(item);
+    }
+    out
+}
+
+pub(crate) async fn resolve_image_request_characters(
+    characters_dir: &std::path::Path,
+    req: &mut ImageGenRequest,
+) -> Result<(), (StatusCode, String)> {
+    let specs = crate::characters::parse_character_specs(req.character.as_deref(), &req.characters);
+    if specs.is_empty() {
+        return Ok(());
+    }
+    let loaded = load_http_characters(characters_dir.to_path_buf(), specs).await?;
+    let existing =
+        collect_existing_unique_refs(req.input_image_base64.as_deref(), &req.input_images_base64);
+    let mut merged = Vec::with_capacity(loaded.encoded_faces.len() + existing.len());
+    for face in loaded.encoded_faces {
+        merged.push(face);
+    }
+    for item in existing {
+        if !merged.iter().any(|e| e == &item) {
+            merged.push(item);
+        }
+    }
+    if merged.len() > crate::characters::MAX_REFERENCE_IMAGES {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "at most {} reference images are supported (got {})",
+                crate::characters::MAX_REFERENCE_IMAGES,
+                merged.len()
+            ),
+        ));
+    }
+    req.input_image_base64 = merged.first().cloned();
+    req.input_images_base64 = if merged.len() > 1 || !req.ref_artifacts.is_empty() {
+        merged
+    } else {
+        Vec::new()
+    };
+    let profile_refs: Vec<&crate::characters::CharacterProfile> = loaded.profiles.iter().collect();
+    req.prompt =
+        crate::characters::compose_multi_character_prompt(&req.prompt, &profile_refs, 1, None);
+    req.negative_prompt =
+        crate::characters::merge_character_negatives(req.negative_prompt.take(), &profile_refs);
+    req.character = None;
+    req.characters.clear();
+    Ok(())
+}
+
+pub(crate) async fn resolve_video_request_characters(
+    characters_dir: &std::path::Path,
+    outputs_dir: &std::path::Path,
+    req: &mut VideoGenRequest,
+) -> Result<(), (StatusCode, String)> {
+    let specs = crate::characters::parse_character_specs(req.character.as_deref(), &req.characters);
+    if specs.is_empty() {
+        resolve_ref_artifacts_into_images(
+            outputs_dir,
+            &req.ref_artifacts,
+            req.input_image_base64.as_deref(),
+            &mut req.input_images_base64,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let mut leading_last_frames = Vec::new();
+    let mut other_artifacts = Vec::new();
+    for art in std::mem::take(&mut req.ref_artifacts) {
+        let is_last_frame = art
+            .role
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|r| r.eq_ignore_ascii_case("last_frame"));
+        if is_last_frame {
+            leading_last_frames.push(art);
+        } else {
+            other_artifacts.push(art);
+        }
+    }
+
+    let mut merged = Vec::new();
+    if !leading_last_frames.is_empty() {
+        resolve_ref_artifacts_into_images(outputs_dir, &leading_last_frames, None, &mut merged)
+            .await?;
+    }
+    let char_start_slot = merged.len() + 1;
+    let loaded = load_http_characters(characters_dir.to_path_buf(), specs).await?;
+    for face in loaded.encoded_faces {
+        merged.push(face);
+    }
+    let existing =
+        collect_existing_unique_refs(req.input_image_base64.as_deref(), &req.input_images_base64);
+    for item in existing {
+        if !merged.iter().any(|e| e == &item) {
+            merged.push(item);
+        }
+    }
+    if !other_artifacts.is_empty() {
+        resolve_ref_artifacts_into_images(outputs_dir, &other_artifacts, None, &mut merged).await?;
+    }
+    if merged.len() > crate::characters::MAX_REFERENCE_IMAGES {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "at most {} reference images are supported (got {})",
+                crate::characters::MAX_REFERENCE_IMAGES,
+                merged.len()
+            ),
+        ));
+    }
+    req.input_image_base64 = merged.first().cloned();
+    req.input_images_base64 = if merged.len() > 1 { merged } else { Vec::new() };
+    let profile_refs: Vec<&crate::characters::CharacterProfile> = loaded.profiles.iter().collect();
+    req.prompt = crate::characters::compose_multi_character_prompt(
+        &req.prompt,
+        &profile_refs,
+        char_start_slot,
+        None,
+    );
+    req.negative_prompt =
+        crate::characters::merge_character_negatives(req.negative_prompt.take(), &profile_refs);
+    req.character = None;
+    req.characters.clear();
+    Ok(())
+}
+
 pub(crate) async fn resolve_ref_artifacts_into_images(
     outputs_dir: &std::path::Path,
     ref_artifacts: &[ArtifactRef],
@@ -598,6 +789,8 @@ async fn dispatch_image_job_with_warnings(
             "prompt must not be empty".to_string(),
         ));
     }
+    let chars_dir = crate::config::expand_tilde(&state.cfg_snapshot().storage.characters_dir);
+    resolve_image_request_characters(&chars_dir, &mut req).await?;
     resolve_ref_artifacts_into_images(
         &state.outputs_dir,
         &req.ref_artifacts,
@@ -605,6 +798,15 @@ async fn dispatch_image_job_with_warnings(
         &mut req.input_images_base64,
     )
     .await?;
+    if req.reference_image_count() > crate::characters::MAX_REFERENCE_IMAGES {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "at most {} reference images are supported",
+                crate::characters::MAX_REFERENCE_IMAGES
+            ),
+        ));
+    }
     let decision = resolve_route_with_health(
         state,
         RouteModality::Image,
@@ -655,13 +857,8 @@ pub(crate) async fn dispatch_video_job(
     mut req: VideoGenRequest,
     eval: Option<&crate::eval::EvalParams>,
 ) -> Result<String, (StatusCode, String)> {
-    resolve_ref_artifacts_into_images(
-        &state.outputs_dir,
-        &req.ref_artifacts,
-        req.input_image_base64.as_deref(),
-        &mut req.input_images_base64,
-    )
-    .await?;
+    let chars_dir = crate::config::expand_tilde(&state.cfg_snapshot().storage.characters_dir);
+    resolve_video_request_characters(&chars_dir, &state.outputs_dir, &mut req).await?;
     let decision = resolve_route_with_health(
         state,
         RouteModality::Video,
@@ -2973,6 +3170,117 @@ mod tests {
         invalidate_gallery_meta_cache(&j2);
         invalidate_gallery_meta_cache(&j3);
         invalidate_gallery_meta_cache(&j4);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn http_character_resolution_supports_multi_char_and_blocks_path_traversal() {
+        let root = std::env::temp_dir().join(format!("mira-http-char-{}", Uuid::new_v4()));
+        let chars_dir = root.join("characters");
+        let outputs_dir = root.join("outputs");
+        let assets = root.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(&outputs_dir).unwrap();
+
+        let make_png = |w: u32, h: u32| {
+            let mut b = Vec::with_capacity(32);
+            b.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            b.extend_from_slice(&13u32.to_be_bytes());
+            b.extend_from_slice(b"IHDR");
+            b.extend_from_slice(&w.to_be_bytes());
+            b.extend_from_slice(&h.to_be_bytes());
+            b.extend_from_slice(&[8, 2, 0, 0, 0]);
+            b
+        };
+        let f1 = assets.join("a.png");
+        let f2 = assets.join("b.png");
+        std::fs::write(&f1, make_png(1024, 1024)).unwrap();
+        std::fs::write(&f2, make_png(1024, 1280)).unwrap();
+
+        crate::characters::save_character(
+            &chars_dir,
+            "alice",
+            crate::characters::SaveCharacterParams {
+                name: Some("Alice"),
+                face_source: Some(&f1),
+                add_constraints: &["168 cm slim build".to_string()],
+                negative: Some("blurry face"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::characters::save_character(
+            &chars_dir,
+            "bob",
+            crate::characters::SaveCharacterParams {
+                name: Some("Bob"),
+                face_source: Some(&f2),
+                add_constraints: &["180 cm lean build".to_string()],
+                negative: Some("extra hands"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Multi-character HTTP image request merges character + characters cleanly
+        let mut req: ImageGenRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "two friends talking in sunlight",
+            "character": "alice",
+            "characters": ["bob", "alice"]
+        }))
+        .unwrap();
+        resolve_image_request_characters(&chars_dir, &mut req)
+            .await
+            .unwrap();
+        assert!(req.character.is_none());
+        assert!(req.characters.is_empty());
+        assert_eq!(req.input_images_base64.len(), 2);
+        assert_eq!(
+            req.input_image_base64.as_deref(),
+            Some(req.input_images_base64[0].as_str())
+        );
+        assert_eq!(
+            req.negative_prompt.as_deref(),
+            Some("blurry face, extra hands")
+        );
+        assert!(req.prompt.contains("<Picture 1> (first reference image)"));
+        assert!(req.prompt.contains("<Picture 2> (second reference image)"));
+        assert!(req.prompt.contains("180 cm lean build"));
+
+        // Path traversal / filesystem path rejected on HTTP boundary with 400
+        let mut bad_req: ImageGenRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "attack",
+            "characters": ["../secret"]
+        }))
+        .unwrap();
+        let (status, _) = resolve_image_request_characters(&chars_dir, &mut bad_req)
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let mut abs_req: VideoGenRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "attack",
+            "character": "/tmp/alice"
+        }))
+        .unwrap();
+        let (status_v, _) =
+            resolve_video_request_characters(&chars_dir, &outputs_dir, &mut abs_req)
+                .await
+                .unwrap_err();
+        assert_eq!(status_v, StatusCode::BAD_REQUEST);
+
+        // Multi-character HTTP video request works too
+        let mut vid_req: VideoGenRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "walking along the beach",
+            "characters": ["alice", "bob"]
+        }))
+        .unwrap();
+        resolve_video_request_characters(&chars_dir, &outputs_dir, &mut vid_req)
+            .await
+            .unwrap();
+        assert_eq!(vid_req.input_images_base64.len(), 2);
+        assert!(vid_req.prompt.contains("Multi-character reference mapping"));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

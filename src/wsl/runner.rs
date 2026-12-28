@@ -217,6 +217,10 @@ pub struct ImageGenRequest {
     #[serde(default)]
     pub compare_group: Option<String>,
     #[serde(default)]
+    pub character: Option<String>,
+    #[serde(default)]
+    pub characters: Vec<String>,
+    #[serde(default)]
     pub input_image_base64: Option<String>,
     #[serde(default)]
     pub input_images_base64: Vec<String>,
@@ -360,6 +364,10 @@ pub struct VideoGenRequest {
     pub loras: Vec<super::loras::LoraSpec>,
     #[serde(default)]
     pub compare_group: Option<String>,
+    #[serde(default)]
+    pub character: Option<String>,
+    #[serde(default)]
+    pub characters: Vec<String>,
     #[serde(default)]
     pub input_image_base64: Option<String>,
     #[serde(default)]
@@ -3174,6 +3182,8 @@ mod tests {
                     lora_scale: 1.0,
                     loras: Vec::new(),
                     compare_group: None,
+                    character: None,
+                    characters: Vec::new(),
                     input_image_base64: None,
                     input_images_base64: Vec::new(),
                     ref_artifacts: Vec::new(),
@@ -3280,6 +3290,8 @@ mod tests {
                     lora_scale: 1.0,
                     loras: Vec::new(),
                     compare_group: None,
+                    character: None,
+                    characters: Vec::new(),
                     input_image_base64: None,
                     input_images_base64: Vec::new(),
                     ref_artifacts: Vec::new(),

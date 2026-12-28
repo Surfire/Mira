@@ -9,7 +9,8 @@ use tokio::io::{
 };
 
 use mira::characters::{
-    SaveCharacterParams, delete_character, list_characters, resolve_character, save_character,
+    SaveCharacterParams, delete_character, list_characters, parse_character_specs,
+    resolve_character, save_character,
 };
 use mira::config::expand_tilde;
 
@@ -378,7 +379,7 @@ pub fn tool_definitions_for_mode(admin: bool) -> Vec<Value> {
         }),
         json!({
             "name": "mira_generate_image",
-            "description": "Generate or edit an image using configured compute routing. Supports character profiles, pose_reference_path isolation, and multi-reference editing.",
+            "description": "Generate or edit an image using configured compute routing. Supports single & multi-character profiles (character / characters), pose_reference_path isolation, and multi-reference editing.",
             "inputSchema": {
                 "type": "object",
                 "required": ["prompt"],
@@ -392,7 +393,12 @@ pub fn tool_definitions_for_mode(admin: bool) -> Vec<Value> {
                     "guidance": { "type": "number" },
                     "seed": { "type": "integer" },
                     "negative_prompt": { "type": "string" },
-                    "character": { "type": "string" },
+                    "character": { "type": "string", "description": "Single character profile ID (or comma-separated IDs) to inject face anchor(s) and hard constraints" },
+                    "characters": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Ordered character profile IDs for single or multi-character generation (e.g. [\"alice\", \"bob\"])"
+                    },
                     "pose_reference_path": { "type": "string" },
                     "reference_paths": { "type": "array", "items": { "type": "string" } },
                     "encoder": { "type": "string" },
@@ -419,7 +425,7 @@ pub fn tool_definitions_for_mode(admin: bool) -> Vec<Value> {
         }),
         json!({
             "name": "mira_generate_video",
-            "description": "Generate a video with native audio on supported models. Supports I2V, Ref2V, character profiles, and from_last_frame continuation.",
+            "description": "Generate a video with native audio on supported models. Supports I2V, Ref2V, single & multi-character profiles (character / characters), and from_last_frame continuation.",
             "inputSchema": {
                 "type": "object",
                 "required": ["prompt"],
@@ -435,7 +441,12 @@ pub fn tool_definitions_for_mode(admin: bool) -> Vec<Value> {
                     "guidance": { "type": "number" },
                     "seed": { "type": "integer" },
                     "negative_prompt": { "type": "string" },
-                    "character": { "type": "string" },
+                    "character": { "type": "string", "description": "Single character profile ID (or comma-separated IDs)" },
+                    "characters": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Ordered character profile IDs for single or multi-character video (e.g. Ref2V [\"alice\", \"bob\"])"
+                    },
                     "reference_paths": { "type": "array", "items": { "type": "string" } },
                     "from_last_frame": { "type": "string" },
                     "ref_audio_path": { "type": "string" },
@@ -1106,7 +1117,10 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                 .into_iter()
                 .map(PathBuf::from)
                 .collect();
-            let character = opt_str(args, "character");
+            let characters = parse_character_specs(
+                opt_str(args, "character").as_deref(),
+                &opt_str_list(args, "characters"),
+            );
             let pose_ref = opt_str(args, "pose_reference_path").map(PathBuf::from);
             let (body, warnings) = prepare_image_request_body(
                 &client.cfg,
@@ -1127,7 +1141,7 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                     seed: args.get("seed").and_then(|v| v.as_i64()),
                     negative: opt_str(args, "negative_prompt"),
                     references: &refs,
-                    character: character.as_deref(),
+                    characters: &characters,
                     pose_ref: pose_ref.as_deref(),
                     encoder: opt_str(args, "encoder"),
                     strength: args
@@ -1253,10 +1267,13 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                 .map(PathBuf::from)
                 .collect();
             let from_last = opt_str(args, "from_last_frame").map(PathBuf::from);
-            let character = opt_str(args, "character");
+            let characters = parse_character_specs(
+                opt_str(args, "character").as_deref(),
+                &opt_str_list(args, "characters"),
+            );
             let vid_inputs = prepare_video_character_inputs(
                 &client.cfg,
-                character.as_deref(),
+                &characters,
                 prompt,
                 from_last.as_deref(),
                 &refs,
@@ -2088,6 +2105,62 @@ mod tests {
         let p = sent["prompt"].as_str().unwrap();
         assert!(p.contains("approx 175 cm, lean build"));
         assert!(p.contains("borrow ONLY the body pose"));
+
+        // Save second character and call mira_generate_image with `characters: ["hero", "sidekick"]`
+        let save2 = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_characters",
+                    "arguments": {
+                        "action": "save",
+                        "target": "sidekick",
+                        "name": "Sidekick",
+                        "face_path": face_file.to_string_lossy(),
+                        "constraints": ["approx 166 cm, slender build, wavy hair"]
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(save2["result"]["isError"], false);
+
+        let multi_resp = handle_jsonrpc_message(
+            &client,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "tools/call",
+                "params": {
+                    "name": "mira_generate_image",
+                    "arguments": {
+                        "prompt": "two friends on a sunlit terrace",
+                        "characters": ["hero", "sidekick"],
+                        "pose_reference_path": pose_file.to_string_lossy(),
+                        "width": 1600,
+                        "height": 1200,
+                        "wait": false
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(multi_resp["result"]["isError"], false);
+        let multi_sent = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            multi_sent["input_images_base64"].as_array().unwrap().len(),
+            3
+        );
+        let mp = multi_sent["prompt"].as_str().unwrap();
+        assert!(mp.contains("<Picture 1> (first reference image)"));
+        assert!(mp.contains("<Picture 2> (second reference image)"));
+        assert!(mp.contains("approx 166 cm, slender build"));
+        assert!(mp.contains("from <Picture 3>"));
 
         let _ = fs::remove_dir_all(&root);
         server.abort();
