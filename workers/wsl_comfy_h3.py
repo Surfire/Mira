@@ -98,7 +98,35 @@ def http_json(url: str, data: dict | None = None, timeout: float = 30.0) -> dict
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _is_local_tcp_port_listening(port: int) -> bool | None:
+    """Check Linux /proc/net/tcp{,6} for a LISTEN (0A) socket on `port`.
+
+    Returns True/False on Linux, or None when /proc/net/tcp is unavailable.
+    Avoids multi-second SYN blackhole timeouts on WSL2 mirrored loopback when
+    a dormant worker port (e.g. :18091) is not listening.
+    """
+    target_hex = f":{port:04X}"
+    found_proc = False
+    for proc_file in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            text = Path(proc_file).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        found_proc = True
+        for line in text.splitlines()[1:]:
+            cols = line.split()
+            if (
+                len(cols) >= 4
+                and cols[3].upper() == "0A"
+                and cols[1].upper().endswith(target_hex)
+            ):
+                return True
+    return False if found_proc else None
+
+
 def comfy_alive() -> bool:
+    if _is_local_tcp_port_listening(COMFY_PORT) is False:
+        return False
     try:
         http_json(f"{COMFY_BASE}/system_stats", timeout=2.0)
         return True
@@ -166,7 +194,24 @@ def has_sage_attention() -> bool:
 def release_diffusers_vram() -> bool:
     """Soft-release VRAM held by warm diffusers worker (:18091) via POST /unload.
     Keeps the Python/CUDA runtime warm at ~0 VRAM until idle_ttl self-exit,
-    only falling back to process shutdown/kill if soft release fails or times out."""
+    only falling back to process shutdown/kill if soft release fails or times out.
+    Fast-paths via /proc/net/tcp when :18091 is not listening to avoid WSL2
+    mirrored-network SYN blackhole timeouts (~10.5s/job)."""
+    pgid_file = Path("/tmp/mira-warm/pgid")
+    if _is_local_tcp_port_listening(WARM_DIFFUSERS_PORT) is False:
+        if pgid_file.exists():
+            try:
+                pgid = int(pgid_file.read_text().strip())
+                os.kill(pgid, 0)
+                os.killpg(pgid, signal.SIGTERM)
+                time.sleep(0.5)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                pass
+            pgid_file.unlink(missing_ok=True)
+        return True
+
     try:
         req = urllib.request.Request(
             f"http://127.0.0.1:{WARM_DIFFUSERS_PORT}/unload",
@@ -198,7 +243,6 @@ def release_diffusers_vram() -> bool:
         time.sleep(0.5)
     except Exception:
         pass
-    pgid_file = Path("/tmp/mira-warm/pgid")
     if pgid_file.exists():
         try:
             pgid = int(pgid_file.read_text().strip())
@@ -322,8 +366,33 @@ while True:
             touch_last_used()
             print(f"[mira-wsl-h3] ComfyUI-GGUF server ready on :18189 ({attn_label})", flush=True)
             return
-        time.sleep(1.0)
+        time.sleep(0.35)
     raise RuntimeError("timed out waiting for WSL ComfyUI-GGUF to become ready on :18189")
+
+
+def has_node(node_class: str) -> bool:
+    try:
+        info = http_json(f"{COMFY_BASE}/object_info/{node_class}", timeout=5.0)
+        return isinstance(info, dict) and node_class in info
+    except Exception:
+        return False
+
+
+def resolve_qwen_image21_ref_policy(ref_count: int) -> tuple[int, str | None]:
+    """Select (reference_resolution, kv_cache_dtype) for Qwen-Image-2.1 / NoctQ V4.
+
+    Lossless BF16 KVCache consumes ~4.26 GB per 1024px reference image, which overflows
+    16 GB VRAM at 3+ refs and triggers severe PCIe thrashing (~2.7x slower at 4 refs).
+    Enabling QwenImage21Cache(dtype="int8") halves KV cache size at ~BF16 accuracy, and
+    adaptive ref resolution for 3+ refs keeps UNet + KVCache fully resident in VRAM.
+    """
+    if ref_count <= 1:
+        return 1024, None
+    if ref_count == 2:
+        return 1024, "int8"
+    if ref_count <= 4:
+        return 768, "int8"
+    return 640, "int8"
 
 
 def list_node_options(node_class: str, input_key: str) -> list[str]:
@@ -961,12 +1030,14 @@ def build_qwen_image21_graph(
         "8": "saving image",
     }
 
+    ref_res, kv_dtype = resolve_qwen_image21_ref_policy(len(remote_input_images))
     cond_inputs: dict = {
         "clip": ["2", 0],
         "prompt": prompt,
         "negative_prompt": neg_prompt,
-        "resolution": 1024,
+        "resolution": ref_res,
     }
+    meta["ref_resolution"] = ref_res
     if remote_input_images:
         cond_inputs["vae"] = ["3", 0]
 
@@ -1015,6 +1086,18 @@ def build_qwen_image21_graph(
         node_labels[load_id] = f"loading reference image {idx}"
 
     model_ref, applied_loras = attach_custom_loras(graph, ["1", 0], requested_loras, node_labels)
+    if kv_dtype and has_node("QwenImage21Cache"):
+        graph["qwen_kv_cache"] = {
+            "class_type": "QwenImage21Cache",
+            "inputs": {
+                "model": model_ref,
+                "device": "auto",
+                "dtype": kv_dtype,
+            },
+        }
+        node_labels["qwen_kv_cache"] = f"enabling {kv_dtype} KV cache"
+        model_ref = ["qwen_kv_cache", 0]
+        meta["kv_cache_dtype"] = kv_dtype
     graph["6"]["inputs"]["model"] = model_ref
     if applied_loras:
         meta["lora"] = format_lora_summary(applied_loras)
