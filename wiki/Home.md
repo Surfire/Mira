@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/Surfire/Mira/main/docs/brand/mira-logo.svg" width="64" height="64" alt="Mira Logo">
 </p>
 
-<h1 align="center">Mira Wiki (v0.5.1)</h1>
+<h1 align="center">Mira Wiki (v0.6.0)</h1>
 
 <p align="center">
   <strong>简体中文使用文档</strong> · <strong>English Documentation</strong><br>
@@ -22,7 +22,7 @@
 
 ## 🇨🇳 简体中文文档导航
 
-**Mira v0.5.1** 完整适配 Splash 1.9.2（新增 `[llm].persistent_cache` 明文缓存隐私开关、Inkling-2 `bf16` 默认保护与 Eval Lab `/status` 内存/草稿采集），延续 69.6ms 流式 TTS、双层精准听写、1 秒生图实时预览与纯 Rust 文档提取。
+**Mira v0.6.0** 新增 **WSL `wsl/noctq-v4` 双引擎并存 + `int8` KV 缓存与 10.5s 假超时消除**、**原生单/多人角色参数（`--char a,b,c` / `characters`）**、**通用远端 LoRA Studio 多槽叠加**与 **Studio 精密动效 Phase 0+1**，并精简下线 Mac 本地生图（完整保留 Splash 1.9.2、69.6ms 流式 TTS、双层听写与作曲）。
 
 | 主题分类 | 文档页面 | 你将了解 |
 | :--- | :--- | :--- |
@@ -38,7 +38,7 @@
 
 ## 🇺🇸 English Documentation
 
-**Mira v0.5.1** adds full Splash 1.9.2 support (`[llm].persistent_cache` privacy opt-out, Inkling-2 `bf16` activation preservation, and `/status` `memory_actual` + draft acceptance metrics in Eval Lab), alongside 69.6ms streaming TTS, two-tier ASR, 1s live previews, and pure-Rust document extraction.
+**Mira v0.6.0** introduces **dual-engine WSL `wsl/noctq-v4` with `int8` KV caching & 10.5s stall removal**, **native single & multi-character parameters (`--char a,b,c` / `characters`)**, **generic remote LoRA Studio & stacking**, and **Web Studio Motion Phase 0+1**, while retiring Mac local image gen (retaining Splash 1.9.2, 69.6ms streaming TTS, two-tier ASR, and music).
 
 | Category | Guide | What You Will Learn |
 | :--- | :--- | :--- |

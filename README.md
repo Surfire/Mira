@@ -44,7 +44,7 @@
   </picture>
 </p>
 
-> **Mira v0.5.1** 完整适配 **Splash 1.9.2**（新增 `[llm].persistent_cache` 明文缓存隐私开关、`--max-cache-disk 0` 冲突保护、Inkling-2 `bf16` 默认保护与 Eval Lab `/status` 内存/草稿命中率采集；M5 Max 实测 Muse Glimmer 1.5 预填充 +62.9%、4 并发 +65.5%、Qwen4 省 4 GiB 内存），并延续 v0.5.0 的 **69.6ms** 流式 TTS、双层精准听写、1 秒生图实时预览与纯 Rust 文档提取。[查看更新日志](CHANGELOG.md#v051)
+> **Mira v0.6.0** 推出 **WSL `wsl/noctq-v4` 双引擎并存 + `int8` KV 缓存提速**（消除 10.5s 假超时黑洞与 4 人图显存换页，RTX 4070 Ti SUPER 实测单人 6 步 **11.8s**、三人 6 步 **8.5s**、四人 25 步 `171s → 60.7s`）、**原生单/多人角色参数 `--char a,b,c` / `characters`**（贯通 CLI/MCP/HTTP）、**通用远端 LoRA Studio 多槽叠加与同 Seed 对比**、**Studio 精密动效 Phase 0+1**，并精简下线 Mac 本地生图（完整保留 Apple Silicon LLM/VLM/TTS/ASR/作曲）。[查看更新日志](CHANGELOG.md#v060)
 
 排查构建差异时，请记录「关于 Mira」中的版本、提交、Web 摘要和本地修改标记。[密钥轮换](wiki/zh-Getting-Started.md) · [重启后性能对比](wiki/zh-Mac-Splash-and-Models.md)
 
@@ -262,9 +262,10 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python3 -B scripts/test-asr-worker.py -v  # 需要 NumPy
+python3 -B scripts/test-wsl-comfy-h3.py
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
-python3 -B scripts/check-release-readiness.py --version 0.5.1
+python3 -B scripts/check-release-readiness.py --version 0.6.0
 cargo build --release --locked
 python3 -B scripts/smoke-control-plane.py --isolated --studio --bin target/release/mira  # macOS / WebKit
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos

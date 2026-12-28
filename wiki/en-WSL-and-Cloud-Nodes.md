@@ -53,9 +53,10 @@ Mira runs `MiniMax-H3` workflows inside an **isolated on-demand Idle-TTL ComfyUI
 
 | Model ID | Workload | Defaults & Highlights |
 | :--- | :--- | :--- |
-| **`wsl/minimax-h3-image`** | Text-to-image & multi-ref editing | 6-step `1024×1024`, `Q4_K_M` + SageAttention + Plato's Key, `<Picture 1..9>` reference tags |
+| **`wsl/noctq-v4`** | High-fidelity single/multi-character portraits & editing | Qwen-Image-2.1 7B INT8 + Qwen3-VL-8B; 25-step `CFG 3.0` (or ~8.5–18s with 6-step LoRA), auto `int8` KV cache & adaptive multi-ref resolution |
+| **`wsl/minimax-h3-image`** | Text-to-image & multi-ref editing | 6-step `1024×1024`, `Q4_K_M` + SageAttention + Plato's Key, native `--char a,b,c` & `<Picture 1..9>` reference tags |
 | **`wsl/minimax-h3-video`** | Synced A/V T2V / I2V / continuation | 8-step Turbo, `832×480` 24fps 3s, **native 32 kHz stereo audio**, `--from-last-frame` |
-| **`wsl/minimax-h3-ref2v`** | Multi-character consistent video | 4-step Turbo, `<Picture 1..9>` + optional `--ref-audio` anchor |
+| **`wsl/minimax-h3-ref2v`** | Multi-character consistent video | 4-step Turbo, native `--char a,b` / `<Picture 1..9>` + optional `--ref-audio` anchor |
 | **`Tongyi-MAI/Z-Image-Turbo`** | Rapid text-to-image | 8-step `uv` Diffusers pipeline |
 | **`Wan-AI/Wan2.2-TI2V-5B-Diffusers`** | 720P high-detail video | 40-step Diffusers with automatic anti-artifact negative prompt |
 

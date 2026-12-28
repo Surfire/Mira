@@ -44,7 +44,7 @@
   </picture>
 </p>
 
-> **Mira v0.5.1** adds full **Splash 1.9.2** support (optional `[llm].persistent_cache` privacy opt-out from unencrypted `splash-replies`, `--max-cache-disk 0` conflict guard, Inkling-2 `bf16` activation preservation on M5+, and Splash 1.9.x `/status` `memory_actual` + `metrics.draft_acceptance_rate` tracking in Eval Lab), building on v0.5.0's **69.6ms** streaming TTS, two-tier ASR, 1s live previews, and pure-Rust document extraction. [Changelog](CHANGELOG.md#v051)
+> **Mira v0.6.0** introduces **dual-engine WSL `wsl/noctq-v4` + `int8` KV caching & 10.5s stall elimination** (RTX 4070 Ti SUPER measured: solo 6-step **11.8s**, 3-ref 6-step **8.5s**, 4-ref 25-step `171s → 60.7s`), **native single & multi-character parameters (`--char a,b,c` / `characters`)** across CLI/MCP/HTTP, **generic remote LoRA Studio with 3-slot stacking & same-seed A/B**, **Web Studio Motion Phase 0+1** (calibrated rail + 0.8s hold-to-confirm), and retires Mac local image gen while retaining Apple Silicon LLM/VLM/TTS/ASR/Music. [Changelog](CHANGELOG.md#v060)
 
 For build reports, include the version, commit, Web digest, and local changes indicator from About Mira. [Rotate API keys](wiki/en-Getting-Started.md) · [Compare performance after a restart](wiki/en-Mac-Splash-and-Models.md)
 
@@ -263,9 +263,10 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python3 -B scripts/test-asr-worker.py -v  # Requires NumPy
+python3 -B scripts/test-wsl-comfy-h3.py
 python3 -B scripts/check-i18n.py
 python3 -B scripts/check-sanitized.py
-python3 -B scripts/check-release-readiness.py --version 0.5.1
+python3 -B scripts/check-release-readiness.py --version 0.6.0
 cargo build --release --locked
 python3 -B scripts/smoke-control-plane.py --isolated --studio --bin target/release/mira  # macOS / WebKit
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
