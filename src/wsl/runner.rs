@@ -159,6 +159,19 @@ pub fn is_wsl_h3_model(model: &str) -> bool {
         || lower.contains("sulphur3")
 }
 
+pub fn is_wsl_qwen_image_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("wsl/noctq")
+        || lower.contains("noctq")
+        || lower.contains("noct-q")
+        || lower.contains("qwen-image-2.1")
+        || lower.contains("qwen_image_2.1")
+}
+
+pub fn is_wsl_comfy_image_model(model: &str) -> bool {
+    is_wsl_h3_model(model) || is_wsl_qwen_image_model(model)
+}
+
 pub fn is_ref2v_model(model: &str) -> bool {
     let low = model.trim().to_ascii_lowercase();
     low.contains("ref2v") || low.contains("r2v")
@@ -199,6 +212,10 @@ pub struct ImageGenRequest {
     pub lora: Option<String>,
     #[serde(default = "default_lora_scale")]
     pub lora_scale: f32,
+    #[serde(default)]
+    pub loras: Vec<super::loras::LoraSpec>,
+    #[serde(default)]
+    pub compare_group: Option<String>,
     #[serde(default)]
     pub input_image_base64: Option<String>,
     #[serde(default)]
@@ -252,6 +269,7 @@ impl ImageGenRequest {
 
     pub fn has_lora(&self) -> bool {
         self.lora.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.loras.iter().any(|l| !l.name.trim().is_empty())
     }
 
     pub fn has_negative_prompt(&self) -> bool {
@@ -339,6 +357,10 @@ pub struct VideoGenRequest {
     #[serde(default)]
     pub lora_scale: Option<f32>,
     #[serde(default)]
+    pub loras: Vec<super::loras::LoraSpec>,
+    #[serde(default)]
+    pub compare_group: Option<String>,
+    #[serde(default)]
     pub input_image_base64: Option<String>,
     #[serde(default)]
     pub input_images_base64: Vec<String>,
@@ -393,6 +415,7 @@ impl VideoGenRequest {
 
     pub fn has_lora(&self) -> bool {
         self.lora.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.loras.iter().any(|l| !l.name.trim().is_empty())
     }
 
     pub fn has_negative_prompt(&self) -> bool {
@@ -424,7 +447,13 @@ pub(crate) fn resolve_wsl_image_defaults(model: &str, steps: Option<u32>) -> u32
     {
         return s;
     }
-    if is_wsl_h3_model(model) { 6 } else { 8 }
+    if is_wsl_qwen_image_model(model) {
+        25
+    } else if is_wsl_h3_model(model) {
+        6
+    } else {
+        8
+    }
 }
 
 pub(crate) fn resolve_wsl_video_defaults(
@@ -518,6 +547,196 @@ pub struct WslRunner {
     /// Per-node post-idle probe generation counters.
     idle_probe_gens: parking_lot::Mutex<HashMap<String, Arc<AtomicU64>>>,
     cached_reports: RwLock<HashMap<String, WslCacheReport>>,
+}
+
+const REMOTE_REF_MAX_EDGE: u32 = 1536;
+const REMOTE_REF_MIN_SHORT_PRESERVE: u32 = 768;
+const REMOTE_REF_HARD_MAX_EDGE: u32 = 2048;
+const REMOTE_REF_MAX_BYTES: usize = 1_500_000;
+
+/// Compute the target long-edge cap for an oversized remote reference image while keeping
+/// the short edge `>= 768px` whenever the original short edge was `>= 768px` (up to 2048px).
+fn compute_remote_ref_max_edge(w: u32, h: u32) -> Option<u32> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let long_side = w.max(h);
+    let short_side = w.min(h);
+    let mut effective_max = REMOTE_REF_MAX_EDGE;
+    if short_side >= REMOTE_REF_MIN_SHORT_PRESERVE {
+        let needed_for_short =
+            (REMOTE_REF_MIN_SHORT_PRESERVE as u64 * long_side as u64).div_ceil(short_side as u64);
+        effective_max =
+            (needed_for_short as u32).clamp(REMOTE_REF_MAX_EDGE, REMOTE_REF_HARD_MAX_EDGE);
+    }
+    if long_side > effective_max {
+        Some(effective_max)
+    } else {
+        None
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn transcode_ref_image_to_jpeg(bytes: &[u8], max_edge: Option<u32>) -> Option<Vec<u8>> {
+    let dir =
+        std::env::temp_dir().join(format!("mira-ref-opt-{}", &Uuid::new_v4().to_string()[..8]));
+    fs::create_dir_all(&dir).ok()?;
+    let _guard = TempDirGuard(dir.clone());
+
+    let in_ext = if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
+        "jpg"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "png"
+    };
+    let in_path = dir.join(format!("in.{in_ext}"));
+    let out_path = dir.join("out.jpg");
+    fs::write(&in_path, bytes).ok()?;
+
+    let ok = if cfg!(target_os = "macos") {
+        let mut cmd = std::process::Command::new("/usr/bin/sips");
+        if let Some(edge) = max_edge {
+            cmd.args(["-Z", &edge.to_string()]);
+        }
+        cmd.args([
+            "-s",
+            "format",
+            "jpeg",
+            "-s",
+            "formatOptions",
+            "92",
+            in_path.to_str()?,
+            "--out",
+            out_path.to_str()?,
+        ]);
+        cmd.stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    } else {
+        let mut cmd = std::process::Command::new("ffmpeg");
+        cmd.args(["-y", "-loglevel", "error", "-i", in_path.to_str()?]);
+        if let Some(edge) = max_edge {
+            cmd.args([
+                "-vf",
+                &format!(
+                    "scale='min({edge},iw)':'min({edge},ih)':force_original_aspect_ratio=decrease"
+                ),
+            ]);
+        }
+        cmd.args(["-frames:v", "1", "-q:v", "2", out_path.to_str()?]);
+        cmd.stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if !ok {
+        return None;
+    }
+    let out = fs::read(&out_path).ok()?;
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn normalize_single_remote_ref(raw_b64: &str) -> (String, Option<String>) {
+    let trimmed = raw_b64.trim();
+    if trimmed.is_empty() {
+        return (String::new(), None);
+    }
+    let Ok(bytes) = decode_workflow_base64(trimmed) else {
+        return (trimmed.to_string(), None);
+    };
+    let orig_dims = crate::characters::inspect_image_dimensions(&bytes);
+    let resize_edge = orig_dims.and_then(|(w, h)| compute_remote_ref_max_edge(w, h));
+    let oversized_bytes = bytes.len() > REMOTE_REF_MAX_BYTES;
+    if resize_edge.is_none() && !oversized_bytes {
+        return (trimmed.to_string(), None);
+    }
+    let Some(transcoded) = transcode_ref_image_to_jpeg(&bytes, resize_edge) else {
+        return (trimmed.to_string(), None);
+    };
+    if resize_edge.is_none() && transcoded.len() >= bytes.len() {
+        return (trimmed.to_string(), None);
+    }
+    let new_dims = crate::characters::inspect_image_dimensions(&transcoded);
+    let dim_note = match (orig_dims, new_dims) {
+        (Some((ow, oh)), Some((nw, nh))) => format!("{ow}x{oh} -> {nw}x{nh}"),
+        _ => "compressed".to_string(),
+    };
+    let note = format!(
+        "{dim_note} ({:.2} MB -> {:.2} MB)",
+        bytes.len() as f64 / (1024.0 * 1024.0),
+        transcoded.len() as f64 / (1024.0 * 1024.0),
+    );
+    (
+        crate::gateway::api_media::encode_base64_standard(&transcoded),
+        Some(note),
+    )
+}
+
+/// Deduplicate `input_image_base64` / `input_images_base64` on H3 payloads and downscale/compress
+/// oversized reference images (>1536px or >1.5 MB) before SSH upload & ComfyUI DiT conditioning.
+fn optimize_comfy_h3_payload_refs(payload: &mut serde_json::Value) -> Vec<String> {
+    let mut raw_refs: Vec<String> = Vec::new();
+    if let Some(arr) = payload
+        .get("input_images_base64")
+        .and_then(|v| v.as_array())
+    {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                && !raw_refs.iter().any(|existing| existing == s)
+            {
+                raw_refs.push(s.to_string());
+            }
+        }
+    }
+    if let Some(primary) = payload
+        .get("input_image_base64")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !raw_refs.iter().any(|existing| existing == primary)
+    {
+        raw_refs.insert(0, primary.to_string());
+    }
+    if raw_refs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut notes = Vec::new();
+    let mut normalized = Vec::with_capacity(raw_refs.len());
+    for (idx, raw) in raw_refs.into_iter().enumerate() {
+        let (opt_b64, note) = normalize_single_remote_ref(&raw);
+        if let Some(n) = note {
+            notes.push(format!("[mira:ref] optimized ref #{}: {n}", idx + 1));
+        }
+        normalized.push(opt_b64);
+    }
+
+    if let Some(obj) = payload.as_object_mut() {
+        if normalized.len() == 1 {
+            obj.insert(
+                "input_image_base64".to_string(),
+                serde_json::json!(normalized[0]),
+            );
+            obj.insert("input_images_base64".to_string(), serde_json::json!([]));
+        } else {
+            // Avoid duplicating ref #1 twice across `input_image_base64` and `input_images_base64`.
+            obj.insert("input_image_base64".to_string(), serde_json::json!(""));
+            obj.insert(
+                "input_images_base64".to_string(),
+                serde_json::json!(normalized),
+            );
+        }
+    }
+    notes
 }
 
 impl WslRunner {
@@ -914,7 +1133,9 @@ impl WslRunner {
         let (width, height) = req.resolved_dimensions();
         let guardrail_warnings = req.collect_guardrail_warnings(&model, steps);
         let guidance = req.guidance.unwrap_or_else(|| {
-            if is_wsl_h3_model(&model) {
+            if is_wsl_qwen_image_model(&model) {
+                3.0
+            } else if is_wsl_h3_model(&model) {
                 1.0
             } else if model.to_ascii_lowercase().contains("turbo") {
                 0.0
@@ -946,19 +1167,33 @@ impl WslRunner {
                     .cloned()
             })
             .unwrap_or_default();
+        let normalized_loras = super::loras::normalize_requested_loras(
+            req.lora.as_deref(),
+            req.lora_scale,
+            &req.loras,
+        )?;
+        let lora_summary = super::loras::format_lora_summary(&normalized_loras);
+        let primary_lora_scale = normalized_loras
+            .first()
+            .map(|l| l.scale)
+            .unwrap_or(req.lora_scale);
+        let has_explicit_negative_prompt = req.negative_prompt.is_some();
         let payload = serde_json::json!({
             "task": "image",
             "model": model,
             "prompt": req.prompt,
             "negative_prompt": req.negative_prompt.unwrap_or_default(),
+            "has_explicit_negative_prompt": has_explicit_negative_prompt,
             "width": width,
             "height": height,
             "explicit_size": explicit_size,
             "steps": steps,
             "guidance": guidance,
             "seed": req.seed.unwrap_or(-1),
-            "lora": req.lora.unwrap_or_default(),
-            "lora_scale": req.lora_scale,
+            "lora": lora_summary,
+            "lora_scale": primary_lora_scale,
+            "loras": normalized_loras,
+            "compare_group": req.compare_group.unwrap_or_default(),
             "input_image_base64": primary_ref,
             "input_images_base64": req.input_images_base64,
             "strength": req.strength.unwrap_or(0.65),
@@ -966,7 +1201,7 @@ impl WslRunner {
             "quant": "auto",
             "offload": "auto",
         });
-        let job_id = if is_wsl_h3_model(&model) {
+        let job_id = if is_wsl_comfy_image_model(&model) {
             self.spawn_comfy_h3_job(&resolved_node_id, "image", model, payload, 1800)?
         } else {
             self.spawn_warm_media_job(&resolved_node_id, "image", model, payload, 1800)?
@@ -1029,6 +1264,13 @@ impl WslRunner {
         let fps = req.resolved_fps();
         let guidance = req.resolved_guidance();
         let lora_scale = req.resolved_lora_scale();
+        let normalized_loras =
+            super::loras::normalize_requested_loras(req.lora.as_deref(), lora_scale, &req.loras)?;
+        let lora_summary = super::loras::format_lora_summary(&normalized_loras);
+        let primary_lora_scale = normalized_loras
+            .first()
+            .map(|l| l.scale)
+            .unwrap_or(lora_scale);
         let payload = serde_json::json!({
             "task": "video",
             "model": model,
@@ -1041,8 +1283,10 @@ impl WslRunner {
             "steps": steps,
             "guidance": guidance,
             "seed": req.seed.unwrap_or(-1),
-            "lora": req.lora.unwrap_or_default(),
-            "lora_scale": lora_scale,
+            "lora": lora_summary,
+            "lora_scale": primary_lora_scale,
+            "loras": normalized_loras,
+            "compare_group": req.compare_group.unwrap_or_default(),
             "input_image_base64": primary_ref,
             "input_images_base64": req.input_images_base64,
             "input_audio_base64": req.input_audio_base64.unwrap_or_default(),
@@ -1077,33 +1321,42 @@ impl WslRunner {
             obj.insert("idle_ttl_secs".to_string(), serde_json::json!(ttl_secs));
         }
 
-        let payload_bytes = serde_json::to_vec(&payload)?;
-
-        let wf_req = WorkflowRunRequest {
-            name: format!("wsl-h3-{modality}"),
-            script,
-            node: Some(resolved_id.clone()),
-            args: vec!["job_payload.json".to_string()],
-            input_files: vec![WorkflowInputFile {
-                name: "job_payload.json".to_string(),
-                path: String::new(),
-                content_base64: None,
-                inline_bytes: Some(payload_bytes),
-            }],
-            modality: modality.to_string(),
-            model: Some(model.clone()),
-            timeout_secs,
-        };
-
         let cancel_rx = self.jobs.create_job(
             job_id.clone(),
             modality.to_string(),
             resolved_id.clone(),
-            model,
+            model.clone(),
         );
         let runner = Arc::clone(self);
         let jid = job_id.clone();
+        let modality_owned = modality.to_string();
         tokio::spawn(async move {
+            let (payload, ref_notes) = tokio::task::spawn_blocking(move || {
+                let mut p = payload;
+                let notes = optimize_comfy_h3_payload_refs(&mut p);
+                (p, notes)
+            })
+            .await
+            .unwrap_or_else(|_| (serde_json::json!({}), Vec::new()));
+            for note in ref_notes {
+                runner.jobs.push_log(&jid, note);
+            }
+            let payload_bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let wf_req = WorkflowRunRequest {
+                name: format!("wsl-h3-{modality_owned}"),
+                script,
+                node: Some(resolved_id.clone()),
+                args: vec!["job_payload.json".to_string()],
+                input_files: vec![WorkflowInputFile {
+                    name: "job_payload.json".to_string(),
+                    path: String::new(),
+                    content_base64: None,
+                    inline_bytes: Some(payload_bytes),
+                }],
+                modality: modality_owned,
+                model: Some(model),
+                timeout_secs,
+            };
             runner
                 .execute_workflow_inner(resolved_id, jid, wf_req, cancel_rx, false, true)
                 .await;
@@ -2919,6 +3172,8 @@ mod tests {
                     seed: None,
                     lora: None,
                     lora_scale: 1.0,
+                    loras: Vec::new(),
+                    compare_group: None,
                     input_image_base64: None,
                     input_images_base64: Vec::new(),
                     ref_artifacts: Vec::new(),
@@ -3023,6 +3278,8 @@ mod tests {
                     seed: None,
                     lora: None,
                     lora_scale: 1.0,
+                    loras: Vec::new(),
+                    compare_group: None,
                     input_image_base64: None,
                     input_images_base64: Vec::new(),
                     ref_artifacts: Vec::new(),
@@ -3186,6 +3443,28 @@ w._handle_msg({"type": "executing", "data": {"prompt_id": "p1", "node": None}})
 assert w.done_event.is_set()
 
 assert mod.dedup_ref_filename(b"ref-bytes") == hashlib.sha256(b"ref-bytes").hexdigest() + ".png"
+assert mod.dedup_ref_filename(jpg) == hashlib.sha256(jpg).hexdigest() + ".jpg"
+webp = b"RIFF1234WEBPdata"
+assert mod.dedup_ref_filename(webp) == hashlib.sha256(webp).hexdigest() + ".webp"
+
+assert mod.compute_ref_cap_dimensions(960, 1280) is None
+assert mod.compute_ref_cap_dimensions(1728, 2784) == (960, 1536)
+capped_tall = mod.compute_ref_cap_dimensions(909, 2000)
+assert capped_tall is not None and capped_tall[0] >= 768 and capped_tall[1] <= 2048
+
+orig_pick = mod.pick_option
+try:
+    mod.pick_option = lambda cls, key, pref: pref[0] if cls == "UnetLoaderGGUFAdvanced" else None
+    cls, inp, name = mod.resolve_unet_node(["MiniMax-H3-Image-Pruned-Q4_K_M.gguf"], [], patch_on_device=True)
+    assert cls == "UnetLoaderGGUFAdvanced"
+    assert inp["patch_dtype"] == "bfloat16" and inp["patch_on_device"] is True
+    cls2, inp2, _ = mod.resolve_unet_node(["MiniMax-H3-Image-Pruned-Q4_K_M.gguf"], [], patch_on_device=False)
+    assert cls2 == "UnetLoaderGGUFAdvanced" and inp2["patch_on_device"] is False
+    mod.pick_option = lambda cls, key, pref: pref[0] if cls == "UnetLoaderGGUF" else None
+    cls3, inp3, _ = mod.resolve_unet_node(["MiniMax-H3-Image-Pruned-Q4_K_M.gguf"], [], patch_on_device=True)
+    assert cls3 == "UnetLoaderGGUF" and "patch_on_device" not in inp3
+finally:
+    mod.pick_option = orig_pick
 "#;
         let out = std::process::Command::new("python3")
             .args(["-B", "-c", py])
@@ -3197,5 +3476,35 @@ assert mod.dedup_ref_filename(b"ref-bytes") == hashlib.sha256(b"ref-bytes").hexd
             "ComfyUI preview/dedup test failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn remote_ref_cap_and_payload_dedup_behavior() {
+        assert_eq!(compute_remote_ref_max_edge(960, 1280), None);
+        assert_eq!(compute_remote_ref_max_edge(1536, 1024), None);
+        assert_eq!(compute_remote_ref_max_edge(1728, 2784), Some(1536));
+        // Tall 909x2000 preserves short edge >= 768 by capping long edge at ~1690 instead of 1536.
+        assert_eq!(compute_remote_ref_max_edge(909, 2000), Some(1690));
+        // Extreme 909x5000 clamps at hard max 2048.
+        assert_eq!(compute_remote_ref_max_edge(909, 5000), Some(2048));
+
+        let mut multi = serde_json::json!({
+            "input_image_base64": "YWJj",
+            "input_images_base64": ["YWJj", "ZGVm"],
+        });
+        let _ = optimize_comfy_h3_payload_refs(&mut multi);
+        assert_eq!(multi["input_image_base64"], "");
+        assert_eq!(
+            multi["input_images_base64"],
+            serde_json::json!(["YWJj", "ZGVm"])
+        );
+
+        let mut single = serde_json::json!({
+            "input_image_base64": "YWJj",
+            "input_images_base64": ["YWJj"],
+        });
+        let _ = optimize_comfy_h3_payload_refs(&mut single);
+        assert_eq!(single["input_image_base64"], "YWJj");
+        assert_eq!(single["input_images_base64"], serde_json::json!([]));
     }
 }

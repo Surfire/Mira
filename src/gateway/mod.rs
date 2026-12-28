@@ -1,7 +1,7 @@
 mod api_catalog;
 mod api_chat;
 mod api_eval;
-mod api_media;
+pub(crate) mod api_media;
 mod api_models;
 mod api_nodes;
 mod api_prompts;
@@ -269,6 +269,7 @@ fn build_router_with_shutdown(
         .route("/jobs/{id}/cancel", post(api_media::api_cancel_job))
         .route("/jobs/{id}/fetch", post(api_media::api_fetch_job))
         .route("/gallery", get(api_media::api_gallery))
+        .route("/loras", get(api_media::api_list_loras))
         .route(
             "/workflows",
             get(api_media::api_list_workflows)
@@ -3244,7 +3245,7 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let base = format!("http://{addr}");
 
-        // 1. Manual Mac WITH reference image -> MUST reject cleanly (no silent img2img -> txt2img)
+        // 1. Manual Mac WITH reference image -> MUST reject cleanly (local Mac image gen removed)
         let mac_ref = client
             .post(format!("{base}/api/images/generate"))
             .bearer_auth(&cfg.server.api_key)
@@ -3260,11 +3261,11 @@ mod tests {
         let mac_ref_body: serde_json::Value = mac_ref.json().await.unwrap();
         let mac_ref_msg = mac_ref_body["error"]["message"].as_str().unwrap_or("");
         assert!(
-            mac_ref_msg.contains("mac_local") && mac_ref_msg.contains("reference image"),
+            mac_ref_msg.contains("mac_local") && mac_ref_msg.contains("image"),
             "unexpected error: {mac_ref_msg}"
         );
 
-        // 2. Manual Mac WITH input_images_base64 + LoRA -> MUST reject naming BOTH parameters
+        // 2. Manual Mac WITH input_images_base64 + LoRA -> MUST reject cleanly
         let mac_lora = client
             .post(format!("{base}/v1/images/generations"))
             .bearer_auth(&cfg.server.api_key)
@@ -3281,9 +3282,7 @@ mod tests {
         let mac_lora_body: serde_json::Value = mac_lora.json().await.unwrap();
         let mac_lora_msg = mac_lora_body["error"]["message"].as_str().unwrap_or("");
         assert!(
-            mac_lora_msg.contains("mac_local")
-                && mac_lora_msg.contains("reference image")
-                && mac_lora_msg.contains("lora"),
+            mac_lora_msg.contains("mac_local") && mac_lora_msg.contains("image"),
             "unexpected error: {mac_lora_msg}"
         );
 
@@ -3303,9 +3302,7 @@ mod tests {
         let fb_ref_body: serde_json::Value = fb_ref.json().await.unwrap();
         let fb_ref_msg = fb_ref_body["error"]["message"].as_str().unwrap_or("");
         assert!(
-            fb_ref_msg.contains("wsl_cuda")
-                && fb_ref_msg.contains("mac_local")
-                && fb_ref_msg.contains("reference image"),
+            fb_ref_msg.contains("wsl_cuda") && fb_ref_msg.contains("mac_local"),
             "unexpected error: {fb_ref_msg}"
         );
 
@@ -3324,9 +3321,7 @@ mod tests {
         let fb_lora_body: serde_json::Value = fb_lora.json().await.unwrap();
         let fb_lora_msg = fb_lora_body["error"]["message"].as_str().unwrap_or("");
         assert!(
-            fb_lora_msg.contains("wsl_cuda")
-                && fb_lora_msg.contains("mac_local")
-                && fb_lora_msg.contains("lora"),
+            fb_lora_msg.contains("wsl_cuda") && fb_lora_msg.contains("mac_local"),
             "unexpected error: {fb_lora_msg}"
         );
 
@@ -3361,7 +3356,7 @@ mod tests {
             "rejected capability checks must not spawn jobs"
         );
 
-        // 6. Manual Mac WITHOUT ref image / LoRA (including standard Web UI default fields) -> 202 Accepted on mac_local
+        // 6. Manual Mac WITHOUT ref image / LoRA -> 400 Bad Request (local Mac image generation removed)
         let mac_ok = client
             .post(format!("{base}/api/images/generate"))
             .bearer_auth(&cfg.server.api_key)
@@ -3382,15 +3377,17 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(mac_ok.status(), StatusCode::ACCEPTED);
-        let mac_job_id = mac_ok.json::<serde_json::Value>().await.unwrap()["job_id"]
+        assert_eq!(mac_ok.status(), StatusCode::BAD_REQUEST);
+        let mac_err = mac_ok.json::<serde_json::Value>().await.unwrap()["error"]["message"]
             .as_str()
-            .unwrap()
+            .unwrap_or("")
             .to_string();
-        assert_eq!(jobs_ref.get(&mac_job_id).unwrap().node, "mac_local");
-        assert!(jobs_ref.cancel_job(&mac_job_id));
+        assert!(
+            mac_err.contains("mac_local") && mac_err.contains("wsl_cuda"),
+            "unexpected error: {mac_err}"
+        );
 
-        // 7. Remote unreachable (fallback -> mac_local) WITHOUT ref image / LoRA -> 202 Accepted on mac_local
+        // 7. Remote unreachable (fallback -> mac_local) WITHOUT ref image / LoRA -> 400 Bad Request
         let fb_ok = client
             .post(format!("{base}/api/images/generate"))
             .bearer_auth(&cfg.server.api_key)
@@ -3407,13 +3404,11 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(fb_ok.status(), StatusCode::ACCEPTED);
-        let fb_job_id = fb_ok.json::<serde_json::Value>().await.unwrap()["job_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert_eq!(jobs_ref.get(&fb_job_id).unwrap().node, "mac_local");
-        assert!(jobs_ref.cancel_job(&fb_job_id));
+        assert_eq!(fb_ok.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            jobs_ref.list_summaries().is_empty(),
+            "rejected mac_local image requests must not spawn jobs"
+        );
 
         drop(mlx_guard);
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -5326,8 +5321,8 @@ mod tests {
                 && wan_err.contains("encoder")
         );
 
-        // 7. api_generate_image computes guardrail warnings AFTER route resolution (no false H3 warning on Mac!)
-        let mac_img_resp: serde_json::Value = client
+        // 7. Explicit mac_local image generation is cleanly rejected (400 Bad Request) now that local Mac image gen is retired
+        let mac_img_res = client
             .post(format!("{base}/api/images/generate"))
             .bearer_auth(&cfg.server.api_key)
             .json(&serde_json::json!({
@@ -5337,17 +5332,17 @@ mod tests {
             }))
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
+        assert_eq!(mac_img_res.status(), StatusCode::BAD_REQUEST);
+        let mac_img_resp: serde_json::Value = mac_img_res.json().await.unwrap();
         assert!(
-            mac_img_resp.get("warnings").is_none(),
-            "mac_local with omitted model must NOT emit false wsl/minimax-h3-image distilled-steps warning: {mac_img_resp:?}"
+            mac_img_resp["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("mac_local"),
+            "expected explicit mac_local retirement error: {mac_img_resp:?}"
         );
-        if let Some(jid) = mac_img_resp["job_id"].as_str() {
-            let _ = jobs_ref.cancel_job(jid);
-        }
+        let _ = jobs_ref;
 
         drop(mlx_guard);
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -6459,7 +6454,7 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let base = format!("http://{addr}");
 
-        // Valid ref_artifact on mac_local -> resolved then rejected by MacLocal capability guard (400)
+        // Valid ref_artifact on mac_local -> resolved then rejected because local Mac image generation is retired (400)
         let resp_mac = client
             .post(format!("{base}/api/images/generate"))
             .bearer_auth(&cfg.server.api_key)
@@ -6474,8 +6469,8 @@ mod tests {
         assert_eq!(resp_mac.status(), StatusCode::BAD_REQUEST);
         let body_mac = resp_mac.text().await.unwrap();
         assert!(
-            body_mac.contains("reference image"),
-            "MacLocal capability guard must reject resolved ref_artifact: {body_mac}"
+            body_mac.contains("mac_local") && body_mac.contains("local image generation"),
+            "MacLocal retirement guard must reject resolved ref_artifact: {body_mac}"
         );
 
         // Path traversal & dot-prefixed .thumb-* refs rejected with 400

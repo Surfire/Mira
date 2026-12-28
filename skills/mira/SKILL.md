@@ -54,10 +54,12 @@ Studio 对话可读取网关 SQLite 账本中已有的会话。侧栏支持搜�
 ## Default Node & Routing Policy (Important!)
 
 - **Image generation, reference portrait editing, and video generation use local WSL CUDA (`wsl_cuda`)**:
-  - MiniMax-H3 image/edit preset: **`wsl/minimax-h3-image`** (6 steps, 1024×1024, single/multi-reference `<Picture 1..9>` high-fidelity face preservation; auto-releases VRAM after idle TTL).
+  - MiniMax-H3 image/edit preset: **`wsl/minimax-h3-image`** (6 steps, 1024×1024, single/multi-reference `<Picture 1..9>` fast realistic editing; auto-releases VRAM after idle TTL).
+  - NoctQ V4 image/edit preset: **`wsl/noctq-v4`** (Qwen-Image-2.1 7B INT8 + Qwen3-VL-8B, 25 steps, `CFG=3.0`, out-of-the-box uncensored + native `--negative` prompt + up to 16 reference images; shares ComfyUI `:18189` with automatic VRAM cleanup across model switches).
+  - Local Mac image generation (`mac_local`) is retired; Mac handles `LLM / VLM / TTS / ASR / MLX-Music (MiniMax-Music3)` only.
   - MiniMax-H3 video preset: **`wsl/minimax-h3-video`** (8-step Turbo, 832×480 @ 24fps, 73 frames ~3.0s, **native 32 kHz stereo audio**, T2V & I2V `--ref` / `--from-last-frame`). Also supports `wsl/sulphur-3` Q4 and `Wan-AI/Wan2.2-TI2V-5B-Diffusers`.
   - Character-consistent multi-ref video: **`wsl/minimax-h3-ref2v`** (4-step Turbo, `<Picture 1..9>` + optional `--ref-audio <wav>`, **native 32 kHz stereo audio**).
-  - Custom community HuggingFace / ModelScope checkpoints and acceleration LoRAs are supported via `--model` and `--lora`.
+  - Custom community HuggingFace / ModelScope checkpoints and LoRA adapters (single or stacked up to 3) are supported via `--model`, `--lora`, and `--lora-scale`. Always discover installed remote LoRAs and their trigger words live via `mira loras list --json` (or MCP `mira_models` with `include_loras: true`) instead of guessing filenames.
 - The selected SSH node supplies the default image/video models. The starter configuration uses Z-Image-Turbo and Wan2.2-TI2V-5B. Pass `--node` and `--model` when a recipe requires a specific model.
 - **NEVER wake or route to Colab (`--node colab`, `--model colab/...`, or `mira colab wake`) unless the user explicitly asks for Colab.** Colab GPU capacity is often contended; always use WSL by default.
 - **LLM/VLM chat, Music (`MiniMax-Music3`), Voice Cloning TTS (`Qwen3-TTS`), and ASR (`Qwen3-ASR` + optional `Sherpa-ONNX SenseVoice` CPU streaming) default to local Apple Silicon Mac** (`Splash 1.9.0–1.9.2` + `MLX`):
@@ -67,10 +69,12 @@ Studio 对话可读取网关 SQLite 账本中已有的会话。侧栏支持搜�
 ## One-Line Multimodal CLI (Preferred for Agents)
 
 ```sh
-# 1. Inspect live nodes, models, voices & Energy Mode
+# 1. Inspect live nodes, models, installed LoRAs, voices & Energy Mode
 mira status --json
 mira nodes list
 mira models list
+mira loras list --model wsl/minimax-h3-image --matched-only --json  # Discover matching LoRAs + trigger_words (compact)
+mira loras list --model wsl/minimax-h3-video --matched-only --refresh # Force fresh SSH scan of remote ComfyUI/models/loras/
 mira gpu-share                                           # Show observed Splash GPU share when available
 mira gpu-share 75                                        # Set the 75% target (100=Full, 50=Quiet)
 mira tts --list-voices
@@ -84,8 +88,13 @@ mira chat --json-schema ./schema.json "提取结构化字段"
 mira chat --session sprint-review "总结本次评审" && mira chat -c "补充风险项"
 cat prompts.jsonl | mira batch --system "你是严谨的代码审计员" -j 4 --json-object > out.jsonl
 
-# 3. Image Generation & High-Fidelity Multi-Reference Editing (WSL wsl/minimax-h3-image, 6 steps)
+# 3. Image Generation & High-Fidelity Multi-Reference Editing (WSL wsl/minimax-h3-image & wsl/noctq-v4)
 mira image --node wsl_cuda --model wsl/minimax-h3-image "warm editorial ceramic vase in morning sunlight" --out ./vase.png
+mira image --node wsl_cuda --model wsl/noctq-v4 --steps 25 --guidance 3.0 --negative "blurry face, plastic skin, artifacts" "natural 85mm DSLR full-body portrait in soft window light" --width 1152 --height 1728 --out ./noctq.png
+# Fast 6-step NoctQ V4 (~12s/image) with Qwen-Image-2.1 acceleration LoRA:
+mira image --node wsl_cuda --model wsl/noctq-v4 --steps 6 --guidance 1.0 --lora "qwen-image-2.1/p_q_image_2.1_6_steps_v0.2_comfyui_bf16.safetensors:1.0" --char alice "full-body sunlit studio portrait" --width 1152 --height 1728 --out ./noctq_fast.png
+# Multi-person two-subject composite (prefer wsl/noctq-v4 25-step with Qwen3-VL-8B to avoid cross-identity bleed):
+mira image --node wsl_cuda --model wsl/noctq-v4 --steps 25 --guidance 3.0 "two friends sitting on a sunlit cafe bench: on the left is the woman from the first reference image, on the right is the woman from the second reference image" --ref ./a.png --ref ./b.png --width 1600 --height 1200 --out ./duo.png
 mira image --node wsl_cuda --model wsl/minimax-h3-image "change outfit to black leather jacket on a rainy Tokyo neon street, keep face identical" --ref ./portrait.jpg --out ./edited.png
 # Multi-reference scene/two-person composite (<Picture 1>, <Picture 2>, ...):
 mira image --node wsl_cuda --model wsl/minimax-h3-image "<Picture 1> man and <Picture 2> woman talking in a warm sunlit cafe, natural 35mm film" --ref ./man.jpg --ref ./woman.jpg --out ./scene.png
@@ -133,13 +142,31 @@ mira skill install --target auto                         # Install this SKILL.md
 
 Every command supports global `--json` (machine-readable stdout + structured error stderr), real-time SSE job streaming via `/api/jobs/{id}/events`, stdin piping (`-` or piped stdin on `chat`, `enhance`, `tts`), and `--no-wait` on async media commands (follow up with `mira jobs` or MCP `mira_jobs`).
 
+## LoRA Discovery, Stacking & Same-Seed A/B Comparison (Image & Video)
+
+Mira treats the remote `ComfyUI/models/loras/` directory as the **single source of truth** (subfolders such as `h3-image/`, `h3-video/`, `h3-ref2v/` map to target models by default, while any `.safetensors` file in any folder can be selected freely). Never hardcode or guess LoRA filenames:
+
+1. **Discover available LoRAs & trigger words first**:
+   - CLI: `mira loras list --model <target_model> --matched-only --json` (omit `--matched-only` to see cross-scope LoRAs; pass `--refresh` after adding new `.safetensors` files).
+   - MCP: call `mira_models` with `{"node": "wsl_cuda", "include_loras": true, "model": "<target_model>", "matched_only": true}`.
+   - HTTP: `GET /api/loras?node=wsl_cuda&model=<target_model>&matched_only=true[&refresh=true]`.
+   - Each entry returns `id` (relative path to pass to `--lora`), `scope`, `size_mb`, `title`, `recommended_scale`, `matched`, and `trigger_words`.
+2. **Apply 1 or up to 3 stacked LoRAs**:
+   - If `trigger_words` is non-empty, include the relevant trigger word(s) in your prompt.
+   - Single LoRA (CLI): `mira image --node wsl_cuda --model wsl/minimax-h3-image "..." --lora h3-image/<name>.safetensors --lora-scale 1.0 --out ./out.png`
+   - Stacked LoRAs (CLI, up to 3): `--lora "h3-image/<loraA>.safetensors:0.8,h3-image/<loraB>.safetensors:0.85"` (when stacking 2+ LoRAs, prefer balanced `0.75–0.85` scales rather than maxing every slot at `1.0` to preserve prompt adherence).
+   - MCP (`mira_generate_image` / `mira_generate_video`): pass `"lora"` + `"lora_scale"`, or structured `"loras": [{"name": "...", "scale": 0.85}, ...]`.
+   - On `wsl/minimax-h3-ref2v`, prefer `h3-ref2v/*` LoRAs; Mira preserves `MiniMaxH3SigmaShift` automatically when custom LoRAs are attached.
+3. **Fair Same-Seed A/B Comparison**:
+   - Always pin an explicit positive `--seed <N>` (never `-1`) and keep prompt, resolution, steps, and reference images identical between baseline (no `--lora`) and LoRA runs; optionally pass `compare_group` via HTTP/MCP so Studio links the pair for 1-click side-by-side comparison.
+
 ## Character Consistency Rules (MiniMax-H3-Image & Ref2V)
 
 Follow these field-verified rules whenever generating multi-shot or full-body consistent characters:
 1. **One strong face anchor beats multiple face refs**: Keep exactly **one** primary face anchor per character (`mira char save <id> --face ...`). Passing 2–3 face photos of the same person introduces identity drift.
 2. **Isolate pose/composition references**: Secondary pose or framing photos can hijack the subject's face. Use `--pose-ref <pose.png>` (which pins identity to `<Picture 1>` and explicitly instructs borrowing ONLY pose/framing from `<Picture 2>`), or run complex composition transfers in a dedicated pass.
 3. **Reference resolution sets the likeness ceiling**: Avoid face anchors with a short edge `< 768px` for medium or full-body shots.
-4. **Never crank `--steps` to fix blurry faces**: `minimax-h3-image` (6 steps) and `Z-Image-Turbo` (8 steps) are distilled models — high step counts (e.g. `--steps 40`) degrade sharpness and slow generation. Keep default steps and enlarge the canvas instead (e.g. `--width 960 --height 1280` or `1280x1280`).
+4. **Never crank `--steps` on distilled models, and use high canvas for full-body**: `minimax-h3-image` (6 steps) and `Z-Image-Turbo` (8 steps) are distilled models — high step counts (e.g. `--steps 40`) degrade sharpness and slow generation. By contrast, `wsl/noctq-v4` is a full 25-step Qwen-Image-2.1 model (default `--steps 25 --guidance 3.0`, or `--lora qwen-image-2.1/p_q_image_2.1_6_steps_v0.2_comfyui_bf16.safetensors` for 6-step speed). For full-body shots on 16×-stride models, enlarge the canvas (`--width 1152 --height 1728` or `1280×1920`) instead of `832×1216` so faces get sufficient latent tokens.
 5. **Two-pass upgrade from weak source photos**: Run `mira char anchor <role> --from <raw_photo> [--crop upper] [--apply]` to synthesize a crisp `1024x1024` close-up head anchor first, then use `--char <role>` (or `--char ./project/char_dir`) for full-body scenes.
 6. **Quantify hard physical constraints**: Store concrete, measurable traits and explicit exclusions in the character profile (`--constraint "approx 168 cm, slim build, ... NOT ..."`), as vague adjectives alone drift across angles and outfits.
 
@@ -150,7 +177,7 @@ When asked to produce an AI short drama / multi-shot story video with consistent
 2. **Character Profiles & Keyframes (`mira char` + `mira image`)**: Lock one `1024x1024` face anchor + hard constraints per role via `mira char anchor` / `mira char save`, then render shots with `--char <role>` (and `--pose-ref` when borrowing framing) or multi-character `<Picture 1>`, `<Picture 2>` tags.
 3. **Animated Shots with Native 32 kHz Stereo Audio (`mira video`)**: Animate each keyframe via `--ref shot_keyframe.png`, and chain continuous shots via `--from-last-frame shot_prev.mp4`. Pass `--encoder 32b` only if a complex prompt needs the full 32B text encoder instead of the fast default Plato's Key vision encoder.
 4. **Locked Character Voice & BGM (`mira tts` + `mira music`)**: Synthesize dialogue with a fixed cloned voice & mood style (`--voice <name> --style <mood> --verify-asr`) for multi-line consistency, generate mood-matched instrumental BGM (`--instrumental --duration 30`), and assemble final cuts + subtitles (`mira asr --srt`) with `ffmpeg`.
-5. **Batch Queue Safety**: Submitting multiple `--no-wait` jobs is safe — WSL serializes GPU jobs cleanly in a cancellable queue and only starts the execution timeout after a job acquires the GPU. Track and collect them with `mira jobs` or MCP `mira_jobs`.
+5. **Batch Queue Safety & Zero-Delay Waiting**: Submitting multiple `--no-wait` jobs is safe — WSL serializes GPU jobs cleanly in a cancellable queue and only starts the execution timeout after a job acquires the GPU. Always wait and collect outputs via `mira jobs wait <job_id> --out <path>` (real-time SSE, zero polling delay, automatic auth) or omit `--no-wait` on single jobs — never hand-write `sleep 30` + `curl` polling loops or embed Bearer tokens in shell commands.
 
 ## Essential HTTP Endpoints (`http://127.0.0.1:8003`)
 
@@ -162,7 +189,8 @@ All `/v1/*` routes require `Authorization: Bearer <api_key>` (in `~/.config/mira
 - **Catalog**: `GET/POST /api/catalog` lists or registers models. `POST /api/catalog/import` imports local weights in place. `DELETE /api/catalog/item` only unregisters. For file deletion, review `POST /api/catalog/delete-plan` and send the matching `plan_token` and `confirm=true` to `POST /api/catalog/delete-execute`. MCP uses `mira_model_delete_plan` and `mira_model_delete` for the same flow. For CLI file deletion, get a plan with `mira models delete-plan <ID> --delete-files` and use its token in `mira models delete <ID> --delete-files --plan-token <TOKEN> --yes`. Without `--yes`, the command only previews. To unregister, use `mira models delete <ID> --yes` without a token.
 - **Downloads**: `mira models download` previews unless `--yes` is set. After reviewing the source, revision and files, specify those choices with `--source`, `--revision` and repeated `--file` when confirming. The MCP download tool is preview-only. API clients should send the preview's `manifest_digest` and selected files with `confirm=true` to `POST /api/catalog/download`. Controls live at `POST /api/catalog/download/{job_id}/{pause|resume|retry}`. Respect the transfer's reported capabilities and preview again if the file identity changes.
 - **Evaluations**: `POST /api/eval/run`, `GET /api/eval/runs[/{id}]`, and `POST /api/eval/compare`. Runs identify a node and model. A comparison batch runs on one node. `quick` and `standard` use suite defaults. `scenario` requires a nonempty list, such as `reading`, `arithmetic`, or `logic`. Coding is unavailable and ASR checks connectivity only. Cloud wake is opt-in.
-- **Diagnostics and nodes**: `GET /api/version` includes `git_commit`, `web_hash`, and `git_dirty` (boolean or null). `GET /api/gallery?compact=true` returns the Studio's lightweight list. Use `GET/POST /api/nodes`, `PUT/DELETE /api/nodes/{id}` and `POST /api/nodes/{id}/probe` for node configuration. Colab controls are under `/api/colab`.
+- **Gallery & LoRAs**: `GET /api/gallery?compact=true` returns the Studio's lightweight list (including `lora`, `lora_scale`, `loras`, and `compare_group`). `GET /api/loras?node=wsl_cuda[&model=...][&matched_only=true][&refresh=true]` discovers installed remote LoRA `.safetensors` files and optional sibling `.meta.json` trigger words with a 60s cache.
+- **Diagnostics and nodes**: `GET /api/version` includes `git_commit`, `web_hash`, and `git_dirty` (boolean or null). Use `GET/POST /api/nodes`, `PUT/DELETE /api/nodes/{id}` and `POST /api/nodes/{id}/probe` for node configuration. Colab controls are under `/api/colab`.
 - **Voice Profiles & Prompts**: `GET/POST /api/voices`, `POST /api/voice/synthesize` (supports `style`, `temperature`, `top_p`, `top_k`, `repetition_penalty`, `verify_asr`, `loudnorm`), `POST /api/prompts/enhance`, `POST /api/prompts/music`.
 - **PEP 723 Sandbox Env**: Injected `MIRA_OUT_DIR`, `MIRA_MODEL_CACHE`, `HF_HOME`, `MODELSCOPE_CACHE`, `HF_ENDPOINT`, `UV_CACHE_DIR`; emit `MIRA_PROGRESS {"step":i,"total":n,"pct":p,"phase":"..."}` for live UI progress; process-group teardown releases 100% of GPU VRAM on exit/cancel/timeout.
 
@@ -188,6 +216,7 @@ mira asr <file> [--srt] [-o OUT]                         # Local Qwen3-ASR audio
 mira jobs [list|get|wait|cancel|fetch]                   # Manage async media/workflow jobs & recover artifacts
 mira nodes [list|probe <id>]                             # List or probe compute nodes
 mira models [list|add|import|download-preview|download|test|compare|delete-plan|delete|default] # Unified model center: catalog, previewed download, eval/compare & safe two-phase delete
+mira loras [list] [--node wsl_cuda] [--model ID] [--matched-only] [--refresh] [--json] # Discover installed remote LoRAs and trigger words from disk
 mira colab [status|wake|stop|vlm <action>|prepare]       # Elastic Colab GPU, VLM & 0-CU cache sync
 mira enhance ["<prompt>"|-] [--modality image|video]     # Enrich image/video prompts via warm local LLM
 mira run --node wsl [--input FILE] my_pipeline.py        # Run PEP 723 CUDA workflow with live SSE logs

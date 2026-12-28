@@ -4,6 +4,7 @@ import { apiJson, isActiveJobStatus } from "./api.js";
 import { renderLoadNotice } from "./errors.js";
 import { renderOverviewCharts } from "./charts.js";
 import { openModal, closeModal, isModalOpen, showToast, scheduleSoftDelete } from "./modal.js";
+import { attachHoldToConfirm } from "./motion.js";
 
 const localStudio = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
 let telemetryEs = null;
@@ -813,15 +814,24 @@ export function bindOverviewEvents() {
     }
   });
 
-  $("btn-colab-wake")?.addEventListener("click", async () => {
-    try {
-      await apiJson("/api/colab/wake", { method: "POST", body: "{}" });
-      showToast({ message: t("toast.colab_waking", "正在唤醒 Colab 节点"), type: "ok" });
-      refreshOverview(true);
-    } catch (e) {
-      showToast({ message: e.message, type: "error" });
-    }
-  });
+  if ($("btn-colab-wake")) {
+    attachHoldToConfirm($("btn-colab-wake"), {
+      durationMs: 800,
+      tone: "amber",
+      getHoldHint: () => t("motion.hold_colab_wake", "按住 0.8 秒唤醒 Colab"),
+      getCancelMessage: () => t("motion.hold_cancelled", "已松开，未触发高风险操作，请按住 0.8 秒确认"),
+      getConfirmedMessage: () => t("motion.hold_confirmed", "已确认执行"),
+      onConfirm: async () => {
+        try {
+          await apiJson("/api/colab/wake", { method: "POST", body: "{}" });
+          showToast({ message: t("toast.colab_waking", "正在唤醒 Colab 节点"), type: "ok" });
+          refreshOverview(true);
+        } catch (e) {
+          showToast({ message: e.message, type: "error" });
+        }
+      },
+    });
+  }
 
   $("btn-colab-stop")?.addEventListener("click", async () => {
     try {

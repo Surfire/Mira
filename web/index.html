@@ -542,16 +542,15 @@
           <div>
             <div class="kicker" data-i18n="image.kicker">IMAGE STUDIO</div>
             <h1 data-i18n="image.title">生图工坊</h1>
-            <p data-i18n="image.desc">按需调度远端 WSL CUDA、Mac 本地 MLX 与 Colab 云端 GPU，任务结束自动释放显存。</p>
+            <p data-i18n="image.desc">按需调度远端 WSL CUDA 与 Colab 云端 GPU（MiniMax-H3 / NoctQ V4），任务结束自动释放显存。</p>
           </div>
         </header>
 
         <div class="studio-composer surface" id="img-dropzone">
           <div class="preset-row" id="img-presets">
             <button type="button" class="chip active" data-node="wsl_cuda" data-model="wsl/minimax-h3-image" data-steps="6" data-guidance="1.0">WSL · MiniMax-H3-Image Q4</button>
+            <button type="button" class="chip" data-node="wsl_cuda" data-model="wsl/noctq-v4" data-steps="25" data-guidance="3.0">WSL · NoctQ V4 (Qwen 2.1)</button>
             <button type="button" class="chip" data-node="wsl_cuda" data-model="Tongyi-MAI/Z-Image-Turbo" data-steps="8" data-guidance="0.0">WSL · Z-Image-Turbo</button>
-            <button type="button" class="chip" data-node="mac_local" data-model="nativ-community/MiniMax-H3-Image-8bit" data-steps="6" data-guidance="0.0">Mac · MiniMax-H3-Image 8-bit</button>
-            <button type="button" class="chip" data-node="mac_local" data-model="cguldogan/MiniMax-H3-Image-MLX-4bit" data-steps="6" data-guidance="0.0">Mac · MiniMax-H3-Image 4-bit</button>
             <button type="button" class="chip chip-colab" data-node="colab" data-model="colab/minimax-h3-image" data-steps="6" data-guidance="0.0">Colab · MiniMax-H3-Image</button>
           </div>
           <div class="cap-summary-bar" id="img-cap-summary"></div>
@@ -574,24 +573,25 @@
               </div>
               <button type="button" class="chip-btn chip-enhance" id="btn-img-enhance" data-i18n="enhance.btn">✨ 优化提示词</button>
               <button type="button" class="chip-btn hidden" id="btn-img-undo-enhance" data-i18n="enhance.undo">撤销优化</button>
+              <button type="button" class="chip-btn" id="btn-img-lora-toggle" aria-expanded="false" aria-controls="img-lora-panel" data-i18n="lora.btn_label">LoRA</button>
               <button type="button" class="chip-btn" id="btn-img-opts" aria-expanded="false" aria-controls="img-opts-drawer" data-i18n="action.advanced">参数</button>
               <span class="enhance-meta hidden" id="img-enhance-meta"></span>
             </div>
             <div class="inline-actions">
+              <button type="button" class="btn-soft hidden" id="btn-img-ab" data-i18n="compare.run_ab">同 Seed 对比</button>
               <button type="button" class="btn-soft hidden" id="btn-img-cancel" data-i18n="action.cancel">取消</button>
               <button type="button" class="btn-cta" id="btn-img-gen" data-i18n="action.generate">生成</button>
             </div>
           </div>
+          <div class="lora-panel hidden" id="img-lora-panel"></div>
           <div class="inline-drawer hidden" id="img-opts-drawer">
             <div class="mini-field wide"><label for="img-model" data-i18n="studio.custom_model">自定义模型（HF / ModelScope / 自定义权重）</label><input id="img-model" type="text" value="wsl/minimax-h3-image" /></div>
-            <div class="mini-field"><label for="img-node" data-i18n="col.node">节点</label><select id="img-node"><option value="wsl_cuda" data-i18n="catalog.add_node_wsl">远端 WSL CUDA</option><option value="mac_local" data-i18n="node.mac_mlx">本机 Mac MLX</option><option value="colab" data-i18n="node.colab_gpu">Colab 弹性云端 GPU</option></select></div>
+            <div class="mini-field"><label for="img-node" data-i18n="col.node">节点</label><select id="img-node"><option value="wsl_cuda" data-i18n="catalog.add_node_wsl">远端 WSL CUDA</option><option value="colab" data-i18n="node.colab_gpu">Colab 弹性云端 GPU</option></select></div>
             <div class="mini-field"><label for="img-steps">Steps</label><input id="img-steps" type="number" value="6" min="1" max="60" /><div class="field-hint hidden" id="img-steps-hint"></div></div>
             <div class="mini-field"><label for="img-guidance">Guidance</label><input id="img-guidance" type="number" step="0.5" value="1.0" /></div>
             <div class="mini-field"><label for="img-seed" data-i18n="studio.seed">Seed (-1 随机)</label><input id="img-seed" type="number" value="-1" /></div>
             <div class="mini-field"><label for="img-strength" data-i18n="studio.ref_strength">参考图重绘强度</label><input id="img-strength" type="number" step="0.05" min="0.1" max="1.0" value="0.65" /></div>
             <div class="mini-field"><label for="img-encoder" data-i18n="studio.wsl_encoder">WSL 编码器</label><select id="img-encoder"><option value="auto" selected data-i18n="studio.encoder_auto">自动极速 (Plato's Key)</option><option value="32b" data-i18n="studio.encoder_32b">原版 32B 精修</option></select></div>
-            <div class="mini-field wide"><label for="img-lora" data-i18n="studio.lora">加速 / 风格 LoRA</label><input id="img-lora" type="text" data-i18n-placeholder="studio.lora_placeholder" placeholder="可选 HF 仓库或本地 .safetensors" /></div>
-            <div class="mini-field"><label for="img-lora-scale" data-i18n="studio.lora_scale">LoRA 权重</label><input id="img-lora-scale" type="number" step="0.1" value="1.0" /></div>
             <div class="mini-field wide"><label for="img-enhance-model" data-i18n="enhance.model_label">提示词优化模型</label><select id="img-enhance-model"><option value="" data-i18n="enhance.auto_model">自动选择本地对话模型</option></select></div>
             <div class="mini-field wide"><label for="img-neg" data-i18n="studio.neg_prompt">负向提示词</label><input id="img-neg" type="text" data-i18n-placeholder="studio.optional" placeholder="可选" /></div>
           </div>
@@ -656,14 +656,17 @@
               </div>
               <button type="button" class="chip-btn chip-enhance" id="btn-vid-enhance" data-i18n="enhance.btn">✨ 优化提示词</button>
               <button type="button" class="chip-btn hidden" id="btn-vid-undo-enhance" data-i18n="enhance.undo">撤销优化</button>
+              <button type="button" class="chip-btn" id="btn-vid-lora-toggle" aria-expanded="false" aria-controls="vid-lora-panel" data-i18n="lora.btn_label">LoRA</button>
               <button type="button" class="chip-btn" id="btn-vid-opts" aria-expanded="false" aria-controls="vid-opts-drawer" data-i18n="action.advanced">参数</button>
               <span class="enhance-meta hidden" id="vid-enhance-meta"></span>
             </div>
             <div class="inline-actions">
+              <button type="button" class="btn-soft hidden" id="btn-vid-ab" data-i18n="compare.run_ab">同 Seed 对比</button>
               <button type="button" class="btn-soft hidden" id="btn-vid-cancel" data-i18n="action.cancel">取消</button>
               <button type="button" class="btn-cta" id="btn-vid-gen" data-i18n="action.generate">生成</button>
             </div>
           </div>
+          <div class="lora-panel hidden" id="vid-lora-panel"></div>
           <div class="inline-drawer hidden" id="vid-opts-drawer">
             <div class="mini-field wide"><label for="vid-model" data-i18n="studio.custom_model">自定义模型（HF / ModelScope / 自定义权重）</label><input id="vid-model" type="text" value="wsl/minimax-h3-video" /></div>
             <div class="mini-field"><label for="vid-node" data-i18n="col.node">节点</label><select id="vid-node"><option value="wsl_cuda" data-i18n="catalog.add_node_wsl">远端 WSL CUDA</option><option value="mac_local" data-i18n="node.mac_mlx">本机 Mac MLX</option><option value="colab" data-i18n="node.colab_gpu">Colab 弹性云端 GPU</option></select></div>
@@ -673,7 +676,6 @@
             <div class="mini-field"><label for="vid-guidance">Guidance</label><input id="vid-guidance" type="number" step="0.5" value="5.0" /></div>
             <div class="mini-field"><label for="vid-seed" data-i18n="studio.seed">Seed (-1 随机)</label><input id="vid-seed" type="number" value="-1" /></div>
             <div class="mini-field"><label for="vid-encoder" data-i18n="studio.wsl_encoder">WSL 编码器</label><select id="vid-encoder"><option value="auto" selected data-i18n="studio.encoder_auto">自动极速 (Plato's Key)</option><option value="32b" data-i18n="studio.encoder_32b">原版 32B 精修</option></select></div>
-            <div class="mini-field wide"><label for="vid-lora" data-i18n="studio.lora">加速 / 风格 LoRA</label><input id="vid-lora" type="text" data-i18n-placeholder="video.lora_placeholder" placeholder="可选 4 步加速 LoRA" /></div>
             <div class="mini-field wide"><label for="vid-enhance-model" data-i18n="enhance.model_label">提示词优化模型</label><select id="vid-enhance-model"><option value="" data-i18n="enhance.auto_model">自动选择本地对话模型</option></select></div>
             <div class="mini-field wide"><label for="vid-neg" data-i18n="video.neg_label">负向提示词（Wan2.2 留空自动注入官方负向词）</label><input id="vid-neg" type="text" data-i18n-placeholder="video.neg_placeholder" placeholder="留空自动注入官方防伪影负向提示词" /></div>
           </div>
@@ -2009,6 +2011,27 @@ print("GPU:", gpu)
           <div class="empty-row" style="padding:18px" data-i18n="eval.compare_empty">请勾选 2 个及以上模型并点击「生成对比报告」。</div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Side-by-Side Media A/B Comparison Modal -->
+  <div class="modal-backdrop hidden" id="compare-modal">
+    <div class="modal-card compare-modal-card surface stack" role="dialog" aria-modal="true" aria-labelledby="compare-modal-title">
+      <div class="section-head" style="margin-bottom:4px">
+        <div>
+          <h2 id="compare-modal-title" data-i18n="compare.modal_title">作品并排对比</h2>
+          <div class="node-foot" id="compare-modal-subtitle"></div>
+        </div>
+        <div class="inline-actions">
+          <div class="inline-actions hidden" id="compare-video-controls">
+            <button type="button" class="btn-soft" id="btn-compare-sync-play" data-i18n="compare.sync_play">同步播放 / 暂停</button>
+            <button type="button" class="btn-soft" id="btn-compare-sync-restart" data-i18n="compare.sync_restart">同步重播</button>
+          </div>
+          <button type="button" class="btn-soft" id="btn-compare-swap" data-i18n="compare.swap">左右互换</button>
+          <button type="button" class="btn-soft" id="btn-compare-close" data-i18n="action.close">关闭</button>
+        </div>
+      </div>
+      <div id="compare-modal-body" class="compare-modal-body"></div>
     </div>
   </div>
 

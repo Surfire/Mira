@@ -13,6 +13,38 @@ import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson, safeUrl, watchJobEvents } from "./api.js";
 import { renderLoadNotice, submissionError } from "./errors.js";
 import { openModal, closeModal, showToast, confirmDialog } from "./modal.js";
+import { createRailController, attachHoldToConfirm, announceMotion } from "./motion.js";
+
+let activeCatalogRails = [];
+let deleteConfirmHold = null;
+let colabPrepareHold = null;
+let colabWakeHolds = [];
+
+function clearCatalogRails() {
+  for (const r of activeCatalogRails) r.destroy();
+  activeCatalogRails = [];
+}
+
+function isDeletePlanPhysicalArmed() {
+  return Boolean($("delete-plan-files")?.checked || $("delete-plan-permanent")?.checked);
+}
+
+function syncDeleteConfirmButtonLabel() {
+  const btn = $("btn-delete-plan-confirm");
+  if (!btn) return;
+  const deleteFiles = Boolean($("delete-plan-files")?.checked);
+  const permanent = Boolean($("delete-plan-permanent")?.checked);
+  const label = permanent
+    ? t("motion.hold_delete_permanent", "按住 0.8 秒永久删除")
+    : deleteFiles
+      ? t("motion.hold_delete_files", "按住 0.8 秒删除磁盘文件")
+      : t("catalog.delete_confirm_btn", "确认执行");
+  // Preserve .hold-rail child if present by updating text node cleanly
+  const rail = btn.querySelector(":scope > .hold-rail");
+  btn.textContent = label;
+  if (rail) btn.prepend(rail);
+  deleteConfirmHold?.sync();
+}
 
 function canonicalNodeKind(raw) {
   const k = String(raw || "").trim().toLowerCase();
@@ -1269,6 +1301,7 @@ export function watchCatalogJob(jobId, opts = {}) {
     state.activeCatalogWatch.close();
     state.activeCatalogWatch = null;
   }
+  clearCatalogRails();
   state.activeCatalogJobId = jobId;
 
   const targets = [
@@ -1300,6 +1333,11 @@ export function watchCatalogJob(jobId, opts = {}) {
     });
   }
 
+  for (const el of targets) {
+    el.rail = el.bar ? createRailController(el.bar, { monitorEl: el.monitor }) : null;
+    if (el.rail) activeCatalogRails.push(el.rail);
+  }
+
   const syncDownloadButtons = (phaseStr, paused, finished, retryable, pausable = false) => {
     for (const el of targets) {
       if (el.phase) {
@@ -1326,18 +1364,18 @@ export function watchCatalogJob(jobId, opts = {}) {
   };
 
   for (const el of targets) {
-    el.monitor?.classList.remove("hidden");
     if (el.logs) el.logs.textContent = "";
     if (el.metrics) {
       el.metrics.textContent = "";
       el.metrics.classList.add("hidden");
     }
-    if (el.bar) el.bar.style.width = "4%";
     if (el.step) el.step.textContent = `${jobId} ...`;
+    if (el.rail) el.rail.appear(4);
+    else el.monitor?.classList.remove("hidden");
   }
   syncDownloadButtons(isDownload ? "downloading" : "", false, false, false);
 
-  state.activeCatalogWatch = watchJobEvents(jobId, {
+  const baseWatch = watchJobEvents(jobId, {
     onLog(d) {
       for (const el of targets) {
         if (!el.logs) continue;
@@ -1371,7 +1409,12 @@ export function watchCatalogJob(jobId, opts = {}) {
 
       for (const el of targets) {
         if (el.step && d.message) el.step.textContent = d.message;
-        if (el.bar && pct != null && Number.isFinite(pct)) {
+        if (el.rail) {
+          el.rail.setPaused(paused);
+          if (!paused && pct != null && Number.isFinite(pct)) {
+            el.rail.setProgress(pct);
+          }
+        } else if (el.bar && pct != null && Number.isFinite(pct)) {
           el.bar.style.width = `${Math.max(0, Math.min(100, pct)).toFixed(1)}%`;
         }
         if (el.metrics) {
@@ -1400,8 +1443,20 @@ export function watchCatalogJob(jobId, opts = {}) {
       }
       for (const el of targets) {
         if (el.step) el.step.textContent = `${t(`status.${st}`, st)} · ${d.message || ""}`;
-        if (el.bar && succeeded) el.bar.style.width = "100%";
+        if (el.rail) {
+          if (succeeded) el.rail.complete({ collapse: false });
+          else el.rail.fail({ cancelled: st === "cancelled" });
+        } else if (el.bar && succeeded) {
+          el.bar.style.width = "100%";
+        }
       }
+      announceMotion(
+        succeeded
+          ? t("motion.rail_done", "任务已完成")
+          : st === "cancelled"
+            ? t("motion.rail_cancelled", "任务已取消，当前输入已保留")
+            : t("motion.rail_failed", "任务执行失败，当前输入已保留")
+      );
       state.lastOverviewActiveJobs = state.lastOverviewActiveJobs.filter((job) => job.id !== jobId);
       syncDownloadButtons(st, false, true, !succeeded && st !== "unknown" && d.data?.cleanup_state !== "pending_confirm");
       if (isDownload && succeeded) void rescanModels();
@@ -1411,6 +1466,12 @@ export function watchCatalogJob(jobId, opts = {}) {
       if (typeof opts.onDone === "function") opts.onDone(d);
     },
   });
+  state.activeCatalogWatch = {
+    close() {
+      baseWatch.close();
+      clearCatalogRails();
+    },
+  };
   hooks.updateGlobalJobsBadge?.();
 }
 
@@ -1760,16 +1821,20 @@ function renderDeletePlanBody() {
 
   if (confirmBtn) {
     confirmBtn.disabled = blocked || !plan.plan_token;
+    syncDeleteConfirmButtonLabel();
   }
 }
 
 async function fetchDeletePlan() {
-  if (!activeDeleteTarget) return;
   const deleteFiles = Boolean($("delete-plan-files")?.checked);
   const permEl = $("delete-plan-permanent");
-  permEl.disabled = !deleteFiles;
-  if (!deleteFiles) permEl.checked = false;
-  const permanent = permEl.checked;
+  if (permEl) {
+    permEl.disabled = !deleteFiles;
+    if (!deleteFiles) permEl.checked = false;
+  }
+  syncDeleteConfirmButtonLabel();
+  if (!activeDeleteTarget) return;
+  const permanent = Boolean(permEl?.checked);
 
   const { node, id } = activeDeleteTarget.request;
   const request = { node, id, delete_files: deleteFiles, permanent };
@@ -1802,11 +1867,16 @@ async function openDeletePlanModal(node, id) {
   );
   activeDeleteTarget = { request: { node, id } };
   $("delete-plan-subtitle").textContent = `${m?.name || id} (${id}) · ${nMeta.label}`;
-  $("btn-delete-plan-confirm").textContent = t("catalog.delete_confirm_btn");
   $("delete-plan-files").disabled = false;
   $("delete-plan-files").checked = defaultDeleteFiles;
   $("delete-plan-permanent").checked = false;
-  openModal("delete-plan-modal", { onClose: () => { activeDeleteTarget = null; } });
+  syncDeleteConfirmButtonLabel();
+  openModal("delete-plan-modal", {
+    onClose: () => {
+      activeDeleteTarget = null;
+      deleteConfirmHold?.reset();
+    },
+  });
   await fetchDeletePlan();
 }
 
@@ -1844,7 +1914,7 @@ async function executeDeletePlan() {
     }
     $("delete-plan-files").disabled = false;
     $("delete-plan-permanent").disabled = !target.request.delete_files;
-    btn.textContent = t("catalog.delete_confirm_btn");
+    syncDeleteConfirmButtonLabel();
     target.error = err;
     renderDeletePlanBody();
   }
@@ -1853,13 +1923,12 @@ async function executeDeletePlan() {
 const ADD_MODEL_EXAMPLES = {
   mac_local: {
     chat: ["Qwen/Qwen3-8B-MLX-4bit", "mlx-community/Qwen2.5-14B-Instruct-4bit"],
-    image: ["nativ-community/MiniMax-H3-Image-8bit", "cguldogan/MiniMax-H3-Image-MLX-4bit"],
     video: ["PipeNetwork/MiniMax-H3-MLX-8bit"],
     music: ["mlx-community/MiniMax-Music3-8bit", "mlx-community/MiniMax-Music3-4bit"],
   },
   wsl_cuda: {
     chat: ["Qwen/Qwen2.5-7B-Instruct"],
-    image: ["Tongyi-MAI/Z-Image-Turbo", "black-forest-labs/FLUX.1-schnell"],
+    image: ["wsl/noctq-v4", "Tongyi-MAI/Z-Image-Turbo", "black-forest-labs/FLUX.1-schnell"],
     video: ["Wan-AI/Wan2.2-TI2V-5B-Diffusers"],
     music: ["facebook/musicgen-medium"],
   },
@@ -1964,7 +2033,10 @@ export function renderAddModelExamples() {
   const node = $("add-model-node")?.value || "mac_local";
   const mod = $("add-model-modality")?.value || "image";
   const exampleGroup = node === "mac_local" || node === "colab" ? node : "wsl_cuda";
-  const list = ADD_MODEL_EXAMPLES[exampleGroup]?.[mod] || ADD_MODEL_EXAMPLES.mac_local.image;
+  const list =
+    ADD_MODEL_EXAMPLES[exampleGroup]?.[mod] ||
+    ADD_MODEL_EXAMPLES[exampleGroup]?.chat ||
+    ADD_MODEL_EXAMPLES.wsl_cuda.image;
   if (repoInput && list.length) repoInput.placeholder = `e.g. ${list[0]}`;
   wrap.innerHTML = list
     .map((ex) => `<button type="button" class="example-chip" data-example-repo="${escapeAttr(ex)}">${escapeHtml(ex)}</button>`)
@@ -1981,6 +2053,9 @@ function setAddModelNode(node) {
   }
   normalized = normalized || allowedIds[0] || "mac_local";
   if ($("add-model-node")) $("add-model-node").value = normalized;
+  if (normalized === "mac_local" && $("add-model-modality")?.value === "image") {
+    $("add-model-modality").value = "chat";
+  }
   $("add-model-node-grid")?.querySelectorAll(".add-node-card").forEach((c) => {
     c.classList.toggle("active", c.dataset.addNode === normalized);
   });
@@ -3195,6 +3270,44 @@ export function renderComputeNodes() {
       </article>`;
     })
     .join("");
+
+  // Attach 0.8s amber hold-to-confirm on Colab wake buttons (stop/sleep remains single-click)
+  for (const h of colabWakeHolds) h.destroy();
+  colabWakeHolds = [];
+  for (const wakeBtn of grid.querySelectorAll('button[data-colab-act="wake"]')) {
+    const handle = attachHoldToConfirm(wakeBtn, {
+      durationMs: 800,
+      tone: "amber",
+      getHoldHint: () => t("motion.hold_colab_wake", "按住 0.8 秒唤醒 Colab"),
+      getCancelMessage: () => t("motion.hold_cancelled", "已松开，未触发高风险操作，请按住 0.8 秒确认"),
+      getConfirmedMessage: () => t("motion.hold_confirmed", "已确认执行"),
+      onConfirm: () => executeColabActionButton(wakeBtn, "wake"),
+    });
+    colabWakeHolds.push(handle);
+  }
+}
+
+async function executeColabActionButton(colabAct, act) {
+  const panel = colabAct.closest("[data-colab-panel]");
+  const statusEl = panel?.querySelector("[data-colab-status]");
+  colabAct.disabled = true;
+  if (statusEl) {
+    statusEl.textContent = `${act}...`;
+    statusEl.classList.remove("hidden");
+  }
+  try {
+    await apiJson(`/api/colab/${act}`, { method: "POST", body: "{}" });
+    await refreshNodes();
+    hooks.markOverviewDirty();
+  } catch (err) {
+    if (statusEl) {
+      statusEl.textContent = err.message;
+      statusEl.classList.remove("hidden");
+    }
+    showToast({ message: err.message, type: "error" });
+  } finally {
+    if (colabAct.isConnected) colabAct.disabled = false;
+  }
 }
 
 async function probeNodeById(nodeId, btn) {
@@ -3803,26 +3916,9 @@ export function bindModelsNodesEvents() {
     const colabAct = e.target.closest("button[data-colab-act]");
     if (colabAct) {
       const act = colabAct.dataset.colabAct;
-      const panel = colabAct.closest("[data-colab-panel]");
-      const statusEl = panel?.querySelector("[data-colab-status]");
-      colabAct.disabled = true;
-      if (statusEl) {
-        statusEl.textContent = `${act}...`;
-        statusEl.classList.remove("hidden");
-      }
-      try {
-        await apiJson(`/api/colab/${act}`, { method: "POST", body: "{}" });
-        await refreshNodes();
-        hooks.markOverviewDirty();
-      } catch (err) {
-        if (statusEl) {
-          statusEl.textContent = err.message;
-          statusEl.classList.remove("hidden");
-        }
-        showToast({ message: err.message, type: "error" });
-      } finally {
-        colabAct.disabled = false;
-      }
+      // Wake uses 0.8s hold-to-confirm; stop (sleep) remains instant single-click
+      if (act === "wake") return;
+      await executeColabActionButton(colabAct, act);
       return;
     }
     const colabVlm = e.target.closest("button[data-colab-vlm]");
@@ -3861,7 +3957,19 @@ export function bindModelsNodesEvents() {
   // Model Center & Integrated WSL LRU Cache
   $("btn-refresh-models")?.addEventListener("click", rescanModels);
   $("btn-catalog-refresh-wsl")?.addEventListener("click", () => refreshCatalog(true));
-  $("btn-colab-prepare")?.addEventListener("click", runColabPrepare);
+  if ($("btn-colab-prepare")) {
+    colabPrepareHold?.destroy();
+    colabPrepareHold = attachHoldToConfirm($("btn-colab-prepare"), {
+      durationMs: 800,
+      tone: "amber",
+      getHoldHint: () => t("motion.hold_colab_prepare", "按住 0.8 秒同步 GDrive 权重"),
+      getCancelMessage: () => t("motion.hold_cancelled", "已松开，未触发高风险操作，请按住 0.8 秒确认"),
+      getConfirmedMessage: () => t("motion.hold_confirmed", "已确认执行"),
+      onConfirm: () => {
+        void runColabPrepare();
+      },
+    });
+  }
   $("btn-add-model")?.addEventListener("click", openAddModelModal);
   $("btn-add-model-close")?.addEventListener("click", closeAddModelModal);
   $("btn-add-model-cancel")?.addEventListener("click", closeAddModelModal);
@@ -3988,7 +4096,23 @@ export function bindModelsNodesEvents() {
   });
   $("delete-plan-files")?.addEventListener("change", fetchDeletePlan);
   $("delete-plan-permanent")?.addEventListener("change", fetchDeletePlan);
-  $("btn-delete-plan-confirm")?.addEventListener("click", executeDeletePlan);
+  if ($("btn-delete-plan-confirm")) {
+    deleteConfirmHold?.destroy();
+    deleteConfirmHold = attachHoldToConfirm($("btn-delete-plan-confirm"), {
+      durationMs: 800,
+      tone: "danger",
+      isArmed: isDeletePlanPhysicalArmed,
+      getHoldHint: () =>
+        $("delete-plan-permanent")?.checked
+          ? t("motion.hold_delete_permanent", "按住 0.8 秒永久删除")
+          : t("motion.hold_delete_files", "按住 0.8 秒删除磁盘文件"),
+      getCancelMessage: () => t("motion.hold_cancelled", "已松开，未触发高风险操作，请按住 0.8 秒确认"),
+      getConfirmedMessage: () => t("motion.hold_confirmed", "已确认执行"),
+      onConfirm: () => {
+        void executeDeletePlan();
+      },
+    });
+  }
 
   // Modality, State & Search Filters
   $("catalog-modality-filter")?.addEventListener("change", (e) => {

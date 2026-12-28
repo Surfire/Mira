@@ -1277,7 +1277,6 @@ fn capabilities_for(kind: &str, cfg: &MiraConfig) -> Vec<String> {
             let mut caps = vec![
                 "llm".to_string(),
                 "vlm".to_string(),
-                "mlx_image".to_string(),
                 "mlx_music".to_string(),
             ];
             if cfg.voice.tts.enabled {

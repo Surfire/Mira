@@ -1,9 +1,14 @@
 mod cache;
+mod loras;
 mod runner;
 mod ssh;
 
 pub(crate) use cache::WSL_MIN_FREE_DISK_GB;
 pub use cache::{WslCacheEntry, WslCacheReport};
+pub use loras::{
+    LoraSpec, MAX_CUSTOM_LORAS, RemoteLoraEntry, RemoteLoraReport, format_lora_summary,
+    matches_model_scope, normalize_requested_loras,
+};
 pub(crate) use runner::resolve_wsl_image_defaults;
 pub use runner::{
     ArtifactRef, ImageGenRequest, VideoGenRequest, WorkflowInputFile, WorkflowRunRequest,

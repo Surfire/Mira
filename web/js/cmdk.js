@@ -2,6 +2,7 @@ import { state, $, escapeHtml, hooks } from "./state.js";
 import { t, loadLocale, normalizeStatusKey, modalityLabel } from "./i18n.js";
 import { apiJson } from "./api.js";
 import { openModal, closeModal, isModalOpen, showToast } from "./modal.js";
+import { attachHoldToConfirm } from "./motion.js";
 import { openOrActivateChatSession, startNewChatSession } from "./chat.js";
 
 let activeIndex = 0;
@@ -10,6 +11,12 @@ let remoteChatHits = [];
 let remoteGalleryHits = [];
 let searchTimerId = null;
 let searchSeq = 0;
+const cmdkHoldHandles = new Map();
+
+function clearCmdkHoldHandles() {
+  for (const h of cmdkHoldHandles.values()) h.destroy();
+  cmdkHoldHandles.clear();
+}
 
 function buildStaticCommandList() {
   const navGroup = t("cmdk.group_views", "切换视图");
@@ -88,6 +95,7 @@ function buildStaticCommandList() {
       label: t("cmdk.colab_wake", "唤醒 Colab 云端节点"),
       sub: "Colab Gate",
       keywords: "colab wake cloud gpu",
+      holdConfirm: true,
       run: async () => {
         await apiJson("/api/colab/wake", { method: "POST", body: "{}" });
         showToast({ message: t("toast.colab_waking", "正在唤醒 Colab 节点"), type: "ok" });
@@ -244,6 +252,8 @@ function renderCmdkList(query = "") {
     ? [...chatItems, ...galleryItems, ...matchedCmds]
     : [...matchedCmds.slice(0, 8), ...chatItems, ...galleryItems, ...matchedCmds.slice(8)];
 
+  clearCmdkHoldHandles();
+
   if (!filteredItems.length) {
     activeIndex = 0;
     listEl.innerHTML = `<div class="empty-row">${escapeHtml(t("cmdk.empty", "没有匹配的命令或记录"))}</div>`;
@@ -254,6 +264,7 @@ function renderCmdkList(query = "") {
 
   let html = "";
   let lastGroup = "";
+  const holdShort = t("motion.hold_hint_short", "按住 0.8s");
   filteredItems.forEach((item, idx) => {
     if (item.group !== lastGroup) {
       lastGroup = item.group;
@@ -261,15 +272,32 @@ function renderCmdkList(query = "") {
     }
     html += `<button type="button" class="cmdk-item${idx === activeIndex ? " is-active" : ""}" role="option" aria-selected="${
       idx === activeIndex ? "true" : "false"
-    }" data-cmdk-idx="${idx}">
+    }" data-cmdk-idx="${idx}"${item.holdConfirm ? ' data-cmdk-hold="true"' : ""}>
       <span class="cmdk-item-copy">
-        <span class="cmdk-item-title">${escapeHtml(item.label)}</span>
+        <span class="cmdk-item-title">${escapeHtml(item.label)}${
+          item.holdConfirm ? `<span class="cmdk-hold-tag">${escapeHtml(holdShort)}</span>` : ""
+        }</span>
         ${item.detail ? `<span class="cmdk-item-snippet">${escapeHtml(item.detail)}</span>` : ""}
       </span>
       <span class="cmdk-item-sub mono-input">${escapeHtml(item.sub || "")}</span>
     </button>`;
   });
   listEl.innerHTML = html;
+
+  for (const btn of listEl.querySelectorAll('button[data-cmdk-hold="true"]')) {
+    const idx = Number(btn.dataset.cmdkIdx);
+    const handle = attachHoldToConfirm(btn, {
+      durationMs: 800,
+      tone: "amber",
+      getHoldHint: () => t("motion.hold_colab_wake", "按住 0.8 秒唤醒 Colab"),
+      getCancelMessage: () => t("motion.hold_cancelled", "已松开，未触发高风险操作，请按住 0.8 秒确认"),
+      getConfirmedMessage: () => t("motion.hold_confirmed", "已确认执行"),
+      onConfirm: () => {
+        void executeCmdkAt(idx);
+      },
+    });
+    cmdkHoldHandles.set(idx, handle);
+  }
 
   const activeEl = listEl.querySelector(".cmdk-item.is-active");
   activeEl?.scrollIntoView({ block: "nearest" });
@@ -335,7 +363,12 @@ export function openCmdk() {
   activeIndex = 0;
   remoteChatHits = [];
   renderCmdkList("");
-  openModal("cmdk-modal", { focusEl: input });
+  openModal("cmdk-modal", {
+    focusEl: input,
+    onClose: () => {
+      clearCmdkHoldHandles();
+    },
+  });
   scheduleCmdkRemoteSearch("");
 }
 
@@ -368,25 +401,39 @@ export function bindCmdkEvents() {
     if (e.isComposing) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
+      cmdkHoldHandles.get(activeIndex)?.cancelExternalHold();
       if (filteredItems.length) {
         activeIndex = (activeIndex + 1) % filteredItems.length;
         renderCmdkList($("cmdk-input").value);
       }
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
+      cmdkHoldHandles.get(activeIndex)?.cancelExternalHold();
       if (filteredItems.length) {
         activeIndex = (activeIndex - 1 + filteredItems.length) % filteredItems.length;
         renderCmdkList($("cmdk-input").value);
       }
     } else if (e.key === "Enter") {
       e.preventDefault();
-      executeCmdkAt(activeIndex);
+      const item = filteredItems[activeIndex];
+      if (item?.holdConfirm) {
+        if (!e.repeat) cmdkHoldHandles.get(activeIndex)?.startExternalHold();
+      } else if (!e.repeat) {
+        executeCmdkAt(activeIndex);
+      }
+    }
+  });
+
+  $("cmdk-input")?.addEventListener("keyup", (e) => {
+    if (e.key === "Enter") {
+      const h = cmdkHoldHandles.get(activeIndex);
+      if (h?.isHolding()) h.cancelExternalHold();
     }
   });
 
   $("cmdk-list")?.addEventListener("click", (e) => {
     const btn = e.target.closest("button[data-cmdk-idx]");
-    if (!btn) return;
+    if (!btn || btn.dataset.cmdkHold === "true") return;
     executeCmdkAt(Number(btn.dataset.cmdkIdx));
   });
 }

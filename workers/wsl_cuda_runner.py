@@ -331,19 +331,77 @@ def configure_vram_strategy(pipe: Any, quantized: bool, offload: str, emit: Emit
     emit(f"[mira-cuda] VRAM strategy ready (total={total_vram_gb:.1f}GB, quantized={quantized}, offload={offload})")
 
 
-def load_lora_if_requested(pipe: Any, lora: str, lora_scale: float, emit: EmitFn) -> None:
-    if not lora:
+def _resolve_local_lora_file(lora: str) -> Path | None:
+    direct = Path(os.path.expanduser(lora))
+    if direct.is_file():
+        return direct
+    if "\x00" in lora or lora.startswith("/") or ".." in Path(lora).parts:
+        return None
+    comfy_loras = Path(os.path.expanduser("~/.cache/mira/comfyui-h3/ComfyUI/models/loras"))
+    for cand in (comfy_loras / lora, comfy_loras / f"{lora}.safetensors"):
+        try:
+            resolved = cand.resolve()
+            if resolved.is_file() and comfy_loras.resolve() in resolved.parents:
+                return resolved
+        except OSError:
+            continue
+    return None
+
+
+def _parse_diffusers_loras(req: dict[str, Any]) -> list[tuple[str, float]]:
+    default_scale = float(req.get("lora_scale", 1.0))
+    structured = req.get("loras")
+    out: list[tuple[str, float]] = []
+    if isinstance(structured, list) and structured:
+        for item in structured[:3]:
+            if isinstance(item, dict) and str(item.get("name") or "").strip():
+                sc = float(item["scale"]) if item.get("scale") is not None else default_scale
+                out.append((str(item["name"]).strip(), round(max(-2.0, min(2.0, sc)), 3)))
+        if out:
+            return out
+    legacy = str(req.get("lora") or "").strip()
+    if not legacy:
+        return []
+    for part in legacy.split(",")[:3]:
+        tok = part.strip()
+        if not tok:
+            continue
+        sc = default_scale
+        if ":" in tok:
+            head, tail = tok.rsplit(":", 1)
+            try:
+                sc = float(tail.strip())
+                tok = head.strip()
+            except ValueError:
+                pass
+        if tok:
+            out.append((tok, round(max(-2.0, min(2.0, sc)), 3)))
+    return out
+
+
+def load_lora_if_requested(pipe: Any, loras: list[tuple[str, float]], emit: EmitFn) -> None:
+    if not loras:
         return
-    emit(f"[mira-cuda] loading LoRA: {lora} (scale={lora_scale})")
-    lora_path = Path(os.path.expanduser(lora))
-    if lora_path.is_file():
-        pipe.load_lora_weights(str(lora_path.parent), weight_name=lora_path.name)
-    else:
-        resolved, _ = resolve_model_source(lora, emit)
-        pipe.load_lora_weights(resolved)
+    for idx, (lora, lora_scale) in enumerate(loras):
+        emit(f"[mira-cuda] loading LoRA #{idx + 1}: {lora} (scale={lora_scale})")
+        lora_path = _resolve_local_lora_file(lora)
+        adapter_name = f"mira_lora_{idx}"
+        if lora_path is not None:
+            pipe.load_lora_weights(str(lora_path.parent), weight_name=lora_path.name, adapter_name=adapter_name)
+        else:
+            resolved, _ = resolve_model_source(lora, emit)
+            pipe.load_lora_weights(resolved, adapter_name=adapter_name)
+    if len(loras) > 1 and hasattr(pipe, "set_adapters"):
+        try:
+            pipe.set_adapters(
+                [f"mira_lora_{i}" for i in range(len(loras))],
+                adapter_weights=[sc for _, sc in loras],
+            )
+        except Exception:
+            pass
     if hasattr(pipe, "fuse_lora"):
         try:
-            pipe.fuse_lora(lora_scale=lora_scale)
+            pipe.fuse_lora(lora_scale=loras[0][1] if len(loras) == 1 else 1.0)
         except Exception:
             pass
 
@@ -419,14 +477,14 @@ class WarmCudaEngine:
         self,
         task: str,
         model_id: str,
-        lora: str,
-        lora_scale: float,
+        loras: list[tuple[str, float]],
         quant_mode: str,
         offload: str,
         input_image: str,
         emit: EmitFn,
     ) -> tuple[Any, float, bool]:
-        key = (task, model_id, lora, round(lora_scale, 3), quant_mode)
+        lora_key = "|".join(f"{n}:{s:.3f}" for n, s in loras)
+        key = (task, model_id, lora_key, 0.0, quant_mode)
         if self._pipe is not None and self._key == key:
             emit(f"[mira-cuda] WARM HIT: reusing resident {model_id} (0.0s load)")
             return self._pipe, 0.0, False
@@ -473,7 +531,7 @@ class WarmCudaEngine:
             if pipe is None:
                 pipe = DiffusionPipeline.from_pretrained(resolved, torch_dtype=dtype)
 
-        load_lora_if_requested(pipe, lora, lora_scale, emit)
+        load_lora_if_requested(pipe, loras, emit)
         quantized = quantize_transformer_for_16gb(pipe, quant_mode, emit)
         configure_vram_strategy(pipe, quantized, offload, emit)
 
@@ -545,8 +603,14 @@ class WarmCudaEngine:
                 seed_raw = int(req.get("seed", -1))
                 num_frames = int(req.get("num_frames", 49))
                 fps = int(req.get("fps", 24))
-                lora = str(req.get("lora") or "")
-                lora_scale = float(req.get("lora_scale", 1.0))
+                parsed_loras = _parse_diffusers_loras(req)
+                lora = (
+                    parsed_loras[0][0]
+                    if len(parsed_loras) == 1
+                    else ", ".join(f"{n}:{s:g}" for n, s in parsed_loras)
+                )
+                lora_scale = parsed_loras[0][1] if parsed_loras else float(req.get("lora_scale", 1.0))
+                compare_group = str(req.get("compare_group") or "").strip()
                 input_image = str(req.get("input_image") or "")
                 input_image_b64 = str(req.get("input_image_base64") or "")
                 strength = float(req.get("strength", 0.65))
@@ -595,7 +659,7 @@ class WarmCudaEngine:
                 torch.cuda.empty_cache()
                 torch.cuda.reset_peak_memory_stats()
                 base_pipe, load_sec, downloaded_new = self._ensure_pipeline_locked(
-                    task, model_id, lora, lora_scale, quant_mode, offload, input_image, emit
+                    task, model_id, parsed_loras, quant_mode, offload, input_image, emit
                 )
                 pipe = self._resolve_active_pipe(base_pipe, task, model_id, bool(input_image), emit)
 
@@ -687,6 +751,8 @@ class WarmCudaEngine:
                     "seed": seed,
                     "lora": lora,
                     "lora_scale": lora_scale,
+                    "loras": [{"name": n, "scale": s} for n, s in parsed_loras],
+                    "compare_group": compare_group or None,
                     "quant": quant_mode,
                     "has_input_image": bool(input_image),
                     "strength": round(strength, 2) if (input_image and task == "image") else None,

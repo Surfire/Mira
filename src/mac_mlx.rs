@@ -46,7 +46,7 @@ fn default_music_steps() -> u32 {
 
 #[derive(Debug, Clone)]
 pub struct MacMlxTask {
-    pub modality: String, // music | image | video
+    pub modality: String, // music | video
     pub model: String,
     pub args: Vec<String>,
     pub release_idle_llm: bool,
@@ -356,46 +356,6 @@ impl MacMlxRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn_image_job(
-        self: &Arc<Self>,
-        prompt: String,
-        model: Option<String>,
-        width: u32,
-        height: u32,
-        steps: u32,
-        seed: Option<i64>,
-    ) -> Result<String> {
-        let model = model
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "nativ-community/MiniMax-H3-Image-8bit".to_string());
-        let mut args = vec![
-            "--task".to_string(),
-            "image".to_string(),
-            "--model".to_string(),
-            model.clone(),
-            "--prompt".to_string(),
-            prompt,
-            "--width".to_string(),
-            width.to_string(),
-            "--height".to_string(),
-            height.to_string(),
-            "--steps".to_string(),
-            steps.to_string(),
-        ];
-        if let Some(s) = seed {
-            args.push("--seed".to_string());
-            args.push(s.to_string());
-        }
-        self.spawn_task(MacMlxTask {
-            modality: "image".to_string(),
-            model,
-            args,
-            release_idle_llm: true,
-            timeout_secs: 1800,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn spawn_video_job(
         self: &Arc<Self>,
         prompt: String,
@@ -441,7 +401,6 @@ impl MacMlxRunner {
     pub fn spawn_task(self: &Arc<Self>, task: MacMlxTask) -> Result<String> {
         let prefix = match task.modality.as_str() {
             "music" => "mus",
-            "image" => "mimg",
             "video" => "mvid",
             _ => "mlx",
         };

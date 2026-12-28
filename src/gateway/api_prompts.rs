@@ -358,6 +358,10 @@ pub(crate) fn build_prompt_enhancer_system(
         || target_low.contains("sulphur")
         || target_low.contains("h3")
         || target_low.contains("s3");
+    let is_qwen_image21 = target_low.contains("noctq")
+        || target_low.contains("noct-q")
+        || target_low.contains("qwen-image-2.1")
+        || target_low.contains("qwen_image_2.1");
     let is_z_image_turbo = target_low.contains("z-image") || target_low.contains("turbo");
 
     let model_guidance = if modality == "video" && is_minimax_or_s3 {
@@ -370,6 +374,12 @@ pub(crate) fn build_prompt_enhancer_system(
          Describe continuous subject motion, camera trajectory, lighting evolution, atmospheric dynamics, and depth of field \
          in natural prose. Provide a concise negative_prompt preventing temporal flicker, morphing artifacts, extra limbs, \
          blurriness, and watermarks."
+    } else if is_qwen_image21 {
+        "Target model: NoctQ V4 / Qwen-Image-2.1 (25-step Qwen3-VL-8B photorealistic image diffusion with full negative_prompt and reference image support). \
+         Write vivid, cohesive natural-language photography sentences describing adult subjects (use explicit adult age descriptors), wardrobe, framing/lens, lighting direction, authentic skin/fabric textures, and atmosphere. \
+         NEVER stack Booru tags or cliché tag-spam ('1girl, masterpiece, 8k, best quality, absurdres'). \
+         CRITICAL: preserve EVERY quantitative physical constraint and explicit exclusion verbatim. \
+         Provide a targeted negative_prompt preventing artifacts, blurry faces, plastic skin, extra fingers, and watermarks."
     } else if is_minimax_or_s3 {
         "Target model: MiniMax-H3-Image (6-step high-fidelity image generation and <Picture 1..9> reference editing). \
          Write crisp, concrete visual prose covering subject, wardrobe, framing/camera angle, lighting, textures, and scene atmosphere. \
@@ -569,6 +579,15 @@ pub(crate) fn parse_music_prompt_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn noctq_v4_enhancer_uses_natural_prose_and_negative_prompt() {
+        let sys = build_prompt_enhancer_system("image", Some("wsl/noctq-v4"), true, Some("en"));
+        assert!(sys.contains("NoctQ V4"));
+        assert!(sys.contains("Qwen-Image-2.1"));
+        assert!(sys.contains("Booru"));
+        assert!(sys.contains("negative_prompt"));
+    }
 
     #[test]
     fn h3_image_enhancer_preserves_quantitative_constraints_and_pose_isolation() {

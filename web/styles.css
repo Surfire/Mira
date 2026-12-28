@@ -5823,6 +5823,575 @@ html.mira-macos-app .page-head .kicker {
   gap: 8px;
 }
 
+/* --- Phase 0/1 Motion System: Calibrated Bus / Rail & Hold-to-Confirm --- */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Generic safe enter/leave classes for transitionEnter / transitionLeave */
+.motion-enter {
+  opacity: 0;
+  transform: translateY(6px);
+}
+.motion-enter-active {
+  opacity: 1;
+  transform: translateY(0);
+  transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+              transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.motion-leave {
+  opacity: 1;
+  transform: translateY(0);
+}
+.motion-leave-active {
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 0.17s cubic-bezier(0.4, 0, 1, 1),
+              transform 0.17s cubic-bezier(0.4, 0, 1, 1);
+}
+
+/* Sample A: Calibrated Bus / Rail (.job-strip + .meter.calibrated-rail) */
+.job-strip.rail-appear {
+  opacity: 0;
+  transform: translateX(-10px);
+}
+.job-strip.rail-appear-active {
+  opacity: 1;
+  transform: translateX(0);
+  transition: opacity 0.24s cubic-bezier(0.22, 1, 0.36, 1),
+              transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.job-strip.rail-collapsing {
+  max-height: 0 !important;
+  opacity: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  margin-top: 0;
+  margin-bottom: 0;
+  border-top-width: 0;
+  overflow: hidden;
+  transform: translateY(-4px);
+  transition: max-height 0.34s cubic-bezier(0.4, 0, 1, 1),
+              opacity 0.26s cubic-bezier(0.4, 0, 1, 1),
+              padding 0.32s cubic-bezier(0.4, 0, 1, 1),
+              margin 0.32s cubic-bezier(0.4, 0, 1, 1),
+              transform 0.32s cubic-bezier(0.4, 0, 1, 1);
+  pointer-events: none;
+}
+
+.meter.calibrated-rail {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--well-bg);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+  overflow: hidden;
+  --rail-pct: 0%;
+}
+.meter.calibrated-rail .meter-bar {
+  position: relative;
+  height: 100%;
+  border-radius: 999px;
+  /* Spring drives width smoothly per frame; remove competing CSS transition */
+  transition: background-color 0.22s ease;
+  will-change: width;
+}
+.meter.calibrated-rail[data-rail-state="busy"] .meter-bar,
+.meter.calibrated-rail[data-rail-state="paused"] .meter-bar {
+  background: var(--amber);
+}
+.meter.calibrated-rail[data-rail-state="done"] .meter-bar {
+  background: var(--green);
+}
+.meter.calibrated-rail[data-rail-state="error"] .meter-bar {
+  background: var(--red);
+}
+
+/* Precision calibration tick cursor at the leading edge of the fill */
+.meter.calibrated-rail .rail-cursor {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--rail-pct, 0%);
+  width: 2px;
+  margin-left: -2px;
+  background: var(--surface-bg);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease, background-color 0.18s ease;
+}
+.meter.calibrated-rail[data-rail-state="busy"] .rail-cursor,
+.meter.calibrated-rail[data-rail-state="error"] .rail-cursor {
+  opacity: 0.92;
+}
+.meter.calibrated-rail[data-rail-state="done"] .rail-cursor {
+  opacity: 1;
+  width: 3px;
+  margin-left: -3px;
+  background: var(--green);
+}
+
+/* Single restrained indeterminate calibration scan beam (only while busy & indeterminate) */
+.meter.calibrated-rail[data-rail-state="busy"][data-rail-indeterminate="true"]::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 24%;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--amber) 50%,
+    transparent 100%
+  );
+  opacity: 0.52;
+  animation: mira-rail-scan 2.1s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  pointer-events: none;
+}
+@keyframes mira-rail-scan {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(460%); }
+}
+
+/* Smooth collapse for live latent preview stage on job completion */
+.live-preview-stage {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--surface-border);
+  background: var(--well-bg);
+  max-height: 180px;
+  overflow: hidden;
+}
+.live-preview-stage.rail-preview-leave {
+  opacity: 1;
+  max-height: 180px;
+  transform: translateY(0);
+}
+.live-preview-stage.rail-preview-leave-active {
+  opacity: 0;
+  max-height: 0;
+  margin-top: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  border-width: 0;
+  transform: translateY(-4px);
+  transition: max-height 0.24s cubic-bezier(0.4, 0, 1, 1),
+              opacity 0.2s cubic-bezier(0.4, 0, 1, 1),
+              padding 0.24s cubic-bezier(0.4, 0, 1, 1),
+              margin 0.24s cubic-bezier(0.4, 0, 1, 1),
+              transform 0.22s cubic-bezier(0.4, 0, 1, 1);
+}
+
+/* Newly completed asset card unfolding into gallery slot 0 */
+@keyframes mira-card-arrive {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+    border-color: var(--green);
+  }
+  55% {
+    opacity: 1;
+    transform: translateY(0);
+    border-color: var(--amber-border);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+    border-color: var(--surface-border);
+  }
+}
+.asset-card.asset-card-entering {
+  animation: mira-card-arrive 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Sample B: High-risk 0.8s linear hold-to-confirm calibrated rail */
+.hold-confirm-btn {
+  position: relative;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  --hold-pct: 0%;
+}
+.hold-confirm-btn > .hold-rail {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  overflow: hidden;
+}
+.hold-confirm-btn > .hold-rail > .hold-rail-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: var(--hold-pct, 0%);
+  background: rgba(180, 106, 26, 0.14);
+  border-right: 1px solid rgba(180, 106, 26, 0.45);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+:root[data-theme="dark"] .hold-confirm-btn > .hold-rail > .hold-rail-fill {
+  background: rgba(224, 152, 67, 0.20);
+  border-right: 1px solid rgba(224, 152, 67, 0.52);
+}
+.hold-confirm-btn[data-hold-active="true"] > .hold-rail > .hold-rail-fill {
+  opacity: 1;
+}
+.hold-confirm-btn[data-hold-tone="danger"] > .hold-rail > .hold-rail-fill {
+  background: rgba(0, 0, 0, 0.30);
+  border-right: 1px solid rgba(255, 255, 255, 0.24);
+}
+.hold-confirm-btn > .hold-rail > .hold-rail-tick {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 3px;
+  width: var(--hold-pct, 0%);
+  background: var(--amber);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.hold-confirm-btn[data-hold-tone="danger"] > .hold-rail > .hold-rail-tick {
+  background: rgba(255, 255, 255, 0.88);
+}
+.hold-confirm-btn[data-hold-active="true"] > .hold-rail > .hold-rail-tick {
+  opacity: 1;
+}
+.hold-confirm-btn.is-holding {
+  border-color: var(--amber);
+}
+.hold-confirm-btn[data-hold-tone="danger"].is-holding {
+  border-color: var(--red);
+}
+.hold-confirm-btn.is-hold-confirmed > .hold-rail > .hold-rail-fill {
+  background: rgba(180, 106, 26, 0.26);
+  border-right-color: var(--amber);
+  opacity: 1;
+}
+:root[data-theme="dark"] .hold-confirm-btn.is-hold-confirmed > .hold-rail > .hold-rail-fill {
+  background: rgba(224, 152, 67, 0.32);
+  border-right-color: var(--amber);
+  opacity: 1;
+}
+.hold-confirm-btn[data-hold-tone="danger"].is-hold-confirmed > .hold-rail > .hold-rail-fill {
+  background: rgba(0, 0, 0, 0.42);
+  border-right-color: transparent;
+  opacity: 1;
+}
+.hold-confirm-btn.is-hold-confirmed > .hold-rail > .hold-rail-tick {
+  background: var(--green);
+  opacity: 1;
+}
+.hold-confirm-btn[data-hold-tone="danger"].is-hold-confirmed > .hold-rail > .hold-rail-tick {
+  background: #FFFFFF;
+  opacity: 1;
+}
+.hold-confirm-btn.link-btn {
+  padding: 2px 7px;
+  border-radius: 6px;
+}
+
+/* Inline hold rail inside Command Palette (⌘K) for high-risk Colab Wake */
+.cmdk-item.hold-confirm-btn {
+  border: 1px solid transparent;
+}
+.cmdk-item.hold-confirm-btn.is-holding {
+  border-color: var(--amber-border);
+}
+.cmdk-hold-tag {
+  font-size: 11px;
+  color: var(--amber);
+  margin-left: 6px;
+  font-weight: 500;
+}
+
+/* --- Generic Studio LoRA Panel & Side-by-Side A/B Compare --- */
+.chip-btn.is-lora-active {
+  border-color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 14%, var(--surface));
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.lora-panel {
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft, var(--bg));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lora-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lora-panel-left,
+.lora-panel-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lora-enable-pill {
+  font-size: 12px;
+  padding: 4px 10px;
+}
+
+.lora-search-input {
+  width: 190px;
+  max-width: 100%;
+  padding: 5px 10px;
+  font-size: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-primary);
+}
+
+.lora-refresh-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.lora-slots-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lora-slot-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.lora-slot-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lora-slot-idx {
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--text-muted);
+  min-width: 20px;
+}
+
+.lora-slot-picker {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.lora-select,
+.lora-manual-input {
+  width: 100%;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-primary);
+}
+
+.lora-scale-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lora-scale-box input[type="range"] {
+  width: 82px;
+  accent-color: var(--amber);
+}
+
+.lora-scale-box input[type="number"] {
+  width: 58px;
+  padding: 4px 6px;
+  font-size: 12px;
+  font-family: var(--mono);
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-primary);
+}
+
+.lora-mode-btn,
+.lora-rm-btn {
+  font-size: 12px;
+  padding: 2px 6px;
+}
+
+.lora-triggers-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-left: 28px;
+}
+
+.lora-triggers-label {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.lora-trigger-chip {
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--border));
+  background: color-mix(in srgb, var(--amber) 10%, var(--surface));
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.lora-trigger-chip:hover {
+  background: color-mix(in srgb, var(--amber) 22%, var(--surface));
+}
+
+.lora-panel-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.link-btn.link-btn-accent {
+  color: var(--amber);
+  font-weight: 600;
+}
+
+.asset-card.is-compare-picked {
+  outline: 2px solid var(--amber);
+  outline-offset: -2px;
+}
+
+.compare-modal-card {
+  width: min(1160px, 95vw);
+  max-height: 92vh;
+  overflow: auto;
+}
+
+.compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.compare-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  min-width: 0;
+}
+
+.compare-pane-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.compare-lora-title {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.compare-lora-title.is-diff {
+  color: var(--amber);
+  font-weight: 600;
+}
+
+.compare-media-wrap {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  max-height: 56vh;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.compare-image,
+.compare-video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.compare-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+}
+
+.compare-meta-grid .meta-v.is-same {
+  color: var(--green);
+  font-weight: 600;
+}
+
+.compare-prompt-box {
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  max-height: 76px;
+  overflow: auto;
+  line-height: 1.45;
+}
+
+@media (max-width: 860px) {
+  .compare-grid {
+    grid-template-columns: 1fr;
+  }
+  .lora-search-input {
+    width: 100%;
+  }
+}
+
 /* --- Reduced Motion Accessibility --- */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
@@ -5830,5 +6399,9 @@ html.mira-macos-app .page-head .kicker {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+  .meter.calibrated-rail[data-rail-state="busy"][data-rail-indeterminate="true"]::after {
+    animation: none !important;
+    opacity: 0 !important;
   }
 }

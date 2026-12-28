@@ -771,6 +771,7 @@ mod tests {
     fn warns_on_distilled_high_steps_and_low_res_refs() {
         assert!(check_distilled_image_steps_warning("wsl/minimax-h3-image", 6).is_none());
         assert!(check_distilled_image_steps_warning("wsl/minimax-h3-image", 40).is_some());
+        assert!(check_distilled_image_steps_warning("wsl/noctq-v4", 25).is_none());
         assert!(check_distilled_image_steps_warning("Tongyi-MAI/Z-Image-Turbo", 25).is_some());
         assert!(check_distilled_image_steps_warning("stabilityai/sdxl-base", 40).is_none());
 

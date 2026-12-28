@@ -61,6 +61,16 @@ pub(crate) struct GalleryQuery {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct LorasQuery {
+    node: Option<String>,
+    model: Option<String>,
+    #[serde(default)]
+    refresh: bool,
+    #[serde(default)]
+    matched_only: bool,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct ImageGenQuery {
     #[serde(default)]
     wait: Option<bool>,
@@ -226,6 +236,20 @@ pub(crate) fn validate_image_request_for_target(
     req: &ImageGenRequest,
     decision: &RouteDecision,
 ) -> anyhow::Result<()> {
+    if matches!(decision.target, RouteTarget::MacLocal) {
+        if decision.used_fallback {
+            let from = decision
+                .fallback_from
+                .as_deref()
+                .unwrap_or("primary remote node");
+            return Err(anyhow::anyhow!(
+                "primary node '{from}' is unavailable and fallback node 'mac_local' no longer supports local image generation; use a remote SSH CUDA node (wsl_cuda) or colab"
+            ));
+        }
+        return Err(anyhow::anyhow!(
+            "target node 'mac_local' no longer supports local image generation; use 'wsl_cuda' or 'colab' instead"
+        ));
+    }
     let kind = match &decision.target {
         RouteTarget::MacLocal => KIND_LOCAL_MAC,
         RouteTarget::Colab(_) => KIND_COLAB_GATE,
@@ -595,31 +619,25 @@ async fn dispatch_image_job_with_warnings(
     let cfg = state.cfg_snapshot();
     let (resolved_model, resolved_steps) = resolve_image_model_and_steps(&cfg, &decision, &req);
     let warnings = req.collect_guardrail_warnings(&resolved_model, resolved_steps);
-    let job_id =
-        match decision.target {
-            RouteTarget::Colab(node_id) => state
-                .colab
-                .spawn_image_job_on_node(Some(&node_id), req)
-                .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?,
-            RouteTarget::MacLocal => {
-                let (width, height) = req.resolved_dimensions();
-                state
-                    .mac_mlx
-                    .spawn_image_job(
-                        req.prompt,
-                        req.model,
-                        width,
-                        height,
-                        req.steps.unwrap_or(8),
-                        req.seed,
-                    )
-                    .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?
-            }
-            RouteTarget::RemoteSsh(node_id) => state
+    let job_id = match decision.target {
+        RouteTarget::Colab(node_id) => state
+            .colab
+            .spawn_image_job_on_node(Some(&node_id), req)
+            .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?,
+        RouteTarget::MacLocal => {
+            return Err((
+                    StatusCode::BAD_REQUEST,
+                    "target node 'mac_local' no longer supports local image generation; use 'wsl_cuda' or 'colab' instead"
+                        .to_string(),
+                ));
+        }
+        RouteTarget::RemoteSsh(node_id) => {
+            state
                 .wsl
                 .spawn_image_job_on_node(Some(&node_id), req)
-                .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?,
-        };
+                .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))?
+        }
+    };
     Ok((job_id, warnings))
 }
 
@@ -2292,6 +2310,9 @@ pub(crate) fn build_gallery_page(
             "num_frames": meta.get("num_frames"),
             "fps": meta.get("fps"),
             "lora": meta.get("lora"),
+            "lora_scale": meta.get("lora_scale"),
+            "loras": meta.get("loras"),
+            "compare_group": meta.get("compare_group"),
             "has_input_image": meta.get("has_input_image").and_then(|v| v.as_bool()).unwrap_or(false),
             "strength": meta.get("strength"),
             "gen_sec": meta.get("gen_sec"),
@@ -2320,6 +2341,86 @@ pub(crate) fn build_gallery_page(
     let next_offset = offset.saturating_add(items.len());
     let has_more = next_offset < total;
     (items, total, has_more, next_offset)
+}
+
+pub(crate) async fn api_list_loras(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LorasQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let target_node = q.node.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    // Local Mac and Colab do not currently expose a ComfyUI disk LoRA directory.
+    if let Some(n) = target_node
+        && (n.eq_ignore_ascii_case("mac_local") || n.eq_ignore_ascii_case("colab"))
+    {
+        return json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::json!({
+                "node": n,
+                "loras_dir": "",
+                "loras": [],
+                "cached": true,
+                "offline": false,
+                "supported": false,
+            }),
+        );
+    }
+
+    match state.wsl.list_loras_for_node(target_node, q.refresh).await {
+        Ok(mut report) => {
+            let total_installed = report.loras.len();
+            if let Some(model_hint) = q.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                for item in &mut report.loras {
+                    item.matched = Some(crate::wsl::matches_model_scope(&item.scope, model_hint));
+                }
+                if q.matched_only {
+                    report.loras.retain(|item| item.matched == Some(true));
+                }
+                report.loras.sort_by(|a, b| {
+                    let am = a.matched.unwrap_or(false);
+                    let bm = b.matched.unwrap_or(false);
+                    bm.cmp(&am)
+                        .then_with(|| {
+                            a.scope
+                                .to_ascii_lowercase()
+                                .cmp(&b.scope.to_ascii_lowercase())
+                        })
+                        .then_with(|| {
+                            a.title
+                                .to_ascii_lowercase()
+                                .cmp(&b.title.to_ascii_lowercase())
+                        })
+                });
+            }
+            let mut val = serde_json::to_value(&report).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("supported".to_string(), serde_json::json!(true));
+                obj.insert(
+                    "total_installed".to_string(),
+                    serde_json::json!(total_installed),
+                );
+                if q.matched_only {
+                    obj.insert("matched_only".to_string(), serde_json::json!(true));
+                }
+            }
+            json_with_cors(&headers, StatusCode::OK, val)
+        }
+        Err(err) => json_with_cors(
+            &headers,
+            StatusCode::OK,
+            serde_json::json!({
+                "node": target_node.unwrap_or("wsl_cuda"),
+                "loras_dir": "",
+                "loras": [],
+                "cached": false,
+                "offline": true,
+                "supported": false,
+                "error": err.to_string(),
+            }),
+        ),
+    }
 }
 
 pub(crate) async fn api_gallery(

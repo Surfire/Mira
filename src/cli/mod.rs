@@ -22,7 +22,7 @@ use self::chat::{BatchArgs, ChatArgs, EnhanceArgs};
 use self::client::{CliContext, CliError};
 use self::daemon::DaemonAction;
 use self::media::{AsrArgs, ImageArgs, JobsAction, MusicArgs, RunArgs, TtsArgs, VideoArgs};
-use self::nodes::{ColabAction, ModelsAction, NodesAction, SkillAction};
+use self::nodes::{ColabAction, LorasAction, ModelsAction, NodesAction, SkillAction};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -121,6 +121,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<ModelsAction>,
     },
+    /// Discover installed LoRA adapters (with optional trigger words) on remote CUDA nodes
+    Loras {
+        #[command(subcommand)]
+        action: Option<LorasAction>,
+    },
     /// Get or set Splash Energy Mode GPU share percent (50-100)
     GpuShare {
         /// Target GPU share percent (50-100; omit to show current value)
@@ -206,6 +211,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Commands::Update => nodes::run_update(&ctx).await?,
         Commands::Nodes { action } => nodes::run_nodes(&ctx, action).await?,
         Commands::Models { action } => nodes::run_models(&ctx, action).await?,
+        Commands::Loras { action } => nodes::run_loras(&ctx, action).await?,
         Commands::GpuShare { percent } => nodes::run_gpu_share(&ctx, percent).await?,
         Commands::Colab { action } => nodes::run_colab(&ctx, action).await?,
         Commands::Enhance(args) => chat::run_enhance(&ctx, args).await?,

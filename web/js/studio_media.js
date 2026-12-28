@@ -3,6 +3,19 @@ import { t, modalityLabel, pill, normalizeStatusKey } from "./i18n.js";
 import { apiJson, isActiveJobStatus, authHeaders, safeUrl, buildAudioDownloadUrl, watchJobEvents } from "./api.js";
 import { renderLoadNotice, submissionError } from "./errors.js";
 import { openModal, closeModal, isModalOpen, showToast } from "./modal.js";
+import { createRailController, transitionEnter, transitionLeave, announceMotion } from "./motion.js";
+import {
+  applyLorasToPayload,
+  getActiveStudioLoras,
+  setStudioLorasFromGalleryItem,
+  syncLoraUiForModality,
+  bindLoraStudioEvents,
+  findComparePartner,
+  getPickedCompareJobId,
+  toggleComparePick,
+  openMediaCompareModal,
+  bindCompareModalEvents,
+} from "./lora_studio.js";
 import { renderMusicStage } from "./music.js";
 import { findNodeRecord, getNodeReadiness, watchCatalogJob } from "./models_nodes.js";
 
@@ -10,6 +23,8 @@ const MAX_REF_IMAGES = 9;
 const MIN_RECOMMENDED_REF_SHORT_EDGE = 768;
 const GALLERY_PAGE_SIZE = 24;
 const activeWatchers = { image: null, video: null };
+const activeRails = { image: null, video: null };
+const pendingArrivalJobId = { image: null, video: null };
 const galleryPaging = {
   image: { scope: "image", q: "", total: 0, hasMore: false, nextOffset: 0, loadingMore: false, debounceTimer: null },
   video: { scope: "video", q: "", total: 0, hasMore: false, nextOffset: 0, loadingMore: false, debounceTimer: null },
@@ -129,12 +144,17 @@ export function resolveMediaCapabilities(modality, nodeId, modelId = "") {
         raw = { max_reference_images: 9, supports_lora: true, supports_negative_prompt: true, supports_encoder: true };
       }
     }
+    const isQwenImage21 =
+      lowModel.includes("noctq") ||
+      lowModel.includes("noct-q") ||
+      lowModel.includes("qwen-image-2.1") ||
+      lowModel.includes("qwen_image_2.1");
     return {
       kind,
       max_reference_images: Number(raw.max_reference_images ?? 0),
       supports_lora: Boolean(raw.supports_lora),
       supports_negative_prompt: Boolean(raw.supports_negative_prompt),
-      supports_encoder: Boolean(raw.supports_encoder ?? raw.supports_explicit_encoder),
+      supports_encoder: isQwenImage21 ? false : Boolean(raw.supports_encoder ?? raw.supports_explicit_encoder),
     };
   }
 
@@ -292,11 +312,11 @@ function syncColabAndRefNotices(kind, caps) {
 }
 
 export function syncStudioCapabilities() {
-  const imgNode = $("img-node")?.value || "mac_local";
+  const imgNode = $("img-node")?.value || "wsl_cuda";
   const imgModel = $("img-model")?.value || "";
   const imgCaps = resolveMediaCapabilities("image", imgNode, imgModel);
   renderCapSummary("image", "img-cap-summary", imgNode, imgModel, imgCaps);
-  setFieldSupported(["img-lora", "img-lora-scale"], imgCaps.supports_lora);
+  syncLoraUiForModality("image", imgCaps.supports_lora);
   setFieldSupported(["img-neg"], imgCaps.supports_negative_prompt);
   setFieldSupported(["img-encoder"], imgCaps.supports_encoder);
   setFieldSupported(["img-strength"], imgCaps.max_reference_images > 0);
@@ -311,7 +331,7 @@ export function syncStudioCapabilities() {
   const vidModel = $("vid-model")?.value || "";
   const vidCaps = resolveMediaCapabilities("video", vidNode, vidModel);
   renderCapSummary("video", "vid-cap-summary", vidNode, vidModel, vidCaps);
-  setFieldSupported(["vid-lora"], vidCaps.supports_lora);
+  syncLoraUiForModality("video", vidCaps.supports_lora);
   setFieldSupported(["vid-neg"], vidCaps.supports_negative_prompt);
   setFieldSupported(["vid-encoder"], vidCaps.supports_encoder);
   setFieldSupported(["vid-fps"], vidCaps.supports_custom_fps);
@@ -763,6 +783,33 @@ function renderGalleryCard(stageModality, it) {
   const stepsTxt = it.steps ? t("meta.steps_short", { steps: it.steps }, `${it.steps}步`) : "";
   const perf = [dim, stepsTxt, it.gen_sec ? `${it.gen_sec}s` : ""].filter(Boolean).join(" · ");
   const refTag = it.has_input_image ? `<span class="pill pill-amber">${isVideo ? "I2V" : "I2I"}</span>` : "";
+  const loraList = Array.isArray(it.loras) && it.loras.length ? it.loras : null;
+  let loraTag = "";
+  if (loraList) {
+    const lbl =
+      loraList.length === 1
+        ? String(loraList[0].name || "").split("/").pop().replace(/\.safetensors$/i, "")
+        : `${loraList.length} LoRA`;
+    loraTag = `<span class="pill pill-amber" title="${escapeAttr(it.lora || lbl)}">LoRA: ${escapeHtml(
+      lbl.length > 18 ? `${lbl.slice(0, 16)}…` : lbl
+    )}</span>`;
+  } else if (it.lora) {
+    const lbl = String(it.lora).split("/").pop().replace(/\.safetensors$/i, "");
+    loraTag = `<span class="pill pill-amber" title="${escapeAttr(it.lora)}">LoRA: ${escapeHtml(
+      lbl.length > 18 ? `${lbl.slice(0, 16)}…` : lbl
+    )}</span>`;
+  }
+  const stageList = state.galleryItems[stageModality] || [];
+  const comparePartner = !isAudio ? findComparePartner(it, stageList) : null;
+  const pickedId = !isAudio ? getPickedCompareJobId(stageModality) : null;
+  const isPicked = pickedId === it.job_id;
+  const compareActionHtml = isAudio
+    ? ""
+    : comparePartner
+    ? `<button type="button" class="link-btn link-btn-accent" data-compare-pair="${escapeAttr(it.job_id)}|${escapeAttr(comparePartner.job_id)}">${escapeHtml(t("compare.action_ab", "A/B 对比"))}</button>`
+    : `<button type="button" class="link-btn ${isPicked ? "link-btn-accent" : ""}" data-compare-pick="${escapeAttr(stageModality)}|${escapeAttr(it.job_id)}">${escapeHtml(
+        isPicked ? t("compare.action_picked", "已选 A") : t("compare.action_pick", "对比")
+      )}</button>`;
   const pg = getGalleryPaging(stageModality);
   const modBadge =
     pg.scope === "all" ? `<span class="pill">${escapeHtml(modalityLabel(itemMod))}</span>` : "";
@@ -772,14 +819,15 @@ function renderGalleryCard(stageModality, it) {
     ? `<button type="button" class="link-btn" data-continue-video="${escapeAttr(it.job_id)}">${escapeHtml(t("action.continue_last_frame", "尾帧续拍"))}</button><button type="button" class="link-btn" data-video-lightbox="${escapeAttr(it.job_id)}">${escapeHtml(t("action.theater_play", "放大播放"))}</button>`
     : `<button type="button" class="link-btn" data-quick-vid-ref="${escapeAttr(it.job_id)}">${escapeHtml(t("action.use_as_video_frame", "用作视频首帧"))}</button><button type="button" class="link-btn" data-send-chat-img="${escapeAttr(it.job_id)}">${escapeHtml(t("action.send_to_chat_short", "识图"))}</button>`;
 
-  return `<article class="asset-card" data-asset-card="${escapeAttr(it.job_id)}">
+  return `<article class="asset-card ${isPicked ? "is-compare-picked" : ""}" data-asset-card="${escapeAttr(it.job_id)}" data-compare-partner="${escapeAttr(comparePartner?.job_id || "")}" data-compare-picked="${isPicked ? "1" : "0"}">
     <div class="${mediaClass}">${media}</div>
     <div class="asset-body">
-      <div class="asset-tags">${modBadge}<span class="pill">${escapeHtml(shortModel)}</span>${refTag}</div>
+      <div class="asset-tags">${modBadge}<span class="pill">${escapeHtml(shortModel)}</span>${refTag}${loraTag}</div>
       <div class="asset-prompt" title="${escapeAttr(it.prompt)}">${escapeHtml(it.prompt || it.job_id)}</div>
       <div class="asset-foot">
         <span>${escapeHtml(perf || it.job_id)}</span>
         <div class="inline-actions">
+          ${compareActionHtml}
           ${quickChainActions}
           ${["image", "video", "music"].includes(itemMod) ? `<button type="button" class="link-btn" data-quick-remix="${escapeAttr(it.job_id)}">${escapeHtml(t("action.remix", "复用"))}</button>` : ""}
           <button type="button" class="link-btn" data-meta-job="${escapeAttr(it.job_id)}">${escapeHtml(t("action.details", "详情"))}</button>
@@ -824,7 +872,6 @@ function renderGalleryItems(modality, items) {
     return;
   }
 
-  const cardsHtml = items.map((it) => renderGalleryCard(modality, it)).join("");
   const loadMoreHtml = pg.hasMore
     ? `<div class="gallery-load-more" style="display:flex;justify-content:center;padding:16px 0 4px;">
         <button type="button" class="btn-soft" data-gallery-load-more="${escapeAttr(modality)}">${escapeHtml(
@@ -832,7 +879,86 @@ function renderGalleryItems(modality, items) {
         )}</button>
       </div>`
     : "";
+
+  const arriveId = pendingArrivalJobId[modality];
+  const existingGrid = body.querySelector(":scope > .gallery-grid");
+
+  // Patch existing gallery grid in place so existing cards never blink on new arrival
+  if (existingGrid) {
+    const existingMap = new Map();
+    for (const card of existingGrid.querySelectorAll(":scope > article.asset-card[data-asset-card]")) {
+      existingMap.set(card.dataset.assetCard, card);
+    }
+    const nextIds = new Set(items.map((it) => String(it.job_id)));
+    for (const [id, node] of existingMap.entries()) {
+      if (!nextIds.has(id)) {
+        node.remove();
+        existingMap.delete(id);
+      }
+    }
+
+    const tpl = document.createElement("template");
+    let cursorNode = existingGrid.firstElementChild;
+    for (const it of items) {
+      const id = String(it.job_id);
+      let card = existingMap.get(id);
+      const partnerId = findComparePartner(it, items)?.job_id || "";
+      const pickedStr = getPickedCompareJobId(modality) === id ? "1" : "0";
+      const needsRefresh =
+        !card ||
+        card.dataset.comparePartner !== partnerId ||
+        card.dataset.comparePicked !== pickedStr;
+      if (needsRefresh) {
+        tpl.innerHTML = renderGalleryCard(modality, it).trim();
+        const fresh = tpl.content.firstElementChild;
+        if (card && fresh) {
+          card.replaceWith(fresh);
+          if (cursorNode === card) cursorNode = fresh;
+        }
+        card = fresh;
+      }
+      if (!card) continue;
+      if (card !== cursorNode) {
+        existingGrid.insertBefore(card, cursorNode || null);
+      } else {
+        cursorNode = cursorNode.nextElementSibling;
+      }
+      if (arriveId && id === String(arriveId)) {
+        pendingArrivalJobId[modality] = null;
+        card.classList.remove("asset-card-entering");
+        void card.offsetWidth;
+        card.classList.add("asset-card-entering");
+        const clearArrive = () => card.classList.remove("asset-card-entering");
+        card.addEventListener("animationend", clearArrive, { once: true });
+        window.setTimeout(clearArrive, 420);
+      }
+    }
+
+    const existingMore = body.querySelector(":scope > .gallery-load-more");
+    if (loadMoreHtml) {
+      if (existingMore) {
+        existingMore.outerHTML = loadMoreHtml;
+      } else {
+        body.insertAdjacentHTML("beforeend", loadMoreHtml);
+      }
+    } else if (existingMore) {
+      existingMore.remove();
+    }
+    return;
+  }
+
+  const cardsHtml = items.map((it) => renderGalleryCard(modality, it)).join("");
   body.innerHTML = `<div class="gallery-grid">${cardsHtml}</div>${loadMoreHtml}`;
+  if (arriveId) {
+    pendingArrivalJobId[modality] = null;
+    const arrivedCard = body.querySelector(`article.asset-card[data-asset-card="${CSS.escape(String(arriveId))}"]`);
+    if (arrivedCard) {
+      arrivedCard.classList.add("asset-card-entering");
+      const clearArrive = () => arrivedCard.classList.remove("asset-card-entering");
+      arrivedCard.addEventListener("animationend", clearArrive, { once: true });
+      window.setTimeout(clearArrive, 420);
+    }
+  }
 }
 
 export function openVideoLightbox(jobId) {
@@ -1060,7 +1186,21 @@ export function openMetaModal(jobId) {
         .filter(Boolean)
         .join(" · ") || "-",
     ],
-    [t("meta.field_lora", "LoRA / 量化"), [it.lora || t("meta.none", "无"), m.quant ? `Quant: ${m.quant}` : null].filter(Boolean).join(" · ")],
+    [
+      t("meta.field_lora", "LoRA / 量化"),
+      [
+        Array.isArray(it.loras) && it.loras.length
+          ? it.loras.map((l) => `${l.name} (${l.scale})`).join(" + ")
+          : it.lora
+          ? it.lora_scale != null
+            ? `${it.lora} (${it.lora_scale})`
+            : it.lora
+          : t("meta.none", "无"),
+        m.quant ? `Quant: ${m.quant}` : null,
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    ],
   ];
   if (it.modality === "video") {
     pairs.push([t("meta.field_frames_fps", "帧数 / 帧率"), `${it.num_frames || "-"} · ${it.fps || "-"} fps`]);
@@ -1246,7 +1386,7 @@ export async function reuseJobParams(jobId) {
     updateImageStepsHint();
     if (it.seed != null) $("img-seed").value = it.seed;
     if (it.strength != null) $("img-strength").value = Number(it.strength).toFixed(2);
-    $("img-lora").value = it.lora || "";
+    setStudioLorasFromGalleryItem("image", it);
     $("img-neg").value = it.negative_prompt || "";
     if (it.width && it.height) {
       state.imgSize = `${it.width}x${it.height}`;
@@ -1274,7 +1414,7 @@ export async function reuseJobParams(jobId) {
     if (it.seed != null) $("vid-seed").value = it.seed;
     if (it.num_frames) $("vid-frames").value = it.num_frames;
     if (it.fps) $("vid-fps").value = it.fps;
-    $("vid-lora").value = it.lora || "";
+    setStudioLorasFromGalleryItem("video", it);
     $("vid-neg").value = it.negative_prompt || "";
     if (it.width && it.height) {
       state.vidSize = `${it.width}x${it.height}`;
@@ -1487,8 +1627,6 @@ function ensureLivePreviewElements(kind, monitorEl) {
     wrap = document.createElement("div");
     wrap.id = wrapId;
     wrap.className = "live-preview-stage hidden";
-    wrap.style.cssText =
-      "margin-top:10px;display:flex;align-items:center;gap:12px;padding:8px 10px;border-radius:10px;border:1px solid var(--line,rgba(128,128,128,0.22));background:var(--surface-2,rgba(128,128,128,0.06));";
     wrap.innerHTML = `<img id="${escapeAttr(kind)}-live-preview-img" alt="live latent preview"
         style="width:128px;max-height:128px;border-radius:8px;object-fit:cover;display:block;background:rgba(0,0,0,0.08);transition:opacity 120ms ease;" />
       <div style="display:flex;flex-direction:column;gap:4px;min-width:0;">
@@ -1512,11 +1650,17 @@ function attachJobMonitor(kind, jobId, els, onDone) {
     activeWatchers[kind].close();
     activeWatchers[kind] = null;
   }
-  els.monitor.classList.remove("hidden");
+  if (activeRails[kind]) {
+    activeRails[kind].destroy();
+    activeRails[kind] = null;
+  }
+  const rail = createRailController(els.bar, { monitorEl: els.monitor });
+  activeRails[kind] = rail;
+
   els.logs.textContent = "";
-  els.bar.style.width = "3%";
   els.step.textContent = t("studio.job_running", { id: jobId }, `任务 ${jobId} 运行中...`);
   els.cancelBtn?.classList.remove("hidden");
+  rail.appear(3);
   hooks.updateGlobalJobsBadge?.();
 
   const previewEls = ensureLivePreviewElements(kind, els.monitor);
@@ -1552,7 +1696,9 @@ function attachJobMonitor(kind, jobId, els, onDone) {
         if (previewEls.hint) {
           previewEls.hint.textContent = bi("采样潜空间预览，成片完成后自动替换", "Latent preview — final render replaces automatically");
         }
-        previewEls.wrap.classList.remove("hidden");
+        if (previewEls.wrap.classList.contains("hidden")) {
+          transitionEnter(previewEls.wrap, { durationMs: 220 });
+        }
       } catch {
         // ignore malformed preview frame
       }
@@ -1572,7 +1718,7 @@ function attachJobMonitor(kind, jobId, els, onDone) {
     },
     onStatus(d) {
       if (d.message) els.step.textContent = d.message;
-      if (d.data?.progress_pct != null) els.bar.style.width = `${Math.min(100, d.data.progress_pct)}%`;
+      if (d.data?.progress_pct != null) rail.setProgress(d.data.progress_pct);
     },
     onTelemetry(d) {
       if (d.data && els.gpu) {
@@ -1581,14 +1727,11 @@ function attachJobMonitor(kind, jobId, els, onDone) {
     },
     onFinish(d) {
       closePreviewEs();
-      if (previewEls.wrap) previewEls.wrap.classList.add("hidden");
-      if (previewEls.img) previewEls.img.removeAttribute("src");
       activeWatchers[kind] = null;
       state.activeJobs[kind] = null;
       els.cancelBtn?.classList.add("hidden");
       const st = normalizeStatusKey(d.data?.status || d.kind || "done");
       els.step.textContent = `${t(`status.${st}`, st)} · ${d.message || ""}`;
-      if (d.kind === "done") els.bar.style.width = "100%";
       hooks.markOverviewDirty();
       hooks.updateGlobalJobsBadge?.();
       if (d.data?.fetch_retryable || d.data?.delivery_state === "fetch_failed") {
@@ -1598,7 +1741,39 @@ function attachJobMonitor(kind, jobId, els, onDone) {
           durationMs: 5000,
         });
       }
-      onDone(d);
+      if (d.kind === "done") {
+        announceMotion(t("motion.rail_done", "任务已完成"));
+        rail.complete({
+          collapse: true,
+          livePreviewEl: previewEls.wrap,
+          onCollapseStart: () => {
+            pendingArrivalJobId[kind] = jobId;
+            onDone(d);
+          },
+          onSettled: () => {
+            if (previewEls.img) previewEls.img.removeAttribute("src");
+          },
+        });
+      } else {
+        if (previewEls.wrap && !previewEls.wrap.classList.contains("hidden")) {
+          transitionLeave(previewEls.wrap, {
+            durationMs: 170,
+            onDone: () => {
+              if (previewEls.img) previewEls.img.removeAttribute("src");
+            },
+          });
+        } else if (previewEls.img) {
+          previewEls.img.removeAttribute("src");
+        }
+        const cancelled = st === "cancelled";
+        announceMotion(
+          cancelled
+            ? t("motion.rail_cancelled", "任务已取消，当前输入已保留")
+            : t("motion.rail_failed", "任务执行失败，当前输入已保留")
+        );
+        rail.fail({ cancelled });
+        onDone(d);
+      }
     },
   });
 
@@ -1606,6 +1781,10 @@ function attachJobMonitor(kind, jobId, els, onDone) {
     close() {
       closePreviewEs();
       baseWatcher.close();
+      if (activeRails[kind] === rail) {
+        rail.destroy();
+        activeRails[kind] = null;
+      }
     },
   };
 }
@@ -1627,13 +1806,12 @@ function partitionRefsForPayload(refs) {
   return { input_images_base64, ref_artifacts };
 }
 
-async function runImageGen() {
+function buildImagePayload({ includeLora = true, seedOverride = null, compareGroup = "" } = {}) {
   const prompt = $("img-prompt").value.trim();
-  if (!prompt) return;
+  if (!prompt) return null;
   const node = $("img-node").value;
   const model = $("img-model").value.trim();
   const caps = resolveMediaCapabilities("image", node, model);
-
   if (state.imgRefs.length > caps.max_reference_images) {
     showToast({
       message:
@@ -1646,10 +1824,10 @@ async function runImageGen() {
             ),
       type: "error",
     });
-    return;
+    return null;
   }
-
   const [w, h] = state.imgSize.split("x").map(Number);
+  const seed = seedOverride != null ? seedOverride : parseInt($("img-seed").value, 10);
   const payload = {
     prompt,
     node,
@@ -1659,15 +1837,11 @@ async function runImageGen() {
     explicit_size: true,
     steps: parseInt($("img-steps").value, 10),
     guidance: parseFloat($("img-guidance").value),
-    seed: parseInt($("img-seed").value, 10),
+    seed,
   };
-
-  if (caps.supports_lora) {
-    const loraVal = $("img-lora").value.trim();
-    if (loraVal) {
-      payload.lora = loraVal;
-      payload.lora_scale = parseFloat($("img-lora-scale").value);
-    }
+  if (compareGroup) payload.compare_group = compareGroup;
+  if (includeLora && caps.supports_lora) {
+    applyLorasToPayload("image", payload);
   }
   if (caps.supports_negative_prompt) {
     const negVal = $("img-neg").value.trim();
@@ -1683,47 +1857,15 @@ async function runImageGen() {
     if (ref_artifacts.length) payload.ref_artifacts = ref_artifacts;
     payload.strength = parseFloat($("img-strength").value || "0.65");
   }
-
-  $("btn-img-gen").disabled = true;
-  try {
-    const res = await apiJson("/api/images/generate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    state.activeJobs.image = res.job_id;
-    if (Array.isArray(res.warnings) && res.warnings.length) {
-      showToast({ message: res.warnings[0], type: "info", durationMs: 4500 });
-    }
-    attachJobMonitor(
-      "image",
-      res.job_id,
-      {
-        monitor: $("img-monitor"),
-        step: $("img-step-text"),
-        gpu: $("img-gpu-live"),
-        bar: $("img-progress-bar"),
-        logs: $("img-logs"),
-        cancelBtn: $("btn-img-cancel"),
-      },
-      () => {
-        $("btn-img-gen").disabled = false;
-        refreshGallery("image");
-      }
-    );
-  } catch (err) {
-    $("btn-img-gen").disabled = false;
-    showToast({ message: submissionError(err), type: "error" });
-  }
+  return payload;
 }
 
-async function runVideoGen() {
+function buildVideoPayload({ includeLora = true, seedOverride = null, compareGroup = "" } = {}) {
   const prompt = $("vid-prompt").value.trim();
-  if (!prompt) return;
+  if (!prompt) return null;
   const node = $("vid-node").value;
   const model = $("vid-model").value.trim();
   const caps = resolveMediaCapabilities("video", node, model);
-
   if (state.vidRefs.length > caps.max_reference_images) {
     showToast({
       message:
@@ -1736,10 +1878,10 @@ async function runVideoGen() {
             ),
       type: "error",
     });
-    return;
+    return null;
   }
-
   const [w, h] = state.vidSize.split("x").map(Number);
+  const seed = seedOverride != null ? seedOverride : parseInt($("vid-seed").value, 10);
   const payload = {
     prompt,
     node,
@@ -1748,18 +1890,17 @@ async function runVideoGen() {
     height: h,
     num_frames: parseInt($("vid-frames").value, 10),
     steps: parseInt($("vid-steps").value, 10),
-    seed: parseInt($("vid-seed").value, 10),
+    seed,
   };
-
+  if (compareGroup) payload.compare_group = compareGroup;
   if (caps.supports_custom_fps) {
     payload.fps = parseInt($("vid-fps").value, 10);
   }
   if (caps.supports_custom_guidance) {
     payload.guidance = parseFloat($("vid-guidance").value);
   }
-  if (caps.supports_lora) {
-    const loraVal = $("vid-lora").value.trim();
-    if (loraVal) payload.lora = loraVal;
+  if (includeLora && caps.supports_lora) {
+    applyLorasToPayload("video", payload);
   }
   if (caps.supports_negative_prompt) {
     const negVal = $("vid-neg").value.trim();
@@ -1774,8 +1915,55 @@ async function runVideoGen() {
     if (input_images_base64.length) payload.input_images_base64 = input_images_base64;
     if (ref_artifacts.length) payload.ref_artifacts = ref_artifacts;
   }
+  return payload;
+}
+
+function monitorElsFor(modality) {
+  const p = modality === "video" ? "vid" : "img";
+  return {
+    monitor: $(`${p}-monitor`),
+    step: $(`${p}-step-text`),
+    gpu: $(`${p}-gpu-live`),
+    bar: $(`${p}-progress-bar`),
+    logs: $(`${p}-logs`),
+    cancelBtn: $(`btn-${p}-cancel`),
+  };
+}
+
+async function runImageGen() {
+  const payload = buildImagePayload({ includeLora: true });
+  if (!payload) return;
+
+  $("btn-img-gen").disabled = true;
+  if ($("btn-img-ab")) $("btn-img-ab").disabled = true;
+  try {
+    const res = await apiJson("/api/images/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    state.activeJobs.image = res.job_id;
+    if (Array.isArray(res.warnings) && res.warnings.length) {
+      showToast({ message: res.warnings[0], type: "info", durationMs: 4500 });
+    }
+    attachJobMonitor("image", res.job_id, monitorElsFor("image"), () => {
+      $("btn-img-gen").disabled = false;
+      if ($("btn-img-ab")) $("btn-img-ab").disabled = false;
+      refreshGallery("image");
+    });
+  } catch (err) {
+    $("btn-img-gen").disabled = false;
+    if ($("btn-img-ab")) $("btn-img-ab").disabled = false;
+    showToast({ message: submissionError(err), type: "error" });
+  }
+}
+
+async function runVideoGen() {
+  const payload = buildVideoPayload({ includeLora: true });
+  if (!payload) return;
 
   $("btn-vid-gen").disabled = true;
+  if ($("btn-vid-ab")) $("btn-vid-ab").disabled = true;
   try {
     const res = await apiJson("/api/videos/generate", {
       method: "POST",
@@ -1786,27 +1974,96 @@ async function runVideoGen() {
     if (Array.isArray(res.warnings) && res.warnings.length) {
       showToast({ message: res.warnings[0], type: "info", durationMs: 4500 });
     }
-    attachJobMonitor(
-      "video",
-      res.job_id,
-      {
-        monitor: $("vid-monitor"),
-        step: $("vid-step-text"),
-        gpu: $("vid-gpu-live"),
-        bar: $("vid-progress-bar"),
-        logs: $("vid-logs"),
-        cancelBtn: $("btn-vid-cancel"),
-      },
-      () => {
-        $("btn-vid-gen").disabled = false;
-        refreshGallery("video");
-      }
-    );
+    attachJobMonitor("video", res.job_id, monitorElsFor("video"), () => {
+      $("btn-vid-gen").disabled = false;
+      if ($("btn-vid-ab")) $("btn-vid-ab").disabled = false;
+      refreshGallery("video");
+    });
   } catch (err) {
     $("btn-vid-gen").disabled = false;
+    if ($("btn-vid-ab")) $("btn-vid-ab").disabled = false;
     showToast({ message: submissionError(err), type: "error" });
   }
 }
+
+async function runAbCompare(modality) {
+  const active = getActiveStudioLoras(modality);
+  if (!active.length) {
+    showToast({ message: bi("请先启用并选择至少一个 LoRA", "Enable and pick at least one LoRA first"), type: "info" });
+    return;
+  }
+  const p = modality === "video" ? "vid" : "img";
+  const seedEl = $(`${p}-seed`);
+  let fixedSeed = parseInt(seedEl?.value || "-1", 10);
+  if (!Number.isFinite(fixedSeed) || fixedSeed < 0) {
+    fixedSeed = Math.floor(Math.random() * 2147483646) + 1;
+    if (seedEl) seedEl.value = String(fixedSeed);
+  }
+  const compareGroup = `ab-${Date.now().toString(36)}`;
+  const buildFn = modality === "video" ? buildVideoPayload : buildImagePayload;
+  const endpoint = modality === "video" ? "/api/videos/generate" : "/api/images/generate";
+
+  const basePayload = buildFn({ includeLora: false, seedOverride: fixedSeed, compareGroup });
+  const loraPayload = buildFn({ includeLora: true, seedOverride: fixedSeed, compareGroup });
+  if (!basePayload || !loraPayload) return;
+
+  const genBtn = $(`btn-${p}-gen`);
+  const abBtn = $(`btn-${p}-ab`);
+  if (genBtn) genBtn.disabled = true;
+  if (abBtn) abBtn.disabled = true;
+
+  try {
+    const baseRes = await apiJson(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(basePayload),
+    });
+    const loraRes = await apiJson(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(loraPayload),
+    });
+    showToast({
+      message: bi(
+        `已提交同 Seed (${fixedSeed}) 对比：先生成无 LoRA 基线，再生成 LoRA 版`,
+        `Queued same-seed (${fixedSeed}) A/B run: baseline first, then LoRA`
+      ),
+      type: "info",
+      durationMs: 4200,
+    });
+    state.activeJobs[modality] = baseRes.job_id;
+    attachJobMonitor(modality, baseRes.job_id, monitorElsFor(modality), async () => {
+      await refreshGallery(modality);
+      state.activeJobs[modality] = loraRes.job_id;
+      attachJobMonitor(modality, loraRes.job_id, monitorElsFor(modality), async () => {
+        if (genBtn) genBtn.disabled = false;
+        if (abBtn) abBtn.disabled = false;
+        await refreshGallery(modality);
+        if (state.galleryById[baseRes.job_id] && state.galleryById[loraRes.job_id]) {
+          showToast({
+            message: bi(`同 Seed (${fixedSeed}) 对比已完成`, `Same-seed (${fixedSeed}) A/B run finished`),
+            type: "ok",
+            durationMs: 6500,
+            actionLabel: t("compare.action_ab", "A/B 对比"),
+            onAction: () => openMediaCompareModal(baseRes.job_id, loraRes.job_id),
+          });
+        }
+      });
+    });
+  } catch (err) {
+    if (genBtn) genBtn.disabled = false;
+    if (abBtn) abBtn.disabled = false;
+    showToast({ message: submissionError(err), type: "error" });
+  }
+}
+
+export function handleGalleryComparePick(modality, jobId) {
+  toggleComparePick(modality, jobId, () => {
+    renderGalleryItems(modality, state.galleryItems[modality] || []);
+  });
+}
+
+export { openMediaCompareModal };
 
 function bindDropAndPasteForStudio(kind, dropzoneId, textareaId) {
   const zone = $(dropzoneId);
@@ -2056,6 +2313,16 @@ export function bindStudioMediaEvents() {
   $("image-lightbox")?.addEventListener("click", (e) => {
     if (e.target.id === "image-lightbox") closeImageLightbox();
   });
+
+  bindLoraStudioEvents({
+    getSupportsLora: (modality) => {
+      const p = modality === "video" ? "vid" : "img";
+      return resolveMediaCapabilities(modality, $(`${p}-node`)?.value || "mac_local", $(`${p}-model`)?.value || "")
+        .supports_lora;
+    },
+    onRunAbCompare: (modality) => runAbCompare(modality),
+  });
+  bindCompareModalEvents();
 
   syncStudioCapabilities();
 }

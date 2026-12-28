@@ -306,12 +306,15 @@ pub fn tool_definitions_for_mode(admin: bool) -> Vec<Value> {
         }),
         json!({
             "name": "mira_models",
-            "description": "List unified models across Mac (Splash/MLX), WSL CUDA, and Colab.",
+            "description": "List unified models across Mac (Splash/MLX), WSL CUDA, and Colab. Pass include_loras=true to also discover installed remote LoRAs and trigger words.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "node": { "type": "string", "description": "Optional node filter: mac_local, wsl_cuda, or colab" },
-                    "refresh_wsl": { "type": "boolean", "description": "Refresh remote WSL model cache over SSH" }
+                    "refresh_wsl": { "type": "boolean", "description": "Refresh remote WSL model cache (and LoRAs when include_loras=true) over SSH" },
+                    "include_loras": { "type": "boolean", "description": "Also return installed LoRA adapters (id, scope, size_mb, trigger_words) from disk" },
+                    "model": { "type": "string", "description": "Optional model ID hint used to prioritize matching LoRA scopes when include_loras=true" },
+                    "matched_only": { "type": "boolean", "description": "When include_loras=true and model is set, return only LoRAs matching that model scope (saves context tokens)" }
                 }
             }
         }),
@@ -394,8 +397,21 @@ pub fn tool_definitions_for_mode(admin: bool) -> Vec<Value> {
                     "reference_paths": { "type": "array", "items": { "type": "string" } },
                     "encoder": { "type": "string" },
                     "strength": { "type": "number" },
-                    "lora": { "type": "string" },
+                    "lora": { "type": "string", "description": "Single LoRA id or comma-separated stacked syntax `name:scale,name2:scale2` (discover via mira_models with include_loras=true)" },
                     "lora_scale": { "type": "number" },
+                    "loras": {
+                        "type": "array",
+                        "description": "Optional structured multi-LoRA list (up to 3 stacked LoRAs)",
+                        "items": {
+                            "type": "object",
+                            "required": ["name"],
+                            "properties": {
+                                "name": { "type": "string" },
+                                "scale": { "type": "number" }
+                            }
+                        }
+                    },
+                    "compare_group": { "type": "string", "description": "Optional shared tag linking A/B comparison runs in the Studio gallery" },
                     "out_path": { "type": "string" },
                     "wait": { "type": "boolean", "description": "Wait for job completion via SSE (default: true)" }
                 }
@@ -424,8 +440,21 @@ pub fn tool_definitions_for_mode(admin: bool) -> Vec<Value> {
                     "from_last_frame": { "type": "string" },
                     "ref_audio_path": { "type": "string" },
                     "encoder": { "type": "string" },
-                    "lora": { "type": "string" },
+                    "lora": { "type": "string", "description": "Single LoRA id or comma-separated stacked syntax `name:scale,name2:scale2` (discover via mira_models with include_loras=true)" },
                     "lora_scale": { "type": "number" },
+                    "loras": {
+                        "type": "array",
+                        "description": "Optional structured multi-LoRA list (up to 3 stacked LoRAs)",
+                        "items": {
+                            "type": "object",
+                            "required": ["name"],
+                            "properties": {
+                                "name": { "type": "string" },
+                                "scale": { "type": "number" }
+                            }
+                        }
+                    },
+                    "compare_group": { "type": "string", "description": "Optional shared tag linking A/B comparison runs in the Studio gallery" },
                     "out_path": { "type": "string" },
                     "wait": { "type": "boolean", "description": "Wait for job completion via SSE (default: true)" }
                 }
@@ -768,6 +797,52 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                         .is_some_and(|n| n.eq_ignore_ascii_case(&node_filter))
                 });
             }
+            if opt_bool(args, "include_loras", false) {
+                let encode_q = |raw: &str| {
+                    let mut out = String::with_capacity(raw.len());
+                    for b in raw.bytes() {
+                        match b {
+                            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                                out.push(b as char);
+                            }
+                            _ => {
+                                use std::fmt::Write as _;
+                                let _ = write!(&mut out, "%{b:02X}");
+                            }
+                        }
+                    }
+                    out
+                };
+                let mut qs = Vec::new();
+                if let Some(n) = opt_str(args, "node")
+                    && !n.trim().is_empty()
+                {
+                    qs.push(format!("node={}", encode_q(n.trim())));
+                }
+                if let Some(m) = opt_str(args, "model")
+                    && !m.trim().is_empty()
+                {
+                    qs.push(format!("model={}", encode_q(m.trim())));
+                }
+                if refresh_wsl {
+                    qs.push("refresh=true".to_string());
+                }
+                if opt_bool(args, "matched_only", false) {
+                    qs.push("matched_only=true".to_string());
+                }
+                let lora_path = if qs.is_empty() {
+                    "/api/loras".to_string()
+                } else {
+                    format!("/api/loras?{}", qs.join("&"))
+                };
+                if let Ok(lora_data) = client.get_json(&lora_path, Duration::from_secs(20)).await {
+                    data["loras"] = lora_data.get("loras").cloned().unwrap_or_else(|| json!([]));
+                    data["loras_dir"] = lora_data
+                        .get("loras_dir")
+                        .cloned()
+                        .unwrap_or_else(|| json!(""));
+                }
+            }
             Ok(data)
         }
         "mira_model_import" => {
@@ -1066,6 +1141,15 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                         .map(|v| v as f32),
                 },
             )?;
+            let mut body = body;
+            if let Some(loras_val) = args.get("loras")
+                && loras_val.is_array()
+            {
+                body["loras"] = loras_val.clone();
+            }
+            if let Some(cg) = opt_str(args, "compare_group") {
+                body["compare_group"] = json!(cg);
+            }
             let submitted = client
                 .post_json("/api/images/generate", Some(&body), Duration::from_secs(30))
                 .await?;
@@ -1193,6 +1277,8 @@ async fn dispatch_tool_call(client: &DaemonClient, name: &str, args: &Value) -> 
                 "encoder",
                 "lora",
                 "lora_scale",
+                "loras",
+                "compare_group",
             ] {
                 if let Some(v) = args.get(key)
                     && !v.is_null()

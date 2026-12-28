@@ -43,6 +43,8 @@ import {
   openJobById,
   addStudioRefDataUrl,
   syncStudioCapabilities,
+  handleGalleryComparePick,
+  openMediaCompareModal,
   bindStudioMediaEvents,
 } from "./js/studio_media.js";
 import { bindMusicEvents } from "./js/music.js";
@@ -609,6 +611,18 @@ function bindShellEvents() {
     const metaBtn = e.target.closest("button[data-meta-job]");
     if (metaBtn) {
       openMetaModal(metaBtn.dataset.metaJob);
+      return;
+    }
+    const comparePairBtn = e.target.closest("button[data-compare-pair]");
+    if (comparePairBtn) {
+      const [idA, idB] = String(comparePairBtn.dataset.comparePair || "").split("|");
+      if (idA && idB) openMediaCompareModal(idA, idB);
+      return;
+    }
+    const comparePickBtn = e.target.closest("button[data-compare-pick]");
+    if (comparePickBtn) {
+      const [mod, jid] = String(comparePickBtn.dataset.comparePick || "").split("|");
+      if (mod && jid) handleGalleryComparePick(mod, jid);
       return;
     }
     const delBtn = e.target.closest("button[data-del-job]");

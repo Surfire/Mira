@@ -46,12 +46,21 @@ COMFY_PYTHON = COMFY_ROOT / ".venv" / "bin" / "python"
 STATE_DIR = Path("/tmp/mira-comfy-h3")
 PGID_FILE = STATE_DIR / "pgid"
 LAST_USED_FILE = STATE_DIR / "last_used"
+FAMILY_STATE_FILE = STATE_DIR / "last_family"
 SERVER_LOG = STATE_DIR / "comfyui.log"
 WATCHDOG_SCRIPT = STATE_DIR / "idle_watchdog.py"
 SAGE_CACHE_FILE = STATE_DIR / "sage_attention.json"
 
 DEFAULT_CLIP_GGUF = "qwen3vl_32b_minimax_h3-Q4_K_M.gguf"
 DEFAULT_IMAGE_UNET = "MiniMax-H3-Image-Pruned-Q4_K_M.gguf"
+DEFAULT_NOCTQ_UNET = "NoctQ_V4_int8_convrot.safetensors"
+DEFAULT_NOCTQ_CLIP = "qwen3vl_8b_int8_convrot.safetensors"
+DEFAULT_NOCTQ_VAE = "qwen_image_2.1_vae_bf16.safetensors"
+DEFAULT_NOCTQ_NEGATIVE = (
+    "artifacts, gpt-image, washed-out colors, low quality, low resolution, AI slop, "
+    "deviantart, sloppy lines, rough sketch, blurry, indistinct, missing fingers, "
+    "badly drawn hands, wrong number of fingers"
+)
 DEFAULT_VIDEO_UNET = "minimax_h3_fl2va_pruned-Q4_K.gguf"
 DEFAULT_REF2V_UNET = "minimax_h3_ref2va_pruned-Q4_K.gguf"
 DEFAULT_SULPHUR_UNET = "Sulphur-3-Q4_K_M.gguf"
@@ -344,7 +353,12 @@ def decode_b64_payload(raw: str) -> bytes:
 
 
 def dedup_ref_filename(image_bytes: bytes) -> str:
-    return f"{hashlib.sha256(image_bytes).hexdigest()}.png"
+    ext = ".png"
+    if len(image_bytes) >= 3 and image_bytes[:3] == b"\xff\xd8\xff":
+        ext = ".jpg"
+    elif len(image_bytes) >= 12 and image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+        ext = ".webp"
+    return f"{hashlib.sha256(image_bytes).hexdigest()}{ext}"
 
 
 def upload_reference_image(image_bytes: bytes, filename: str | None = None) -> str:
@@ -457,6 +471,32 @@ def inspect_image_dimensions(data: bytes) -> tuple[int, int] | None:
     return None
 
 
+def compute_ref_cap_dimensions(
+    ref_w: int,
+    ref_h: int,
+    max_edge: int = 1536,
+    min_short_preserve: int = 768,
+    hard_cap: int = 2048,
+) -> tuple[int, int] | None:
+    """Return 32-aligned downscaled `(w, h)` when a reference image exceeds `max_edge`, else None."""
+    if ref_w <= 0 or ref_h <= 0:
+        return None
+    long_side = max(ref_w, ref_h)
+    short_side = min(ref_w, ref_h)
+    effective_max = max_edge
+    if short_side >= min_short_preserve:
+        needed_for_short = int((min_short_preserve * long_side + short_side - 1) // short_side)
+        effective_max = min(hard_cap, max(max_edge, needed_for_short))
+    if long_side <= effective_max:
+        return None
+    scale = effective_max / float(long_side)
+    tw = align_32(round(ref_w * scale), 512, hard_cap)
+    th = align_32(round(ref_h * scale), 512, hard_cap)
+    if tw >= ref_w and th >= ref_h:
+        return None
+    return (tw, th)
+
+
 def resolve_auto_single_ref_canvas(
     ref_w: int, ref_h: int, min_short_edge: int = 1024, max_edge: int = 2048
 ) -> tuple[int, int]:
@@ -556,7 +596,34 @@ def resolve_clip_node(encoder_pref: str = "auto") -> tuple[str, dict, str]:
     )
 
 
-def resolve_unet_node(preferred_ggufs: list[str], preferred_safetensors: list[str]) -> tuple[str, dict, str]:
+IMAGE_GPU_LORA_BUDGET_BYTES = 750 * 1024 * 1024
+VIDEO_GPU_LORA_BUDGET_BYTES = 450 * 1024 * 1024
+
+
+def resolve_unet_node(
+    preferred_ggufs: list[str],
+    preferred_safetensors: list[str],
+    *,
+    patch_on_device: bool = True,
+) -> tuple[str, dict, str]:
+    adv_unet = pick_option("UnetLoaderGGUFAdvanced", "unet_name", preferred_ggufs)
+    if adv_unet and adv_unet in preferred_ggufs:
+        aria2_marker = COMFY_DIR / "models" / "unet" / f"{adv_unet}.aria2"
+        if aria2_marker.exists():
+            raise RuntimeError(
+                f"{adv_unet} is still downloading on WSL ({aria2_marker.name} present). "
+                "Please wait for the background download to finish before running this model."
+            )
+        return (
+            "UnetLoaderGGUFAdvanced",
+            {
+                "unet_name": adv_unet,
+                "dequant_dtype": "default",
+                "patch_dtype": "bfloat16",
+                "patch_on_device": bool(patch_on_device),
+            },
+            adv_unet,
+        )
     gguf_unet = pick_option("UnetLoaderGGUF", "unet_name", preferred_ggufs)
     if gguf_unet and gguf_unet in preferred_ggufs:
         aria2_marker = COMFY_DIR / "models" / "unet" / f"{gguf_unet}.aria2"
@@ -573,6 +640,388 @@ def resolve_unet_node(preferred_ggufs: list[str], preferred_safetensors: list[st
         "Requested diffusion model not found in ComfyUI models/unet or models/diffusion_models "
         f"(expected one of {preferred_ggufs + preferred_safetensors})."
     )
+
+
+def resolve_requested_loras_with_sizes(
+    requested_loras: list[tuple[str, float]],
+) -> tuple[list[tuple[str, float]], int]:
+    """Resolve requested LoRAs against live ComfyUI options and sum their `.safetensors` sizes."""
+    if not requested_loras:
+        return [], 0
+    available = list_node_options("LoraLoaderModelOnly", "lora_name")
+    loras_root = COMFY_DIR / "models" / "loras"
+    resolved_list: list[tuple[str, float]] = []
+    total_bytes = 0
+    for raw_name, scale in requested_loras:
+        resolved = resolve_comfy_lora_name(raw_name, available)
+        resolved_list.append((resolved, scale))
+        try:
+            st = (loras_root / resolved.replace("\\", "/")).stat()
+            total_bytes += int(st.st_size)
+        except OSError:
+            pass
+    return resolved_list, total_bytes
+
+
+MAX_CUSTOM_LORAS = 3
+
+
+def _validate_lora_relpath(raw: str) -> str:
+    cleaned = raw.strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    if "\x00" in cleaned or cleaned.startswith("/") or cleaned.startswith("~"):
+        raise ValueError(f"invalid LoRA name '{raw}': absolute paths are not allowed")
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"invalid LoRA name '{raw}': path traversal is not allowed")
+    return "/".join(parts)
+
+
+def parse_requested_loras(payload: dict) -> list[tuple[str, float]]:
+    """Parse structured `loras` array or legacy `lora` string (supports `a.safetensors:0.8,b.safetensors:1.0`)."""
+    raw_default = payload.get("lora_scale")
+    try:
+        default_scale = float(raw_default) if raw_default is not None else 1.0
+    except (TypeError, ValueError):
+        default_scale = 1.0
+    if not (default_scale == default_scale):  # NaN check
+        default_scale = 1.0
+    default_scale = max(-2.0, min(2.0, default_scale))
+
+    out: list[tuple[str, float]] = []
+    seen: set[str] = set()
+
+    def add_item(raw_name: str, raw_scale: float) -> None:
+        if len(out) >= MAX_CUSTOM_LORAS:
+            return
+        name = _validate_lora_relpath(raw_name)
+        if not name:
+            return
+        key = name.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        scale = max(-2.0, min(2.0, raw_scale)) if (raw_scale == raw_scale) else default_scale
+        out.append((name, round(scale, 3)))
+
+    structured = payload.get("loras")
+    if isinstance(structured, list) and structured:
+        for item in structured:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            try:
+                sc = float(item.get("scale")) if item.get("scale") is not None else default_scale
+            except (TypeError, ValueError):
+                sc = default_scale
+            add_item(name, sc)
+        if out:
+            return out
+
+    legacy = str(payload.get("lora") or "").strip()
+    if not legacy:
+        return []
+    for part in legacy.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        sc = default_scale
+        if ":" in token:
+            head, tail = token.rsplit(":", 1)
+            try:
+                sc = float(tail.strip())
+                token = head.strip()
+            except ValueError:
+                pass
+        add_item(token, sc)
+    return out
+
+
+def resolve_comfy_lora_name(raw_name: str, available: list[str]) -> str:
+    """Resolve a user-supplied LoRA relative path or stem against ComfyUI's live LoraLoaderModelOnly options."""
+    cleaned = _validate_lora_relpath(raw_name)
+    candidates = [cleaned]
+    if "." not in Path(cleaned).name:
+        candidates.append(f"{cleaned}.safetensors")
+
+    if not available:
+        return candidates[-1]
+
+    avail_norm = [(opt, opt.replace("\\", "/")) for opt in available]
+    for cand in candidates:
+        for orig, norm in avail_norm:
+            if norm == cand:
+                return orig
+    for cand in candidates:
+        low = cand.lower()
+        for orig, norm in avail_norm:
+            if norm.lower() == low:
+                return orig
+    # Allow unique basename match (e.g. `H3_Image_Fidelity_E10` -> `h3-image/H3_Image_Fidelity_E10.safetensors`)
+    if "/" not in cleaned:
+        for cand in candidates:
+            low = cand.lower()
+            matches = [orig for orig, norm in avail_norm if Path(norm).name.lower() == low]
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                raise RuntimeError(
+                    f"Ambiguous LoRA name '{raw_name}' matched multiple files: {', '.join(matches)}; pass the subfolder path."
+                )
+    raise RuntimeError(
+        f"LoRA '{raw_name}' not found in ComfyUI/models/loras/ ({len(available)} available). Run `mira loras list` to inspect installed LoRAs."
+    )
+
+
+def attach_custom_loras(
+    graph: dict,
+    upstream_ref: list,
+    requested_loras: list[tuple[str, float]],
+    node_labels: dict[str, str],
+    *,
+    already_resolved: bool = False,
+) -> tuple[list, list[dict]]:
+    """Chain up to MAX_CUSTOM_LORAS LoraLoaderModelOnly nodes onto `upstream_ref`."""
+    if not requested_loras:
+        return upstream_ref, []
+    available = [] if already_resolved else list_node_options("LoraLoaderModelOnly", "lora_name")
+    current_ref = upstream_ref
+    applied: list[dict] = []
+    for idx, (raw_name, scale) in enumerate(requested_loras):
+        resolved = raw_name if already_resolved else resolve_comfy_lora_name(raw_name, available)
+        node_id = f"custom_lora_{idx}"
+        graph[node_id] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "lora_name": resolved,
+                "strength_model": scale,
+                "model": current_ref,
+            },
+        }
+        node_labels[node_id] = f"loading LoRA {Path(resolved).name}"
+        current_ref = [node_id, 0]
+        applied.append({"name": resolved.replace("\\", "/"), "scale": scale})
+    return current_ref, applied
+
+
+def format_lora_summary(applied: list[dict]) -> str:
+    if not applied:
+        return ""
+    if len(applied) == 1:
+        return str(applied[0]["name"])
+    return ", ".join(f"{item['name']}:{item['scale']:g}" for item in applied)
+
+
+def is_qwen_image21_model(model: str) -> bool:
+    low = str(model or "").strip().lower()
+    return (
+        "noctq" in low
+        or "noct-q" in low
+        or "qwen-image-2.1" in low
+        or "qwen_image_2.1" in low
+    )
+
+
+def maybe_free_comfy_vram_on_family_switch(target_family: str) -> None:
+    """Unload cached ComfyUI models when switching across distinct model families (H3 <-> Qwen-Image-2.1)."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    prev = ""
+    try:
+        if FAMILY_STATE_FILE.is_file():
+            prev = FAMILY_STATE_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        prev = ""
+    if prev and prev != target_family:
+        print(
+            f"[mira-wsl-h3] switching ComfyUI family {prev} -> {target_family}; freeing VRAM cache",
+            flush=True,
+        )
+        try:
+            req = urllib.request.Request(
+                f"{COMFY_BASE}/free",
+                data=json.dumps({"unload_models": True, "free_memory": True}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15.0) as resp:
+                resp.read()
+        except Exception as exc:
+            print(f"[mira-wsl-h3] /free before family switch returned non-fatal warning: {exc}", flush=True)
+    try:
+        FAMILY_STATE_FILE.write_text(target_family, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def build_qwen_image21_graph(
+    payload: dict,
+    remote_input_images: list[str],
+    ref_dims: list[tuple[int, int] | None] | None = None,
+) -> tuple[dict, str, dict, dict[str, str]]:
+    prompt = str(payload.get("prompt", "")).strip()
+    steps = int(payload.get("steps") or 25)
+    steps = max(1, min(60, steps))
+    raw_guidance = payload.get("guidance")
+    guidance = max(0.0, float(raw_guidance)) if raw_guidance is not None else 3.0
+    seed = int(payload.get("seed", -1))
+    if seed < 0:
+        seed = random.randint(1, 2**31 - 1)
+
+    has_explicit_neg = bool(payload.get("has_explicit_negative_prompt", False))
+    raw_neg = str(payload.get("negative_prompt") or "")
+    if has_explicit_neg:
+        neg_prompt = raw_neg.strip()
+    elif raw_neg.strip():
+        neg_prompt = raw_neg.strip()
+    elif guidance > 1.0:
+        neg_prompt = DEFAULT_NOCTQ_NEGATIVE
+    else:
+        neg_prompt = ""
+
+    raw_w = payload.get("width")
+    raw_h = payload.get("height")
+    if "explicit_size" in payload:
+        explicit_size = bool(payload.get("explicit_size"))
+    else:
+        explicit_size = (raw_w is not None and int(raw_w) != 1024) or (
+            raw_h is not None and int(raw_h) != 1024
+        )
+    use_cond_latent = len(remote_input_images) == 1 and not explicit_size
+    if use_cond_latent and ref_dims and ref_dims[0] is not None:
+        width, height = resolve_auto_single_ref_canvas(ref_dims[0][0], ref_dims[0][1], 1024, 2048)
+    else:
+        width = align_32(int(raw_w or 1024), 512, 2048)
+        height = align_32(int(raw_h or 1024), 512, 2048)
+
+    unet_name = pick_option(
+        "UNETLoader",
+        "unet_name",
+        [
+            DEFAULT_NOCTQ_UNET,
+            "NoctQ_V3_base_int8_convrot.safetensors",
+            "qwen_image_2.1_int8_convrot.safetensors",
+        ],
+    )
+    if not unet_name:
+        raise RuntimeError(
+            f"Missing NoctQ V4 diffusion model ({DEFAULT_NOCTQ_UNET}) in ComfyUI/models/diffusion_models/"
+        )
+    clip_name = pick_option(
+        "CLIPLoader",
+        "clip_name",
+        [DEFAULT_NOCTQ_CLIP, "qwen3vl_8b_w4a8.safetensors"],
+    )
+    if not clip_name:
+        raise RuntimeError(
+            f"Missing Qwen-Image-2.1 text encoder ({DEFAULT_NOCTQ_CLIP}) in ComfyUI/models/text_encoders/"
+        )
+    vae_name = pick_option("VAELoader", "vae_name", [DEFAULT_NOCTQ_VAE])
+    if not vae_name:
+        raise RuntimeError(
+            f"Missing Qwen-Image-2.1 VAE ({DEFAULT_NOCTQ_VAE}) in ComfyUI/models/vae/"
+        )
+
+    requested_loras = parse_requested_loras(payload)
+    mode = (
+        "qwen21-multi-ref"
+        if len(remote_input_images) > 1
+        else ("qwen21-edit" if remote_input_images else "qwen21-t2i")
+    )
+    meta = {
+        "model": payload.get("model") or "wsl/noctq-v4",
+        "unet": unet_name,
+        "unet_loader": "UNETLoader",
+        "clip": clip_name,
+        "vae": vae_name,
+        "steps": steps,
+        "guidance": guidance,
+        "seed": seed,
+        "width": width,
+        "height": height,
+        "ref_count": len(remote_input_images),
+        "mode": mode,
+        "node": "wsl_cuda",
+        "prompt": prompt,
+        "negative_prompt": neg_prompt,
+    }
+    compare_group = str(payload.get("compare_group") or "").strip()
+    if compare_group:
+        meta["compare_group"] = compare_group
+
+    node_labels = {
+        "1": "loading NoctQ V4 diffusion model",
+        "2": "loading Qwen3-VL-8B encoder",
+        "3": "loading Qwen-Image-2.1 VAE",
+        "4": "encoding prompt & references",
+        "6": "sampling image",
+        "7": "decoding image VAE",
+        "8": "saving image",
+    }
+
+    cond_inputs: dict = {
+        "clip": ["2", 0],
+        "prompt": prompt,
+        "negative_prompt": neg_prompt,
+        "resolution": 1024,
+    }
+    if remote_input_images:
+        cond_inputs["vae"] = ["3", 0]
+
+    graph: dict = {
+        "1": {
+            "class_type": "UNETLoader",
+            "inputs": {"unet_name": unet_name, "weight_dtype": "default"},
+        },
+        "2": {
+            "class_type": "CLIPLoader",
+            "inputs": {"clip_name": clip_name, "type": "qwen_image", "device": "default"},
+        },
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": vae_name}},
+        "4": {"class_type": "TextEncodeQwenImage21", "inputs": cond_inputs},
+        "6": {
+            "class_type": "KSampler",
+            "inputs": {
+                "seed": seed,
+                "steps": steps,
+                "cfg": guidance,
+                "sampler_name": "euler",
+                "scheduler": "simple",
+                "denoise": 1.0,
+                "model": ["1", 0],
+                "positive": ["4", 0],
+                "negative": ["4", 1],
+                "latent_image": ["4", 2] if use_cond_latent else ["5", 0],
+            },
+        },
+        "7": {"class_type": "VAEDecode", "inputs": {"samples": ["6", 0], "vae": ["3", 0]}},
+        "8": {
+            "class_type": "SaveImage",
+            "inputs": {"filename_prefix": "mira_wsl/noctq", "images": ["7", 0]},
+        },
+    }
+    if not use_cond_latent:
+        graph["5"] = {
+            "class_type": "EmptyLatentImage",
+            "inputs": {"width": width, "height": height, "batch_size": 1},
+        }
+
+    for idx, img_name in enumerate(remote_input_images[:16], start=1):
+        load_id = f"ref_load_{idx}"
+        graph[load_id] = {"class_type": "LoadImage", "inputs": {"image": img_name}}
+        cond_inputs[f"images.image_{idx}"] = [load_id, 0]
+        node_labels[load_id] = f"loading reference image {idx}"
+
+    model_ref, applied_loras = attach_custom_loras(graph, ["1", 0], requested_loras, node_labels)
+    graph["6"]["inputs"]["model"] = model_ref
+    if applied_loras:
+        meta["lora"] = format_lora_summary(applied_loras)
+        meta["lora_scale"] = applied_loras[0]["scale"]
+        meta["loras"] = applied_loras
+
+    return graph, "8", meta, node_labels
 
 
 def build_image_graph(
@@ -620,6 +1069,10 @@ def build_image_graph(
                     flush=True,
                 )
 
+    requested_loras = parse_requested_loras(payload)
+    resolved_loras, total_lora_bytes = resolve_requested_loras_with_sizes(requested_loras)
+    use_gpu_lora_patch = total_lora_bytes <= IMAGE_GPU_LORA_BUDGET_BYTES
+
     clip_cls, clip_inputs, clip_label = resolve_clip_node(str(payload.get("encoder") or "auto"))
     unet_cls, unet_inputs, chosen_unet = resolve_unet_node(
         [
@@ -629,6 +1082,7 @@ def build_image_graph(
             "MiniMax-H3-Image-Pruned-Q3_K_M.gguf",
         ],
         ["minimax_h3_image_pruned_int8_convrot.safetensors"],
+        patch_on_device=use_gpu_lora_patch,
     )
     vae_name = pick_option("VAELoader", "vae_name", [DEFAULT_IMAGE_VAE])
     if not vae_name:
@@ -642,6 +1096,12 @@ def build_image_graph(
     meta = {
         "model": payload.get("model") or "wsl/minimax-h3-image",
         "unet": chosen_unet,
+        "unet_loader": unet_cls,
+        "lora_patch_mode": (
+            ("gpu_bf16" if use_gpu_lora_patch else "cpu_bf16")
+            if unet_cls == "UnetLoaderGGUFAdvanced"
+            else "cpu_fp32"
+        ),
         "clip": clip_label,
         "vae": vae_name,
         "steps": steps,
@@ -654,6 +1114,9 @@ def build_image_graph(
         "node": "wsl_cuda",
         "prompt": prompt,
     }
+    compare_group = str(payload.get("compare_group") or "").strip()
+    if compare_group:
+        meta["compare_group"] = compare_group
 
     node_labels = {
         "29": "loading diffusion model",
@@ -709,17 +1172,40 @@ def build_image_graph(
         load_id = f"ref_load_{idx}"
         resize_id = f"ref_resize_{idx}"
         graph[load_id] = {"class_type": "LoadImage", "inputs": {"image": img_name}}
-        graph[resize_id] = {
-            "class_type": "ResizeImageMaskNode",
-            "inputs": {
-                "resize_type": "scale to multiple",
-                "resize_type.multiple": 32,
-                "scale_method": "area",
-                "input": [load_id, 0],
-            },
-        }
+        dims = ref_dims[idx - 1] if (ref_dims and idx - 1 < len(ref_dims)) else None
+        capped = compute_ref_cap_dimensions(dims[0], dims[1]) if dims else None
+        if capped is not None:
+            graph[resize_id] = {
+                "class_type": "ImageScale",
+                "inputs": {
+                    "image": [load_id, 0],
+                    "upscale_method": "area",
+                    "width": capped[0],
+                    "height": capped[1],
+                    "crop": "disabled",
+                },
+            }
+        else:
+            graph[resize_id] = {
+                "class_type": "ResizeImageMaskNode",
+                "inputs": {
+                    "resize_type": "scale to multiple",
+                    "resize_type.multiple": 32,
+                    "scale_method": "area",
+                    "input": [load_id, 0],
+                },
+            }
         cond_inputs[f"images.image_{idx}"] = [resize_id, 0]
         node_labels[load_id] = f"loading reference image {idx}"
+
+    model_ref, applied_loras = attach_custom_loras(
+        graph, ["29", 0], resolved_loras, node_labels, already_resolved=True
+    )
+    graph["38"]["inputs"]["model"] = model_ref
+    if applied_loras:
+        meta["lora"] = format_lora_summary(applied_loras)
+        meta["lora_scale"] = applied_loras[0]["scale"]
+        meta["loras"] = applied_loras
 
     return graph, "9", meta, node_labels
 
@@ -751,6 +1237,10 @@ def build_video_graph(
     if seed < 0:
         seed = random.randint(1, 2**31 - 1)
 
+    requested_loras = parse_requested_loras(payload)
+    resolved_loras, total_lora_bytes = resolve_requested_loras_with_sizes(requested_loras)
+    use_gpu_lora_patch = total_lora_bytes <= VIDEO_GPU_LORA_BUDGET_BYTES
+
     clip_cls, clip_inputs, clip_label = resolve_clip_node(str(payload.get("encoder") or "auto"))
     if is_sulphur:
         unet_cls, unet_inputs, chosen_unet = resolve_unet_node(
@@ -761,6 +1251,7 @@ def build_video_graph(
                 "Sulphur-3-Q3_K_M.gguf",
             ],
             ["s3.safetensors"],
+            patch_on_device=use_gpu_lora_patch,
         )
     elif is_ref2v:
         unet_cls, unet_inputs, chosen_unet = resolve_unet_node(
@@ -771,6 +1262,7 @@ def build_video_graph(
                 "minimax_h3_ref2va_pruned-Q3_K.gguf",
             ],
             ["minimax_h3_ref2va_pruned_int8_convrot.safetensors"],
+            patch_on_device=use_gpu_lora_patch,
         )
     else:
         unet_cls, unet_inputs, chosen_unet = resolve_unet_node(
@@ -781,6 +1273,7 @@ def build_video_graph(
                 "minimax_h3_fl2va_pruned-Q3_K.gguf",
             ],
             ["minimax_h3_fl2va_pruned_int8_convrot.safetensors"],
+            patch_on_device=use_gpu_lora_patch,
         )
 
     video_vae = pick_option("VAELoader", "vae_name", [DEFAULT_VIDEO_VAE_FP16, DEFAULT_VIDEO_VAE_INT8])
@@ -804,6 +1297,12 @@ def build_video_graph(
     meta = {
         "model": model_id,
         "unet": chosen_unet,
+        "unet_loader": unet_cls,
+        "lora_patch_mode": (
+            ("gpu_bf16" if use_gpu_lora_patch else "cpu_bf16")
+            if unet_cls == "UnetLoaderGGUFAdvanced"
+            else "cpu_fp32"
+        ),
         "clip": clip_label,
         "video_vae": video_vae,
         "audio_vae": audio_vae,
@@ -820,6 +1319,9 @@ def build_video_graph(
         "node": "wsl_cuda",
         "prompt": prompt,
     }
+    compare_group = str(payload.get("compare_group") or "").strip()
+    if compare_group:
+        meta["compare_group"] = compare_group
 
     node_labels = {
         "140:119": "loading video VAE",
@@ -998,19 +1500,19 @@ def build_video_graph(
             }
             graph["140:131"]["inputs"]["first_frame"] = ["first_frame_scaled", 0]
 
-    custom_lora = str(payload.get("lora") or "").strip()
-    if custom_lora:
-        lora_name = custom_lora if "." in Path(custom_lora).name else f"{custom_lora}.safetensors"
-        graph["custom_lora_0"] = {
-            "class_type": "LoraLoaderModelOnly",
-            "inputs": {
-                "lora_name": lora_name,
-                "strength_model": float(payload.get("lora_scale") or 1.0),
-                "model": ["140:135", 0],
-            },
-        }
-        graph["140:124"]["inputs"]["model"] = ["custom_lora_0", 0]
-        graph["140:126"]["inputs"]["model"] = ["custom_lora_0", 0]
+    model_ref, applied_loras = attach_custom_loras(
+        graph, ["140:135", 0], resolved_loras, node_labels, already_resolved=True
+    )
+    if applied_loras:
+        if is_ref2v:
+            # Preserve MiniMaxH3SigmaShift (140:140) downstream of custom LoRAs on Ref2VA.
+            graph["140:140"]["inputs"]["model"] = model_ref
+        else:
+            graph["140:124"]["inputs"]["model"] = model_ref
+            graph["140:126"]["inputs"]["model"] = model_ref
+        meta["lora"] = format_lora_summary(applied_loras)
+        meta["lora_scale"] = applied_loras[0]["scale"]
+        meta["loras"] = applied_loras
 
     return graph, "92", meta, node_labels
 
@@ -1350,12 +1852,22 @@ def main() -> int:
             audio_bytes, f"mira_ref_audio_{uuid.uuid4().hex[:8]}.wav"
         )
 
-    emit_progress(18, 100, 18.0, "building MiniMax-H3 graph")
+    model_name = str(payload.get("model") or "")
     if task == "video":
+        maybe_free_comfy_vram_on_family_switch("h3_video")
+        emit_progress(18, 100, 18.0, "building MiniMax-H3 video graph")
         graph, target_node, meta, node_labels = build_video_graph(
             payload, remote_refs, remote_ref_audio
         )
+    elif is_qwen_image21_model(model_name):
+        maybe_free_comfy_vram_on_family_switch("qwen_image21")
+        emit_progress(18, 100, 18.0, "building NoctQ V4 (Qwen-Image-2.1) graph")
+        graph, target_node, meta, node_labels = build_qwen_image21_graph(
+            payload, remote_refs, ref_dims
+        )
     else:
+        maybe_free_comfy_vram_on_family_switch("h3_image")
+        emit_progress(18, 100, 18.0, "building MiniMax-H3 graph")
         graph, target_node, meta, node_labels = build_image_graph(payload, remote_refs, ref_dims)
 
     prompt_id = str(uuid.uuid4())
@@ -1365,8 +1877,9 @@ def main() -> int:
     ws_watcher.start()
     time.sleep(0.15)
 
+    lora_note = f", loras={meta['lora']}" if meta.get("lora") else ""
     print(
-        f"[mira-wsl-h3] submitting {meta['mode']} ({meta['unet']}, clip={meta['clip']}, steps={meta['steps']})",
+        f"[mira-wsl-h3] submitting {meta['mode']} ({meta['unet']}, clip={meta['clip']}, steps={meta['steps']}{lora_note})",
         flush=True,
     )
     try:

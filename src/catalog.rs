@@ -2010,14 +2010,24 @@ pub async fn build_unified_catalog_with_context(
                 ));
             }
             if primary_ssh_id.as_deref() == Some(node_id.as_str()) {
-                for (id, name, modality, size_gb, steps, detail) in [
+                for (id, name, modality, size_gb, steps, guidance, detail) in [
                     (
                         "wsl/minimax-h3-image",
                         "MiniMax-H3-Image Q4_K_M (WSL)",
                         "image",
                         10.78,
                         6,
+                        1.0,
                         "WSL RTX GGUF · 6步 · 参考人像编辑推荐",
+                    ),
+                    (
+                        "wsl/noctq-v4",
+                        "NoctQ V4 · Qwen-Image-2.1 Uncensored (WSL)",
+                        "image",
+                        6.76,
+                        25,
+                        3.0,
+                        "WSL RTX INT8 · 25步 · 开箱去审查/负向提示词/参考编辑",
                     ),
                     (
                         "wsl/minimax-h3-video",
@@ -2025,6 +2035,7 @@ pub async fn build_unified_catalog_with_context(
                         "video",
                         10.64,
                         8,
+                        1.0,
                         "WSL RTX GGUF · 8步 Turbo 音画同步 (T2V/I2V)",
                     ),
                     (
@@ -2033,6 +2044,7 @@ pub async fn build_unified_catalog_with_context(
                         "video",
                         10.64,
                         4,
+                        1.0,
                         "WSL RTX GGUF · 4步 Turbo 多参考图角色一致有声视频",
                     ),
                     (
@@ -2041,6 +2053,7 @@ pub async fn build_unified_catalog_with_context(
                         "video",
                         10.77,
                         8,
+                        1.0,
                         "WSL RTX GGUF · 8步 Turbo 社区音画同步视频 (T2V/I2V)",
                     ),
                 ] {
@@ -2064,7 +2077,7 @@ pub async fn build_unified_catalog_with_context(
                             pinned: false,
                             deletable: false,
                             default_steps: Some(steps),
-                            default_guidance: Some(1.0),
+                            default_guidance: Some(guidance),
                             detail: detail.to_string(),
                             logical_size_gb: Some(size_gb),
                             reclaimable_gb: Some(0.0),

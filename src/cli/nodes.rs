@@ -35,6 +35,25 @@ pub enum NodesAction {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum LorasAction {
+    /// List installed LoRA files discovered on disk (with optional model scope hint and trigger words)
+    List {
+        /// Target compute node (default: wsl_cuda)
+        #[arg(long)]
+        node: Option<String>,
+        /// Optional target model ID to prioritize matching subfolder scopes (e.g. wsl/minimax-h3-image)
+        #[arg(long)]
+        model: Option<String>,
+        /// Force a fresh SSH scan instead of using the 60s gateway cache
+        #[arg(long)]
+        refresh: bool,
+        /// When --model is set, return only LoRAs matching that model scope (reduces output/context size)
+        #[arg(long)]
+        matched_only: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum ModelsAction {
     /// List unified model catalog across Mac, WSL CUDA, and Colab
     List {
@@ -871,6 +890,116 @@ fn print_delete_plan(plan: &serde_json::Value) {
             }
         }
     }
+}
+
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+pub async fn run_loras(ctx: &CliContext, action: Option<LorasAction>) -> Result<()> {
+    let client = DaemonClient::from_context(ctx)?;
+    let LorasAction::List {
+        node,
+        model,
+        refresh,
+        matched_only,
+    } = action.unwrap_or(LorasAction::List {
+        node: None,
+        model: None,
+        refresh: false,
+        matched_only: false,
+    });
+    let mut qs: Vec<String> = Vec::new();
+    if let Some(ref n) = node
+        && !n.trim().is_empty()
+    {
+        qs.push(format!("node={}", encode_query_component(n.trim())));
+    }
+    if let Some(ref m) = model
+        && !m.trim().is_empty()
+    {
+        qs.push(format!("model={}", encode_query_component(m.trim())));
+    }
+    if refresh {
+        qs.push("refresh=true".to_string());
+    }
+    if matched_only {
+        qs.push("matched_only=true".to_string());
+    }
+    let path = if qs.is_empty() {
+        "/api/loras".to_string()
+    } else {
+        format!("/api/loras?{}", qs.join("&"))
+    };
+    let data = client.get_json(&path, Duration::from_secs(20)).await?;
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&data)?);
+        return Ok(());
+    }
+    let node_name = data
+        .get("node")
+        .and_then(|v| v.as_str())
+        .unwrap_or("wsl_cuda");
+    let loras = data
+        .get("loras")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if data.get("offline").and_then(|v| v.as_bool()) == Some(true) {
+        let err = data
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unreachable");
+        eprintln!("[mira:warn] node '{node_name}' LoRA scan offline: {err}");
+    }
+    println!(
+        "Installed LoRAs on {node_name} ({}{}):",
+        loras.len(),
+        if data.get("cached").and_then(|v| v.as_bool()) == Some(true) {
+            ", cached"
+        } else {
+            ""
+        }
+    );
+    for item in loras {
+        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+        let scope = item.get("scope").and_then(|v| v.as_str()).unwrap_or("-");
+        let size_mb = item.get("size_mb").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let matched_mark = match item.get("matched").and_then(|v| v.as_bool()) {
+            Some(true) => "*",
+            _ => " ",
+        };
+        let triggers: Vec<&str> = item
+            .get("trigger_words")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|t| t.as_str()).collect())
+            .unwrap_or_default();
+        let trig_str = if triggers.is_empty() {
+            String::new()
+        } else {
+            format!(" | triggers: {}", triggers.join(", "))
+        };
+        let title_str = if !title.is_empty() && !id.contains(title) {
+            format!(" ({title})")
+        } else {
+            String::new()
+        };
+        println!(" {matched_mark} [{scope:10}] {size_mb:6.1} MiB  {id}{title_str}{trig_str}");
+    }
+    Ok(())
 }
 
 pub async fn run_models(ctx: &CliContext, action: Option<ModelsAction>) -> Result<()> {
