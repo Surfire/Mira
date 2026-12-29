@@ -1297,6 +1297,8 @@ async fn execute_media_case(
                 max_tokens: None,
                 seed: Some(42),
                 instruct: None,
+                sample_rate: None,
+                ddpm_steps: None,
                 loudnorm: true,
                 verify_asr: false,
                 max_retries: 1,

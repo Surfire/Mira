@@ -1008,6 +1008,8 @@ pub(crate) async fn v1_audio_speech(
         return match state.voice.synthesize_speech_stream(req.speech).await {
             Ok(stream_resp) => {
                 let content_type = stream_resp.content_type;
+                let sample_rate_hdr = HeaderValue::from_str(&stream_resp.sample_rate.to_string())
+                    .unwrap_or_else(|_| HeaderValue::from_static("24000"));
                 let body = axum::body::Body::from_stream(stream_resp.bytes_stream());
                 let mut resp = (
                     StatusCode::OK,
@@ -1020,6 +1022,10 @@ pub(crate) async fn v1_audio_speech(
                         (
                             header::HeaderName::from_static("x-mira-tts-stream"),
                             HeaderValue::from_static("1"),
+                        ),
+                        (
+                            header::HeaderName::from_static("x-mira-sample-rate"),
+                            sample_rate_hdr,
                         ),
                     ],
                     body,
@@ -1273,6 +1279,7 @@ pub(crate) async fn api_list_voices(
             "tts_enabled": cfg_snap.voice.tts.enabled,
             "asr_enabled": cfg_snap.voice.asr.enabled,
             "moss_enabled": !cfg_snap.voice.tts.moss_model_dir.trim().is_empty(),
+            "voxcpm2_enabled": !cfg_snap.voice.tts.voxcpm2_model_dir.trim().is_empty(),
             "default_model": cfg_snap.voice.tts.default_model,
             "default_temperature": cfg_snap.voice.tts.default_temperature,
             "voices": voices,

@@ -529,6 +529,10 @@ pub struct SpeechRequest {
     pub seed: Option<i64>,
     #[serde(default)]
     pub instruct: Option<String>,
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+    #[serde(default)]
+    pub ddpm_steps: Option<u32>,
     #[serde(default = "default_true")]
     pub loudnorm: bool,
     #[serde(default)]
@@ -674,8 +678,8 @@ pub struct SpeechResult {
     pub verification: Option<AsrVerification>,
 }
 
-/// Live chunked WAV stream from `POST /synthesize_stream` (24 kHz 16-bit mono PCM WAV with
-/// `0xFFFFFFFF` streaming chunk sizes), proxied directly without disk or full-file RAM buffering.
+/// Live chunked WAV stream from `POST /synthesize_stream` (24 kHz or 48 kHz 16-bit mono PCM WAV
+/// with `0xFFFFFFFF` streaming chunk sizes), proxied directly without disk or full-file RAM buffering.
 #[derive(Debug)]
 pub struct SpeechStreamResponse {
     pub content_type: &'static str,
@@ -696,11 +700,18 @@ impl SpeechStreamResponse {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TtsEngineKind {
+    Qwen3,
+    Moss,
+    VoxCpm2,
+}
+
 struct ResolvedSpeechPlan {
     text: String,
     profile: VoiceProfile,
     effective_model: String,
-    use_moss: bool,
+    engine: TtsEngineKind,
     worker_mode: String,
     resolved_style_id: Option<String>,
     resolved_ref_audio: Option<String>,
@@ -710,6 +721,8 @@ struct ResolvedSpeechPlan {
     top_k: Option<u32>,
     repetition_penalty: Option<f32>,
     default_max_tokens: u32,
+    sample_rate: u32,
+    ddpm_steps: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1423,15 +1436,21 @@ impl VoiceManager {
         } else {
             expand_tilde(&cfg.voice.tts.moss_default_ref_audio)
         };
-        let args = build_tts_worker_args(
-            &script,
+        let voxcpm2_dir = if cfg.voice.tts.voxcpm2_model_dir.trim().is_empty() {
+            PathBuf::new()
+        } else {
+            expand_tilde(&cfg.voice.tts.voxcpm2_model_dir)
+        };
+        let args = build_tts_worker_args(TtsWorkerArgs {
+            script: &script,
             port,
-            &clone_dir,
-            &custom_dir,
-            &moss_dir,
-            &moss_ref,
-            idle_secs,
-        );
+            clone_dir: &clone_dir,
+            custom_dir: &custom_dir,
+            moss_dir: &moss_dir,
+            moss_default_ref_audio: &moss_ref,
+            voxcpm2_dir: &voxcpm2_dir,
+            idle_unload_secs: idle_secs,
+        });
 
         let data_dir = expand_tilde(&cfg.storage.data_dir);
         let (stdout_io, stderr_io, log_path) = open_voice_log_stdio(&data_dir, "tts");
@@ -1649,9 +1668,77 @@ impl VoiceManager {
                 "input text cannot be empty".to_string(),
             ));
         }
-        let profile = if let Some(speaker) = CUSTOM_VOICES
+
+        let sample_rate = match req.sample_rate {
+            None => STREAM_SPEECH_SAMPLE_RATE,
+            Some(24_000) => 24_000,
+            Some(48_000) => 48_000,
+            Some(sr) => {
+                return Err(VoiceOpError::BadRequest(format!(
+                    "unsupported sample_rate {sr}; allowed: 24000, 48000"
+                )));
+            }
+        };
+
+        let ddpm_steps = match req.ddpm_steps {
+            None => None,
+            Some(steps) if (2..=30).contains(&steps) => Some(steps),
+            Some(steps) => {
+                return Err(VoiceOpError::BadRequest(format!(
+                    "ddpm_steps must be between 2 and 30 (got {steps})"
+                )));
+            }
+        };
+
+        let cfg = self.cfg_snapshot();
+        let (effective_model, engine) =
+            resolve_tts_model_and_engine(req.model.as_deref(), &cfg.voice.tts.default_model);
+        if engine == TtsEngineKind::Moss && cfg.voice.tts.moss_model_dir.trim().is_empty() {
+            return Err(VoiceOpError::BadRequest(format!(
+                "MOSS-TTS requested via model '{}' but [voice.tts].moss_model_dir is not configured in mira.toml",
+                effective_model
+            )));
+        }
+        if engine == TtsEngineKind::VoxCpm2 && cfg.voice.tts.voxcpm2_model_dir.trim().is_empty() {
+            return Err(VoiceOpError::BadRequest(format!(
+                "VoxCPM2 requested via model '{}' but [voice.tts].voxcpm2_model_dir is not configured in mira.toml",
+                effective_model
+            )));
+        }
+
+        let trimmed_voice = req.voice.trim();
+        let has_instruct = req
+            .instruct
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let is_voxcpm2_design_alias = engine == TtsEngineKind::VoxCpm2
+            && (trimmed_voice.is_empty()
+                || trimmed_voice.eq_ignore_ascii_case("design")
+                || trimmed_voice.eq_ignore_ascii_case("auto"));
+
+        let profile = if is_voxcpm2_design_alias {
+            let design_id = if trimmed_voice.is_empty() {
+                "design".to_string()
+            } else {
+                trimmed_voice.to_string()
+            };
+            VoiceProfile {
+                id: design_id.clone(),
+                name: design_id,
+                mode: "custom".to_string(),
+                language: req.language.clone(),
+                ref_audio: None,
+                ref_text: None,
+                description: None,
+                default_style: None,
+                default_temperature: None,
+                ready: Some(true),
+                styles: Vec::new(),
+            }
+        } else if let Some(speaker) = CUSTOM_VOICES
             .iter()
-            .find(|v| v.eq_ignore_ascii_case(req.voice.trim()))
+            .find(|v| v.eq_ignore_ascii_case(trimmed_voice))
         {
             builtin_profile(speaker)
         } else {
@@ -1659,7 +1746,7 @@ impl VoiceManager {
                 .await
                 .map_err(|e| VoiceOpError::Internal(e.to_string()))?
                 .into_iter()
-                .find(|v| v.id.eq_ignore_ascii_case(&req.voice))
+                .find(|v| v.id.eq_ignore_ascii_case(trimmed_voice))
                 .unwrap_or_else(|| VoiceProfile {
                     id: req.voice.clone(),
                     name: req.voice.clone(),
@@ -1675,16 +1762,6 @@ impl VoiceManager {
                 })
         };
 
-        let cfg = self.cfg_snapshot();
-        let (effective_model, use_moss) =
-            resolve_tts_model_and_is_moss(req.model.as_deref(), &cfg.voice.tts.default_model);
-        if use_moss && cfg.voice.tts.moss_model_dir.trim().is_empty() {
-            return Err(VoiceOpError::BadRequest(format!(
-                "MOSS-TTS requested via model '{}' but [voice.tts].moss_model_dir is not configured in mira.toml",
-                effective_model
-            )));
-        }
-
         let mut resolved_style_id: Option<String> = None;
         let mut resolved_ref_audio: Option<String> = None;
         let mut resolved_ref_text: String = profile.ref_text.clone().unwrap_or_default();
@@ -1694,66 +1771,74 @@ impl VoiceManager {
         let mut style_rep_pen: Option<f32> = None;
 
         if profile.mode == "clone" {
-            if profile.ready == Some(false)
-                || (profile.styles.is_empty() && profile.ref_audio.is_none())
-            {
-                return Err(VoiceOpError::BadRequest(format!(
-                    "voice '{}' has no recorded reference styles yet; record or upload a style before synthesizing",
-                    profile.id
-                )));
-            }
-            let chosen_style: Option<&VoiceStyleProfile> = if let Some(req_style) = req
-                .style
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let matched = profile
-                    .styles
-                    .iter()
-                    .find(|s| s.id.eq_ignore_ascii_case(req_style));
-                if matched.is_none() {
-                    let avail: Vec<&str> = profile.styles.iter().map(|s| s.id.as_str()).collect();
-                    return Err(VoiceOpError::NotFound(format!(
-                        "style '{}' not found on voice '{}' (available: {})",
-                        req_style,
-                        profile.id,
-                        avail.join(", ")
+            let unrecorded = profile.ready == Some(false)
+                || (profile.styles.is_empty() && profile.ref_audio.is_none());
+            if unrecorded {
+                if engine == TtsEngineKind::VoxCpm2 && has_instruct {
+                    // VoxCPM2 Voice Design mode: synthesize purely from `instruct` without ref audio.
+                    resolved_ref_audio = None;
+                    resolved_ref_text.clear();
+                } else {
+                    return Err(VoiceOpError::BadRequest(format!(
+                        "voice '{}' has no recorded reference styles yet; record or upload a style before synthesizing",
+                        profile.id
                     )));
                 }
-                matched
-            } else if let Some(ref def_id) = profile.default_style {
-                profile
-                    .styles
-                    .iter()
-                    .find(|s| s.id.eq_ignore_ascii_case(def_id))
-                    .or_else(|| profile.styles.first())
             } else {
-                profile.styles.first()
-            };
+                let chosen_style: Option<&VoiceStyleProfile> = if let Some(req_style) = req
+                    .style
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let matched = profile
+                        .styles
+                        .iter()
+                        .find(|s| s.id.eq_ignore_ascii_case(req_style));
+                    if matched.is_none() {
+                        let avail: Vec<&str> =
+                            profile.styles.iter().map(|s| s.id.as_str()).collect();
+                        return Err(VoiceOpError::NotFound(format!(
+                            "style '{}' not found on voice '{}' (available: {})",
+                            req_style,
+                            profile.id,
+                            avail.join(", ")
+                        )));
+                    }
+                    matched
+                } else if let Some(ref def_id) = profile.default_style {
+                    profile
+                        .styles
+                        .iter()
+                        .find(|s| s.id.eq_ignore_ascii_case(def_id))
+                        .or_else(|| profile.styles.first())
+                } else {
+                    profile.styles.first()
+                };
 
-            if let Some(st) = chosen_style {
-                let disk_path = self.resolve_style_audio_path(&profile.id, &st.id)?;
-                resolved_ref_audio = Some(disk_path.to_string_lossy().into_owned());
-                if !st.ref_text.is_empty() {
-                    resolved_ref_text = st.ref_text.clone();
+                if let Some(st) = chosen_style {
+                    let disk_path = self.resolve_style_audio_path(&profile.id, &st.id)?;
+                    resolved_ref_audio = Some(disk_path.to_string_lossy().into_owned());
+                    if !st.ref_text.is_empty() {
+                        resolved_ref_text = st.ref_text.clone();
+                    }
+                    resolved_style_id = Some(st.id.clone());
+                    style_temp = st.temperature;
+                    style_top_p = st.top_p;
+                    style_top_k = st.top_k;
+                    style_rep_pen = st.repetition_penalty;
+                } else if let Some(ref legacy_path) = profile.ref_audio {
+                    resolved_ref_audio = Some(legacy_path.clone());
+                } else {
+                    return Err(VoiceOpError::BadRequest(format!(
+                        "voice '{}' has no playable reference audio",
+                        profile.id
+                    )));
                 }
-                resolved_style_id = Some(st.id.clone());
-                style_temp = st.temperature;
-                style_top_p = st.top_p;
-                style_top_k = st.top_k;
-                style_rep_pen = st.repetition_penalty;
-            } else if let Some(ref legacy_path) = profile.ref_audio {
-                resolved_ref_audio = Some(legacy_path.clone());
-            } else {
-                return Err(VoiceOpError::BadRequest(format!(
-                    "voice '{}' has no playable reference audio",
-                    profile.id
-                )));
             }
         }
 
-        if use_moss
+        if engine == TtsEngineKind::Moss
             && resolved_ref_audio.is_none()
             && !cfg.voice.tts.moss_default_ref_audio.trim().is_empty()
         {
@@ -1764,17 +1849,17 @@ impl VoiceManager {
             );
         }
 
-        let worker_mode = if use_moss {
-            "moss".to_string()
-        } else {
-            profile.mode.clone()
+        let worker_mode = match engine {
+            TtsEngineKind::Moss => "moss".to_string(),
+            TtsEngineKind::VoxCpm2 => "voxcpm2".to_string(),
+            TtsEngineKind::Qwen3 => profile.mode.clone(),
         };
 
         let temp = req
             .temperature
             .or(style_temp)
             .or(profile.default_temperature)
-            .unwrap_or(if use_moss {
+            .unwrap_or(if engine == TtsEngineKind::Moss {
                 0.8
             } else {
                 cfg.voice.tts.default_temperature
@@ -1782,13 +1867,17 @@ impl VoiceManager {
         let top_p = req.top_p.or(style_top_p);
         let top_k = req.top_k.or(style_top_k);
         let repetition_penalty = req.repetition_penalty.or(style_rep_pen);
-        let default_max_tokens = if use_moss { 375 } else { 1400 };
+        let default_max_tokens = match engine {
+            TtsEngineKind::Moss => 375,
+            TtsEngineKind::VoxCpm2 => 500,
+            TtsEngineKind::Qwen3 => 1400,
+        };
 
         Ok(ResolvedSpeechPlan {
             text,
             profile,
             effective_model,
-            use_moss,
+            engine,
             worker_mode,
             resolved_style_id,
             resolved_ref_audio,
@@ -1798,11 +1887,13 @@ impl VoiceManager {
             top_k,
             repetition_penalty,
             default_max_tokens,
+            sample_rate,
+            ddpm_steps,
         })
     }
 
-    /// Stream live 24 kHz 16-bit mono PCM WAV audio (`0xFFFFFFFF` streaming WAV header + chunked
-    /// PCM16LE frames) directly from `POST /synthesize_stream` without buffering on disk or in RAM.
+    /// Stream live 24 kHz or 48 kHz 16-bit mono PCM WAV audio (`0xFFFFFFFF` streaming WAV header +
+    /// chunked PCM16LE frames) directly from `POST /synthesize_stream` without buffering on disk or in RAM.
     pub async fn synthesize_speech_stream(
         &self,
         req: SpeechRequest,
@@ -1825,6 +1916,7 @@ impl VoiceManager {
             "max_tokens": req.max_tokens.unwrap_or(plan.default_max_tokens),
             "seed": req.seed,
             "loudnorm": req.loudnorm,
+            "sample_rate": plan.sample_rate,
         });
         if let Some(obj) = payload.as_object_mut() {
             if let Some(v) = plan.top_p {
@@ -1835,6 +1927,9 @@ impl VoiceManager {
             }
             if let Some(v) = plan.repetition_penalty {
                 obj.insert("repetition_penalty".to_string(), serde_json::json!(v));
+            }
+            if let Some(v) = plan.ddpm_steps {
+                obj.insert("ddpm_steps".to_string(), serde_json::json!(v));
             }
         }
 
@@ -1890,7 +1985,7 @@ impl VoiceManager {
 
         Ok(SpeechStreamResponse {
             content_type: "audio/wav",
-            sample_rate: STREAM_SPEECH_SAMPLE_RATE,
+            sample_rate: plan.sample_rate,
             voice: plan.profile.id,
             mode: plan.worker_mode,
             style: plan.resolved_style_id,
@@ -1903,7 +1998,7 @@ impl VoiceManager {
             text,
             profile,
             effective_model,
-            use_moss,
+            engine,
             worker_mode,
             resolved_style_id,
             resolved_ref_audio,
@@ -1913,6 +2008,8 @@ impl VoiceManager {
             top_k,
             repetition_penalty,
             default_max_tokens,
+            sample_rate: _stream_sample_rate,
+            ddpm_steps,
         } = self
             .resolve_speech_plan(&req)
             .await
@@ -1962,6 +2059,12 @@ impl VoiceManager {
                 }
                 if let Some(v) = repetition_penalty {
                     obj.insert("repetition_penalty".to_string(), serde_json::json!(v));
+                }
+                if let Some(v) = req.sample_rate {
+                    obj.insert("sample_rate".to_string(), serde_json::json!(v));
+                }
+                if let Some(v) = ddpm_steps {
+                    obj.insert("ddpm_steps".to_string(), serde_json::json!(v));
                 }
             }
 
@@ -2097,10 +2200,11 @@ impl VoiceManager {
             None => String::new(),
         };
 
-        let ledger_model = if use_moss {
-            format!("{effective_model}:{}", profile.id)
-        } else {
-            format!("qwen3-tts:{}:{}", profile.mode, profile.id)
+        let ledger_model = match engine {
+            TtsEngineKind::Moss | TtsEngineKind::VoxCpm2 => {
+                format!("{effective_model}:{}", profile.id)
+            }
+            TtsEngineKind::Qwen3 => format!("qwen3-tts:{}:{}", profile.mode, profile.id),
         };
 
         self.ledger
@@ -3355,10 +3459,10 @@ async fn apply_ffmpeg_loudnorm(input: &Path, output: &Path, sample_rate: u32) ->
     Ok(())
 }
 
-fn resolve_tts_model_and_is_moss(
+fn resolve_tts_model_and_engine(
     req_model: Option<&str>,
     cfg_default_model: &str,
-) -> (String, bool) {
+) -> (String, TtsEngineKind) {
     let explicit = req_model.map(str::trim).filter(|m| {
         !m.is_empty() && !m.eq_ignore_ascii_case("default") && !m.eq_ignore_ascii_case("auto")
     });
@@ -3369,37 +3473,50 @@ fn resolve_tts_model_and_is_moss(
         })
         .unwrap_or("qwen3-tts");
     let lower = effective.to_ascii_lowercase();
-    let is_moss = lower.starts_with("moss");
-    (effective.to_string(), is_moss)
+    let engine = if lower.starts_with("voxcpm") {
+        TtsEngineKind::VoxCpm2
+    } else if lower.starts_with("moss") {
+        TtsEngineKind::Moss
+    } else {
+        TtsEngineKind::Qwen3
+    };
+    (effective.to_string(), engine)
 }
 
-fn build_tts_worker_args(
-    script: &Path,
+struct TtsWorkerArgs<'a> {
+    script: &'a Path,
     port: u16,
-    clone_dir: &Path,
-    custom_dir: &Path,
-    moss_dir: &Path,
-    moss_default_ref_audio: &Path,
+    clone_dir: &'a Path,
+    custom_dir: &'a Path,
+    moss_dir: &'a Path,
+    moss_default_ref_audio: &'a Path,
+    voxcpm2_dir: &'a Path,
     idle_unload_secs: u64,
-) -> Vec<String> {
+}
+
+fn build_tts_worker_args(spec: TtsWorkerArgs<'_>) -> Vec<String> {
     let mut args = vec![
-        script.to_string_lossy().into_owned(),
+        spec.script.to_string_lossy().into_owned(),
         "--port".to_string(),
-        port.to_string(),
+        spec.port.to_string(),
         "--clone-model-dir".to_string(),
-        clone_dir.to_string_lossy().into_owned(),
+        spec.clone_dir.to_string_lossy().into_owned(),
         "--custom-voice-model-dir".to_string(),
-        custom_dir.to_string_lossy().into_owned(),
+        spec.custom_dir.to_string_lossy().into_owned(),
         "--idle-unload-secs".to_string(),
-        idle_unload_secs.to_string(),
+        spec.idle_unload_secs.to_string(),
     ];
-    if !moss_dir.as_os_str().is_empty() {
+    if !spec.moss_dir.as_os_str().is_empty() {
         args.push("--moss-model-dir".to_string());
-        args.push(moss_dir.to_string_lossy().into_owned());
+        args.push(spec.moss_dir.to_string_lossy().into_owned());
     }
-    if !moss_default_ref_audio.as_os_str().is_empty() {
+    if !spec.moss_default_ref_audio.as_os_str().is_empty() {
         args.push("--moss-default-ref-audio".to_string());
-        args.push(moss_default_ref_audio.to_string_lossy().into_owned());
+        args.push(spec.moss_default_ref_audio.to_string_lossy().into_owned());
+    }
+    if !spec.voxcpm2_dir.as_os_str().is_empty() {
+        args.push("--voxcpm2-model-dir".to_string());
+        args.push(spec.voxcpm2_dir.to_string_lossy().into_owned());
     }
     args
 }
@@ -4031,6 +4148,8 @@ mod tests {
                 max_tokens: None,
                 seed: Some(42),
                 instruct: None,
+                sample_rate: None,
+                ddpm_steps: None,
                 loudnorm: false,
                 verify_asr: true,
                 max_retries: 1,
@@ -4098,6 +4217,8 @@ mod tests {
                     max_tokens: None,
                     seed: Some(7),
                     instruct: None,
+                    sample_rate: None,
+                    ddpm_steps: None,
                     loudnorm: false,
                     verify_asr: true,
                     max_retries: 2,
@@ -4443,6 +4564,8 @@ mod tests {
                 max_tokens: None,
                 seed: Some(1),
                 instruct: None,
+                sample_rate: None,
+                ddpm_steps: None,
                 loudnorm: false,
                 verify_asr: false,
                 max_retries: 0,
@@ -4577,6 +4700,8 @@ mod tests {
                 max_tokens: None,
                 seed: Some(9),
                 instruct: None,
+                sample_rate: None,
+                ddpm_steps: None,
                 loudnorm: false,
                 verify_asr: false,
                 max_retries: 0,
@@ -4604,6 +4729,8 @@ mod tests {
                 max_tokens: None,
                 seed: Some(10),
                 instruct: Some("温柔舒缓地朗读".into()),
+                sample_rate: None,
+                ddpm_steps: None,
                 loudnorm: false,
                 verify_asr: false,
                 max_retries: 0,
@@ -4770,16 +4897,17 @@ mod tests {
     }
 
     #[test]
-    fn tts_worker_args_and_moss_model_routing() {
-        let args = build_tts_worker_args(
-            Path::new("/tmp/tts_worker.py"),
-            55889,
-            Path::new("/models/clone"),
-            Path::new("/models/custom"),
-            Path::new("/models/MOSS-TTS-Nano-100M"),
-            Path::new("/voices/vivian_ref.wav"),
-            600,
-        );
+    fn tts_worker_args_and_engine_model_routing() {
+        let args = build_tts_worker_args(TtsWorkerArgs {
+            script: Path::new("/tmp/tts_worker.py"),
+            port: 55889,
+            clone_dir: Path::new("/models/clone"),
+            custom_dir: Path::new("/models/custom"),
+            moss_dir: Path::new("/models/MOSS-TTS-Nano-100M"),
+            moss_default_ref_audio: Path::new("/voices/vivian_ref.wav"),
+            voxcpm2_dir: Path::new("/models/VoxCPM2"),
+            idle_unload_secs: 600,
+        });
         assert!(
             args.windows(2)
                 .any(|w| w == ["--moss-model-dir", "/models/MOSS-TTS-Nano-100M"])
@@ -4788,22 +4916,51 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["--moss-default-ref-audio", "/voices/vivian_ref.wav"])
         );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--voxcpm2-model-dir", "/models/VoxCPM2"])
+        );
+
+        let args_no_vox = build_tts_worker_args(TtsWorkerArgs {
+            script: Path::new("/tmp/tts_worker.py"),
+            port: 55889,
+            clone_dir: Path::new("/models/clone"),
+            custom_dir: Path::new("/models/custom"),
+            moss_dir: Path::new(""),
+            moss_default_ref_audio: Path::new(""),
+            voxcpm2_dir: Path::new(""),
+            idle_unload_secs: 600,
+        });
+        assert!(!args_no_vox.iter().any(|a| a == "--voxcpm2-model-dir"));
+        assert!(!args_no_vox.iter().any(|a| a == "--moss-model-dir"));
 
         assert_eq!(
-            resolve_tts_model_and_is_moss(None, "qwen3-tts"),
-            ("qwen3-tts".to_string(), false)
+            resolve_tts_model_and_engine(None, "qwen3-tts"),
+            ("qwen3-tts".to_string(), TtsEngineKind::Qwen3)
         );
         assert_eq!(
-            resolve_tts_model_and_is_moss(Some("moss-tts-nano"), "qwen3-tts"),
-            ("moss-tts-nano".to_string(), true)
+            resolve_tts_model_and_engine(Some("moss-tts-nano"), "qwen3-tts"),
+            ("moss-tts-nano".to_string(), TtsEngineKind::Moss)
         );
         assert_eq!(
-            resolve_tts_model_and_is_moss(Some("auto"), "moss-tts-nano"),
-            ("moss-tts-nano".to_string(), true)
+            resolve_tts_model_and_engine(Some("auto"), "moss-tts-nano"),
+            ("moss-tts-nano".to_string(), TtsEngineKind::Moss)
         );
         assert_eq!(
-            resolve_tts_model_and_is_moss(Some("qwen3-tts"), "moss-tts-nano"),
-            ("qwen3-tts".to_string(), false)
+            resolve_tts_model_and_engine(Some("qwen3-tts"), "moss-tts-nano"),
+            ("qwen3-tts".to_string(), TtsEngineKind::Qwen3)
+        );
+        assert_eq!(
+            resolve_tts_model_and_engine(Some("voxcpm2"), "qwen3-tts"),
+            ("voxcpm2".to_string(), TtsEngineKind::VoxCpm2)
+        );
+        assert_eq!(
+            resolve_tts_model_and_engine(Some("VoxCPM2-48k"), "qwen3-tts"),
+            ("VoxCPM2-48k".to_string(), TtsEngineKind::VoxCpm2)
+        );
+        assert_eq!(
+            resolve_tts_model_and_engine(Some("default"), "voxcpm2"),
+            ("voxcpm2".to_string(), TtsEngineKind::VoxCpm2)
         );
     }
 
@@ -4874,6 +5031,8 @@ mod tests {
                 max_tokens: None,
                 seed: Some(7),
                 instruct: None,
+                sample_rate: None,
+                ddpm_steps: None,
                 loudnorm: false,
                 verify_asr: false,
                 max_retries: 0,
@@ -4903,6 +5062,8 @@ mod tests {
                 max_tokens: None,
                 seed: Some(7),
                 instruct: None,
+                sample_rate: None,
+                ddpm_steps: None,
                 loudnorm: false,
                 verify_asr: false,
                 max_retries: 0,
@@ -5208,6 +5369,8 @@ mod tests {
                 max_tokens: None,
                 seed: None,
                 instruct: None,
+                sample_rate: None,
+                ddpm_steps: None,
                 loudnorm: true,
                 verify_asr: false,
                 max_retries: 0,
@@ -5231,6 +5394,8 @@ mod tests {
                 max_tokens: None,
                 seed: None,
                 instruct: None,
+                sample_rate: None,
+                ddpm_steps: None,
                 loudnorm: true,
                 verify_asr: false,
                 max_retries: 0,
@@ -5254,6 +5419,8 @@ mod tests {
                 max_tokens: None,
                 seed: None,
                 instruct: None,
+                sample_rate: None,
+                ddpm_steps: None,
                 loudnorm: true,
                 verify_asr: false,
                 max_retries: 0,
@@ -5278,6 +5445,8 @@ mod tests {
                 max_tokens: Some(800),
                 seed: Some(42),
                 instruct: Some("自然亲切".into()),
+                sample_rate: None,
+                ddpm_steps: None,
                 loudnorm: true,
                 verify_asr: false,
                 max_retries: 0,
@@ -5331,6 +5500,277 @@ mod tests {
         assert_eq!(sent[0]["speaker"], "Vivian");
         assert_eq!(sent[0]["instruct"], "自然亲切");
         assert_eq!(sent[0]["top_k"], 40);
+        assert_eq!(sent[0]["sample_rate"], 24_000);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn voxcpm2_routing_voice_design_cloning_and_sample_rate_validation() {
+        use axum::body::Body;
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let captured_sync: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_stream: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sync_c = Arc::clone(&captured_sync);
+        let stream_c = Arc::clone(&captured_stream);
+
+        let tts_app = Router::new()
+            .route(
+                "/synthesize",
+                post(move |Json(payload): Json<serde_json::Value>| {
+                    let sync_c = Arc::clone(&sync_c);
+                    async move {
+                        let sr = payload
+                            .get("sample_rate")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(48_000) as u32;
+                        if let Some(out) = payload.get("output_path").and_then(|v| v.as_str()) {
+                            let wav =
+                                build_pcm16_wav_bytes(sr, 1, &vec![0_i16; (sr / 10) as usize]);
+                            fs::write(out, wav).unwrap();
+                        }
+                        sync_c.lock().unwrap().push(payload);
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "duration_sec": 0.1,
+                            "rtf": 0.05,
+                            "sample_rate": sr
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/synthesize_stream",
+                post(move |Json(payload): Json<serde_json::Value>| {
+                    let stream_c = Arc::clone(&stream_c);
+                    async move {
+                        let sr = payload
+                            .get("sample_rate")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(24_000) as u32;
+                        stream_c.lock().unwrap().push(payload);
+                        let mut hdr = Vec::with_capacity(48);
+                        hdr.extend_from_slice(b"RIFF");
+                        hdr.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+                        hdr.extend_from_slice(b"WAVE");
+                        hdr.extend_from_slice(b"fmt ");
+                        hdr.extend_from_slice(&16u32.to_le_bytes());
+                        hdr.extend_from_slice(&1u16.to_le_bytes());
+                        hdr.extend_from_slice(&1u16.to_le_bytes());
+                        hdr.extend_from_slice(&sr.to_le_bytes());
+                        hdr.extend_from_slice(&(sr * 2).to_le_bytes());
+                        hdr.extend_from_slice(&2u16.to_le_bytes());
+                        hdr.extend_from_slice(&16u16.to_le_bytes());
+                        hdr.extend_from_slice(b"data");
+                        hdr.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+                        hdr.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "audio/wav")],
+                            Body::from(hdr),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, tts_app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mira-voice-voxcpm2-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = MiraConfig::default();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.voices_dir = dir.join("voices").to_string_lossy().into_owned();
+        cfg.voice.tts.enabled = true;
+
+        let ledger = Ledger::open(dir.join("mira.db")).unwrap();
+        let cfg_arc = Arc::new(RwLock::new(cfg));
+        let vm = VoiceManager::new(Arc::clone(&cfg_arc), Arc::clone(&ledger));
+        vm.attach_external_workers_for_test(port, port).await;
+
+        let make_req = || SpeechRequest {
+            input: "测试 VoxCPM2 合成".into(),
+            voice: "design".into(),
+            model: Some("voxcpm2".into()),
+            language: "chinese".into(),
+            style: None,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            repetition_penalty: None,
+            max_tokens: None,
+            seed: Some(11),
+            instruct: Some("温柔清亮的年轻女声，语速自然".into()),
+            sample_rate: None,
+            ddpm_steps: None,
+            loudnorm: false,
+            verify_asr: false,
+            max_retries: 0,
+            min_similarity: 0.88,
+        };
+
+        // 1. Missing voxcpm2_model_dir -> BadRequest naming voxcpm2_model_dir
+        let missing_err = vm.synthesize_speech_stream(make_req()).await.unwrap_err();
+        assert!(
+            matches!(missing_err, VoiceOpError::BadRequest(ref m) if m.contains("voxcpm2_model_dir")),
+            "expected BadRequest mentioning voxcpm2_model_dir, got {missing_err:?}"
+        );
+
+        // Configure voxcpm2_model_dir
+        {
+            let mut guard = cfg_arc.write().unwrap();
+            guard.voice.tts.voxcpm2_model_dir =
+                dir.join("voxcpm2-model").to_string_lossy().into_owned();
+        }
+
+        // 2. Invalid sample_rate and ddpm_steps rejected cleanly
+        let mut bad_sr_req = make_req();
+        bad_sr_req.sample_rate = Some(16_000);
+        assert!(matches!(
+            vm.synthesize_speech_stream(bad_sr_req).await,
+            Err(VoiceOpError::BadRequest(ref m)) if m.contains("sample_rate")
+        ));
+
+        let mut bad_steps_req = make_req();
+        bad_steps_req.ddpm_steps = Some(1);
+        assert!(matches!(
+            vm.synthesize_speech_stream(bad_steps_req).await,
+            Err(VoiceOpError::BadRequest(ref m)) if m.contains("ddpm_steps")
+        ));
+
+        // 3. Voice Design mode: voice="design" / "" / "auto" / unrecorded clone voice + instruct
+        let unrecorded = vm
+            .create_voice(CreateVoiceRequest {
+                name: "DraftVoice".into(),
+                id: Some("draft_voice".into()),
+                language: Some("chinese".into()),
+                description: None,
+                default_temperature: None,
+            })
+            .unwrap();
+        assert_eq!(unrecorded.ready, Some(false));
+
+        for voice_alias in ["", "design", "auto", "Vivian", "draft_voice"] {
+            let mut req = make_req();
+            req.voice = voice_alias.to_string();
+            req.sample_rate = Some(48_000);
+            req.ddpm_steps = Some(8);
+            let stream_resp = vm
+                .synthesize_speech_stream(req)
+                .await
+                .unwrap_or_else(|e| panic!("voice design failed for '{voice_alias}': {e}"));
+            assert_eq!(stream_resp.mode, "voxcpm2");
+            assert_eq!(stream_resp.sample_rate, 48_000);
+        }
+
+        // Unrecorded clone voice WITHOUT instruct still rejected cleanly
+        let mut no_instruct_unrec = make_req();
+        no_instruct_unrec.voice = "draft_voice".into();
+        no_instruct_unrec.instruct = None;
+        assert!(matches!(
+            vm.synthesize_speech_stream(no_instruct_unrec).await,
+            Err(VoiceOpError::BadRequest(ref m)) if m.contains("no recorded reference styles")
+        ));
+
+        // 4. Registered clone voice with recorded style -> passes ref_audio + ref_text + instruct
+        let recorded_dir = dir.join("voices/recorded_voice/styles");
+        fs::create_dir_all(&recorded_dir).unwrap();
+        let style_wav = recorded_dir.join("natural.wav");
+        fs::write(
+            &style_wav,
+            build_pcm16_wav_bytes(24_000, 1, &vec![0_i16; 2400]),
+        )
+        .unwrap();
+        write_stored_profile_atomic(
+            &dir.join("voices/recorded_voice"),
+            &StoredVoiceProfile {
+                name: "RecordedVoice".into(),
+                language: "chinese".into(),
+                description: None,
+                default_style: Some("natural".into()),
+                default_temperature: None,
+                styles: vec![StoredVoiceStyle {
+                    id: "natural".into(),
+                    label: "自然".into(),
+                    mood: "natural".into(),
+                    ref_audio: "styles/natural.wav".into(),
+                    ref_text: "这是参考语音文本".into(),
+                    temperature: None,
+                    top_p: None,
+                    top_k: None,
+                    repetition_penalty: None,
+                    duration_sec: Some(5.0),
+                    dynamic_range_db: Some(12.0),
+                    voiced_ratio: Some(0.8),
+                    peak_db: Some(-4.0),
+                    quality_grade: Some("great".into()),
+                    warnings: vec![],
+                    created_at: None,
+                }],
+            },
+        )
+        .unwrap();
+
+        let mut clone_instruct_req = make_req();
+        clone_instruct_req.voice = "recorded_voice".into();
+        clone_instruct_req.instruct = Some("轻快愉悦的语气".into());
+        clone_instruct_req.ddpm_steps = Some(12);
+        clone_instruct_req.sample_rate = None; // verify backward-compat default 24000 on stream
+        let clone_stream = vm
+            .synthesize_speech_stream(clone_instruct_req.clone())
+            .await
+            .unwrap();
+        assert_eq!(clone_stream.mode, "voxcpm2");
+        assert_eq!(clone_stream.sample_rate, 24_000);
+
+        // Also test non-streaming synthesize + ledger model naming
+        let sync_res = vm.synthesize(clone_instruct_req).await.unwrap();
+        assert_eq!(sync_res.mode, "voxcpm2");
+        assert_eq!(sync_res.voice, "recorded_voice");
+
+        let sent_stream = captured_stream.lock().unwrap().clone();
+        assert_eq!(sent_stream.len(), 6);
+        // First 5 are voice design -> ref_audio is null, sample_rate=48000, ddpm_steps=8
+        for item in &sent_stream[..5] {
+            assert_eq!(item["mode"], "voxcpm2");
+            assert!(item["ref_audio"].is_null());
+            assert_eq!(item["instruct"], "温柔清亮的年轻女声，语速自然");
+            assert_eq!(item["sample_rate"], 48_000);
+            assert_eq!(item["ddpm_steps"], 8);
+        }
+        // 6th is clone + instruct -> ref_audio set, ref_text set, instruct passed through, default sample_rate=24000
+        assert_eq!(sent_stream[5]["mode"], "voxcpm2");
+        let expected_ref = fs::canonicalize(&style_wav).unwrap_or(style_wav);
+        assert_eq!(
+            sent_stream[5]["ref_audio"],
+            expected_ref.to_string_lossy().as_ref()
+        );
+        assert_eq!(sent_stream[5]["ref_text"], "这是参考语音文本");
+        assert_eq!(sent_stream[5]["instruct"], "轻快愉悦的语气");
+        assert_eq!(sent_stream[5]["sample_rate"], 24_000);
+        assert_eq!(sent_stream[5]["ddpm_steps"], 12);
+
+        let sent_sync = captured_sync.lock().unwrap().clone();
+        assert_eq!(sent_sync.len(), 1);
+        assert_eq!(sent_sync[0]["mode"], "voxcpm2");
+        assert_eq!(sent_sync[0]["ddpm_steps"], 12);
+        assert!(sent_sync[0].get("sample_rate").is_none());
+
+        ledger.shutdown().await;
+        let jobs = ledger.list_jobs(5, Some("tts")).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].model, "voxcpm2:recorded_voice");
 
         srv.abort();
         let _ = fs::remove_dir_all(&dir);

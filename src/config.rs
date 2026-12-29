@@ -124,6 +124,8 @@ pub struct TtsConfig {
     pub moss_model_dir: String,
     #[serde(default)]
     pub moss_default_ref_audio: String,
+    #[serde(default)]
+    pub voxcpm2_model_dir: String,
     #[serde(default = "default_tts_model")]
     pub default_model: String,
     #[serde(default = "default_idle_release")]
@@ -141,6 +143,7 @@ impl Default for TtsConfig {
             custom_voice_model_dir: String::new(),
             moss_model_dir: String::new(),
             moss_default_ref_audio: String::new(),
+            voxcpm2_model_dir: String::new(),
             default_model: default_tts_model(),
             idle_unload: default_idle_release(),
             default_temperature: default_tts_temperature(),
@@ -768,6 +771,7 @@ mod tests {
         assert_eq!(cfg.voice.tts.default_model, "qwen3-tts");
         assert!(cfg.voice.tts.moss_model_dir.is_empty());
         assert!(cfg.voice.tts.moss_default_ref_audio.is_empty());
+        assert!(cfg.voice.tts.voxcpm2_model_dir.is_empty());
     }
 
     #[test]

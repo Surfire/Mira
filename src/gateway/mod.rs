@@ -7115,4 +7115,136 @@ mod tests {
         splash_srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn v1_audio_speech_stream_emits_x_mira_sample_rate_header() {
+        use axum::body::Body;
+        use axum::http::header;
+        use axum::response::IntoResponse;
+
+        let tts_app = Router::new().route(
+            "/synthesize_stream",
+            post(|Json(payload): Json<serde_json::Value>| async move {
+                let sr = payload
+                    .get("sample_rate")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(24_000) as u32;
+                let mut hdr = Vec::with_capacity(48);
+                hdr.extend_from_slice(b"RIFF");
+                hdr.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+                hdr.extend_from_slice(b"WAVE");
+                hdr.extend_from_slice(b"fmt ");
+                hdr.extend_from_slice(&16u32.to_le_bytes());
+                hdr.extend_from_slice(&1u16.to_le_bytes());
+                hdr.extend_from_slice(&1u16.to_le_bytes());
+                hdr.extend_from_slice(&sr.to_le_bytes());
+                hdr.extend_from_slice(&(sr * 2).to_le_bytes());
+                hdr.extend_from_slice(&2u16.to_le_bytes());
+                hdr.extend_from_slice(&16u16.to_le_bytes());
+                hdr.extend_from_slice(b"data");
+                hdr.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+                hdr.extend_from_slice(&[0u8; 4]);
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "audio/wav")],
+                    Body::from(hdr),
+                )
+                    .into_response()
+            }),
+        );
+        let tts_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tts_port = tts_listener.local_addr().unwrap().port();
+        let tts_srv = tokio::spawn(async move {
+            let _ = axum::serve(tts_listener, tts_app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("mira-gw-speech-sr-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("mira.toml");
+        let mut cfg = MiraConfig::default();
+        cfg.storage.data_dir = dir.to_string_lossy().into_owned();
+        cfg.storage.outputs_dir = dir.join("outputs").to_string_lossy().into_owned();
+        cfg.storage.voices_dir = dir.join("voices").to_string_lossy().into_owned();
+        cfg.storage.ledger_db = dir.join("mira.db").to_string_lossy().into_owned();
+        cfg.voice.tts.enabled = true;
+        cfg.voice.tts.voxcpm2_model_dir = dir.join("voxcpm2").to_string_lossy().into_owned();
+
+        let state = make_test_state(&dir, cfg.clone(), cfg_path, None);
+        state
+            .voice
+            .attach_external_workers_for_test(tts_port, tts_port)
+            .await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. Explicit sample_rate=48000 with VoxCPM2 Voice Design -> x-mira-sample-rate: 48000
+        let resp_48k = client
+            .post(format!("{base}/v1/audio/speech"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "input": "你好世界",
+                "model": "voxcpm2",
+                "voice": "design",
+                "instruct": "温和沉稳的男声",
+                "sample_rate": 48000,
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_48k.status(), StatusCode::OK);
+        assert_eq!(
+            resp_48k
+                .headers()
+                .get("x-mira-tts-stream")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            resp_48k
+                .headers()
+                .get("x-mira-sample-rate")
+                .and_then(|v| v.to_str().ok()),
+            Some("48000")
+        );
+        let bytes_48k = resp_48k.bytes().await.unwrap();
+        assert_eq!(
+            u32::from_le_bytes(bytes_48k[24..28].try_into().unwrap()),
+            48_000
+        );
+
+        // 2. Omitted sample_rate -> backward-compatible 24000
+        let resp_24k = client
+            .post(format!("{base}/v1/audio/speech"))
+            .bearer_auth(&cfg.server.api_key)
+            .json(&serde_json::json!({
+                "input": "默认采样率测试",
+                "model": "voxcpm2",
+                "voice": "design",
+                "instruct": "温和沉稳的男声",
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_24k.status(), StatusCode::OK);
+        assert_eq!(
+            resp_24k
+                .headers()
+                .get("x-mira-sample-rate")
+                .and_then(|v| v.to_str().ok()),
+            Some("24000")
+        );
+
+        gw_srv.abort();
+        tts_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

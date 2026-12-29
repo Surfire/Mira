@@ -44,7 +44,8 @@ clone_model_dir = ""
 custom_voice_model_dir = ""
 # moss_model_dir = ""             # Optional local MLX MOSS-TTS directory (e.g. MOSS-TTS-Nano-100M)
 # moss_default_ref_audio = ""     # Optional 3-6s reference WAV for MOSS-TTS-Nano non-clone voices
-# default_model = "qwen3-tts"     # Default TTS engine when request omits model ("qwen3-tts" | "moss-tts-nano")
+# voxcpm2_model_dir = ""          # Optional local MLX VoxCPM2 directory (48 kHz voice design & cloning)
+# default_model = "qwen3-tts"     # Default TTS engine when request omits model ("qwen3-tts" | "moss-tts-nano" | "voxcpm2")
 idle_unload = "10m"
 default_temperature = 0.78
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Isolated loopback HTTP worker for local MLX-Audio TTS (Qwen3-TTS & MOSS-TTS).
+"""Isolated loopback HTTP worker for local MLX-Audio TTS (Qwen3-TTS, MOSS-TTS & VoxCPM2).
 
 Runs strictly inside its own dedicated Python virtual environment so ML dependencies
 never pollute the Rust control plane or other workers. Supports lazy model loading,
-cached MOSS reference audio prompt codes, and automatic idle memory release.
+cached reference audio encodings, cancellable streaming synthesis, and idle memory release.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ import time
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -37,6 +38,11 @@ try:
     import mlx.core as mx
 except ImportError:  # pragma: no cover
     mx = None  # type: ignore[assignment]
+
+try:
+    import mlx.nn as mx_nn
+except ImportError:  # pragma: no cover
+    mx_nn = None  # type: ignore[assignment]
 
 try:
     from mlx_audio.tts.utils import load_model
@@ -50,10 +56,16 @@ except ImportError:  # pragma: no cover
 
 
 STREAM_SAMPLE_RATE = 24000
+SUPPORTED_STREAM_SAMPLE_RATES = (24000, 48000)
 STREAM_WAV_UNKNOWN_SIZE = 0xFFFFFFFF
 HIGH_MEM_THRESHOLD_BYTES = 64 * 1024 * 1024 * 1024  # 64 GiB
 DEFAULT_STREAMING_INTERVAL_SECS = 0.24  # 3 codec frames @ 12.5 Hz = 240ms chunks
 DEFAULT_MOSS_FIRST_CHUNK_FRAMES = 3
+DEFAULT_VOXCPM2_DDPM_STEPS = 10
+DEFAULT_VOXCPM2_CFG_VALUE = 2.0
+DEFAULT_VOXCPM2_FIRST_CHUNK_PATCHES = 6
+DEFAULT_VOXCPM2_CHUNK_PATCHES = 10
+VOXCPM2_CAUSAL_LEFT_CONTEXT_PATCHES = 6
 MAX_REF_CACHE_ENTRIES = 16
 
 _SENTENCE_CLOSERS = frozenset('”’"\')）】》]')
@@ -307,6 +319,7 @@ class TtsRuntime:
         idle_unload_secs: int,
         moss_model_dir: str = "",
         moss_default_ref_audio: str = "",
+        voxcpm2_model_dir: str = "",
         idle_check_interval: float | None = None,
         total_mem_bytes: int | None = None,
         max_loaded_models: int | None = None,
@@ -315,6 +328,7 @@ class TtsRuntime:
         self.custom_voice_model_dir = custom_voice_model_dir
         self.moss_model_dir = moss_model_dir
         self.moss_default_ref_audio = moss_default_ref_audio
+        self.voxcpm2_model_dir = voxcpm2_model_dir
         self._total_mem_bytes = (
             _detect_total_memory_bytes()
             if total_mem_bytes is None
@@ -342,6 +356,9 @@ class TtsRuntime:
             OrderedDict()
         )
         self._qwen_icl_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self._voxcpm2_ref_cache: OrderedDict[tuple[str, str, int, int, str], Any] = (
+            OrderedDict()
+        )
         self._loaded_modes: tuple[str, ...] = ()
         self._last_used = time.monotonic()
         self._in_flight = 0
@@ -423,12 +440,14 @@ class TtsRuntime:
             and not self._moss_ref_cache
             and not self._qwen_ref_cache
             and not self._qwen_icl_cache
+            and not self._voxcpm2_ref_cache
         ):
             return
         self._models.clear()
         self._moss_ref_cache.clear()
         self._qwen_ref_cache.clear()
         self._qwen_icl_cache.clear()
+        self._voxcpm2_ref_cache.clear()
         with self._state_lock:
             self._loaded_modes = ()
         gc.collect()
@@ -465,6 +484,8 @@ class TtsRuntime:
             return self.custom_voice_model_dir
         if mode == "moss":
             return self.moss_model_dir
+        if mode == "voxcpm2":
+            return self.voxcpm2_model_dir
         raise ValueError(f"unsupported TTS mode: {mode}")
 
     def _get_model_locked(self, mode: str) -> Any:
@@ -500,6 +521,36 @@ class TtsRuntime:
         model = load_model(model_path=model_dir)
         if mode == "moss":
             self._pin_local_moss_audio_tokenizer(model, model_dir)
+        elif mode == "voxcpm2":
+            # Compile ONLY the fixed-shape CFM DiT estimator (54% of step time).
+            # Upstream `model.compile_model()` also wraps `base_lm`/`residual_lm`
+            # `self_attn` without `shapeless=True`, which triggers Metal graph
+            # recompilation on every unseen prompt/KV-cache length (20x slower:
+            # RTF 3.3-5.3 vs 0.19 on M5 Max).
+            feat_decoder = getattr(model, "feat_decoder", None)
+            estimator = getattr(feat_decoder, "estimator", None)
+            if mx is not None and callable(estimator):
+                try:
+                    feat_decoder.estimator = mx.compile(estimator)
+                    print(
+                        "[tts-worker] compiled VoxCPM2 fixed-shape DiT estimator",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    print(
+                        f"[tts-worker] VoxCPM2 estimator compile skipped: {exc}",
+                        flush=True,
+                    )
+            else:
+                compile_fn = getattr(model, "compile_model", None)
+                if callable(compile_fn):
+                    try:
+                        compile_fn()
+                    except Exception as exc:
+                        print(
+                            f"[tts-worker] VoxCPM2 compile_model() skipped: {exc}",
+                            flush=True,
+                        )
         else:
             self._restore_model_prompt_cache_locked(model)
         self._models[mode] = model
@@ -755,6 +806,387 @@ class TtsRuntime:
         self._qwen_ref_cache[cache_key] = wav_mx
         return wav_mx
 
+    @staticmethod
+    def _estimate_voxcpm2_max_patches(text: str, requested_max_tokens: int) -> int:
+        # VoxCPM2 emits 1 patch = 4 latent frames = 0.16s (6.25 Hz).
+        # Bound max patches proportionally to text length so occasional EOS misses
+        # terminate quickly without ever clipping normal or expressive speech.
+        units = 0.0
+        for ch in text:
+            if "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf":
+                units += 1.0
+            elif ch.isalnum():
+                units += 0.28
+        max_secs = max(3.5, units * 0.55 + 2.0)
+        est_patches = max(20, int(round(max_secs * 6.25)))
+        return max(4, min(int(requested_max_tokens), est_patches))
+
+    def _get_voxcpm2_ref_feat_locked(
+        self,
+        model: Any,
+        ref_audio: str,
+        padding_mode: str = "right",
+    ) -> Any:
+        st = Path(ref_audio).stat()
+        cache_key = (
+            self.voxcpm2_model_dir,
+            ref_audio,
+            int(st.st_mtime_ns),
+            int(st.st_size),
+            padding_mode,
+        )
+        cached = self._voxcpm2_ref_cache.get(cache_key)
+        if cached is not None:
+            self._voxcpm2_ref_cache.move_to_end(cache_key)
+            return cached
+
+        t0 = time.monotonic()
+        feat = model._encode_wav(ref_audio, padding_mode=padding_mode)
+        if mx is not None and not isinstance(feat, np.ndarray):
+            try:
+                mx.eval(feat)
+            except Exception:
+                pass
+        shape_desc = tuple(getattr(feat, "shape", ()))
+        print(
+            f"[tts-worker] encoded VoxCPM2 ref_audio ({Path(ref_audio).name}, pad={padding_mode}) "
+            f"shape={shape_desc} in {time.monotonic() - t0:.2f}s",
+            flush=True,
+        )
+        while len(self._voxcpm2_ref_cache) >= MAX_REF_CACHE_ENTRIES:
+            self._voxcpm2_ref_cache.popitem(last=False)
+        self._voxcpm2_ref_cache[cache_key] = feat
+        return feat
+
+    @staticmethod
+    def _has_voxcpm2_streaming_internals(model: Any) -> bool:
+        if mx is None:
+            return False
+        required_attrs = (
+            "tokenizer",
+            "args",
+            "patch_size",
+            "feat_dim",
+            "base_lm",
+            "residual_lm",
+            "feat_encoder",
+            "feat_decoder",
+            "fsq_layer",
+            "enc_to_lm_proj",
+            "lm_to_dit_proj",
+            "res_to_dit_proj",
+            "fusion_concat_proj",
+            "stop_proj",
+            "stop_head",
+            "audio_vae",
+        )
+        if any(getattr(model, attr, None) is None for attr in required_attrs):
+            return False
+        return (
+            callable(getattr(model, "_tokenize", None))
+            and callable(getattr(model, "_encode_wav", None))
+            and callable(getattr(model, "_make_ref_prefix", None))
+        )
+
+    def _generate_voxcpm2_streaming(
+        self,
+        model: Any,
+        *,
+        text: str,
+        max_tokens: int,
+        ref_audio: str,
+        ref_text: str,
+        instruct: Any,
+        ddpm_steps: int | None,
+        stream: bool,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[Any]:
+        """Cancellable, ref-cached VoxCPM2 generator with bit-exact causal chunked AudioVAE decoding.
+
+        Correctly dispatches all 3 VoxCPM2 operating modes:
+        - Voice Design: `instruct` only (no `ref_audio`).
+        - Controllable Cloning: `ref_audio` + `instruct` (omits prompt_audio/prompt_text so
+          continuation never overrides `instruct`).
+        - Continuation / Ultimate Cloning: `ref_audio` + `prompt_audio` + `prompt_text`
+          when `ref_text` is non-empty and `instruct` is empty/None.
+        """
+        eff_max_patches = self._estimate_voxcpm2_max_patches(text, max_tokens)
+        eff_ddpm_steps = (
+            int(ddpm_steps) if ddpm_steps is not None else DEFAULT_VOXCPM2_DDPM_STEPS
+        )
+        instruct_str = str(instruct).strip() if instruct is not None else ""
+        ref_audio_str = str(ref_audio or "").strip()
+        ref_text_str = str(ref_text or "").strip()
+
+        if cancel_event is not None and cancel_event.is_set():
+            return
+
+        # Clean fallback to model.generate(...) for mocks or incompatible VoxCPM2 builds.
+        if not self._has_voxcpm2_streaming_internals(model):
+            sig = inspect.signature(model.generate)
+            kwargs: dict[str, Any] = {
+                "text": text,
+                "max_tokens": eff_max_patches,
+            }
+            if self._supports_kwarg(sig, "ddpm_steps"):
+                kwargs["ddpm_steps"] = eff_ddpm_steps
+            elif self._supports_kwarg(sig, "inference_timesteps"):
+                kwargs["inference_timesteps"] = eff_ddpm_steps
+            if instruct_str and self._supports_kwarg(sig, "instruct"):
+                kwargs["instruct"] = instruct_str
+            if ref_audio_str:
+                if self._supports_kwarg(sig, "ref_audio"):
+                    kwargs["ref_audio"] = ref_audio_str
+                # Only attach continuation prompt when instruct is absent (continuation overrides instruct).
+                if ref_text_str and not instruct_str:
+                    if self._supports_kwarg(sig, "prompt_audio"):
+                        kwargs["prompt_audio"] = ref_audio_str
+                    if self._supports_kwarg(sig, "prompt_text"):
+                        kwargs["prompt_text"] = ref_text_str
+            for chunk in model.generate(**kwargs):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                yield chunk
+            return
+
+        effective_text = f"({instruct_str}){text}" if instruct_str else text
+        has_ref = bool(ref_audio_str)
+        has_prompt = bool(ref_audio_str and ref_text_str and not instruct_str)
+
+        scale_emb = (
+            model.args.lm_config.scale_emb if model.args.lm_config.use_mup else 1.0
+        )
+        latent_dim = int(model.audio_vae.latent_dim)
+        patch_size = int(model.patch_size)
+        feat_dim = int(model.feat_dim)
+        decode_chunk_size = int(getattr(model.audio_vae, "decode_chunk_size", 1920))
+        decode_patch_len = patch_size * decode_chunk_size
+        out_sr = int(getattr(model, "sample_rate", 48000) or 48000)
+        audio_start_token = int(getattr(model, "audio_start_token", 101))
+        min_tokens = 2
+        left_ctx = VOXCPM2_CAUSAL_LEFT_CONTEXT_PATCHES
+
+        if has_ref and has_prompt:
+            # Mode 4: Ultimate / Continuation cloning (ref_audio + prompt_audio + prompt_text)
+            combined_text = ref_text_str + effective_text
+            text_ids = model._tokenize(combined_text)
+            text_token = mx.array(text_ids + [audio_start_token], dtype=mx.int32)
+            text_length = text_token.shape[0]
+
+            ref_feat = self._get_voxcpm2_ref_feat_locked(
+                model, ref_audio_str, padding_mode="right"
+            )
+            prompt_feat = self._get_voxcpm2_ref_feat_locked(
+                model, ref_audio_str, padding_mode="left"
+            )
+            prompt_audio_length = prompt_feat.shape[0]
+
+            ref_tokens, ref_feats, ref_t_mask, ref_a_mask = model._make_ref_prefix(
+                ref_feat
+            )
+            text_pad_feat = mx.zeros((text_length, patch_size, latent_dim))
+            prompt_pad_token = mx.zeros(prompt_audio_length, dtype=mx.int32)
+
+            text_token = mx.concatenate([ref_tokens, text_token, prompt_pad_token])
+            audio_feat = mx.concatenate([ref_feats, text_pad_feat, prompt_feat], axis=0)
+            text_mask = mx.concatenate(
+                [
+                    ref_t_mask,
+                    mx.ones(text_length, dtype=mx.float32),
+                    mx.zeros(prompt_audio_length, dtype=mx.float32),
+                ]
+            )
+            audio_mask = mx.concatenate(
+                [
+                    ref_a_mask,
+                    mx.zeros(text_length, dtype=mx.float32),
+                    mx.ones(prompt_audio_length, dtype=mx.float32),
+                ]
+            )
+        elif has_ref:
+            # Mode 3: Controllable cloning (ref_audio + instruct) or reference-only cloning
+            text_ids = model._tokenize(effective_text)
+            text_token = mx.array(text_ids + [audio_start_token], dtype=mx.int32)
+            text_length = text_token.shape[0]
+
+            ref_feat = self._get_voxcpm2_ref_feat_locked(
+                model, ref_audio_str, padding_mode="right"
+            )
+            ref_tokens, ref_feats, ref_t_mask, ref_a_mask = model._make_ref_prefix(
+                ref_feat
+            )
+            text_pad_feat = mx.zeros((text_length, patch_size, latent_dim))
+
+            text_token = mx.concatenate([ref_tokens, text_token])
+            audio_feat = mx.concatenate([ref_feats, text_pad_feat], axis=0)
+            text_mask = mx.concatenate(
+                [ref_t_mask, mx.ones(text_length, dtype=mx.float32)]
+            )
+            audio_mask = mx.concatenate(
+                [ref_a_mask, mx.zeros(text_length, dtype=mx.float32)]
+            )
+        else:
+            # Mode 1: Voice Design ((instruct)text) or zero-shot
+            text_ids = model._tokenize(effective_text)
+            text_token = mx.array(text_ids + [audio_start_token], dtype=mx.int32)
+            text_length = text_token.shape[0]
+
+            audio_feat = mx.zeros((text_length, patch_size, latent_dim))
+            text_mask = mx.ones(text_length, dtype=mx.float32)
+            audio_mask = mx.zeros(text_length, dtype=mx.float32)
+
+        if cancel_event is not None and cancel_event.is_set():
+            return
+
+        lm_cache = None
+        res_cache = None
+        pred_feat_seq: list[Any] = []
+        try:
+            text_token = text_token[None, :]
+            audio_feat = audio_feat[None, :, :, :]
+
+            text_embed = model.base_lm.embed_tokens(text_token) * scale_emb
+            dtype = text_embed.dtype
+            text_mask = text_mask[None, :].astype(dtype)
+            audio_mask = audio_mask[None, :].astype(dtype)
+
+            feat_embed = model.feat_encoder(audio_feat.astype(dtype))
+            feat_embed = model.enc_to_lm_proj(feat_embed)
+            combined_embed = (
+                text_mask[:, :, None] * text_embed + audio_mask[:, :, None] * feat_embed
+            )
+            prefix_feat_cond = audio_feat[:, -1, :, :]  # (1, P, D)
+
+            enc_outputs, lm_cache = model.base_lm(combined_embed)
+            enc_outputs = (
+                model.fsq_layer(enc_outputs) * audio_mask[:, :, None]
+                + enc_outputs * text_mask[:, :, None]
+            )
+            lm_hidden = enc_outputs[:, -1, :]
+
+            residual_input = model.fusion_concat_proj(
+                mx.concatenate([enc_outputs, audio_mask[:, :, None] * feat_embed], axis=-1)
+            )
+            residual_outputs, res_cache = model.residual_lm(residual_input)
+            residual_hidden = residual_outputs[:, -1, :]
+
+            has_continuation = float(audio_mask[0, -1].item()) == 1.0
+            if has_continuation:
+                mask_np = np.array(audio_mask.squeeze(0).astype(mx.float32))
+                audio_indices = np.nonzero(mask_np > 0)[0]
+                context_len = min(left_ctx, len(audio_indices))
+                last_indices = audio_indices[-context_len:] if context_len > 0 else []
+                pred_feat_seq = [
+                    audio_feat[:, int(idx), :, :][:, None, :, :]
+                    for idx in last_indices
+                ]
+            else:
+                pred_feat_seq = []
+
+            emitted_idx = len(pred_feat_seq)
+            target_chunk_patches = DEFAULT_VOXCPM2_FIRST_CHUNK_PATCHES
+            cancelled = False
+
+            def _decode_window(start_idx: int, end_idx: int, is_final: bool) -> Any:
+                ctx_start = max(0, start_idx - left_ctx)
+                window = mx.concatenate(pred_feat_seq[ctx_start:end_idx], axis=1)
+                window_flat = window.reshape(window.shape[0], -1, feat_dim)
+                sub_audio = model.audio_vae.decode(window_flat).flatten()
+                trim_samples = (start_idx - ctx_start) * decode_patch_len
+                if is_final:
+                    piece = sub_audio[trim_samples:]
+                else:
+                    expected_samples = (end_idx - start_idx) * decode_patch_len
+                    piece = sub_audio[trim_samples : trim_samples + expected_samples]
+                mx.eval(piece)
+                return piece
+
+            for i in range(eff_max_patches):
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+
+                dit_h1 = model.lm_to_dit_proj(lm_hidden)
+                dit_h2 = model.res_to_dit_proj(residual_hidden)
+                dit_h = mx.concatenate([dit_h1, dit_h2], axis=-1)
+                cond_in = prefix_feat_cond.transpose(0, 2, 1)  # (B, D, P)
+
+                pred_feat = model.feat_decoder.sample(
+                    mu=dit_h,
+                    n_timesteps=eff_ddpm_steps,
+                    patch_size=patch_size,
+                    cond=cond_in,
+                    cfg_value=DEFAULT_VOXCPM2_CFG_VALUE,
+                )
+                pred_feat = pred_feat.transpose(0, 2, 1)  # (B, P, D)
+                pred_feat_seq.append(pred_feat[:, None, :, :])
+
+                stop_proj_out = model.stop_proj(lm_hidden)
+                silu_out = (
+                    mx_nn.silu(stop_proj_out)
+                    if mx_nn is not None
+                    else stop_proj_out * mx.sigmoid(stop_proj_out)
+                )
+                stop_logits = model.stop_head(silu_out)
+                stop_flag = int(mx.argmax(stop_logits, axis=-1).item())
+                should_stop = (i > min_tokens and stop_flag == 1) or (
+                    i == eff_max_patches - 1
+                )
+
+                if stream:
+                    pending = len(pred_feat_seq) - emitted_idx
+                    if pending > 0 and (should_stop or pending >= target_chunk_patches):
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled = True
+                            break
+                        piece = _decode_window(
+                            emitted_idx, len(pred_feat_seq), is_final=should_stop
+                        )
+                        emitted_idx = len(pred_feat_seq)
+                        target_chunk_patches = DEFAULT_VOXCPM2_CHUNK_PATCHES
+                        yield SimpleNamespace(audio=piece, sample_rate=out_sr)
+
+                if should_stop:
+                    break
+
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+
+                curr_embed = model.feat_encoder(pred_feat[:, None, :, :].astype(dtype))
+                curr_embed = model.enc_to_lm_proj(curr_embed)
+
+                new_lm_out, lm_cache = model.base_lm(
+                    inputs_embeds=curr_embed, cache=lm_cache
+                )
+                lm_hidden = model.fsq_layer(new_lm_out[:, -1, :])
+
+                curr_residual_input = model.fusion_concat_proj(
+                    mx.concatenate([lm_hidden[:, None, :], curr_embed], axis=-1)
+                )
+                new_res_out, res_cache = model.residual_lm(
+                    inputs_embeds=curr_residual_input, cache=res_cache
+                )
+                residual_hidden = new_res_out[:, -1, :]
+                prefix_feat_cond = pred_feat
+
+            if not cancelled and len(pred_feat_seq) > emitted_idx:
+                if stream:
+                    piece = _decode_window(
+                        emitted_idx, len(pred_feat_seq), is_final=True
+                    )
+                else:
+                    all_feats = mx.concatenate(pred_feat_seq, axis=1)
+                    all_feats_flat = all_feats.reshape(all_feats.shape[0], -1, feat_dim)
+                    decoded = model.audio_vae.decode(all_feats_flat).flatten()
+                    trim_samples = emitted_idx * decode_patch_len
+                    piece = decoded[trim_samples:] if trim_samples > 0 else decoded
+                    mx.eval(piece)
+                yield SimpleNamespace(audio=piece, sample_rate=out_sr)
+        finally:
+            del lm_cache, res_cache, pred_feat_seq
+            self._clear_mlx_cache()
+
     def _parse_tts_request(
         self, req: dict[str, Any], *, require_output_path: bool
     ) -> dict[str, Any]:
@@ -762,7 +1194,7 @@ class TtsRuntime:
         if not text:
             raise ValueError("text must not be empty")
         mode = str(req.get("mode") or "clone").lower()
-        if mode not in ("clone", "custom", "moss"):
+        if mode not in ("clone", "custom", "moss", "voxcpm2"):
             raise ValueError(f"unsupported TTS mode: {mode}")
 
         output_path: Path | None = None
@@ -785,11 +1217,34 @@ class TtsRuntime:
         repetition_penalty = (
             float(rep_pen_raw) if rep_pen_raw is not None else None
         )
-        default_max_tokens = 375 if mode == "moss" else 1400
+        if mode == "moss":
+            default_max_tokens = 375
+        elif mode == "voxcpm2":
+            default_max_tokens = 500
+        else:
+            default_max_tokens = 1400
         max_tokens_raw = req.get("max_tokens")
         max_tokens = (
             int(max_tokens_raw) if max_tokens_raw is not None else default_max_tokens
         )
+        sample_rate_raw = req.get("sample_rate")
+        if sample_rate_raw is not None:
+            sample_rate = int(sample_rate_raw)
+            if sample_rate not in SUPPORTED_STREAM_SAMPLE_RATES:
+                raise ValueError(
+                    f"unsupported sample_rate: {sample_rate} (allowed: 24000, 48000)"
+                )
+        else:
+            sample_rate = None
+        ddpm_steps_raw = req.get("ddpm_steps")
+        if ddpm_steps_raw is not None:
+            ddpm_steps = int(ddpm_steps_raw)
+            if not (2 <= ddpm_steps <= 30):
+                raise ValueError(
+                    f"ddpm_steps must be between 2 and 30 (got {ddpm_steps})"
+                )
+        else:
+            ddpm_steps = None
         seed = req.get("seed")
         loudnorm = bool(req.get("loudnorm", True))
 
@@ -810,6 +1265,12 @@ class TtsRuntime:
             ref_text = str(req.get("ref_text") or "").strip()
             if ref_audio and not Path(ref_audio).is_file():
                 raise ValueError(f"ref_audio not found: {ref_audio}")
+        elif mode == "voxcpm2":
+            ref_audio = str(req.get("ref_audio") or "").strip()
+            ref_text = str(req.get("ref_text") or "").strip()
+            instruct = req.get("instruct")
+            if ref_audio and not Path(ref_audio).is_file():
+                raise ValueError(f"ref_audio not found: {ref_audio}")
         else:
             speaker = str(req.get("speaker") or "Vivian")
             instruct = req.get("instruct")
@@ -824,6 +1285,8 @@ class TtsRuntime:
             "top_k": top_k,
             "repetition_penalty": repetition_penalty,
             "max_tokens": max_tokens,
+            "sample_rate": sample_rate,
+            "ddpm_steps": ddpm_steps,
             "seed": seed,
             "loudnorm": loudnorm,
             "ref_audio": ref_audio,
@@ -877,6 +1340,7 @@ class TtsRuntime:
             ref_text=params["ref_text"],
             speaker=params["speaker"],
             instruct=params["instruct"],
+            ddpm_steps=params["ddpm_steps"],
         ).result()
 
         # Run WAV encoding & CPU ffmpeg loudnorm OUTSIDE the MLX thread so GPU is never blocked
@@ -884,6 +1348,19 @@ class TtsRuntime:
             raise RuntimeError("TTS engine produced zero audio samples")
 
         audio = np.concatenate(parts)
+        requested_sr = params["sample_rate"]
+        out_sample_rate = (
+            int(requested_sr) if requested_sr is not None else int(sample_rate)
+        )
+        if out_sample_rate != sample_rate and not (
+            params["loudnorm"] and shutil.which("ffmpeg")
+        ):
+            resampler = _StreamingPcmNormalizer(
+                loudnorm=False, target_sample_rate=out_sample_rate
+            )
+            audio = resampler._resample_to_target(audio, sample_rate)
+            sample_rate = out_sample_rate
+
         duration_sec = float(audio.size) / float(sample_rate)
         pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
 
@@ -910,12 +1387,13 @@ class TtsRuntime:
                         "-af",
                         "loudnorm=I=-16:TP=-1.5:LRA=11",
                         "-ar",
-                        str(sample_rate),
+                        str(out_sample_rate),
                         str(output_path),
                     ],
                     check=True,
                 )
                 tmp_path.unlink(missing_ok=True)
+                sample_rate = out_sample_rate
             else:
                 os.replace(tmp_path, output_path)
         except Exception:
@@ -950,7 +1428,22 @@ class TtsRuntime:
         speaker: str,
         instruct: Any,
         stream: bool,
+        ddpm_steps: int | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> Any:
+        if mode == "voxcpm2":
+            return self._generate_voxcpm2_streaming(
+                model,
+                text=sentence,
+                max_tokens=max_tokens,
+                ref_audio=ref_audio,
+                ref_text=ref_text,
+                instruct=instruct,
+                ddpm_steps=ddpm_steps,
+                stream=stream,
+                cancel_event=cancel_event,
+            )
+
         if mode == "clone":
             sig = inspect.signature(model.generate)
             ref_arg = self._get_qwen_ref_audio_locked(model, ref_audio)
@@ -1096,7 +1589,18 @@ class TtsRuntime:
         ahead of CPU resampling/peak-safe NumPy gain normalization and HTTP socket writes.
         """
         params = self._parse_tts_request(req, require_output_path=False)
-        sentences = split_tts_sentences(params["text"])
+        if params["mode"] == "voxcpm2":
+            # VoxCPM2 streams causally at patch granularity (~190ms TTFA), so keeping
+            # short/medium utterances in a single pass preserves speaker timbre and
+            # continuous prosody. In Voice Design (no ref_audio), splitting per
+            # sentence would sample a completely different voice on every sentence.
+            single_pass_limit = 200 if not params["ref_audio"] else 100
+            if len(params["text"]) <= single_pass_limit:
+                sentences = [params["text"]]
+            else:
+                sentences = split_tts_sentences(params["text"])
+        else:
+            sentences = split_tts_sentences(params["text"])
         if not sentences:
             raise ValueError("text must not be empty")
 
@@ -1161,6 +1665,8 @@ class TtsRuntime:
                         speaker=params["speaker"],
                         instruct=params["instruct"],
                         stream=True,
+                        ddpm_steps=params["ddpm_steps"],
+                        cancel_event=stop_ev,
                     )
                     try:
                         for chunk in gen:
@@ -1200,15 +1706,20 @@ class TtsRuntime:
         if first_tag == "eof":
             return
 
+        target_sr = (
+            int(params["sample_rate"])
+            if params["sample_rate"] is not None
+            else STREAM_SAMPLE_RATE
+        )
         normalizer = _StreamingPcmNormalizer(
             loudnorm=params["loudnorm"],
-            target_sample_rate=STREAM_SAMPLE_RATE,
+            target_sample_rate=target_sr,
         )
 
         def _stream_gen() -> Iterator[bytes]:
             try:
                 yield build_streaming_wav_header(
-                    sample_rate=STREAM_SAMPLE_RATE,
+                    sample_rate=target_sr,
                     channels=1,
                     bits_per_sample=16,
                 )
@@ -1247,6 +1758,7 @@ class TtsRuntime:
         ref_text: str,
         speaker: str,
         instruct: Any,
+        ddpm_steps: int | None = None,
     ) -> tuple[list[np.ndarray], int]:
         parts: list[np.ndarray] = []
         sample_rate = 24000
@@ -1258,7 +1770,19 @@ class TtsRuntime:
             if seed is not None and mx is not None:
                 mx.random.seed(int(seed))
 
-            if mode == "clone":
+            if mode == "voxcpm2":
+                sample_rate = int(getattr(model, "sample_rate", 48000) or 48000)
+                gen = self._generate_voxcpm2_streaming(
+                    model,
+                    text=text,
+                    max_tokens=max_tokens,
+                    ref_audio=ref_audio,
+                    ref_text=ref_text,
+                    instruct=instruct,
+                    ddpm_steps=ddpm_steps,
+                    stream=False,
+                )
+            elif mode == "clone":
                 sig = inspect.signature(model.generate)
                 ref_arg = self._get_qwen_ref_audio_locked(model, ref_audio)
                 kwargs: dict[str, Any] = {
@@ -1506,6 +2030,7 @@ def main() -> None:
     parser.add_argument("--custom-voice-model-dir", default="")
     parser.add_argument("--moss-model-dir", default="")
     parser.add_argument("--moss-default-ref-audio", default="")
+    parser.add_argument("--voxcpm2-model-dir", default="")
     parser.add_argument("--idle-unload-secs", type=int, default=600)
     args = parser.parse_args()
 
@@ -1514,6 +2039,7 @@ def main() -> None:
         custom_voice_model_dir=args.custom_voice_model_dir,
         moss_model_dir=args.moss_model_dir,
         moss_default_ref_audio=args.moss_default_ref_audio,
+        voxcpm2_model_dir=args.voxcpm2_model_dir,
         idle_unload_secs=args.idle_unload_secs,
     )
     server = ThreadingHTTPServer((args.host, args.port), make_handler(runtime))
