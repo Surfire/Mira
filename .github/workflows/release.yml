@@ -14,12 +14,22 @@ on:
         description: 'Optional release summary notes'
         required: false
         type: string
+      force_full_checks:
+        description: 'Force full fmt/clippy/test/swift/asr gates even if exact commit tree already passed CI'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
   build-macos:
+    permissions:
+      contents: read
+      checks: read
+      actions: read
+      pull-requests: read
     runs-on: macos-15
     outputs:
       tag: ${{ steps.release_tag.outputs.tag }}
@@ -51,6 +61,18 @@ jobs:
           ref: refs/tags/${{ steps.release_tag.outputs.tag }}
           persist-credentials: false
 
+      - name: Check if exact commit tree already passed CI
+        id: verified_ci
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B scripts/check-verified-ci.py verify-release-ci \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$(git rev-parse HEAD)" \
+            --require "linux=Verify shell, JS, Python, i18n, release readiness, and privacy sanitization|Test the ASR worker|Verify Rust formatting, lints, and tests" \
+            --require "macos=Verify macOS Rust compilation|Run macOS SwiftUI client tests" \
+            --force-full "${{ inputs.force_full_checks || 'false' }}"
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -58,32 +80,38 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "mira-macos-rust"
 
-      - name: Install runtime test & icon tools (ffmpeg, librsvg)
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v4
+        with:
+          path: target/swift-macos
+          key: mira-swift-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('macos/MiraApp/Package.swift', 'macos/MiraApp/Package.resolved', 'macos/MiraApp/Sources/**/*.swift') }}
+          restore-keys: |
+            mira-swift-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install runtime test tool (ffmpeg)
+        if: steps.verified_ci.outputs.skip_tests != 'true'
         run: |
-          command -v ffmpeg >/dev/null 2>&1 && command -v rsvg-convert >/dev/null 2>&1 || brew install ffmpeg librsvg
+          command -v ffmpeg >/dev/null 2>&1 || brew install ffmpeg
 
       - name: Test the ASR worker
+        if: steps.verified_ci.outputs.skip_tests != 'true'
         run: |
           VENV="$RUNNER_TEMP/mira-worker-tests"
           python3 -m venv "$VENV"
           "$VENV/bin/python3" -m pip install --disable-pip-version-check --no-input --only-binary=:all: "numpy>=1.26,<3"
           "$VENV/bin/python3" -B scripts/test-asr-worker.py -v
 
-      - name: Run core verification gates and verify version parity
-        env:
-          TARGET_VERSION: ${{ steps.release_tag.outputs.version }}
+      - name: Run core verification gates (fmt, clippy, cargo test, swift test)
+        if: steps.verified_ci.outputs.skip_tests != 'true'
         run: |
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
-          bash -n scripts/build-macos-app.sh
-          sh -n scripts/package-release.sh
-          sh -n scripts/sync-wiki.sh
-          python3 -B -m py_compile scripts/*.py workers/*.py
-          python3 -B scripts/check-i18n.py
-          python3 -B scripts/check-sanitized.py
           python3 -B scripts/check-release-readiness.py --self-test
+          python3 -B scripts/check-verified-ci.py --self-test
           SWIFT_TEST_OUT="$(swift test --package-path macos/MiraApp --scratch-path target/swift-macos 2>&1)"
           printf '%s\n' "$SWIFT_TEST_OUT"
           if ! printf '%s\n' "$SWIFT_TEST_OUT" | grep -Eq 'Test run with [1-9][0-9]* tests?( in [0-9]+ suites?)? passed'; then
@@ -91,6 +119,10 @@ jobs:
             exit 1
           fi
 
+      - name: Verify release version parity
+        env:
+          TARGET_VERSION: ${{ steps.release_tag.outputs.version }}
+        run: |
           python3 -B scripts/check-release-readiness.py --version "$TARGET_VERSION"
 
       - name: Prepare release metadata and signing mode
@@ -155,6 +187,7 @@ jobs:
 
       - name: Package macOS release artifacts
         env:
+          MIRA_RELEASE_META: "1"
           MIRA_SIGN_IDENTITY: ${{ secrets.MIRA_SIGN_IDENTITY }}
           SIGNED: ${{ steps.meta.outputs.signed }}
           RELEASE_VERSION: ${{ steps.release_tag.outputs.version }}

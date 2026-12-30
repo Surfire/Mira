@@ -153,25 +153,33 @@ if [[ -d "$ROOT/workers" ]]; then
 fi
 
 SVG_MENUBAR="$BRAND_DIR/mira-menubar-template.svg"
-if [[ ! -f "$SVG_MENUBAR" ]]; then
-  echo "error: missing menu bar template SVG at $SVG_MENUBAR" >&2
-  exit 1
-fi
-
-echo "==> Rendering MenuBar template icons (18x18 & 36x36)..."
-if command -v rsvg-convert >/dev/null 2>&1; then
-  rsvg-convert -w 18 -h 18 "$SVG_MENUBAR" -o "$APP_DIR/Contents/Resources/MenuBarIcon.png"
-  rsvg-convert -w 36 -h 36 "$SVG_MENUBAR" -o "$APP_DIR/Contents/Resources/MenuBarIcon@2x.png"
-elif command -v qlmanage >/dev/null 2>&1 && command -v sips >/dev/null 2>&1; then
-  TMP_RENDER="$(mktemp -d)"
-  trap 'rm -rf "$TMP_RENDER"' EXIT
-  qlmanage -t -s 72 -o "$TMP_RENDER" "$SVG_MENUBAR" >/dev/null 2>&1
-  RENDERED_PNG="$TMP_RENDER/$(basename "$SVG_MENUBAR").png"
-  sips -z 36 36 "$RENDERED_PNG" --out "$APP_DIR/Contents/Resources/MenuBarIcon@2x.png" >/dev/null
-  sips -z 18 18 "$RENDERED_PNG" --out "$APP_DIR/Contents/Resources/MenuBarIcon.png" >/dev/null
+PNG_MENUBAR_1X="$BRAND_DIR/MenuBarIcon.png"
+PNG_MENUBAR_2X="$BRAND_DIR/MenuBarIcon@2x.png"
+if [[ -f "$PNG_MENUBAR_1X" && -f "$PNG_MENUBAR_2X" ]]; then
+  echo "==> Copying pre-rendered MenuBar template icons (18x18 & 36x36)..."
+  cp "$PNG_MENUBAR_1X" "$APP_DIR/Contents/Resources/MenuBarIcon.png"
+  cp "$PNG_MENUBAR_2X" "$APP_DIR/Contents/Resources/MenuBarIcon@2x.png"
 else
-  echo "error: neither rsvg-convert nor qlmanage+sips is available to render menu bar PNGs" >&2
-  exit 1
+  if [[ ! -f "$SVG_MENUBAR" ]]; then
+    echo "error: missing menu bar template SVG at $SVG_MENUBAR" >&2
+    exit 1
+  fi
+
+  echo "==> Rendering MenuBar template icons (18x18 & 36x36)..."
+  if command -v rsvg-convert >/dev/null 2>&1; then
+    rsvg-convert -w 18 -h 18 "$SVG_MENUBAR" -o "$APP_DIR/Contents/Resources/MenuBarIcon.png"
+    rsvg-convert -w 36 -h 36 "$SVG_MENUBAR" -o "$APP_DIR/Contents/Resources/MenuBarIcon@2x.png"
+  elif command -v qlmanage >/dev/null 2>&1 && command -v sips >/dev/null 2>&1; then
+    TMP_RENDER="$(mktemp -d)"
+    trap 'rm -rf "$TMP_RENDER"' EXIT
+    qlmanage -t -s 72 -o "$TMP_RENDER" "$SVG_MENUBAR" >/dev/null 2>&1
+    RENDERED_PNG="$TMP_RENDER/$(basename "$SVG_MENUBAR").png"
+    sips -z 36 36 "$RENDERED_PNG" --out "$APP_DIR/Contents/Resources/MenuBarIcon@2x.png" >/dev/null
+    sips -z 18 18 "$RENDERED_PNG" --out "$APP_DIR/Contents/Resources/MenuBarIcon.png" >/dev/null
+  else
+    echo "error: neither pre-rendered MenuBarIcon PNGs, rsvg-convert, nor qlmanage+sips is available" >&2
+    exit 1
+  fi
 fi
 
 cat > "$APP_DIR/Contents/Info.plist" <<PLIST
