@@ -193,6 +193,7 @@ def check_preflight(version: str, *, development: bool = False) -> list[str]:
     # 4. Script syntax, JS syntax, i18n & sanitization gates
     syntax_checks = [
         (["bash", "-n", "scripts/build-macos-app.sh"], "scripts/build-macos-app.sh"),
+        (["bash", "-n", "scripts/local-verify-macos.sh"], "scripts/local-verify-macos.sh"),
         (["sh", "-n", "scripts/package-release.sh"], "scripts/package-release.sh"),
         (["sh", "-n", "scripts/sync-wiki.sh"], "scripts/sync-wiki.sh"),
         ([sys.executable, "-B", "scripts/check-i18n.py"], "scripts/check-i18n.py"),

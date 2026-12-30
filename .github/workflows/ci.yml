@@ -14,6 +14,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  scope:
+    permissions:
+      contents: read
+      statuses: read
+    runs-on: ubuntu-latest
+    outputs:
+      run_macos: ${{ steps.check.outputs.run_macos }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check local macOS verification attestation
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FORCE_CLOUD_MACOS: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'force-cloud-macos') }}
+        run: |
+          python3 -B scripts/check-verified-ci.py check-local-macos \
+            --repo "$GITHUB_REPOSITORY" \
+            --event-name "$GITHUB_EVENT_NAME" \
+            --head-sha "$PR_HEAD_SHA" \
+            --force-cloud-macos "$FORCE_CLOUD_MACOS"
+
   linux:
     runs-on: ubuntu-latest
     steps:
@@ -25,6 +52,7 @@ jobs:
       - name: Verify shell, JS, Python, i18n, release readiness, and privacy sanitization
         run: |
           bash -n scripts/build-macos-app.sh
+          bash -n scripts/local-verify-macos.sh
           sh -n scripts/package-release.sh
           sh -n scripts/sync-wiki.sh
           for f in web/app.js web/js/*.js; do node --check "$f"; done
@@ -67,6 +95,8 @@ jobs:
           cargo test --locked --doc
 
   macos:
+    needs: [scope]
+    if: needs.scope.outputs.run_macos == 'true'
     runs-on: macos-15
     steps:
       - name: Checkout repository
