@@ -3,10 +3,20 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=MIRA_RELEASE_META");
     println!("cargo:rerun-if-env-changed=MIRA_BUILD_GIT_SHA");
     println!("cargo:rerun-if-env-changed=MIRA_BUILD_TIME");
 
-    watch_git_head(Path::new(".git"));
+    let release_meta = std::env::var("MIRA_RELEASE_META")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+
+    // Only watch .git/HEAD and the active branch ref in default dev/test builds so
+    // editing non-Rust files (README.md, web/*, workers/*, macos/*) or staging via
+    // `git add` never invalidates the Rust crate. Opt in via MIRA_RELEASE_META=1
+    // (set by scripts/package-release.sh) to embed exact dirty status and build time.
+    watch_git_head(Path::new(".git"), release_meta);
 
     let git_sha = std::env::var("MIRA_BUILD_GIT_SHA")
         .ok()
@@ -16,10 +26,14 @@ fn main() {
         .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=MIRA_GIT_SHA={git_sha}");
 
-    let git_dirty = match detect_git_dirty() {
-        Some(true) => "true",
-        Some(false) => "false",
-        None => "unknown",
+    let git_dirty = if release_meta {
+        match detect_git_dirty() {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        }
+    } else {
+        "unknown"
     };
     println!("cargo:rustc-env=MIRA_GIT_DIRTY={git_dirty}");
 
@@ -27,12 +41,18 @@ fn main() {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(current_utc_rfc3339)
+        .or_else(|| {
+            if release_meta {
+                current_utc_rfc3339()
+            } else {
+                Some("dev".to_string())
+            }
+        })
         .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=MIRA_BUILD_TIME={build_time}");
 }
 
-fn watch_git_head(dot_git: &Path) {
+fn watch_git_head(dot_git: &Path, watch_index: bool) {
     let git_dir = if dot_git.is_dir() {
         dot_git.to_path_buf()
     } else if dot_git.is_file() {
@@ -62,9 +82,11 @@ fn watch_git_head(dot_git: &Path) {
         return;
     };
 
-    let index = git_dir.join("index");
-    if index.is_file() {
-        println!("cargo:rerun-if-changed={}", index.display());
+    if watch_index {
+        let index = git_dir.join("index");
+        if index.is_file() {
+            println!("cargo:rerun-if-changed={}", index.display());
+        }
     }
 
     let head_path = git_dir.join("HEAD");

@@ -29,6 +29,8 @@ trap 'rm -rf "$work"' EXIT
 echo "==> Building Rust release binary (mira)..."
 root=$(pwd -P)
 cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
+# Official releases always embed exact git SHA, dirty status, and UTC RFC3339 build timestamp.
+export MIRA_RELEASE_META="${MIRA_RELEASE_META:-1}"
 # Dependency panic locations also embed source paths. Keep each map a single
 # rustc argument even when the checkout or Cargo cache contains spaces.
 /usr/bin/python3 - "$HOME" "$cargo_home" "$root" <<'PY'

@@ -32,6 +32,7 @@ jobs:
           python3 -B scripts/check-i18n.py
           python3 -B scripts/check-sanitized.py
           python3 -B scripts/check-release-readiness.py --self-test
+          python3 -B scripts/check-verified-ci.py --self-test
           python3 -B scripts/check-release-readiness.py
 
       - name: Test the ASR worker
@@ -52,12 +53,18 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "mira-linux-rust"
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
 
       - name: Verify Rust formatting, lints, and tests
         run: |
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
+          cargo nextest run --locked
+          cargo test --locked --doc
 
   macos:
     runs-on: macos-15
@@ -72,6 +79,16 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "mira-macos-rust"
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v4
+        with:
+          path: target/swift-macos
+          key: mira-swift-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('macos/MiraApp/Package.swift', 'macos/MiraApp/Package.resolved', 'macos/MiraApp/Sources/**/*.swift', 'macos/MiraApp/Tests/**/*.swift') }}
+          restore-keys: |
+            mira-swift-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Verify macOS Rust compilation
         run: cargo check --locked --all-targets
@@ -102,10 +119,16 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "mira-macos-rust"
 
-      - name: Install icon tool (librsvg)
-        run: |
-          command -v rsvg-convert >/dev/null 2>&1 || brew install librsvg
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v4
+        with:
+          path: target/swift-macos
+          key: mira-swift-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('macos/MiraApp/Package.swift', 'macos/MiraApp/Package.resolved', 'macos/MiraApp/Sources/**/*.swift') }}
+          restore-keys: |
+            mira-swift-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Verify community DMG/ZIP/CLI/SHA256 packaging pipeline
         run: |
