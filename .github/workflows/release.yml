@@ -30,6 +30,7 @@ jobs:
       checks: read
       actions: read
       pull-requests: read
+      statuses: read
     runs-on: macos-15
     outputs:
       tag: ${{ steps.release_tag.outputs.tag }}

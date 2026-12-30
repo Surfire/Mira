@@ -49,4 +49,10 @@ python3 -B scripts/check-release-readiness.py
 swift test --package-path macos/MiraApp --scratch-path target/swift-macos
 ```
 
+### macOS Local-First CI Verification
+
+- Developers and AI agents on Apple Silicon macOS should run `scripts/local-verify-macos.sh --attest` (or `scripts/local-verify-macos.sh --attest --push` on a non-`main` feature branch) when pushing or opening PRs.
+- It executes the full macOS + static verification suite locally (on a clean working tree) and posts an owner-authenticated, exact-tree-bound `mira/local-macos-verified` Commit Status (`tree=<HEAD^{tree}>`).
+- On `pull_request`, `.github/workflows/ci.yml` verifies this status fail-closed via `scripts/check-verified-ci.py check-local-macos` and skips the redundant cloud `macos` runner (`0s` macOS queue time). Apply the `force-cloud-macos` PR label to force a cloud macOS run; pushes to `main` always run cloud `macos` to keep release caches warm.
+
 - Every **RC / GA release** MUST follow the 5-stage checklist in [docs/RELEASING.md](docs/RELEASING.md) (syncing `skills/mira/SKILL.md`, `CHANGELOG.md`, `README*`, and bilingual `wiki/*.md`, passing `scripts/check-release-readiness.py` preflight before tagging, and running `scripts/sync-wiki.sh --push` + `check-release-readiness.py --post-release` after GA publish).
