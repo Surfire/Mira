@@ -194,6 +194,8 @@ def check_preflight(version: str, *, development: bool = False) -> list[str]:
     syntax_checks = [
         (["bash", "-n", "scripts/build-macos-app.sh"], "scripts/build-macos-app.sh"),
         (["bash", "-n", "scripts/local-verify-macos.sh"], "scripts/local-verify-macos.sh"),
+        (["bash", "-n", "scripts/dev-install.sh"], "scripts/dev-install.sh"),
+        (["bash", "-n", "scripts/publish-local-macos.sh"], "scripts/publish-local-macos.sh"),
         (["sh", "-n", "scripts/package-release.sh"], "scripts/package-release.sh"),
         (["sh", "-n", "scripts/sync-wiki.sh"], "scripts/sync-wiki.sh"),
         ([sys.executable, "-B", "scripts/check-i18n.py"], "scripts/check-i18n.py"),
