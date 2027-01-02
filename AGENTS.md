@@ -39,6 +39,9 @@ Before implementing any new feature, schema change, node adapter, or API contrac
 
 ## Verification & Release Gates
 
+- **Local-first macOS CI**: Before pushing a non-`main` PR branch on macOS, run `scripts/local-verify-macos.sh` locally; when pushing as repo owner on a clean tree (with push authorized), prefer `scripts/local-verify-macos.sh --attest --push` (or `--attest` for an already-pushed HEAD) so tree-bound local verification skips cloud macOS CI queues. When cutting a `v*` release tag, wait for `main` CI to finish before pushing the tag so `release.yml` reuses verified CI results.
+- **Real-device iteration**: For macOS app bug/UX iterations, converge locally via `scripts/dev-install.sh` (incremental `Mira.app` build, `/Applications/Mira.app` install, quarantine clear, and relaunch) and pass `scripts/local-verify-macos.sh` before opening a PR or cutting a `v*-rc.*` tag.
+
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
