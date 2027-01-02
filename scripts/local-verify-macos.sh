@@ -160,6 +160,8 @@ START_TS="$(date +%s)"
 echo "==> [1/6] Shell, JS, Python, i18n, sanitization, release-readiness & verified-ci checks"
 bash -n scripts/build-macos-app.sh
 bash -n scripts/local-verify-macos.sh
+bash -n scripts/dev-install.sh
+bash -n scripts/publish-local-macos.sh
 sh -n scripts/package-release.sh
 sh -n scripts/sync-wiki.sh
 for f in web/app.js web/js/*.js; do
@@ -171,6 +173,8 @@ python3 -B scripts/check-sanitized.py
 python3 -B scripts/check-release-readiness.py --self-test
 python3 -B scripts/check-release-readiness.py
 python3 -B scripts/check-verified-ci.py --self-test
+scripts/dev-install.sh --self-test
+scripts/publish-local-macos.sh --self-test
 
 echo "==> [2/6] cargo fmt --check"
 cargo fmt --check

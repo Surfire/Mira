@@ -70,7 +70,8 @@ jobs:
           python3 -B scripts/check-verified-ci.py verify-release-ci \
             --repo "$GITHUB_REPOSITORY" \
             --sha "$(git rev-parse HEAD)" \
-            --require "linux=Verify shell, JS, Python, i18n, release readiness, and privacy sanitization|Test the ASR worker|Verify Rust formatting, lints, and tests" \
+            --require "verify-scripts=Verify shell, JS, Python, i18n, release readiness, and privacy sanitization" \
+            --require "linux=Test the ASR worker|Verify Rust formatting, lints, and tests" \
             --require "macos=Verify macOS Rust compilation|Run macOS SwiftUI client tests" \
             --force-full "${{ inputs.force_full_checks || 'false' }}"
 

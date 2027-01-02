@@ -2,12 +2,15 @@
 """Verify via GitHub API whether the exact Git tree already passed Mira CI or local macOS attestation.
 
 Used by:
-- `.github/workflows/ci.yml` (`check-local-macos`): skips redundant cloud `macos` runner
-  on `pull_request` when the repository owner posted a valid `mira/local-macos-verified`
-  Commit Status matching the exact checked-out merge tree (`HEAD^{tree}`).
+- `.github/workflows/ci.yml` (`ci-scope` / `check-local-macos`): path-scopes `pull_request`
+  and `push` to `refs/heads/main`, skips redundant cloud `macos` runner on `pull_request`
+  when the repository owner posted a valid `mira/local-macos-verified` Commit Status
+  matching the exact checked-out merge tree (`HEAD^{tree}`), and deduplicates `linux` /
+  `macos` jobs on `push` to `refs/heads/main` when the identical Git tree already passed
+  required CI steps on a merged PR head.
 - `.github/workflows/release.yml` (`verify-release-ci`): skips duplicate fmt/clippy/test/swift/asr
-  gates when the exact commit tree already passed CI `linux` and `macos` (or a valid
-  owner `mira/local-macos-verified` Commit Status for `macos`).
+  gates when the exact commit tree already passed CI `verify-scripts`, `linux`, and `macos`
+  (or a valid owner `mira/local-macos-verified` Commit Status for `macos`).
 
 Fails safe / fail-closed: on any API/network error, missing token, untrusted creator,
 tree mismatch, or ambiguous state, it runs full cloud CI / release verification gates.
@@ -45,6 +48,16 @@ ApiGetter = Callable[[str, str], object]
 
 LOCAL_MACOS_STATUS_CONTEXT = "mira/local-macos-verified"
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+ZERO_SHA = "0" * 40
+
+DEFAULT_LINUX_STEPS = [
+    "Test the ASR worker",
+    "Verify Rust formatting, lints, and tests",
+]
+DEFAULT_MACOS_STEPS = [
+    "Verify macOS Rust compilation",
+    "Run macOS SwiftUI client tests",
+]
 
 
 def write_outputs(path: str | None, values: dict[str, str]) -> None:
@@ -158,6 +171,261 @@ def find_tree_equivalent_commits(
     except Exception as exc:
         print(f"Warning: could not query associated PRs for {sha}: {exc}", file=sys.stderr)
     return candidates
+
+
+find_candidate_shas = find_tree_equivalent_commits
+
+
+def _normalize_repo_path(path: str) -> str:
+    p = path.strip()
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def classify_changed_paths(paths: list[str]) -> tuple[bool, bool, bool, str]:
+    """Classify changed repo-relative paths into (run_scripts, run_linux, run_macos, reason).
+
+    Fail-closed: empty input or any unrecognized path enables all jobs.
+    `run_scripts` is always True so fast static/i18n/sanitization checks always run.
+    """
+    normalized = [_normalize_repo_path(p) for p in paths if p and p.strip()]
+    normalized = [p for p in normalized if p]
+    if not normalized:
+        return True, True, True, "No changed paths detected; running all CI jobs (fail-closed)."
+
+    run_scripts = True
+    run_linux = False
+    run_macos = False
+    unknown_paths: list[str] = []
+
+    for path in normalized:
+        # Full-scope triggers: CI workflow, Cargo/Rust toolchain, shared Rust core & integration tests.
+        if (
+            path == ".github/workflows/ci.yml"
+            or path.startswith(".cargo/")
+            or path in ("rust-toolchain", "rust-toolchain.toml", "Cargo.toml", "Cargo.lock", "build.rs")
+            or path.startswith("src/")
+            or path.startswith("tests/")
+        ):
+            run_linux = True
+            run_macos = True
+            continue
+
+        # macOS SwiftUI / Widget client only.
+        if path.startswith("macos/"):
+            run_macos = True
+            continue
+
+        # Embedded web/locales/skills/workers/config and ASR worker test run in Linux CI
+        # (macOS CI only runs `cargo check` + `swift test`, not `build-macos-app.sh`).
+        if (
+            path.startswith("workers/")
+            or path.startswith("web/")
+            or path.startswith("locales/")
+            or path.startswith("skills/")
+            or path in ("mira.example.toml", "scripts/test-asr-worker.py")
+        ):
+            run_linux = True
+            continue
+
+        # Docs, site, wiki, markdown, static assets, non-ASR scripts, and other .github files.
+        if (
+            path.startswith("docs/")
+            or path.startswith("wiki/")
+            or path.startswith("site/")
+            or path.startswith("assets/")
+            or path.startswith("scripts/")
+            or path.startswith(".github/")
+            or path.endswith(".md")
+            or path.startswith("LICENSE")
+            or path in (".gitignore", ".editorconfig")
+        ):
+            continue
+
+        # Unknown path: fail closed to full CI.
+        run_linux = True
+        run_macos = True
+        unknown_paths.append(path)
+
+    if unknown_paths:
+        sample = ", ".join(unknown_paths[:3])
+        return (
+            run_scripts,
+            True,
+            True,
+            f"Unrecognized changed path(s) ({sample}); running all CI jobs (fail-closed).",
+        )
+
+    parts = [f"run_scripts={run_scripts}", f"run_linux={run_linux}", f"run_macos={run_macos}"]
+    return (
+        run_scripts,
+        run_linux,
+        run_macos,
+        f"Path-scoped {len(normalized)} changed file(s) -> {', '.join(parts)}.",
+    )
+
+
+def get_changed_paths(
+    event_name: str,
+    base_sha: str,
+    head_sha: str,
+    *,
+    cwd: str | None = None,
+) -> list[str] | None:
+    """Resolve changed file paths for pull_request or push events.
+
+    Returns None on workflow_dispatch, missing/zero base SHA, or git diff error (fail-closed).
+    """
+    if event_name not in ("pull_request", "push"):
+        return None
+    base = (base_sha or "").strip()
+    head = (head_sha or "").strip()
+    if not base or not head or base == ZERO_SHA or head == ZERO_SHA:
+        return None
+    if not SHA40_RE.fullmatch(base) or not SHA40_RE.fullmatch(head):
+        return None
+
+    diff_range = f"{base}...{head}" if event_name == "pull_request" else f"{base}..{head}"
+    repo_root = cwd or str(pathlib.Path(__file__).resolve().parents[1])
+    try:
+        out = subprocess.check_output(
+            ["git", "diff", "--name-only", diff_range],
+            cwd=repo_root,
+            text=True,
+            stderr=subprocess.PIPE,
+        )
+    except Exception as exc:
+        print(f"Warning: git diff --name-only {diff_range} failed ({exc}); failing closed.", file=sys.stderr)
+        return None
+
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    return lines if lines else None
+
+
+def decide_ci_scope(
+    repo: str,
+    event_name: str,
+    ref: str,
+    head_sha: str,
+    local_tree: str,
+    token: str,
+    *,
+    pr_head_sha: str = "",
+    force_cloud_macos: bool = False,
+    changed_paths: list[str] | None = None,
+    linux_steps: list[str] | None = None,
+    macos_steps: list[str] | None = None,
+    api_get: ApiGetter = gh_api_json,
+) -> tuple[dict[str, str], str]:
+    """Compute CI job enablement (run_scripts, run_linux, run_macos) with fail-closed dedup."""
+    if event_name == "workflow_dispatch":
+        return (
+            {
+                "run_scripts": "true",
+                "run_linux": "true",
+                "run_macos": "true",
+                "local_macos_attested": "false",
+            },
+            "workflow_dispatch requested; running all CI jobs.",
+        )
+
+    reasons: list[str] = []
+    if changed_paths is None:
+        run_scripts, run_linux, run_macos = True, True, True
+        reasons.append("Changed paths unavailable; running all CI jobs (fail-closed).")
+    else:
+        run_scripts, run_linux, run_macos, path_reason = classify_changed_paths(changed_paths)
+        reasons.append(path_reason)
+
+    local_macos_attested = False
+
+    if event_name == "pull_request" and run_macos:
+        keep_macos, mac_reason = decide_local_macos_ci(
+            repo,
+            event_name,
+            pr_head_sha or head_sha,
+            local_tree,
+            token,
+            force_cloud_macos=force_cloud_macos,
+            api_get=api_get,
+        )
+        run_macos = keep_macos
+        local_macos_attested = not keep_macos
+        reasons.append(mac_reason)
+
+    if (
+        event_name == "push"
+        and ref == "refs/heads/main"
+        and (run_linux or run_macos)
+        and token
+        and repo
+        and SHA40_RE.fullmatch(head_sha or "")
+        and SHA40_RE.fullmatch(local_tree or "")
+    ):
+        req_linux = linux_steps if linux_steps is not None else list(DEFAULT_LINUX_STEPS)
+        req_macos = macos_steps if macos_steps is not None else list(DEFAULT_MACOS_STEPS)
+        candidates = find_candidate_shas(repo, head_sha, local_tree, token, api_get=api_get)
+
+        if run_linux and req_linux:
+            for cand in candidates:
+                try:
+                    job_id = job_passed_steps(
+                        repo, cand, "linux", req_linux, token, api_get=api_get
+                    )
+                    if job_id is not None:
+                        run_linux = False
+                        reasons.append(
+                            f"Skipping linux on push/main: tree {local_tree[:12]} already passed "
+                            f"linux#{job_id}@{cand[:12]}."
+                        )
+                        break
+                except Exception as exc:
+                    print(
+                        f"Warning: push/main linux check lookup failed at {cand[:12]}: {exc}",
+                        file=sys.stderr,
+                    )
+
+        if run_macos and req_macos:
+            matched_macos = False
+            for cand in candidates:
+                try:
+                    job_id = job_passed_steps(
+                        repo, cand, "macos", req_macos, token, api_get=api_get
+                    )
+                    if job_id is not None:
+                        run_macos = False
+                        matched_macos = True
+                        reasons.append(
+                            f"Skipping macos on push/main: tree {local_tree[:12]} already passed "
+                            f"macos#{job_id}@{cand[:12]}."
+                        )
+                        break
+                except Exception as exc:
+                    print(
+                        f"Warning: push/main macos check lookup failed at {cand[:12]}: {exc}",
+                        file=sys.stderr,
+                    )
+            if not matched_macos:
+                for cand in candidates:
+                    ok, detail = check_local_macos_attestation(
+                        repo, cand, local_tree, token, api_get=api_get
+                    )
+                    if ok:
+                        run_macos = False
+                        local_macos_attested = True
+                        reasons.append(
+                            f"Skipping macos on push/main: {detail} (same tree {local_tree[:12]})."
+                        )
+                        break
+
+    outputs = {
+        "run_scripts": "true" if run_scripts else "false",
+        "run_linux": "true" if run_linux else "false",
+        "run_macos": "true" if run_macos else "false",
+        "local_macos_attested": "true" if local_macos_attested else "false",
+    }
+    return outputs, " ".join(reasons)
 
 
 def parse_repo_owner(repo: str) -> str | None:
@@ -339,6 +607,52 @@ def verify_all_jobs(
         f"Exact Git tree {local_tree[:12]} already passed all required CI jobs "
         f"({', '.join(matched)}); skipping duplicate fmt/clippy/test/swift/asr gates.",
     )
+
+
+def cmd_ci_scope(args: argparse.Namespace) -> int:
+    event_name = (args.event_name or "").strip()
+    ref = (args.ref or "").strip()
+    base_sha = (args.base_sha or "").strip()
+    head_sha = (args.head_sha or "").strip()
+    pr_head_sha = (args.pr_head_sha or "").strip()
+    force_cloud = str(args.force_cloud_macos).lower() in ("1", "true", "yes")
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+
+    local_tree = (args.tree or "").strip()
+    if not local_tree:
+        try:
+            local_tree = subprocess.check_output(
+                ["git", "rev-parse", "HEAD^{tree}"],
+                cwd=str(pathlib.Path(__file__).resolve().parents[1]),
+                text=True,
+            ).strip()
+        except Exception as exc:
+            print(
+                f"Warning: could not resolve checked-out Git tree HEAD^{{tree}} ({exc}).",
+                file=sys.stderr,
+            )
+            local_tree = ""
+
+    changed_paths = get_changed_paths(event_name, base_sha, head_sha)
+    linux_steps = [s.strip() for s in (args.linux_steps or "").split("|") if s.strip()] or list(DEFAULT_LINUX_STEPS)
+    macos_steps = [s.strip() for s in (args.macos_steps or "").split("|") if s.strip()] or list(DEFAULT_MACOS_STEPS)
+
+    outputs, reason = decide_ci_scope(
+        args.repo,
+        event_name,
+        ref,
+        head_sha,
+        local_tree,
+        token,
+        pr_head_sha=pr_head_sha,
+        force_cloud_macos=force_cloud,
+        changed_paths=changed_paths,
+        linux_steps=linux_steps,
+        macos_steps=macos_steps,
+    )
+    print(reason, file=sys.stderr)
+    write_outputs(args.github_output, outputs)
+    return 0
 
 
 def cmd_check_local_macos(args: argparse.Namespace) -> int:
@@ -702,6 +1016,134 @@ def run_self_test() -> int:
     )
     assert not ok, "Expected release skip=False when linux CI did not pass"
 
+    # 19. Path classification (classify_changed_paths)
+    # Docs/wiki/site/markdown/license/.gitignore-only -> scripts only
+    rs, rl, rm, _ = classify_changed_paths(["README.md", "docs/RELEASING.md", "wiki/Home.md", "site/index.html", "LICENSE", ".gitignore"])
+    assert (rs, rl, rm) == (True, False, False), f"Expected docs-only (T,F,F), got {(rs, rl, rm)}"
+
+    # Scripts-only (non-ASR) -> scripts only
+    rs, rl, rm, _ = classify_changed_paths(["scripts/dev-install.sh", "scripts/publish-local-macos.sh"])
+    assert (rs, rl, rm) == (True, False, False), f"Expected scripts-only (T,F,F), got {(rs, rl, rm)}"
+
+    # ASR worker test script -> linux
+    rs, rl, rm, _ = classify_changed_paths(["scripts/test-asr-worker.py"])
+    assert (rs, rl, rm) == (True, True, False), f"Expected asr-test (T,T,F), got {(rs, rl, rm)}"
+
+    # macos/ only -> scripts + macos
+    rs, rl, rm, _ = classify_changed_paths(["macos/MiraApp/Sources/MiraApp/App.swift"])
+    assert (rs, rl, rm) == (True, False, True), f"Expected macos-only (T,F,T), got {(rs, rl, rm)}"
+
+    # workers/ or web/ only -> scripts + linux (not macos)
+    rs, rl, rm, _ = classify_changed_paths(["workers/asr_worker.py", "web/app.js"])
+    assert (rs, rl, rm) == (True, True, False), f"Expected workers/web-only (T,T,F), got {(rs, rl, rm)}"
+
+    # Rust core / Cargo.toml / build.rs -> all true
+    for rust_path in ("src/main.rs", "Cargo.toml", "Cargo.lock", "build.rs", "tests/contract_compat.rs"):
+        rs, rl, rm, _ = classify_changed_paths([rust_path])
+        assert (rs, rl, rm) == (True, True, True), f"Expected {rust_path} -> (T,T,T), got {(rs, rl, rm)}"
+
+    # CI workflow / toolchain -> all true
+    for ci_path in (".github/workflows/ci.yml", ".cargo/config.toml", "rust-toolchain.toml"):
+        rs, rl, rm, _ = classify_changed_paths([ci_path])
+        assert (rs, rl, rm) == (True, True, True), f"Expected {ci_path} -> (T,T,T), got {(rs, rl, rm)}"
+
+    # Empty or unknown path -> fail-closed all true
+    assert classify_changed_paths([])[:3] == (True, True, True)
+    assert classify_changed_paths(["unknown_dir/foo.txt"])[:3] == (True, True, True)
+
+    # 20. decide_ci_scope: workflow_dispatch always runs all
+    out, _ = decide_ci_scope(
+        "Surfire/Mira", "workflow_dispatch", "refs/heads/main", merge_sha, tree_a, "tok",
+        changed_paths=["README.md"], api_get=fake_api_all_pass,
+    )
+    assert (out["run_scripts"], out["run_linux"], out["run_macos"]) == ("true", "true", "true")
+
+    # 21. decide_ci_scope: PR with docs-only skips linux & macos without API call
+    out, _ = decide_ci_scope(
+        "Surfire/Mira", "pull_request", "refs/pull/1/merge", merge_sha, tree_a, "tok",
+        pr_head_sha=head_sha, changed_paths=["docs/guide.md"], api_get=fake_api_error,
+    )
+    assert (out["run_scripts"], out["run_linux"], out["run_macos"]) == ("true", "false", "false")
+
+    # 22. decide_ci_scope: PR with Rust change + owner local macOS attestation skips macos, keeps linux
+    out, _ = decide_ci_scope(
+        "Surfire/Mira", "pull_request", "refs/pull/1/merge", merge_sha, tree_a, "tok",
+        pr_head_sha=head_sha, changed_paths=["src/main.rs"], api_get=fake_statuses_valid,
+    )
+    assert (out["run_scripts"], out["run_linux"], out["run_macos"], out["local_macos_attested"]) == (
+        "true", "true", "false", "true"
+    )
+
+    # 23. decide_ci_scope: PR with force-cloud-macos keeps macos even with valid attestation
+    out, _ = decide_ci_scope(
+        "Surfire/Mira", "pull_request", "refs/pull/1/merge", merge_sha, tree_a, "tok",
+        pr_head_sha=head_sha, force_cloud_macos=True, changed_paths=["macos/MiraApp/Package.swift"],
+        api_get=fake_statuses_valid,
+    )
+    assert (out["run_scripts"], out["run_linux"], out["run_macos"]) == ("true", "false", "true")
+
+    # 24. decide_ci_scope: push/main deduplicates linux & macos via same-tree merged PR head
+    def fake_push_main_dedup(endpoint: str, _token: str) -> object:
+        if endpoint == f"repos/Surfire/Mira/commits/{merge_sha}/pulls":
+            return [{"merge_commit_sha": merge_sha, "base": {"ref": "main"}, "head": {"sha": head_sha}}]
+        if endpoint == f"repos/Surfire/Mira/git/commits/{head_sha}":
+            return {"tree": {"sha": tree_a}}
+        if f"/commits/{merge_sha}/check-runs" in endpoint:
+            return {"check_runs": []}
+        if f"/commits/{head_sha}/check-runs" in endpoint:
+            if "check_name=linux" in endpoint:
+                return {"check_runs": [{"id": 201, "name": "linux", "status": "completed", "conclusion": "success"}]}
+            return {"check_runs": []}
+        if endpoint == f"repos/Surfire/Mira/commits/{merge_sha}/statuses?per_page=100":
+            return []
+        if endpoint == f"repos/Surfire/Mira/commits/{head_sha}/statuses?per_page=100":
+            return [make_status()]
+        if endpoint.endswith("/actions/jobs/201"):
+            return {
+                "steps": [
+                    {"name": s, "status": "completed", "conclusion": "success"}
+                    for s in DEFAULT_LINUX_STEPS
+                ]
+            }
+        raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+    out, msg = decide_ci_scope(
+        "Surfire/Mira", "push", "refs/heads/main", merge_sha, tree_a, "tok",
+        changed_paths=["src/main.rs"], api_get=fake_push_main_dedup,
+    )
+    assert (out["run_scripts"], out["run_linux"], out["run_macos"], out["local_macos_attested"]) == (
+        "true", "false", "false", "true"
+    ), f"Expected push/main dedup (T,F,F,T), got {out} ({msg})"
+
+    # 25. decide_ci_scope: push/main fails closed on tree mismatch or API error
+    def fake_push_main_tree_mismatch(endpoint: str, _token: str) -> object:
+        if endpoint == f"repos/Surfire/Mira/git/commits/{head_sha}":
+            return {"tree": {"sha": tree_b}}
+        return fake_push_main_dedup(endpoint, _token)
+
+    out, _ = decide_ci_scope(
+        "Surfire/Mira", "push", "refs/heads/main", merge_sha, tree_a, "tok",
+        changed_paths=["src/main.rs"], api_get=fake_push_main_tree_mismatch,
+    )
+    assert (out["run_scripts"], out["run_linux"], out["run_macos"]) == ("true", "true", "true")
+
+    out, _ = decide_ci_scope(
+        "Surfire/Mira", "push", "refs/heads/main", merge_sha, tree_a, "tok",
+        changed_paths=["src/main.rs"], api_get=fake_api_error,
+    )
+    assert (out["run_scripts"], out["run_linux"], out["run_macos"]) == ("true", "true", "true")
+
+    # 26. decide_ci_scope: missing/None changed_paths fails closed to all-true
+    out, _ = decide_ci_scope(
+        "Surfire/Mira", "push", "refs/heads/main", merge_sha, tree_a, "",
+        changed_paths=None, api_get=fake_api_error,
+    )
+    assert (out["run_scripts"], out["run_linux"], out["run_macos"]) == ("true", "true", "true")
+
+    # 27. get_changed_paths fails closed on zero base SHA or non-PR/push events
+    assert get_changed_paths("push", ZERO_SHA, merge_sha) is None
+    assert get_changed_paths("workflow_dispatch", head_sha, merge_sha) is None
+
     print("OK: check-verified-ci.py self-test passed.")
     return 0
 
@@ -716,6 +1158,19 @@ def main() -> int:
         help="Run deterministic unit self-tests for CI verification logic",
     )
     sub = parser.add_subparsers(dest="command")
+
+    p_scope = sub.add_parser("ci-scope")
+    p_scope.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
+    p_scope.add_argument("--event-name", default=os.environ.get("GITHUB_EVENT_NAME", ""))
+    p_scope.add_argument("--ref", default=os.environ.get("GITHUB_REF", ""))
+    p_scope.add_argument("--base-sha", default=os.environ.get("BASE_SHA", ""))
+    p_scope.add_argument("--head-sha", default=os.environ.get("HEAD_SHA", ""))
+    p_scope.add_argument("--pr-head-sha", default=os.environ.get("PR_HEAD_SHA", ""))
+    p_scope.add_argument("--force-cloud-macos", default=os.environ.get("FORCE_CLOUD_MACOS", "false"))
+    p_scope.add_argument("--linux-steps", default="|".join(DEFAULT_LINUX_STEPS))
+    p_scope.add_argument("--macos-steps", default="|".join(DEFAULT_MACOS_STEPS))
+    p_scope.add_argument("--tree", default="", help="Optional override for HEAD^{tree} (for testing)")
+    p_scope.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT"))
 
     p_local = sub.add_parser("check-local-macos")
     p_local.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
@@ -740,6 +1195,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.self_test:
         return run_self_test()
+    if args.command == "ci-scope":
+        return cmd_ci_scope(args)
     if args.command == "check-local-macos":
         return cmd_check_local_macos(args)
     if args.command == "verify-release-ci":
